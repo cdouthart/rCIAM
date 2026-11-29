@@ -1,0 +1,595 @@
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use tokio::sync::RwLock;
+use url::Url;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::tenant::{CimdPolicy, Tenant, default_global_scopes};
+use rciam_domain::ports::repositories::CimdResolver;
+use rciam_domain::values::ids::ClientId;
+use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
+use rciam_domain::values::web::RedirectUri;
+
+#[derive(Debug, Clone, Deserialize)]
+struct CimdDocument {
+    client_id: String,
+    client_name: Option<String>,
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Vec<String>,
+    scope: Option<String>,
+    token_endpoint_auth_method: Option<String>,
+    jwks: Option<serde_json::Value>,
+    jwks_uri: Option<String>,
+}
+
+#[derive(Clone)]
+struct CachedDocument {
+    doc: CimdDocument,
+    expires_at: DateTime<Utc>,
+}
+
+const DEFAULT_CIMD_CACHE_MAX_ENTRIES: usize = 1024;
+const MAX_CIMD_BODY_BYTES: usize = 262_144;
+
+/// Resolves and caches OAuth Client ID Metadata Documents (`https://` client_ids).
+pub struct HttpCimdResolver {
+    http: reqwest::Client,
+    cache: RwLock<HashMap<String, CachedDocument>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl HttpCimdResolver {
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self::with_max_entries(ttl, DEFAULT_CIMD_CACHE_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    pub fn with_max_entries(ttl: Duration, max_entries: usize) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            cache: RwLock::new(HashMap::new()),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    async fn insert_cache(&self, cache_key: String, doc: CimdDocument, expires_at: DateTime<Utc>) {
+        let mut cache = self.cache.write().await;
+        if cache.len() >= self.max_entries && !cache.contains_key(&cache_key) {
+            let now = Utc::now();
+            cache.retain(|_, entry| entry.expires_at > now);
+            if cache.len() >= self.max_entries
+                && let Some(earliest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&earliest_key);
+            }
+        }
+        cache.insert(cache_key, CachedDocument { doc, expires_at });
+    }
+
+    fn host_matches(host: &str, pattern: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        let p = pattern.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(suffix) = p.strip_prefix("*.") {
+            return h == suffix || h.ends_with(&format!(".{suffix}"));
+        }
+        h == p
+    }
+
+    fn is_private_host(host: &str) -> bool {
+        let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+        {
+            return true;
+        }
+        if let Ok(ip) = lower.parse::<IpAddr>() {
+            return match ip {
+                IpAddr::V4(v4) => {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                }
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
+                }
+            };
+        }
+        false
+    }
+
+    fn validate_policy(policy: &CimdPolicy, client_id: &ClientId) -> Result<(), DomainError> {
+        if !policy.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "CIMD is disabled for this tenant".into(),
+            });
+        }
+
+        let parsed = Url::parse(client_id.as_str()).map_err(|_| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: "client_id is not a valid https:// CIMD URL".into(),
+        })?;
+        if parsed.scheme() != "https" {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "CIMD client_id must use https://".into(),
+            });
+        }
+        let host = parsed.host_str().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: "CIMD client_id URL is missing a host".into(),
+        })?;
+
+        if policy.block_private_networks && Self::is_private_host(host) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "CIMD host is blocked by private network SSRF policy".into(),
+            });
+        }
+
+        if !policy.allowed_domains.is_empty()
+            && !policy
+                .allowed_domains
+                .iter()
+                .any(|p| Self::host_matches(host, p))
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: format!("CIMD domain '{host}' is not in tenant allowed_domains"),
+            });
+        }
+
+        if policy
+            .blocked_domains
+            .iter()
+            .any(|p| Self::host_matches(host, p))
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: format!("CIMD domain '{host}' is blocked by tenant policy"),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn parse_document(
+        tenant: &Tenant,
+        expected_client_id: &ClientId,
+        doc: CimdDocument,
+    ) -> Result<Client, DomainError> {
+        if doc.client_id != expected_client_id.as_str() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "CIMD document client_id mismatch".into(),
+            });
+        }
+
+        let auth_method = match doc.token_endpoint_auth_method.as_deref() {
+            None | Some("none") => ClientAuthMethod::None,
+            Some("private_key_jwt") => ClientAuthMethod::PrivateKeyJwt,
+            Some(other) => {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    description: format!(
+                        "CIMD clients cannot use auth method '{other}' (only 'none' or 'private_key_jwt')"
+                    ),
+                });
+            }
+        };
+
+        let kind = if auth_method == ClientAuthMethod::PrivateKeyJwt {
+            ClientKind::Confidential
+        } else {
+            ClientKind::Public
+        };
+
+        let redirect_uris = doc
+            .redirect_uris
+            .into_iter()
+            .map(RedirectUri::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let policy = &tenant.settings.cimd;
+        let permitted_grants: BTreeSet<GrantType> = if policy.allowed_grants.is_empty() {
+            [GrantType::AuthorizationCode, GrantType::RefreshToken]
+                .into_iter()
+                .filter(|g| tenant.settings.allowed_grants.contains(g))
+                .collect()
+        } else {
+            policy
+                .allowed_grants
+                .iter()
+                .filter(|&g| tenant.settings.allowed_grants.contains(g))
+                .cloned()
+                .collect()
+        };
+
+        let mut allowed_grants = BTreeSet::new();
+        if doc.grant_types.is_empty() {
+            for g in [GrantType::AuthorizationCode, GrantType::RefreshToken] {
+                if permitted_grants.contains(&g) {
+                    allowed_grants.insert(g);
+                }
+            }
+        } else {
+            for g in doc.grant_types {
+                if let Ok(parsed) = serde_json::from_value::<GrantType>(serde_json::Value::String(g))
+                    && permitted_grants.contains(&parsed)
+                {
+                    allowed_grants.insert(parsed);
+                }
+            }
+        }
+
+        if allowed_grants.contains(&GrantType::TokenExchange)
+            && policy.require_private_key_jwt_for_obo
+            && auth_method != ClientAuthMethod::PrivateKeyJwt
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "CIMD clients using token-exchange must authenticate with private_key_jwt".into(),
+            });
+        }
+
+        let requested_scopes = match doc.scope.as_deref() {
+            Some(s) => ScopeSet::parse_space_delimited(s)?,
+            None => ScopeSet::from_scopes([
+                Scope::parse("openid")?,
+                Scope::parse("profile")?,
+                Scope::parse("email")?,
+                Scope::parse("offline_access")?,
+            ]),
+        };
+
+        let permitted_scope_names: BTreeSet<String> = if policy.allowed_scopes.is_empty() {
+            tenant
+                .settings
+                .effective_scopes(&default_global_scopes())
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        } else {
+            policy.allowed_scopes.iter().cloned().collect()
+        };
+
+        let allowed_scopes = ScopeSet::from_scopes(
+            requested_scopes
+                .iter()
+                .filter(|s| permitted_scope_names.contains(s.as_str()))
+                .cloned(),
+        );
+
+        let now = Utc::now();
+        Ok(Client {
+            id: expected_client_id.clone(),
+            tenant_id: tenant.id,
+            name: doc
+                .client_name
+                .unwrap_or_else(|| expected_client_id.as_str().to_owned()),
+            kind,
+            auth_method,
+            secret_hash: None,
+            jwks: doc.jwks,
+            jwks_uri: doc.jwks_uri,
+            redirect_uris,
+            allowed_grants,
+            allowed_scopes,
+            allowed_resources: Vec::new(),
+            consent_required: true,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            software_id: None,
+            client_secret_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+}
+
+#[async_trait]
+impl CimdResolver for HttpCimdResolver {
+    async fn resolve(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+    ) -> Result<Client, DomainError> {
+        Self::validate_policy(&tenant.settings.cimd, client_id)?;
+
+        let cache_key = format!("{}:{}", tenant.id.as_uuid(), client_id.as_str());
+        if let Some(entry) = self.cache.read().await.get(&cache_key)
+            && entry.expires_at > Utc::now()
+        {
+            return Self::parse_document(tenant, client_id, entry.doc.clone());
+        }
+
+        let resp = self
+            .http
+            .get(client_id.as_str())
+            .send()
+            .await
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("failed to fetch CIMD document: {e}"),
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("CIMD endpoint returned HTTP {}", resp.status()),
+            });
+        }
+
+        if let Some(len) = resp.content_length()
+            && len > MAX_CIMD_BODY_BYTES as u64
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!(
+                    "CIMD document exceeds maximum size of {MAX_CIMD_BODY_BYTES} bytes"
+                ),
+            });
+        }
+
+        let bytes = resp.bytes().await.map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: format!("failed to read CIMD response body: {e}"),
+        })?;
+        if bytes.len() > MAX_CIMD_BODY_BYTES {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!(
+                    "CIMD document exceeds maximum size of {MAX_CIMD_BODY_BYTES} bytes"
+                ),
+            });
+        }
+
+        let doc: CimdDocument = serde_json::from_slice(&bytes).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: format!("invalid CIMD JSON: {e}"),
+        })?;
+
+        let client = Self::parse_document(tenant, client_id, doc.clone())?;
+        let expires_at =
+            Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or(chrono::Duration::minutes(5));
+        self.insert_cache(cache_key, doc, expires_at).await;
+        Ok(client)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rciam_domain::models::tenant::TenantSettings;
+    use rciam_domain::values::ids::TenantId;
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+    use super::*;
+
+    fn sample_tenant(cimd: CimdPolicy) -> Tenant {
+        let now = Utc::now();
+        let settings = TenantSettings {
+            cimd,
+            ..TenantSettings::default()
+        };
+        Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("https://auth.example.com/t/dev").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn cimd_policy_enforces_enabled_domains_and_ssrf() {
+        let cid = ClientId::parse("https://app.partner.example.com/oauth/client.json").unwrap();
+        let localhost_cid = ClientId::parse("https://127.0.0.1/client.json").unwrap();
+
+        let disabled = CimdPolicy {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(HttpCimdResolver::validate_policy(&disabled, &cid).is_err());
+
+        let allowlist = CimdPolicy {
+            allowed_domains: vec!["*.partner.example.com".into()],
+            ..Default::default()
+        };
+        assert!(HttpCimdResolver::validate_policy(&allowlist, &cid).is_ok());
+
+        let blocked = CimdPolicy {
+            allowed_domains: vec!["*.partner.example.com".into()],
+            blocked_domains: vec!["app.partner.example.com".into()],
+            ..Default::default()
+        };
+        assert!(HttpCimdResolver::validate_policy(&blocked, &cid).is_err());
+
+        assert!(HttpCimdResolver::validate_policy(&CimdPolicy::default(), &localhost_cid).is_err());
+    }
+
+    #[test]
+    fn cimd_parse_document_intersects_scopes_and_grants() {
+        let tenant = sample_tenant(CimdPolicy {
+            allowed_scopes: vec!["openid".into(), "profile".into()],
+            allowed_grants: vec![GrantType::AuthorizationCode],
+            ..Default::default()
+        });
+        let cid = ClientId::parse("https://app.example.com/client.json").unwrap();
+        let doc = CimdDocument {
+            client_id: cid.as_str().to_owned(),
+            client_name: Some("External App".into()),
+            redirect_uris: vec!["https://app.example.com/cb".into()],
+            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+            scope: Some("openid profile email admin:all".into()),
+            token_endpoint_auth_method: Some("none".into()),
+            jwks: None,
+            jwks_uri: None,
+        };
+
+        let client = HttpCimdResolver::parse_document(&tenant, &cid, doc).unwrap();
+        assert_eq!(client.allowed_grants.len(), 1);
+        assert!(client.allowed_grants.contains(&GrantType::AuthorizationCode));
+        assert!(client.allowed_scopes.contains(&Scope::parse("openid").unwrap()));
+        assert!(client.allowed_scopes.contains(&Scope::parse("profile").unwrap()));
+        assert!(!client.allowed_scopes.contains(&Scope::parse("email").unwrap()));
+        assert!(!client.allowed_scopes.contains(&Scope::parse("admin:all").unwrap()));
+    }
+
+    #[test]
+    fn cimd_token_exchange_requires_explicit_grant_and_private_key_jwt() {
+        let tenant = sample_tenant(CimdPolicy {
+            allowed_grants: vec![GrantType::TokenExchange],
+            ..Default::default()
+        });
+        let cid = ClientId::parse("https://agent.example.com/client.json").unwrap();
+
+        // Public CIMD client without private_key_jwt is rejected for token-exchange.
+        let public_doc = CimdDocument {
+            client_id: cid.as_str().to_owned(),
+            client_name: Some("Agent".into()),
+            redirect_uris: vec![],
+            grant_types: vec!["urn:ietf:params:oauth:grant-type:token-exchange".into()],
+            scope: Some("openid".into()),
+            token_endpoint_auth_method: Some("none".into()),
+            jwks: None,
+            jwks_uri: None,
+        };
+        assert!(HttpCimdResolver::parse_document(&tenant, &cid, public_doc).is_err());
+
+        // Confidential private_key_jwt CIMD client succeeds when explicitly permitted.
+        let jwt_doc = CimdDocument {
+            client_id: cid.as_str().to_owned(),
+            client_name: Some("Agent".into()),
+            redirect_uris: vec![],
+            grant_types: vec!["urn:ietf:params:oauth:grant-type:token-exchange".into()],
+            scope: Some("openid".into()),
+            token_endpoint_auth_method: Some("private_key_jwt".into()),
+            jwks: None,
+            jwks_uri: Some("https://agent.example.com/jwks.json".into()),
+        };
+        let resolved = HttpCimdResolver::parse_document(&tenant, &cid, jwt_doc).unwrap();
+        assert!(resolved.allowed_grants.contains(&GrantType::TokenExchange));
+        assert_eq!(resolved.auth_method, ClientAuthMethod::PrivateKeyJwt);
+    }
+
+    fn sample_doc(id: &str) -> CimdDocument {
+        CimdDocument {
+            client_id: id.to_owned(),
+            client_name: Some("Test".into()),
+            redirect_uris: vec!["https://app.example.com/cb".into()],
+            grant_types: vec!["authorization_code".into()],
+            scope: Some("openid".into()),
+            token_endpoint_auth_method: Some("none".into()),
+            jwks: None,
+            jwks_uri: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cimd_cache_purges_expired_then_evicts_earliest_expiry() {
+        let resolver = HttpCimdResolver::with_max_entries(Duration::from_secs(60), 2);
+        let now = Utc::now();
+
+        // Insert one expired and one live entry.
+        resolver
+            .insert_cache(
+                "expired".into(),
+                sample_doc("https://a.example.com/c.json"),
+                now - chrono::Duration::seconds(10),
+            )
+            .await;
+        resolver
+            .insert_cache(
+                "live-early".into(),
+                sample_doc("https://b.example.com/c.json"),
+                now + chrono::Duration::seconds(30),
+            )
+            .await;
+
+        // Inserting a third entry should purge "expired" and keep "live-early".
+        resolver
+            .insert_cache(
+                "live-late".into(),
+                sample_doc("https://c.example.com/c.json"),
+                now + chrono::Duration::seconds(120),
+            )
+            .await;
+
+        {
+            let cache = resolver.cache.read().await;
+            assert_eq!(cache.len(), 2);
+            assert!(!cache.contains_key("expired"));
+            assert!(cache.contains_key("live-early"));
+            assert!(cache.contains_key("live-late"));
+        }
+
+        // Now both entries are live; inserting another must evict "live-early".
+        resolver
+            .insert_cache(
+                "live-newest".into(),
+                sample_doc("https://d.example.com/c.json"),
+                now + chrono::Duration::seconds(180),
+            )
+            .await;
+
+        let cache = resolver.cache.read().await;
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("live-early"));
+        assert!(cache.contains_key("live-late"));
+        assert!(cache.contains_key("live-newest"));
+    }
+
+    #[tokio::test]
+    async fn cimd_default_cache_is_bounded_to_1024_entries() {
+        let resolver = HttpCimdResolver::new(Duration::from_secs(60));
+        let now = Utc::now();
+
+        for i in 0..1050 {
+            resolver
+                .insert_cache(
+                    format!("key-{i}"),
+                    sample_doc(&format!("https://app{i}.example.com/c.json")),
+                    now + chrono::Duration::seconds(60 + i),
+                )
+                .await;
+        }
+
+        let cache = resolver.cache.read().await;
+        assert_eq!(cache.len(), 1024);
+        assert!(!cache.contains_key("key-0"));
+        assert!(cache.contains_key("key-1049"));
+    }
+}

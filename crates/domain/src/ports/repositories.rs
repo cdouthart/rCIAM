@@ -1,0 +1,293 @@
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+
+use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+use uuid::Uuid;
+
+use crate::error::DomainError;
+use crate::models::client::Client;
+use crate::models::consent::UserConsent;
+use crate::models::federation::{FederationAuthState, IdentityProvider};
+use crate::models::key::{KeyStatus, SigningKey};
+use crate::models::mfa::{
+    EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment, WebAuthnCeremonyState,
+};
+use crate::models::session::Session;
+use crate::models::tenant::{ScopeDefinition, Tenant};
+use crate::models::token::{AuthorizationCode, DeviceCodeRecord, RefreshTokenRecord};
+use crate::models::user::{Group, User};
+use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
+use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
+
+/// Outbound persistence port for tenant aggregates.
+#[async_trait]
+pub trait TenantRepository: Send + Sync {
+    async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError>;
+    async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError>;
+    async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError>;
+    async fn list_all(&self) -> Result<Vec<Tenant>, DomainError>;
+    async fn upsert(&self, tenant: &Tenant) -> Result<(), DomainError>;
+    async fn health_check(&self) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for global OAuth 2.0 / OIDC scope definitions.
+#[async_trait]
+pub trait GlobalScopeRepository: Send + Sync {
+    async fn list_all(&self) -> Result<Vec<ScopeDefinition>, DomainError>;
+    async fn upsert(&self, scope: &ScopeDefinition) -> Result<(), DomainError>;
+    async fn delete(&self, name: &str) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped OAuth/OIDC clients.
+#[async_trait]
+pub trait ClientRepository: Send + Sync {
+    async fn find(
+        &self,
+        tenant_id: TenantId,
+        client_id: &ClientId,
+    ) -> Result<Option<Client>, DomainError>;
+    async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError>;
+    async fn upsert(&self, client: &Client) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for per-tenant signing keys.
+#[async_trait]
+pub trait KeyRepository: Send + Sync {
+    /// Returns `Active` keys and `Retiring` keys still within their grace period (`retires_at > NOW()`).
+    async fn list_valid(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError>;
+    /// Returns all `Active` signing keys for the tenant.
+    async fn list_active(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError>;
+    /// Returns an `Active` signing key for the tenant.
+    async fn get_active(&self, tenant_id: TenantId) -> Result<Option<SigningKey>, DomainError>;
+    async fn save(&self, key: &SigningKey) -> Result<(), DomainError>;
+    async fn deactivate(
+        &self,
+        tenant_id: TenantId,
+        key_id: &KeyId,
+        retires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+    async fn update_status(
+        &self,
+        tenant_id: TenantId,
+        key_id: &KeyId,
+        status: KeyStatus,
+    ) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped users and groups.
+#[async_trait]
+pub trait UserRepository: Send + Sync {
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<User>, DomainError>;
+    async fn find_by_email(
+        &self,
+        tenant_id: TenantId,
+        email: &EmailAddress,
+    ) -> Result<Option<User>, DomainError>;
+    async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
+    async fn upsert(&self, user: &User) -> Result<(), DomainError>;
+    async fn update_password(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        password_hash: SecretString,
+    ) -> Result<(), DomainError>;
+    async fn list_groups_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<Group>, DomainError>;
+    async fn list_groups_for_users(
+        &self,
+        tenant_id: TenantId,
+        user_ids: &[UserId],
+    ) -> Result<HashMap<UserId, Vec<Group>>, DomainError>;
+    async fn list_groups(&self, tenant_id: TenantId) -> Result<Vec<Group>, DomainError>;
+    async fn upsert_group(&self, group: &Group) -> Result<(), DomainError>;
+    async fn set_user_groups(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        group_ids: &[GroupId],
+    ) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for server-side user sessions.
+#[async_trait]
+pub trait SessionRepository: Send + Sync {
+    async fn create(&self, session: &Session) -> Result<(), DomainError>;
+    async fn find_active(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Option<Session>, DomainError>;
+    async fn revoke(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for authorization codes and rotating refresh token families.
+#[async_trait]
+pub trait TokenRepository: Send + Sync {
+    async fn save_auth_code(&self, code: &AuthorizationCode) -> Result<(), DomainError>;
+    async fn consume_auth_code(
+        &self,
+        tenant_id: TenantId,
+        code_hash: &str,
+    ) -> Result<Option<AuthorizationCode>, DomainError>;
+
+    async fn save_refresh_token(&self, token: &RefreshTokenRecord) -> Result<(), DomainError>;
+    async fn find_refresh_token_by_hash(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<RefreshTokenRecord>, DomainError>;
+    async fn mark_refresh_token_used(
+        &self,
+        id: Uuid,
+        used_at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+    async fn revoke_refresh_token_family(
+        &self,
+        tenant_id: TenantId,
+        family_id: Uuid,
+    ) -> Result<(), DomainError>;
+    async fn revoke_refresh_token_by_hash(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<(), DomainError>;
+
+    async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError>;
+    async fn find_device_code_by_hash(
+        &self,
+        tenant_id: TenantId,
+        device_code_hash: &str,
+    ) -> Result<Option<DeviceCodeRecord>, DomainError>;
+    async fn find_device_code_by_user_code(
+        &self,
+        tenant_id: TenantId,
+        user_code: &str,
+    ) -> Result<Option<DeviceCodeRecord>, DomainError>;
+    async fn update_device_code_poll(
+        &self,
+        id: Uuid,
+        polled_at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+    async fn authorize_device_code(
+        &self,
+        tenant_id: TenantId,
+        user_code: &str,
+        user_id: UserId,
+        approved: bool,
+    ) -> Result<bool, DomainError>;
+    /// Records a DPoP proof `jti` for replay prevention; returns `false` if already seen.
+    async fn consume_dpop_jti(
+        &self,
+        tenant_id: TenantId,
+        jti: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for user scope consent decisions.
+#[async_trait]
+pub trait ConsentRepository: Send + Sync {
+    async fn find_by_user_and_client(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        client_id: &ClientId,
+    ) -> Result<Option<UserConsent>, DomainError>;
+
+    async fn record(&self, consent: &UserConsent) -> Result<(), DomainError>;
+}
+
+/// Outbound port for resolving OAuth Client ID Metadata Documents (`https://` client IDs).
+#[async_trait]
+pub trait CimdResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+    ) -> Result<Client, DomainError>;
+}
+
+/// Outbound persistence port for MFA enrollments, Email OTP challenges, and pending MFA logins.
+#[async_trait]
+pub trait MfaRepository: Send + Sync {
+    async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError>;
+    async fn find_totp_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<TotpEnrollment>, DomainError>;
+    async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError>;
+
+    async fn save_email_otp(&self, challenge: &EmailOtpChallenge) -> Result<(), DomainError>;
+    async fn consume_email_otp(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        code_hash: &str,
+    ) -> Result<Option<EmailOtpChallenge>, DomainError>;
+
+    async fn save_pending_mfa(&self, pending: &MfaPendingSession) -> Result<(), DomainError>;
+    async fn consume_pending_mfa(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<MfaPendingSession>, DomainError>;
+}
+
+/// Outbound persistence port for WebAuthn passkeys and ceremony state.
+#[async_trait]
+pub trait PasskeyRepository: Send + Sync {
+    async fn save_passkey(&self, cred: &PasskeyCredential) -> Result<(), DomainError>;
+    async fn list_passkeys_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<PasskeyCredential>, DomainError>;
+    async fn find_user_by_credential_id(
+        &self,
+        tenant_id: TenantId,
+        credential_id: &str,
+    ) -> Result<Option<UserId>, DomainError>;
+
+    async fn save_ceremony(&self, state: &WebAuthnCeremonyState) -> Result<(), DomainError>;
+    async fn consume_ceremony(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        kind: &str,
+    ) -> Result<Option<WebAuthnCeremonyState>, DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped external IdP configs and auth states.
+#[async_trait]
+pub trait FederationRepository: Send + Sync {
+    async fn find_idp_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<IdentityProvider>, DomainError>;
+    async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError>;
+    async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError>;
+
+    async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError>;
+    async fn consume_state(
+        &self,
+        tenant_id: TenantId,
+        state: &str,
+    ) -> Result<Option<FederationAuthState>, DomainError>;
+}
+
+/// Outbound port for broadcasting distributed cache invalidation events across cluster nodes.
+#[async_trait]
+pub trait CacheInvalidator: Send + Sync {
+    async fn notify(&self, topic: &str, tenant_id: TenantId) -> Result<(), DomainError>;
+}

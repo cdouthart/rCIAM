@@ -1,0 +1,489 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use chrono::Utc;
+use secrecy::SecretString;
+use uuid::Uuid;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::security::PrincipalClaims;
+use rciam_domain::models::tenant::{
+    DynamicClientRegistrationPolicy, Tenant, default_global_scopes,
+};
+use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::repositories::{CacheInvalidator, ClientRepository, TenantRepository};
+use rciam_domain::values::ids::ClientId;
+use rciam_domain::values::oauth::{GrantType, ScopeSet};
+use rciam_domain::values::web::{RedirectUri, TenantSlug};
+
+use crate::keys::KeyManagerService;
+
+/// Input metadata for an RFC 7591 Dynamic Client Registration request.
+#[derive(Debug, Clone)]
+pub struct DcrInput {
+    pub tenant_slug: TenantSlug,
+    pub initial_access_token: Option<String>,
+    pub client_name: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: Option<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub scope: Option<String>,
+    pub jwks: Option<serde_json::Value>,
+    pub jwks_uri: Option<String>,
+    pub dpop_bound_access_tokens: Option<bool>,
+    pub software_id: Option<String>,
+    pub software_statement: Option<String>,
+    pub resource: Vec<String>,
+}
+
+/// Output returned after successfully registering a dynamic client (RFC 7591 §3.2.1).
+#[derive(Debug, Clone)]
+pub struct DcrResult {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub client_id_issued_at: i64,
+    pub client_secret_expires_at: Option<i64>,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: String,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub scope: String,
+    pub jwks: Option<serde_json::Value>,
+    pub jwks_uri: Option<String>,
+    pub dpop_bound_access_tokens: bool,
+    pub software_id: Option<String>,
+}
+
+/// Application service implementing RFC 7591 OAuth 2.0 Dynamic Client Registration.
+#[derive(Clone)]
+pub struct DynamicClientRegistrationService {
+    tenants: Arc<dyn TenantRepository>,
+    clients: Arc<dyn ClientRepository>,
+    keys: KeyManagerService,
+    signer: Arc<dyn TokenSigner>,
+    hasher: Arc<dyn SecretHasher>,
+    invalidator: Arc<dyn CacheInvalidator>,
+}
+
+impl DynamicClientRegistrationService {
+    #[must_use]
+    pub fn new(
+        tenants: Arc<dyn TenantRepository>,
+        clients: Arc<dyn ClientRepository>,
+        keys: KeyManagerService,
+        signer: Arc<dyn TokenSigner>,
+        hasher: Arc<dyn SecretHasher>,
+        invalidator: Arc<dyn CacheInvalidator>,
+    ) -> Self {
+        Self {
+            tenants,
+            clients,
+            keys,
+            signer,
+            hasher,
+            invalidator,
+        }
+    }
+
+    /// Registers a new OAuth 2.0 / OIDC client dynamically under the given tenant.
+    pub async fn register(&self, mut input: DcrInput) -> Result<DcrResult, DomainError> {
+        let tenant = self
+            .tenants
+            .find_by_slug(&input.tenant_slug)
+            .await?
+            .ok_or(DomainError::TenantNotFound)?;
+
+        let policy = &tenant.settings.dcr;
+        if !policy.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "dynamic client registration is disabled for this tenant".into(),
+            });
+        }
+
+        if policy.require_initial_access_token {
+            self.verify_initial_access_token(&tenant, policy, input.initial_access_token.as_deref())
+                .await?;
+        }
+
+        if let Some(statement) = input.software_statement.take() {
+            self.apply_software_statement(policy, &statement, &mut input)
+                .await?;
+        }
+
+        // Auth method (RFC 7591 §2 defaults to "client_secret_basic")
+        let auth_method_str = input
+            .token_endpoint_auth_method
+            .as_deref()
+            .unwrap_or("client_secret_basic")
+            .trim();
+        if !policy.allowed_auth_methods.is_empty()
+            && !policy
+                .allowed_auth_methods
+                .iter()
+                .any(|m| m == auth_method_str)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClientMetadata,
+                description: format!(
+                    "token_endpoint_auth_method '{auth_method_str}' is not allowed by tenant DCR policy"
+                ),
+            });
+        }
+        let (auth_method, kind) = parse_auth_method(auth_method_str)?;
+
+        // Grant types (RFC 7591 §2 defaults to ["authorization_code"])
+        let grant_strs = if input.grant_types.is_empty() {
+            vec!["authorization_code".to_owned()]
+        } else {
+            input.grant_types.clone()
+        };
+        let mut allowed_grants = BTreeSet::new();
+        for g_str in &grant_strs {
+            let grant = parse_grant_type(g_str)?;
+            if !tenant.settings.allowed_grants.contains(&grant)
+                || (!policy.allowed_grants.is_empty() && !policy.allowed_grants.contains(&grant))
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("grant_type '{g_str}' is not allowed for dynamic registration"),
+                });
+            }
+            allowed_grants.insert(grant);
+        }
+
+        // Response types validation (RFC 7591 §2)
+        let response_types = if input.response_types.is_empty() {
+            if allowed_grants.contains(&GrantType::AuthorizationCode) {
+                vec!["code".to_owned()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            for rt in &input.response_types {
+                if rt != "code" {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClientMetadata,
+                        description: format!("unsupported response_type '{rt}'"),
+                    });
+                }
+            }
+            input.response_types.clone()
+        };
+
+        if allowed_grants.contains(&GrantType::AuthorizationCode) && input.redirect_uris.is_empty() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRedirectUri,
+                description: "redirect_uris is required when authorization_code grant is requested".into(),
+            });
+        }
+
+        // Redirect URIs validation
+        let mut redirect_uris = Vec::with_capacity(input.redirect_uris.len());
+        for raw_uri in &input.redirect_uris {
+            let parsed = RedirectUri::parse(raw_uri.clone()).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRedirectUri,
+                description: format!("invalid redirect_uri '{raw_uri}': {e}"),
+            })?;
+            if policy.require_https_redirect_uris && !parsed.as_str().starts_with("https://") {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRedirectUri,
+                    description: format!("redirect_uri '{raw_uri}' must use https"),
+                });
+            }
+            redirect_uris.push(parsed);
+        }
+
+        // private_key_jwt requires jwks or jwks_uri
+        if auth_method == ClientAuthMethod::PrivateKeyJwt
+            && input.jwks.is_none()
+            && input.jwks_uri.is_none()
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClientMetadata,
+                description: "private_key_jwt requires jwks or jwks_uri".into(),
+            });
+        }
+        if let Some(ref uri) = input.jwks_uri
+            && !uri.starts_with("https://")
+            && !uri.starts_with("http://localhost")
+            && !uri.starts_with("http://127.0.0.1")
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClientMetadata,
+                description: "jwks_uri must use https".into(),
+            });
+        }
+        if let Some(ref jwks_val) = input.jwks
+            && !jwks_val
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .is_some_and(|keys| !keys.is_empty())
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClientMetadata,
+                description: "jwks must be a JSON object with a non-empty 'keys' array".into(),
+            });
+        }
+
+        // Scope validation
+        let requested_scopes = match input.scope.as_deref() {
+            Some(s) if !s.trim().is_empty() => ScopeSet::parse_space_delimited(s).map_err(|e| {
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("invalid scope: {e}"),
+                }
+            })?,
+            _ => ScopeSet::parse_space_delimited("openid profile email")?,
+        };
+
+        let tenant_scopes: BTreeSet<String> = tenant
+            .settings
+            .effective_scopes(&default_global_scopes())
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+
+        for s in requested_scopes.iter() {
+            let name = s.as_str();
+            if policy.blocked_scopes.iter().any(|b| b == name) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("scope '{name}' cannot be requested via dynamic registration"),
+                });
+            }
+            if !policy.allowed_scopes.is_empty()
+                && !policy.allowed_scopes.iter().any(|a| a == name)
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("scope '{name}' is not allowed by tenant DCR policy"),
+                });
+            }
+            if !tenant_scopes.contains(name) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("unknown scope '{name}'"),
+                });
+            }
+        }
+
+        // Resource identifiers validation
+        let allowed_resources = if input.resource.is_empty() {
+            policy.allowed_resources.clone()
+        } else {
+            if !policy.allowed_resources.is_empty() {
+                for r in &input.resource {
+                    if !policy.allowed_resources.iter().any(|ar| ar == r) {
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidClientMetadata,
+                            description: format!("resource '{r}' is not allowed by tenant DCR policy"),
+                        });
+                    }
+                }
+            }
+            input.resource.clone()
+        };
+
+        let client_id_str = format!("dcr_{}", Uuid::new_v4().simple());
+        let client_id = ClientId::parse(client_id_str.clone())?;
+        let client_name = input
+            .client_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| client_id_str.clone());
+
+        let (plain_secret, secret_hash, client_secret_expires_at) = match auth_method {
+            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
+                let raw = format!("dcrsec_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                let secret = SecretString::from(raw.clone());
+                let hash = self.hasher.hash_secret(&secret).await?;
+                (Some(raw), Some(hash), None)
+            }
+            ClientAuthMethod::None | ClientAuthMethod::PrivateKeyJwt => (None, None, None),
+        };
+
+        let dpop_bound = input.dpop_bound_access_tokens.unwrap_or(false);
+        let now = Utc::now();
+
+        let client = Client {
+            id: client_id,
+            tenant_id: tenant.id,
+            name: client_name.clone(),
+            kind,
+            auth_method,
+            secret_hash,
+            jwks: input.jwks.clone(),
+            jwks_uri: input.jwks_uri.clone(),
+            redirect_uris: redirect_uris.clone(),
+            allowed_grants: allowed_grants.clone(),
+            allowed_scopes: requested_scopes.clone(),
+            allowed_resources,
+            consent_required: policy.default_consent_required,
+            dpop_bound_access_tokens: dpop_bound,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            software_id: input.software_id.clone(),
+            client_secret_expires_at,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.clients.upsert(&client).await?;
+        self.invalidator.notify("clients", tenant.id).await?;
+
+        Ok(DcrResult {
+            client_id: client_id_str,
+            client_secret: plain_secret,
+            client_id_issued_at: now.timestamp(),
+            client_secret_expires_at: client_secret_expires_at.map(|dt| dt.timestamp()),
+            client_name,
+            redirect_uris: redirect_uris
+                .into_iter()
+                .map(|u| u.as_str().to_owned())
+                .collect(),
+            token_endpoint_auth_method: auth_method_str.to_owned(),
+            grant_types: allowed_grants
+                .into_iter()
+                .map(|g| g.as_str().to_owned())
+                .collect(),
+            response_types,
+            scope: requested_scopes.to_space_delimited(),
+            jwks: input.jwks,
+            jwks_uri: input.jwks_uri,
+            dpop_bound_access_tokens: dpop_bound,
+            software_id: input.software_id,
+        })
+    }
+
+    async fn verify_initial_access_token(
+        &self,
+        tenant: &Tenant,
+        policy: &DynamicClientRegistrationPolicy,
+        token: Option<&str>,
+    ) -> Result<(), DomainError> {
+        let token = token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "initial access token (Bearer) is required".into(),
+            })?;
+
+        let jwks = self.keys.jwks_document(tenant.id).await?;
+        let raw_claims = self
+            .signer
+            .verify_bearer_jwt(&jwks.keys, token, tenant.issuer.as_str())
+            .await
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or expired initial access token".into(),
+            })?;
+
+        let claims = PrincipalClaims::from_jwt_claims(raw_claims);
+        let required = policy.required_initial_access_scope.as_str();
+        if !claims.scopes.contains(required) && !claims.scopes.contains("rciam:admin") {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: format!("initial access token lacks required scope '{required}'"),
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn apply_software_statement(
+        &self,
+        policy: &DynamicClientRegistrationPolicy,
+        statement: &str,
+        input: &mut DcrInput,
+    ) -> Result<(), DomainError> {
+        let trusted_jwks = policy
+            .trusted_software_statement_jwks
+            .as_ref()
+            .and_then(|v| v.get("keys"))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::UnapprovedSoftwareStatement,
+                description: "tenant has no trusted_software_statement_jwks configured".into(),
+            })?;
+
+        let claims = self
+            .signer
+            .verify_software_statement(trusted_jwks, statement)
+            .await?;
+
+        // Claims inside a verified software_statement override client metadata per RFC 7591 §2.3
+        if let Some(name) = claims.get("client_name").and_then(|v| v.as_str()) {
+            input.client_name = Some(name.to_owned());
+        }
+        if let Some(uris) = claims.get("redirect_uris").and_then(|v| v.as_array()) {
+            let parsed: Vec<String> = uris
+                .iter()
+                .filter_map(|u| u.as_str().map(str::to_owned))
+                .collect();
+            if !parsed.is_empty() {
+                input.redirect_uris = parsed;
+            }
+        }
+        if let Some(auth_method) = claims
+            .get("token_endpoint_auth_method")
+            .and_then(|v| v.as_str())
+        {
+            input.token_endpoint_auth_method = Some(auth_method.to_owned());
+        }
+        if let Some(grants) = claims.get("grant_types").and_then(|v| v.as_array()) {
+            let parsed: Vec<String> = grants
+                .iter()
+                .filter_map(|g| g.as_str().map(str::to_owned))
+                .collect();
+            if !parsed.is_empty() {
+                input.grant_types = parsed;
+            }
+        }
+        if let Some(scope) = claims.get("scope").and_then(|v| v.as_str()) {
+            input.scope = Some(scope.to_owned());
+        }
+        if let Some(jwks) = claims.get("jwks")
+            && jwks.is_object()
+        {
+            input.jwks = Some(jwks.clone());
+        }
+        if let Some(jwks_uri) = claims.get("jwks_uri").and_then(|v| v.as_str()) {
+            input.jwks_uri = Some(jwks_uri.to_owned());
+        }
+        if let Some(sw_id) = claims.get("software_id").and_then(|v| v.as_str()) {
+            input.software_id = Some(sw_id.to_owned());
+        }
+        if let Some(dpop) = claims
+            .get("dpop_bound_access_tokens")
+            .and_then(serde_json::Value::as_bool)
+        {
+            input.dpop_bound_access_tokens = Some(dpop);
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_auth_method(raw: &str) -> Result<(ClientAuthMethod, ClientKind), DomainError> {
+    match raw {
+        "none" => Ok((ClientAuthMethod::None, ClientKind::Public)),
+        "client_secret_basic" => Ok((ClientAuthMethod::ClientSecretBasic, ClientKind::Confidential)),
+        "client_secret_post" => Ok((ClientAuthMethod::ClientSecretPost, ClientKind::Confidential)),
+        "private_key_jwt" => Ok((ClientAuthMethod::PrivateKeyJwt, ClientKind::Confidential)),
+        _ => Err(DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClientMetadata,
+            description: format!("unsupported token_endpoint_auth_method '{raw}'"),
+        }),
+    }
+}
+
+fn parse_grant_type(raw: &str) -> Result<GrantType, DomainError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|_| DomainError::OAuth {
+        code: OAuthErrorCode::InvalidClientMetadata,
+        description: format!("unsupported grant_type '{raw}'"),
+    })
+}

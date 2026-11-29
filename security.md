@@ -1,0 +1,188 @@
+# Authorization & Request Context in rCIAM
+
+This guide explains how rCIAM authorizes API requests and passes authenticated caller information into downstream services. It is written for developers who are new to Rust (especially those coming from Go).
+
+---
+
+## 1. Mental Model: Go's `context.Context` vs. Rust / Axum
+
+In Go, a single `context.Context` parameter carries three things:
+1. Request-scoped values (`context.WithValue`)
+2. Cancellation & deadlines (`<-ctx.Done()`)
+3. Tracing/logging metadata
+
+In Rust (with **Tokio** and **Axum**), those responsibilities are separated so the compiler can enforce types and dependencies at compile time:
+
+| Go Concept | Rust / rCIAM Equivalent | Where to Look |
+|---|---|---|
+| `context.WithValue` in middleware | Axum extractors (`Authorized<S>`) + `http::Extensions` | `crates/adapters-inbound/src/security.rs` |
+| Passing `ctx` to services | Explicit domain `RequestContext` struct | `crates/domain/src/models/security.rs` |
+| Structured logging fields | `tracing::Span` / `tracing::info!(...)` | `crates/adapters-inbound/src/security.rs` |
+| `<-ctx.Done()` cancellation | Dropping a `Future` cancels it automatically | Built into Tokio / Axum |
+
+---
+
+## 2. How Token & Tenant Authorization Works
+
+Every tenant-issued access token includes:
+- `iss` / `aud`: the issuing tenant's issuer URL
+- `tenant_id`: the issuing tenant's UUID
+- `tenant_slug`: the issuing tenant's URL slug
+- `scope` (and/or `scp`): granted OAuth scopes (e.g. `rciam:admin`, `rciam:admin:global`)
+- Optional RBAC claims: `roles` / `role` / `realm_access.roles` and `permissions`
+
+### Scopes & Tenant Isolation
+
+rCIAM separates administrative access into two tiers:
+
+1. **Tenant-scoped Admin (`rciam:admin`)**
+   - Allowed on all tenant-specific endpoints (clients, users, groups, keys, IdPs, hooks, tenant settings, effective scopes).
+   - **Enforces tenant binding:** the token's `tenant_id` and `tenant_slug` claims must match the `{tenant_slug}` in the request URI.
+   - Rejected (`403 Forbidden`) on global endpoints (`/admin/tenants`, `/admin/scopes/global`).
+
+2. **Global Admin (`rciam:admin:global`)**
+   - **Required** on global endpoints that manage tenants and global scopes (`/admin/tenants`, `/admin/scopes/global`, `/admin/scopes/global/{name}`).
+   - **Also allowed** on all tenant-specific endpoints across any tenant without enforcing `tenant_slug` / `tenant_id` matching.
+   - When a `rciam:admin:global` token issued by tenant `A` is used on tenant `B`'s endpoint, `AdminService::authorize` looks up tenant `A` by the token's `iss` claim and verifies the JWT signature against tenant `A`'s JWKS before evaluating the policy.
+
+---
+
+## 3. Declarative Route Security (`SecurityPolicy`)
+
+Instead of writing manual `if` checks in every HTTP handler, routes declare their security requirements using `SecurityPolicy` in `crates/domain/src/models/security.rs`.
+
+### Built-in Policies
+
+```rust
+pub const TENANT_ADMIN_POLICY: SecurityPolicy = SecurityPolicy::new()
+    .any_scopes(&["rciam:admin", "rciam:admin:global"])
+    .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&["rciam:admin:global"]));
+
+pub const GLOBAL_ADMIN_POLICY: SecurityPolicy = SecurityPolicy::new()
+    .all_scopes(&["rciam:admin:global"])
+    .tenant_isolation(TenantIsolation::None);
+```
+
+### Policy Fields (Including Future RBAC)
+
+- `any_scopes`: caller must have **at least one** of these scopes (ignored if empty).
+- `all_scopes`: caller must have **all** of these scopes.
+- `any_roles`: caller must have **at least one** of these roles (`roles`, `role`, or `realm_access.roles` claims).
+- `all_roles`: caller must have **all** of these roles.
+- `all_permissions`: future RBAC extension point (`permissions` claim).
+- `tenant_isolation`: `Enforce`, `EnforceUnlessAnyScope(&[...])`, or `None`.
+
+---
+
+## 4. Enforcing Security on a Route
+
+### Option A: Declarative Handler Extractor (`Authorized<S>`) — Recommended
+
+In Axum, any parameter in a handler function that implements `FromRequestParts` runs **automatically before the handler body executes**. If authorization fails, Axum immediately returns `403 Forbidden` and the handler body never runs.
+
+```rust
+use crate::security::{Authorized, GlobalAdmin, TenantAdmin};
+
+// Tenant-specific endpoint: requires `rciam:admin` (same tenant) OR `rciam:admin:global`
+pub async fn list_clients(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<ClientSummaryDto>>, AppError> {
+    let clients = admin.list_clients(&auth.context()).await?;
+    ...
+}
+
+// Global endpoint: requires `rciam:admin:global`
+pub async fn list_tenants(
+    _auth: Authorized<GlobalAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<TenantSummaryDto>>, AppError> {
+    let tenants = admin.list_tenants().await?;
+    ...
+}
+```
+
+#### Defining a Custom Route Policy with Roles & Scopes
+
+To protect a new route with custom scopes, roles, or RBAC permissions, define a marker struct and implement `SecuritySpec`:
+
+```rust
+use rciam_domain::models::security::{SecurityPolicy, TenantIsolation};
+use crate::security::{Authorized, SecuritySpec};
+
+pub struct BillingAuditor;
+
+impl SecuritySpec for BillingAuditor {
+    const POLICY: SecurityPolicy = SecurityPolicy::new()
+        .any_scopes(&["billing:read", "rciam:admin:global"])
+        .any_roles(&["auditor", "finance_admin"])
+        .all_permissions(&["invoices:list"]) // future RBAC
+        .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&["rciam:admin:global"]));
+}
+
+pub async fn list_invoices(
+    auth: Authorized<BillingAuditor>,
+) -> Result<Json<Vec<InvoiceDto>>, AppError> {
+    // `auth.principal` and `auth.tenant` are guaranteed verified here.
+    ...
+}
+```
+
+### Option B: Router-Level Middleware (`require_security_policy`)
+
+If you prefer attaching security on the router rather than in handler signatures, use `require_security_policy` in `crates/adapters-inbound/src/security.rs`. It verifies the token against the policy and inserts `PrincipalClaims` and `RequestContext` into request extensions:
+
+```rust
+use axum::middleware;
+use crate::security::require_security_policy;
+
+Router::new()
+    .route("/t/{tenant_slug}/billing/invoices", get(list_invoices))
+    .route_layer(middleware::from_fn_with_state(
+        (app_state.clone(), BillingAuditor::POLICY),
+        require_security_policy,
+    ));
+```
+
+Handlers behind this middleware can read the verified context with `axum::Extension(ctx): axum::Extension<RequestContext>`.
+
+---
+
+## 5. Passing Authenticated User Details Downstream
+
+Once `Authorized<S>` verifies the token at the HTTP boundary, it provides two pure-domain types from `crates/domain/src/models/security.rs`:
+
+1. **`PrincipalClaims`**: `subject` (`sub`), `issuer` (`iss`), `tenant_id`, `tenant_slug`, `scopes`, `roles`, `permissions`, and `raw` JSON claims.
+2. **`RequestContext`**: bundles `tenant: Tenant` and `principal: PrincipalClaims` together (`auth.context()`).
+
+### Why Pass `&RequestContext` Explicitly?
+
+In Rust, passing `&RequestContext` into `rciam-application` services is preferred over hidden thread/task-locals:
+
+```rust
+// In crates/application/src/admin.rs
+pub async fn upsert_client(
+    &self,
+    ctx: &RequestContext,
+    client: &Client,
+) -> Result<(), DomainError> {
+    // Both `ctx.tenant` and `ctx.principal` (sub, scopes, roles, permissions)
+    // are available for authorization, ownership checks, or auditing.
+    self.clients.upsert(client).await?;
+    self.invalidator.notify("clients", ctx.tenant.id).await
+}
+```
+
+- **Compile-time safety:** You cannot accidentally forget to supply the caller context in a test or new endpoint.
+- **Hexagonal Architecture:** `rciam-application` and `rciam-domain` have zero dependency on Axum or HTTP.
+- **Async-safe:** Unlike `task_local!`, `&RequestContext` (or `ctx.clone()`) can be moved into `tokio::spawn` background tasks without losing caller identity.
+- **Easy testing:** Unit tests construct `RequestContext::new(tenant, principal)` directly without spinning up an HTTP server.
+
+---
+
+## 6. Key Files Reference
+
+- `crates/domain/src/models/security.rs` — `SecurityPolicy`, `TenantIsolation`, `PrincipalClaims`, `RequestContext`, `TENANT_ADMIN_POLICY`, `GLOBAL_ADMIN_POLICY`
+- `crates/application/src/admin.rs` — `AdminService::authorize` and downstream `RequestContext` usage (`list_clients`, `upsert_client`)
+- `crates/adapters-inbound/src/security.rs` — `SecuritySpec`, `TenantAdmin`, `GlobalAdmin`, `Authorized<S>`, `require_security_policy`
+- `crates/adapters-inbound/src/handlers/admin.rs` — Admin handlers using `Authorized<TenantAdmin>` and `Authorized<GlobalAdmin>`

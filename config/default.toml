@@ -1,0 +1,10 @@
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 30
+
+[bootstrap]
+file = "config/dev-bootstrap.yaml"
+

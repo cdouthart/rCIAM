@@ -1,0 +1,47 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Note: Cargo.lock is intentionally tracked for binary applications (apps/server, apps/bff)
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Local config overrides
+config/*.local.yaml
+config/*.local.yml
+config/*.local.toml
+config/*.local.json
+
+# Coverage, profiling & benchmarks
+*.profraw
+*.profdata
+tarpaulin-report.html
+cobertura.xml
+lcov.info
+flamegraph.svg
+perf.data*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
+.direnv/
+

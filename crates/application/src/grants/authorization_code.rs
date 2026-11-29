@@ -1,0 +1,239 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{Duration, Utc};
+use uuid::Uuid;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::auth_context::HookStage;
+use rciam_domain::models::client::ClientKind;
+use rciam_domain::models::token::RefreshTokenRecord;
+use rciam_domain::ports::crypto::TokenSigner;
+use rciam_domain::ports::repositories::{TokenRepository, UserRepository};
+use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
+
+use crate::grants::{
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, downscope_resources,
+    resolve_aud_claim,
+};
+use crate::hooks::HookPipeline;
+use crate::keys::KeyManagerService;
+
+/// `authorization_code` grant handler with PKCE (`S256`), OIDC ID token, and rotating refresh token.
+#[derive(Clone)]
+pub struct AuthorizationCodeGrantHandler {
+    tokens: Arc<dyn TokenRepository>,
+    users: Arc<dyn UserRepository>,
+    keys: KeyManagerService,
+    signer: Arc<dyn TokenSigner>,
+    hooks: HookPipeline,
+}
+
+impl AuthorizationCodeGrantHandler {
+    #[must_use]
+    pub fn new(
+        tokens: Arc<dyn TokenRepository>,
+        users: Arc<dyn UserRepository>,
+        keys: KeyManagerService,
+        signer: Arc<dyn TokenSigner>,
+        hooks: HookPipeline,
+    ) -> Self {
+        Self {
+            tokens,
+            users,
+            keys,
+            signer,
+            hooks,
+        }
+    }
+}
+
+#[async_trait]
+impl GrantHandler for AuthorizationCodeGrantHandler {
+    fn grant_type(&self) -> GrantType {
+        GrantType::AuthorizationCode
+    }
+
+    async fn handle(&self, ctx: TokenRequestContext) -> Result<TokenResponse, DomainError> {
+        let raw_code = ctx.code.as_deref().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "code is required".into(),
+        })?;
+        let redirect_uri = ctx.redirect_uri.as_ref().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "redirect_uri is required".into(),
+        })?;
+
+        let code_hash = self.signer.sha256_hex(raw_code);
+        let auth_code = self
+            .tokens
+            .consume_auth_code(ctx.tenant.id, &code_hash)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "authorization code is invalid, expired, or already used".into(),
+            })?;
+
+        if auth_code.client_id != ctx.client.id || &auth_code.redirect_uri != redirect_uri {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "authorization code client_id or redirect_uri mismatch".into(),
+            });
+        }
+
+        if let Some(expected_jkt) = auth_code.dpop_jkt.as_deref()
+            && ctx.dpop_jkt.as_deref() != Some(expected_jkt)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                description: "DPoP proof key thumbprint does not match authorization code dpop_jkt".into(),
+            });
+        }
+
+        if let Some(challenge) = &auth_code.code_challenge {
+            let verifier = ctx.code_verifier.as_ref().ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "code_verifier is required".into(),
+            })?;
+            if !self.signer.verify_pkce_s256(verifier, challenge) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "PKCE code_verifier verification failed".into(),
+                });
+            }
+        } else if ctx.client.kind == ClientKind::Public
+            && ctx.tenant.settings.require_pkce_for_public_clients
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "PKCE is required for public clients".into(),
+            });
+        }
+
+        let user = self
+            .users
+            .find_by_id(ctx.tenant.id, auth_code.user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "user not found".into(),
+            })?;
+
+        let groups = self
+            .users
+            .list_groups_for_user(ctx.tenant.id, user.id)
+            .await?;
+        let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
+
+        let hook_ctx = HookPipeline::build_context(
+            &ctx.tenant,
+            HookStage::PreTokenIssue,
+            ctx.client.id.as_str(),
+            Some(GrantType::AuthorizationCode.as_str()),
+            auth_code.scope.iter().map(|s| s.as_str().to_owned()).collect(),
+            Some(&user),
+            group_names,
+        );
+        let hook_out = self
+            .hooks
+            .run_if_configured(&ctx.tenant, HookStage::PreTokenIssue, hook_ctx)
+            .await?;
+
+        let signing_key = self.keys.ensure_active_key(ctx.tenant.id).await?;
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let access_ttl = ctx.tenant.settings.access_token_ttl_secs;
+        let access_exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
+        let scope_str = ScopeSet::to_space_delimited(&auth_code.scope);
+
+        let effective_resources = downscope_resources(&ctx.resources, &auth_code.resources)?;
+
+        let mut access_claims = serde_json::json!({
+            "iss": ctx.tenant.issuer.as_str(),
+            "sub": user.id.as_uuid().to_string(),
+            "aud": resolve_aud_claim(&ctx.tenant, &effective_resources),
+            "iat": now_ts,
+            "exp": access_exp,
+            "jti": Uuid::new_v4().to_string(),
+            "client_id": ctx.client.id.as_str(),
+            "tenant_id": ctx.tenant.id.as_uuid().to_string(),
+            "tenant_slug": ctx.tenant.slug.as_str(),
+            "scope": scope_str,
+        });
+        if ctx.tenant.settings.include_groups_in_access_token
+            && let Some(obj) = access_claims.as_object_mut()
+        {
+            obj.insert("groups".into(), serde_json::json!(hook_out.groups));
+        }
+        HookPipeline::merge_custom_claims(&mut access_claims, &hook_out.access_token_claims);
+        let token_type = apply_dpop_binding(&mut access_claims, ctx.dpop_jkt.as_deref());
+        let access_token = self.signer.sign_jwt(&signing_key, &access_claims).await?;
+
+        let openid_scope = Scope::parse("openid")?;
+        let id_token = if auth_code.scope.contains(&openid_scope) {
+            let id_ttl = ctx.tenant.settings.id_token_ttl_secs;
+            let id_exp = now_ts.saturating_add(i64::try_from(id_ttl).unwrap_or(900));
+            let mut id_claims = serde_json::json!({
+                "iss": ctx.tenant.issuer.as_str(),
+                "sub": user.id.as_uuid().to_string(),
+                "aud": ctx.client.id.as_str(),
+                "iat": now_ts,
+                "exp": id_exp,
+                "email": user.email.as_str(),
+                "email_verified": user.email_verified,
+                "name": user.display_name,
+            });
+            if ctx.tenant.settings.include_groups_in_id_token
+                && let Some(obj) = id_claims.as_object_mut()
+            {
+                obj.insert("groups".into(), serde_json::json!(hook_out.groups));
+            }
+            if let Some(nonce) = auth_code.nonce
+                && let Some(obj) = id_claims.as_object_mut()
+            {
+                obj.insert("nonce".into(), serde_json::Value::String(nonce));
+            }
+            HookPipeline::merge_custom_claims(&mut id_claims, &hook_out.id_token_claims);
+            Some(self.signer.sign_jwt(&signing_key, &id_claims).await?)
+        } else {
+            None
+        };
+
+        let offline_scope = Scope::parse("offline_access")?;
+        let refresh_token = if auth_code.scope.contains(&offline_scope) {
+            let raw_rt = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let rt_ttl = i64::try_from(ctx.tenant.settings.refresh_token_ttl_secs).unwrap_or(2_592_000);
+            let record = RefreshTokenRecord {
+                id: Uuid::new_v4(),
+                family_id: Uuid::new_v4(),
+                parent_id: None,
+                token_hash: self.signer.sha256_hex(&raw_rt),
+                tenant_id: ctx.tenant.id,
+                client_id: ctx.client.id,
+                user_id: user.id,
+                scope: auth_code.scope,
+                dpop_jkt: ctx.dpop_jkt.clone(),
+                resources: effective_resources,
+                expires_at: now + Duration::seconds(rt_ttl),
+                used_at: None,
+                revoked_at: None,
+                created_at: now,
+            };
+            self.tokens.save_refresh_token(&record).await?;
+            Some(raw_rt)
+        } else {
+            None
+        };
+
+        Ok(TokenResponse {
+            access_token,
+            token_type,
+            expires_in: access_ttl,
+            scope: (!scope_str.is_empty()).then_some(scope_str),
+            refresh_token,
+            id_token,
+            issued_token_type: None,
+        })
+    }
+}
+

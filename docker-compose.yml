@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rciam-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: rciam
+    ports:
+      - "5432:5432"
+    volumes:
+      - rciam_pg_data:/var/lib/postgresql/data
+
+  rciam:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rciam-server
+    depends_on:
+      - postgres
+    restart: on-failure
+    environment:
+      RCIAM_SERVER__BIND_ADDR: "0.0.0.0:8080"
+      RCIAM_DATABASE__URL: "postgres://postgres:postgres@postgres:5432/rciam"
+      RCIAM_DATABASE__MAX_CONNECTIONS: "30"
+      RCIAM_BOOTSTRAP__FILE: "/app/config/dev-bootstrap.yaml"
+      RUST_LOG: "info,rciam_server=info"
+    ports:
+      - "8080:8080"
+
+  bff:
+    build:
+      context: .
+      dockerfile: docker/bff.Dockerfile
+    container_name: rciam-bff
+    depends_on:
+      - rciam
+    environment:
+      BFF_BIND_ADDR: "0.0.0.0:3000"
+      BFF_RCIAM_INTERNAL_URL: "http://rciam:8080"
+      BFF_PUBLIC_URL: "http://localhost:3000"
+      BFF_CLIENT_ID: "rciam-admin-bff"
+      BFF_CLIENT_SECRET: "bff-dev-secret"
+      BFF_UI_DIR: "/app/ui"
+    ports:
+      - "3000:3000"
+
+volumes:
+  rciam_pg_data:

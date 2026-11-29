@@ -1,0 +1,39 @@
+//! Application layer: use cases, discovery builders, and flow orchestration.
+
+pub mod admin;
+pub mod auth_flow;
+pub mod bootstrap;
+pub mod cache;
+pub mod dcr;
+pub mod discovery;
+pub mod federation;
+pub mod grants;
+pub mod hooks;
+pub mod keys;
+pub mod mfa;
+pub mod tenant;
+
+pub use admin::AdminService;
+pub use auth_flow::{AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt};
+pub use bootstrap::{
+    BootstrapClient, BootstrapGroup, BootstrapIdp, BootstrapImportSummary, BootstrapManifest,
+    BootstrapOidcIdpConfig, BootstrapTenant, BootstrapTenantSettings, BootstrapUser,
+};
+pub use cache::TtlCache;
+pub use dcr::{DcrInput, DcrResult, DynamicClientRegistrationService};
+pub use discovery::{DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_global_scopes};
+pub use federation::FederationService;
+pub use grants::assertion::{JwtBearerGrantHandler, Saml2BearerGrantHandler};
+pub use grants::authorization_code::AuthorizationCodeGrantHandler;
+pub use grants::client_credentials::ClientCredentialsGrantHandler;
+pub use grants::device_code::{
+    DeviceAuthorizationResponse, DeviceAuthorizationService, DeviceCodeGrantHandler,
+    DeviceConsentOutcome,
+};
+pub use grants::refresh_token::RefreshTokenGrantHandler;
+pub use grants::token_exchange::TokenExchangeGrantHandler;
+pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, TokenService};
+pub use hooks::HookPipeline;
+pub use keys::{JwksDocument, KeyManagerService};
+pub use mfa::{LoginOutcome, MfaService};
+pub use tenant::TenantService;

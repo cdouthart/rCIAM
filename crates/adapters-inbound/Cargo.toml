@@ -1,0 +1,33 @@
+[package]
+name = "rciam-adapters-inbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rciam-application = { path = "../application" }
+rciam-domain = { path = "../domain" }
+axum.workspace = true
+axum-extra.workspace = true
+base64.workspace = true
+chrono.workspace = true
+minijinja.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tracing.workspace = true
+url.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rciam-adapters-outbound = { path = "../adapters-outbound" }
+async-trait.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower.workspace = true

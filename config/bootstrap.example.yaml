@@ -1,0 +1,108 @@
+# Example production/staging bootstrap manifest for rCIAM.
+# Set RCIAM_BOOTSTRAP__FILE=/path/to/bootstrap.yaml (and optionally RCIAM_BOOTSTRAP__ENABLED=true).
+# By default `overwrite: false` seeds missing entities on initial startup without overwriting runtime edits.
+overwrite: false
+
+# Optional global custom scopes available to all tenants (standard OpenID scopes are always global).
+global_scopes:
+  - name: "read:profile_ext"
+    description: "Extended global profile claims"
+
+tenants:
+  - slug: acme
+    display_name: "Acme Corp"
+    issuer: "https://auth.acme.example/t/acme"
+    enabled: true
+    settings:
+      access_token_ttl_secs: 900
+      id_token_ttl_secs: 900
+      refresh_token_ttl_secs: 2592000
+      key_grace_period_secs: 86400
+      require_pkce_for_public_clients: true
+      include_groups_in_access_token: true
+      include_groups_in_id_token: true
+      attributes:
+        customerId: "cust-acme-001"
+        plan: "enterprise"
+      allowed_grants:
+        - authorization_code
+        - client_credentials
+        - refresh_token
+      supported_scopes:
+        - name: openid
+          description: "OIDC subject identifier"
+          standard: true
+        - name: profile
+          description: "Basic user profile claims"
+          standard: true
+        - name: email
+          description: "Email address"
+          standard: true
+        - name: "read:orders"
+          description: "Read customer orders"
+          standard: false
+      cimd:
+        enabled: true
+        block_private_networks: true
+        allowed_domains:
+          - "app.acme.example"
+          - "*.partner.acme.example"
+        allowed_scopes:
+          - openid
+          - profile
+          - email
+
+    groups:
+      - name: admins
+        description: "Platform administrators"
+      - name: developers
+        description: "Engineering team"
+
+    # Both `clients:` and `applications:` are supported.
+    applications:
+      - id: acme-portal
+        name: "Acme Customer Portal"
+        kind: public
+        auth_method: none
+        redirect_uris:
+          - "https://app.acme.example/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email"
+
+    clients:
+      - id: acme-backend
+        name: "Acme Backend Service"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "change-me-in-production"
+        allowed_grants:
+          - client_credentials
+        allowed_scopes: "read:orders"
+
+    users:
+      - email: "admin@acme.example"
+        display_name: "Acme Admin"
+        password: "change-me-in-production"
+        email_verified: true
+        groups:
+          - admins
+        attributes:
+          department: "platform"
+
+    identity_providers:
+      - slug: corporate-sso
+        display_name: "Corporate OIDC"
+        protocol: oidc
+        enabled: true
+        oidc:
+          issuer_url: "https://sso.acme.example"
+          client_id: "rciam-sp"
+          auth_method: client_secret_basic
+          client_secret: "change-me-in-production"
+          authorization_endpoint: "https://sso.acme.example/authorize"
+          token_endpoint: "https://sso.acme.example/token"
+          jwks_uri: "https://sso.acme.example/.well-known/jwks.json"
+          scopes: "openid profile email"
+

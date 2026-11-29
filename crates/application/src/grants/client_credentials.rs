@@ -1,0 +1,93 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use uuid::Uuid;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::client::ClientKind;
+use rciam_domain::ports::crypto::TokenSigner;
+use rciam_domain::values::oauth::{GrantType, ScopeSet};
+
+use crate::grants::{
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, resolve_aud_claim,
+};
+use crate::keys::KeyManagerService;
+
+/// `client_credentials` grant handler (RFC 6749 Section 4.4).
+#[derive(Clone)]
+pub struct ClientCredentialsGrantHandler {
+    keys: KeyManagerService,
+    signer: Arc<dyn TokenSigner>,
+}
+
+impl ClientCredentialsGrantHandler {
+    #[must_use]
+    pub fn new(keys: KeyManagerService, signer: Arc<dyn TokenSigner>) -> Self {
+        Self { keys, signer }
+    }
+}
+
+#[async_trait]
+impl GrantHandler for ClientCredentialsGrantHandler {
+    fn grant_type(&self) -> GrantType {
+        GrantType::ClientCredentials
+    }
+
+    async fn handle(&self, ctx: TokenRequestContext) -> Result<TokenResponse, DomainError> {
+        if ctx.client.kind != ClientKind::Confidential {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "public clients cannot use client_credentials".into(),
+            });
+        }
+
+        let granted_scopes = match ctx.requested_scopes {
+            Some(req) => {
+                for scope in req.iter() {
+                    if !ctx.client.allowed_scopes.contains(scope) {
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidScope,
+                            description: format!("scope '{}' is not allowed for client", scope),
+                        });
+                    }
+                }
+                req
+            }
+            None => ctx.client.allowed_scopes.clone(),
+        };
+
+        let signing_key = self.keys.ensure_active_key(ctx.tenant.id).await?;
+        let now = Utc::now().timestamp();
+        let ttl = ctx.tenant.settings.access_token_ttl_secs;
+        let exp = now.saturating_add(i64::try_from(ttl).unwrap_or(900));
+        let scope_str = ScopeSet::to_space_delimited(&granted_scopes);
+
+        let mut claims = serde_json::json!({
+            "iss": ctx.tenant.issuer.as_str(),
+            "sub": ctx.client.id.as_str(),
+            "aud": resolve_aud_claim(&ctx.tenant, &ctx.resources),
+            "iat": now,
+            "exp": exp,
+            "jti": Uuid::new_v4().to_string(),
+            "client_id": ctx.client.id.as_str(),
+            "tenant_id": ctx.tenant.id.as_uuid().to_string(),
+            "tenant_slug": ctx.tenant.slug.as_str(),
+            "scope": scope_str,
+        });
+        let token_type = apply_dpop_binding(&mut claims, ctx.dpop_jkt.as_deref());
+
+        let access_token = self.signer.sign_jwt(&signing_key, &claims).await?;
+
+        Ok(TokenResponse {
+            access_token,
+            token_type,
+            expires_in: ttl,
+            scope: (!scope_str.is_empty()).then_some(scope_str),
+            refresh_token: None,
+            id_token: None,
+            issued_token_type: None,
+        })
+    }
+}
+

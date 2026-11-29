@@ -1,0 +1,99 @@
+use async_trait::async_trait;
+use secrecy::SecretString;
+
+use crate::error::DomainError;
+use crate::models::key::{SigningAlgorithm, SigningKey};
+use crate::models::token::DpopProofClaims;
+use crate::values::ids::{ClientId, KeyId, TenantId};
+use crate::values::oauth::{CodeVerifier, PkceChallenge};
+
+/// Outbound port for key generation, JWT signing, and client assertion verification.
+#[async_trait]
+pub trait TokenSigner: Send + Sync {
+    /// Generates a new keypair for the given tenant and algorithm.
+    async fn generate_signing_key(
+        &self,
+        tenant_id: TenantId,
+        key_id: KeyId,
+        algorithm: SigningAlgorithm,
+    ) -> Result<SigningKey, DomainError>;
+
+    /// Signs a JSON claims payload into a compact JWS string using the given key.
+    async fn sign_jwt(
+        &self,
+        key: &SigningKey,
+        claims: &serde_json::Value,
+    ) -> Result<String, DomainError>;
+
+    /// Verifies a `private_key_jwt` client assertion against a client's JWK Set.
+    async fn verify_private_key_jwt(
+        &self,
+        jwks: &serde_json::Value,
+        assertion: &str,
+        expected_client_id: &ClientId,
+        expected_audiences: &[String],
+    ) -> Result<(), DomainError>;
+
+    /// Verifies a bearer JWT issued by this tenant against its public JWKS.
+    async fn verify_bearer_jwt(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies a JWT assertion (RFC 7523 / RFC 8693) against a JWK set and expected audience.
+    async fn verify_jwt_assertion(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies a tenant-issued subject/actor token for RFC 8693 Token Exchange
+    /// (validating signature, expiry, subject, and `iss`, while allowing resource audiences).
+    async fn verify_exchange_subject_token(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies an RFC 7591 `software_statement` JWT against a trusted JWK set.
+    async fn verify_software_statement(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies an RFC 9449 DPoP proof JWT (`typ: dpop+jwt`) and returns its claims
+    /// along with the RFC 7638 JWK SHA-256 thumbprint (`jkt`).
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_dpop_proof(
+        &self,
+        proof_jwt: &str,
+        expected_htm: &str,
+        expected_htu: &str,
+        expected_ath: Option<&str>,
+        allowed_algs: &[String],
+        max_age_secs: u64,
+    ) -> Result<DpopProofClaims, DomainError>;
+
+    /// Computes a deterministic SHA-256 hex digest (for auth codes and refresh tokens).
+    fn sha256_hex(&self, input: &str) -> String;
+
+    /// Computes a base64url-encoded SHA-256 digest (for RFC 9449 DPoP `ath` claims).
+    fn sha256_base64url(&self, input: &str) -> String;
+
+    /// Verifies an RFC 7636 PKCE `S256` code verifier against a stored challenge.
+    fn verify_pkce_s256(&self, verifier: &CodeVerifier, challenge: &PkceChallenge) -> bool;
+}
+
+/// Outbound port for hashing and verifying client secrets / passwords.
+#[async_trait]
+pub trait SecretHasher: Send + Sync {
+    async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError>;
+    async fn verify_secret(&self, secret: &SecretString, hash: &SecretString)
+    -> Result<bool, DomainError>;
+}
+

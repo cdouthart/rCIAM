@@ -1,0 +1,27 @@
+//! Outbound infrastructure adapters: PostgreSQL, crypto, HTTP clients, and scripting.
+
+pub mod cimd;
+pub mod crypto;
+pub mod federation;
+pub mod mfa;
+pub mod postgres;
+pub mod scripting;
+
+pub use cimd::HttpCimdResolver;
+pub use crypto::CryptoProvider;
+pub use federation::{HttpOidcFederationClient, Saml2SpClient};
+pub use mfa::{LoggingEmailSender, TotpAdapter, WebAuthnPasskeyProvider};
+pub use postgres::client_repo::PostgresClientRepository;
+pub use postgres::clustering::{
+    PostgresCacheInvalidator, claim_next_job, cleanup_expired_records, mark_job_done,
+    spawn_cache_invalidation_listener,
+};
+pub use postgres::consent_repo::PostgresConsentRepository;
+pub use postgres::federation_repo::PostgresFederationRepository;
+pub use postgres::key_repo::PostgresKeyRepository;
+pub use postgres::mfa_repo::PostgresMfaRepository;
+pub use postgres::session_repo::PostgresSessionRepository;
+pub use postgres::tenant_repo::{PostgresGlobalScopeRepository, PostgresTenantRepository};
+pub use postgres::token_repo::PostgresTokenRepository;
+pub use postgres::user_repo::PostgresUserRepository;
+pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};

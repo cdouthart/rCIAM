@@ -1,0 +1,254 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use secrecy::ExposeSecret;
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+use rciam_domain::error::DomainError;
+use rciam_domain::models::TagMap;
+use rciam_domain::models::federation::{
+    AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider,
+    OidcIdpConfig, SamlIdpConfig,
+};
+use rciam_domain::ports::repositories::FederationRepository;
+use rciam_domain::values::ids::TenantId;
+
+#[derive(Debug, FromRow)]
+struct IdpRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    slug: String,
+    display_name: String,
+    protocol: String,
+    config_json: serde_json::Value,
+    attribute_mapping: serde_json::Value,
+    tags: serde_json::Value,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+}
+
+impl TryFrom<IdpRow> for IdentityProvider {
+    type Error = DomainError;
+
+    fn try_from(row: IdpRow) -> Result<Self, Self::Error> {
+        let protocol: FederationProtocol =
+            serde_json::from_value(serde_json::Value::String(row.protocol))
+                .map_err(|e| DomainError::Internal(format!("corrupt federation protocol: {e}")))?;
+
+        let (oidc, saml) = match protocol {
+            FederationProtocol::Oidc => (
+                Some(
+                    serde_json::from_value::<OidcIdpConfig>(row.config_json)
+                        .map_err(|e| DomainError::Internal(format!("corrupt OIDC IdP config: {e}")))?,
+                ),
+                None,
+            ),
+            FederationProtocol::Saml2 => (
+                None,
+                Some(
+                    serde_json::from_value::<SamlIdpConfig>(row.config_json)
+                        .map_err(|e| DomainError::Internal(format!("corrupt SAML IdP config: {e}")))?,
+                ),
+            ),
+        };
+
+        let attribute_mapping: Vec<AttributeMappingRule> =
+            serde_json::from_value(row.attribute_mapping)
+                .map_err(|e| DomainError::Internal(format!("corrupt attribute_mapping: {e}")))?;
+        let tags: TagMap = serde_json::from_value(row.tags).unwrap_or_default();
+
+        Ok(Self {
+            id: row.id,
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            slug: row.slug,
+            display_name: row.display_name,
+            protocol,
+            oidc,
+            saml,
+            attribute_mapping,
+            tags,
+            enabled: row.enabled,
+            created_at: row.created_at,
+        })
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct StateRow {
+    state: String,
+    tenant_id: Uuid,
+    idp_slug: String,
+    nonce: Option<String>,
+    code_verifier: Option<String>,
+    return_to: Option<String>,
+    expires_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+}
+
+impl From<StateRow> for FederationAuthState {
+    fn from(r: StateRow) -> Self {
+        Self {
+            state: r.state,
+            tenant_id: TenantId::from_uuid(r.tenant_id),
+            idp_slug: r.idp_slug,
+            nonce: r.nonce,
+            code_verifier: r.code_verifier,
+            return_to: r.return_to,
+            expires_at: r.expires_at,
+            created_at: r.created_at,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PostgresFederationRepository {
+    pool: PgPool,
+}
+
+impl PostgresFederationRepository {
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn db_err(e: sqlx::Error) -> DomainError {
+    DomainError::Internal(format!("database error: {e}"))
+}
+
+#[async_trait]
+impl FederationRepository for PostgresFederationRepository {
+    async fn find_idp_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<IdentityProvider>, DomainError> {
+        let row: Option<IdpRow> = sqlx::query_as(
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at \
+             FROM identity_providers WHERE tenant_id = $1 AND slug = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        row.map(IdentityProvider::try_from).transpose()
+    }
+
+    async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+        let rows: Vec<IdpRow> = sqlx::query_as(
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at \
+             FROM identity_providers WHERE tenant_id = $1 ORDER BY slug ASC",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.into_iter().map(IdentityProvider::try_from).collect()
+    }
+
+    async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
+        let (protocol, config_json) = match idp.protocol {
+            FederationProtocol::Oidc => {
+                let Some(o) = &idp.oidc else {
+                    return Err(DomainError::Validation("missing oidc config".into()));
+                };
+                (
+                    "oidc",
+                    serde_json::json!({
+                        "issuer_url": o.issuer_url,
+                        "client_id": o.client_id,
+                        "auth_method": o.auth_method,
+                        "client_secret": o.client_secret.as_ref().map(ExposeSecret::expose_secret),
+                        "private_key_pem": o.private_key_pem.as_ref().map(ExposeSecret::expose_secret),
+                        "private_key_kid": o.private_key_kid,
+                        "authorization_endpoint": o.authorization_endpoint,
+                        "token_endpoint": o.token_endpoint,
+                        "jwks_uri": o.jwks_uri,
+                        "scopes": o.scopes,
+                    }),
+                )
+            }
+            FederationProtocol::Saml2 => (
+                "saml2",
+                serde_json::to_value(&idp.saml)
+                    .map_err(|e| DomainError::Internal(format!("serialize SAML config: {e}")))?,
+            ),
+        };
+        let mapping = serde_json::to_value(&idp.attribute_mapping)
+            .map_err(|e| DomainError::Internal(format!("serialize attribute_mapping: {e}")))?;
+        let tags_json = serde_json::to_value(&idp.tags)
+            .map_err(|e| DomainError::Internal(format!("serialize idp tags: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO identity_providers \
+             (id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (tenant_id, slug) DO UPDATE SET \
+               display_name = EXCLUDED.display_name, \
+               protocol = EXCLUDED.protocol, \
+               config_json = EXCLUDED.config_json, \
+               attribute_mapping = EXCLUDED.attribute_mapping, \
+               tags = EXCLUDED.tags, \
+               enabled = EXCLUDED.enabled",
+        )
+        .bind(idp.id)
+        .bind(idp.tenant_id.as_uuid())
+        .bind(&idp.slug)
+        .bind(&idp.display_name)
+        .bind(protocol)
+        .bind(config_json)
+        .bind(mapping)
+        .bind(tags_json)
+        .bind(idp.enabled)
+        .bind(idp.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(())
+    }
+
+    async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
+        sqlx::query(
+            "INSERT INTO federation_auth_states \
+             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&state.state)
+        .bind(state.tenant_id.as_uuid())
+        .bind(&state.idp_slug)
+        .bind(&state.nonce)
+        .bind(&state.code_verifier)
+        .bind(&state.return_to)
+        .bind(state.expires_at)
+        .bind(state.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(())
+    }
+
+    async fn consume_state(
+        &self,
+        tenant_id: TenantId,
+        state: &str,
+    ) -> Result<Option<FederationAuthState>, DomainError> {
+        let row: Option<StateRow> = sqlx::query_as(
+            "DELETE FROM federation_auth_states \
+             WHERE tenant_id = $1 AND state = $2 AND expires_at > NOW() \
+             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, expires_at, created_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(state)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(row.map(FederationAuthState::from))
+    }
+}
+

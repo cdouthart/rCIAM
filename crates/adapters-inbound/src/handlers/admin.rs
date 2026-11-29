@@ -1,0 +1,1266 @@
+use std::collections::{BTreeSet, HashMap};
+
+use axum::Json;
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::header::{ACCEPT, CONTENT_TYPE};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use rciam_application::{AdminService, BootstrapManifest};
+use rciam_domain::error::DomainError;
+use rciam_domain::models::auth_context::TenantHookScripts;
+use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::federation::{
+    AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
+    OidcIdpConfig, SamlIdpConfig,
+};
+use rciam_domain::models::tenant::TenantSettings;
+use rciam_domain::values::ids::{ClientId, GroupId, KeyId, UserId};
+use rciam_domain::values::oauth::{GrantType, ScopeSet};
+use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
+
+use crate::error::AppError;
+use crate::extractors::TenantContext;
+use crate::security::{Authorized, GlobalAdmin, TenantAdmin};
+
+/// Extracts path parameters without triggering `utoipa-gen`'s `Path<HashMap<_, _>>` panic
+/// on handlers shared between root `/admin/...` and `/t/{tenant_slug}/admin/...` routes.
+pub struct PathParams(pub HashMap<String, String>);
+
+impl<S> FromRequestParts<S> for PathParams
+where
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(map) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| DomainError::Validation(format!("invalid path parameters: {e}")))?;
+        Ok(Self(map))
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ClientSummaryDto {
+    pub id: String,
+    pub name: String,
+    #[schema(value_type = String)]
+    pub kind: ClientKind,
+    #[schema(value_type = String)]
+    pub auth_method: ClientAuthMethod,
+    pub redirect_uris: Vec<String>,
+    #[schema(value_type = Vec<String>)]
+    pub allowed_grants: BTreeSet<GrantType>,
+    pub allowed_scopes: String,
+    pub allowed_resources: Vec<String>,
+    pub consent_required: bool,
+    pub dpop_bound_access_tokens: bool,
+    pub enabled: bool,
+    #[schema(value_type = Object)]
+    pub obo_policy: ClientOboPolicy,
+    pub jwks: Option<serde_json::Value>,
+    pub jwks_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertClientRequest {
+    pub id: String,
+    pub name: String,
+    #[schema(value_type = String)]
+    pub kind: ClientKind,
+    #[schema(value_type = String)]
+    pub auth_method: ClientAuthMethod,
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub allowed_grants: BTreeSet<GrantType>,
+    #[serde(default)]
+    pub allowed_scopes: String,
+    #[serde(default)]
+    pub allowed_resources: Vec<String>,
+    #[serde(default = "default_true")]
+    pub consent_required: bool,
+    #[serde(default)]
+    pub dpop_bound_access_tokens: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub obo_policy: ClientOboPolicy,
+    pub jwks: Option<serde_json::Value>,
+    pub jwks_uri: Option<String>,
+}
+
+/// Lists all OAuth/OIDC clients registered for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/clients",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Registered clients", body = [ClientSummaryDto]),
+        (status = 403, description = "Missing or insufficient bearer token", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_clients(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<ClientSummaryDto>>, AppError> {
+    let clients = admin.list_clients(&auth.context()).await?;
+    Ok(Json(
+        clients
+            .into_iter()
+            .map(|c| ClientSummaryDto {
+                id: c.id.as_str().to_owned(),
+                name: c.name,
+                kind: c.kind,
+                auth_method: c.auth_method,
+                redirect_uris: c.redirect_uris.into_iter().map(String::from).collect(),
+                allowed_grants: c.allowed_grants,
+                allowed_scopes: c.allowed_scopes.to_space_delimited(),
+                allowed_resources: c.allowed_resources,
+                consent_required: c.consent_required,
+                dpop_bound_access_tokens: c.dpop_bound_access_tokens,
+                enabled: c.enabled,
+                obo_policy: c.obo_policy,
+                jwks: c.jwks,
+                jwks_uri: c.jwks_uri,
+            })
+            .collect(),
+    ))
+}
+
+/// Registers or updates an OAuth/OIDC client for the tenant.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/clients",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertClientRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "Client created or updated"),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_client(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertClientRequest>,
+) -> Result<StatusCode, AppError> {
+    let tenant = &auth.tenant;
+    let now = Utc::now();
+    let client_id = ClientId::parse(body.id)?;
+    let existing = admin.find_client(tenant.id, &client_id).await?;
+
+    let secret_hash = match body.secret.filter(|s| !s.is_empty()) {
+        Some(s) => Some(admin.hash_secret(&SecretString::from(s)).await?),
+        None => existing.as_ref().and_then(|c| c.secret_hash.clone()),
+    };
+    let redirect_uris = body
+        .redirect_uris
+        .into_iter()
+        .map(RedirectUri::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let client = Client {
+        id: client_id,
+        tenant_id: tenant.id,
+        name: body.name,
+        kind: body.kind,
+        auth_method: body.auth_method,
+        secret_hash,
+        jwks: body.jwks.or_else(|| existing.as_ref().and_then(|c| c.jwks.clone())),
+        jwks_uri: body
+            .jwks_uri
+            .or_else(|| existing.as_ref().and_then(|c| c.jwks_uri.clone())),
+        redirect_uris,
+        allowed_grants: body.allowed_grants,
+        allowed_scopes: ScopeSet::parse_space_delimited(&body.allowed_scopes)?,
+        allowed_resources: body.allowed_resources,
+        consent_required: body.consent_required,
+        dpop_bound_access_tokens: body.dpop_bound_access_tokens,
+        enabled: body.enabled,
+        obo_policy: body.obo_policy,
+        software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
+        client_secret_expires_at: existing.as_ref().and_then(|c| c.client_secret_expires_at),
+        created_at: existing.map_or(now, |c| c.created_at),
+        updated_at: now,
+    };
+    admin.upsert_client(&auth.context(), &client).await?;
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserSummaryDto {
+    pub id: Uuid,
+    pub email: String,
+    pub email_verified: bool,
+    pub display_name: Option<String>,
+    pub enabled: bool,
+    pub groups: Vec<String>,
+    pub group_ids: Vec<Uuid>,
+    #[schema(value_type = Object)]
+    pub tags: rciam_domain::models::TagMap,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateUserRequest {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub tags: rciam_domain::models::TagMap,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListUsersQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Lists users for the tenant (paginated).
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/users",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("limit" = Option<usize>, Query, description = "Page size (max 200)"),
+        ("offset" = Option<usize>, Query, description = "Offset")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant users", body = [UserSummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_users(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Query(query): Query<ListUsersQuery>,
+) -> Result<Json<Vec<UserSummaryDto>>, AppError> {
+    let users = admin.list_users(tenant.id).await?;
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).min(200);
+    let page: Vec<_> = users.into_iter().skip(offset).take(limit).collect();
+    let user_ids: Vec<UserId> = page.iter().map(|u| u.id).collect();
+    let groups_map = admin.list_groups_for_users(tenant.id, &user_ids).await?;
+    let out = page
+        .into_iter()
+        .map(|u| {
+            let user_groups = groups_map.get(&u.id).map(Vec::as_slice).unwrap_or(&[]);
+            UserSummaryDto {
+                id: u.id.as_uuid(),
+                email: u.email.as_str().to_owned(),
+                email_verified: u.email_verified,
+                display_name: u.display_name,
+                enabled: u.enabled,
+                groups: user_groups.iter().map(|g| g.name.clone()).collect(),
+                group_ids: user_groups.iter().map(|g| g.id.as_uuid()).collect(),
+                tags: u.tags,
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+/// Creates a local user in the tenant.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/users",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = CreateUserRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "User created", body = UserSummaryDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn create_user(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserSummaryDto>), AppError> {
+    let email = EmailAddress::parse(body.email)?;
+    let user = admin
+        .create_user(
+            tenant.id,
+            email,
+            body.display_name,
+            body.password.map(SecretString::from),
+            body.tags,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(UserSummaryDto {
+            id: user.id.as_uuid(),
+            email: user.email.as_str().to_owned(),
+            email_verified: user.email_verified,
+            display_name: user.display_name,
+            enabled: user.enabled,
+            groups: vec![],
+            group_ids: vec![],
+            tags: user.tags,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetUserTagsRequest {
+    #[schema(value_type = Object)]
+    pub tags: rciam_domain::models::TagMap,
+}
+
+/// Replaces runtime selection tags on a user.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/users/{user_id}/tags",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("user_id" = Uuid, Path, description = "User UUID")
+    ),
+    request_body = SetUserTagsRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "User tags updated"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn set_user_tags(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<SetUserTagsRequest>,
+) -> Result<StatusCode, AppError> {
+    let user_id_raw = params
+        .get("user_id")
+        .ok_or_else(|| DomainError::Validation("missing user_id".into()))?;
+    let user_uuid = Uuid::parse_str(user_id_raw)
+        .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
+    admin
+        .set_user_tags(tenant.id, UserId::from_uuid(user_uuid), body.tags)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupSummaryDto {
+    pub id: Uuid,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertGroupRequest {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetUserGroupsRequest {
+    pub group_ids: Vec<Uuid>,
+}
+
+/// Lists groups defined for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/groups",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant groups", body = [GroupSummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_groups(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<Vec<GroupSummaryDto>>, AppError> {
+    let groups = admin.list_groups(tenant.id).await?;
+    Ok(Json(
+        groups
+            .into_iter()
+            .map(|g| GroupSummaryDto {
+                id: g.id.as_uuid(),
+                name: g.name,
+                description: g.description,
+            })
+            .collect(),
+    ))
+}
+
+/// Creates or updates a tenant group.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/groups",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertGroupRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "Group created or updated", body = GroupSummaryDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_group(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<UpsertGroupRequest>,
+) -> Result<(StatusCode, Json<GroupSummaryDto>), AppError> {
+    let g = admin
+        .upsert_group(tenant.id, body.name, body.description)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(GroupSummaryDto {
+            id: g.id.as_uuid(),
+            name: g.name,
+            description: g.description,
+        }),
+    ))
+}
+
+/// Sets group memberships for a user.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/users/{user_id}/groups",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("user_id" = Uuid, Path, description = "User UUID")
+    ),
+    request_body = SetUserGroupsRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "User groups updated"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn set_user_groups(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<SetUserGroupsRequest>,
+) -> Result<StatusCode, AppError> {
+    let raw_uid = params.get("user_id").map_or("", String::as_str);
+    let uid = Uuid::parse_str(raw_uid)
+        .map(UserId::from_uuid)
+        .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
+    let group_ids: Vec<GroupId> = body.group_ids.into_iter().map(GroupId::from_uuid).collect();
+    admin.set_user_groups(tenant.id, uid, &group_ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct KeySummaryDto {
+    pub id: String,
+    pub algorithm: String,
+    pub status: String,
+    pub created_at: String,
+    pub retires_at: Option<String>,
+}
+
+/// Lists active and retiring signing keys for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/keys",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant signing keys", body = [KeySummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_keys(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<Vec<KeySummaryDto>>, AppError> {
+    let keys = admin.list_keys(tenant.id).await?;
+    Ok(Json(
+        keys.into_iter()
+            .map(|k| KeySummaryDto {
+                id: k.id.as_str().to_owned(),
+                algorithm: k.algorithm.as_str().to_owned(),
+                status: k.status.as_str().to_owned(),
+                created_at: k.created_at.to_rfc3339(),
+                retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+            })
+            .collect(),
+    ))
+}
+
+/// Generates a new active signing key and adds it to the tenant's active key set.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/keys/generate",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "New active signing key generated", body = KeySummaryDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn generate_key(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<(StatusCode, Json<KeySummaryDto>), AppError> {
+    let k = admin.generate_key(tenant.id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(KeySummaryDto {
+            id: k.id.as_str().to_owned(),
+            algorithm: k.algorithm.as_str().to_owned(),
+            status: k.status.as_str().to_owned(),
+            created_at: k.created_at.to_rfc3339(),
+            retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+        }),
+    ))
+}
+
+/// Deactivates a signing key (retained in JWKS for the tenant's grace period).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/keys/{key_id}/deactivate",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("key_id" = String, Path, description = "Key ID (kid)")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Key deactivated"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn deactivate_key(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<StatusCode, AppError> {
+    let raw_kid = params.get("key_id").map_or("", String::as_str);
+    let key_id = KeyId::parse(raw_kid)?;
+    admin.deactivate_key(&tenant, &key_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Rotates all active signing keys for the tenant with grace period retention.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/keys/rotate",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "New active signing key", body = KeySummaryDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn rotate_key(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<KeySummaryDto>, AppError> {
+    let k = admin.rotate_key(&tenant).await?;
+    Ok(Json(KeySummaryDto {
+        id: k.id.as_str().to_owned(),
+        algorithm: k.algorithm.as_str().to_owned(),
+        status: k.status.as_str().to_owned(),
+        created_at: k.created_at.to_rfc3339(),
+        retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+    }))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OidcIdpSummaryDto {
+    pub issuer_url: String,
+    pub client_id: String,
+    #[schema(value_type = String)]
+    pub auth_method: OidcClientAuthMethod,
+    pub private_key_kid: Option<String>,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub jwks_uri: String,
+    pub scopes: String,
+    pub has_client_secret: bool,
+    pub has_private_key: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IdpSummaryDto {
+    pub id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    #[schema(value_type = String)]
+    pub protocol: FederationProtocol,
+    pub oidc: Option<OidcIdpSummaryDto>,
+    #[schema(value_type = Option<Object>)]
+    pub saml: Option<SamlIdpConfig>,
+    #[schema(value_type = Vec<Object>)]
+    pub attribute_mapping: Vec<AttributeMappingRule>,
+    #[schema(value_type = Object)]
+    pub tags: rciam_domain::models::TagMap,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertIdpRequest {
+    pub slug: String,
+    pub display_name: String,
+    #[schema(value_type = String)]
+    pub protocol: FederationProtocol,
+    #[schema(value_type = Option<Object>)]
+    pub oidc: Option<OidcIdpConfig>,
+    #[schema(value_type = Option<Object>)]
+    pub saml: Option<SamlIdpConfig>,
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub attribute_mapping: Vec<AttributeMappingRule>,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub tags: rciam_domain::models::TagMap,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Lists external identity providers configured for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/idps",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "External identity providers", body = [IdpSummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_idps(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<Vec<IdpSummaryDto>>, AppError> {
+    let idps = admin.list_idps(tenant.id).await?;
+    Ok(Json(
+        idps.into_iter()
+            .map(|i| IdpSummaryDto {
+                id: i.id,
+                slug: i.slug,
+                display_name: i.display_name,
+                protocol: i.protocol,
+                oidc: i.oidc.map(|o| OidcIdpSummaryDto {
+                    issuer_url: o.issuer_url,
+                    client_id: o.client_id,
+                    auth_method: o.auth_method,
+                    private_key_kid: o.private_key_kid,
+                    authorization_endpoint: o.authorization_endpoint,
+                    token_endpoint: o.token_endpoint,
+                    jwks_uri: o.jwks_uri,
+                    scopes: o.scopes,
+                    has_client_secret: o.client_secret.is_some(),
+                    has_private_key: o.private_key_pem.is_some(),
+                }),
+                saml: i.saml,
+                attribute_mapping: i.attribute_mapping,
+                tags: i.tags,
+                enabled: i.enabled,
+            })
+            .collect(),
+    ))
+}
+
+/// Creates or updates an external OIDC or SAML 2.0 identity provider.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/idps",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertIdpRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "Identity provider saved"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_idp(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<UpsertIdpRequest>,
+) -> Result<StatusCode, AppError> {
+    let existing = admin.find_idp(tenant.id, &body.slug).await?;
+    let prev_oidc = existing.as_ref().and_then(|e| e.oidc.as_ref());
+
+    let oidc = body.oidc.map(|mut o| {
+        if o.client_secret.is_none() {
+            o.client_secret = prev_oidc.and_then(|p| p.client_secret.clone());
+        }
+        if o.private_key_pem.is_none() {
+            o.private_key_pem = prev_oidc.and_then(|p| p.private_key_pem.clone());
+        }
+        o
+    });
+
+    let idp = IdentityProvider {
+        id: existing.as_ref().map_or_else(Uuid::new_v4, |e| e.id),
+        tenant_id: tenant.id,
+        slug: body.slug,
+        display_name: body.display_name,
+        protocol: body.protocol,
+        oidc,
+        saml: body.saml,
+        attribute_mapping: body.attribute_mapping,
+        tags: body.tags,
+        enabled: body.enabled,
+        created_at: existing.map_or_else(Utc::now, |e| e.created_at),
+    };
+    admin.upsert_idp(&idp).await?;
+    Ok(StatusCode::CREATED)
+}
+
+/// Gets JS and REST lifecycle hook configurations for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/hooks",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Hook configuration", body = Object),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_hooks(
+    TenantContext(tenant): TenantContext,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<TenantHookScripts>, AppError> {
+    Ok(Json(tenant.settings.hooks))
+}
+
+/// Updates JS and REST lifecycle hook configurations for the tenant.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/hooks",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = Object,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Updated hook configuration", body = Object),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_hooks(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Json(hooks): Json<TenantHookScripts>,
+) -> Result<Json<TenantHookScripts>, AppError> {
+    let updated = admin.update_hooks(tenant, hooks).await?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TenantSummaryDto {
+    pub id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    pub issuer: String,
+    pub enabled: bool,
+    #[schema(value_type = Object)]
+    pub settings: TenantSettings,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertTenantRequest {
+    pub slug: String,
+    pub display_name: String,
+    pub issuer: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[schema(value_type = Option<Object>)]
+    pub settings: Option<TenantSettings>,
+    #[schema(value_type = Option<Object>)]
+    pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Lists all tenants.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/tenants",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Tenants list", body = [TenantSummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_tenants(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+) -> Result<Json<Vec<TenantSummaryDto>>, AppError> {
+    let tenants = admin.list_tenants().await?;
+    Ok(Json(
+        tenants
+            .into_iter()
+            .map(|t| TenantSummaryDto {
+                id: t.id.as_uuid(),
+                slug: t.slug.as_str().to_owned(),
+                display_name: t.display_name,
+                issuer: t.issuer.as_str().to_owned(),
+                enabled: t.enabled,
+                settings: t.settings,
+            })
+            .collect(),
+    ))
+}
+
+/// Creates or updates a tenant (preserving existing settings when `settings` is omitted).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/tenants",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertTenantRequest,
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 201, description = "Tenant saved", body = TenantSummaryDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_tenant(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+    Json(body): Json<UpsertTenantRequest>,
+) -> Result<(StatusCode, Json<TenantSummaryDto>), AppError> {
+    let slug = TenantSlug::parse(body.slug)?;
+    let issuer = IssuerUrl::parse(body.issuer)?;
+    let t = admin
+        .upsert_tenant(
+            slug,
+            body.display_name,
+            issuer,
+            body.enabled,
+            body.settings,
+            body.attributes,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(TenantSummaryDto {
+            id: t.id.as_uuid(),
+            slug: t.slug.as_str().to_owned(),
+            display_name: t.display_name,
+            issuer: t.issuer.as_str().to_owned(),
+            enabled: t.enabled,
+            settings: t.settings,
+        }),
+    ))
+}
+
+/// Gets the active tenant's metadata and settings.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/tenant/settings",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant settings", body = TenantSummaryDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_tenant_settings(
+    TenantContext(tenant): TenantContext,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<TenantSummaryDto>, AppError> {
+    Ok(Json(TenantSummaryDto {
+        id: tenant.id.as_uuid(),
+        slug: tenant.slug.as_str().to_owned(),
+        display_name: tenant.display_name,
+        issuer: tenant.issuer.as_str().to_owned(),
+        enabled: tenant.enabled,
+        settings: tenant.settings,
+    }))
+}
+
+/// Updates the active tenant's policy, scopes, CIMD, attributes, and external API settings.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/tenant/settings",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = Object,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Updated tenant settings", body = Object),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_tenant_settings(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+    Json(settings): Json<TenantSettings>,
+) -> Result<Json<TenantSettings>, AppError> {
+    if settings.allowed_grants.is_empty() {
+        return Err(DomainError::Validation(
+            "at least one OAuth 2.0 grant type must be enabled for the tenant".into(),
+        )
+        .into());
+    }
+    let updated = admin.update_tenant_settings(tenant, settings).await?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertGlobalScopeRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EffectiveScopesDto {
+    #[schema(value_type = Vec<Object>)]
+    pub global: Vec<rciam_domain::models::tenant::ScopeDefinition>,
+    #[schema(value_type = Vec<Object>)]
+    pub tenant: Vec<rciam_domain::models::tenant::ScopeDefinition>,
+    #[schema(value_type = Vec<Object>)]
+    pub effective: Vec<rciam_domain::models::tenant::ScopeDefinition>,
+}
+
+/// Lists global, tenant-specific, and merged effective scopes for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/scopes",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Effective scopes", body = EffectiveScopesDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_effective_scopes(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<EffectiveScopesDto>, AppError> {
+    let global = admin.list_global_scopes().await?;
+    let effective = tenant.settings.effective_scopes(&global);
+    Ok(Json(EffectiveScopesDto {
+        global,
+        tenant: tenant.settings.supported_scopes,
+        effective,
+    }))
+}
+
+/// Lists all global scopes (standard OpenID + global custom scopes).
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/scopes/global",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Global scopes", body = Vec<Object>),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_global_scopes(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+) -> Result<Json<Vec<rciam_domain::models::tenant::ScopeDefinition>>, AppError> {
+    let scopes = admin.list_global_scopes().await?;
+    Ok(Json(scopes))
+}
+
+/// Creates or updates a global custom scope available to all tenants.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/scopes/global",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertGlobalScopeRequest,
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 201, description = "Global scope saved", body = Object),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_global_scope(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+    Json(body): Json<UpsertGlobalScopeRequest>,
+) -> Result<(StatusCode, Json<rciam_domain::models::tenant::ScopeDefinition>), AppError> {
+    let scope = admin
+        .upsert_global_scope(body.name, body.description)
+        .await?;
+    Ok((StatusCode::CREATED, Json(scope)))
+}
+
+/// Deletes a non-standard global custom scope.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/scopes/global/{name}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("name" = String, Path, description = "Global scope name")
+    ),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 204, description = "Global custom scope deleted"),
+        (status = 400, description = "Cannot delete standard OpenID scope or not found", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_global_scope(
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<GlobalAdmin>,
+) -> Result<StatusCode, AppError> {
+    let name = params
+        .get("name")
+        .ok_or_else(|| DomainError::Validation("missing scope name".into()))?;
+    let deleted = admin.delete_global_scope(name).await?;
+    if !deleted {
+        return Err(DomainError::Validation(format!(
+            "global custom scope '{name}' not found"
+        ))
+        .into());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfigImportQuery {
+    pub overwrite: Option<bool>,
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfigExportQuery {
+    pub format: Option<String>,
+    pub tenant: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BootstrapImportSummaryDto {
+    pub global_scopes: usize,
+    pub tenants: usize,
+    pub groups: usize,
+    pub clients: usize,
+    pub users: usize,
+    pub identity_providers: usize,
+}
+
+/// Bulk-imports platform configuration (global scopes, tenants, settings, groups, clients,
+/// users, and identity providers) from a JSON or YAML manifest.
+///
+/// Requires `rciam:admin:global`.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/config/import",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("overwrite" = Option<bool>, Query, description = "Override manifest.overwrite flag"),
+        ("format" = Option<String>, Query, description = "Payload format: json or yaml")
+    ),
+    request_body(content = String, description = "JSON or YAML bootstrap manifest"),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Bulk import summary", body = BootstrapImportSummaryDto),
+        (status = 400, description = "Invalid manifest payload", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden (requires rciam:admin:global)", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn import_config(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+    Query(query): Query<ConfigImportQuery>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Json<BootstrapImportSummaryDto>, AppError> {
+    let format = detect_import_format(
+        query.format.as_deref(),
+        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        &body,
+    )?;
+
+    let manifest: BootstrapManifest = match format {
+        ConfigFormat::Json => serde_json::from_str(&body)
+            .map_err(|e| DomainError::Validation(format!("invalid JSON manifest: {e}")))?,
+        ConfigFormat::Yaml => serde_yaml::from_str(&body)
+            .map_err(|e| DomainError::Validation(format!("invalid YAML manifest: {e}")))?,
+    };
+
+    let summary = admin.import_manifest(manifest, query.overwrite).await?;
+    Ok(Json(BootstrapImportSummaryDto {
+        global_scopes: summary.global_scopes,
+        tenants: summary.tenants,
+        groups: summary.groups,
+        clients: summary.clients,
+        users: summary.users,
+        identity_providers: summary.identity_providers,
+    }))
+}
+
+/// Bulk-exports platform configuration (or a single tenant via `?tenant=<slug>`)
+/// as a JSON or YAML manifest. Secrets and password hashes are omitted.
+///
+/// Requires `rciam:admin:global`.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/config/export",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("format" = Option<String>, Query, description = "Output format: json (default) or yaml"),
+        ("tenant" = Option<String>, Query, description = "Optional tenant slug filter")
+    ),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Exported JSON or YAML manifest", body = String),
+        (status = 403, description = "Forbidden (requires rciam:admin:global)", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Tenant not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn export_config(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+    Query(query): Query<ConfigExportQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let tenant_filter = query
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| TenantSlug::parse(s.to_owned()))
+        .transpose()?;
+
+    let manifest = admin.export_manifest(tenant_filter.as_ref()).await?;
+    let format = detect_export_format(
+        query.format.as_deref(),
+        headers.get(ACCEPT).and_then(|v| v.to_str().ok()),
+    )?;
+
+    match format {
+        ConfigFormat::Json => {
+            let payload = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| DomainError::Internal(format!("serialize JSON manifest: {e}")))?;
+            Ok((
+                StatusCode::OK,
+                [(CONTENT_TYPE, "application/json")],
+                payload,
+            )
+                .into_response())
+        }
+        ConfigFormat::Yaml => {
+            let payload = serde_yaml::to_string(&manifest)
+                .map_err(|e| DomainError::Internal(format!("serialize YAML manifest: {e}")))?;
+            Ok((
+                StatusCode::OK,
+                [(CONTENT_TYPE, "application/yaml")],
+                payload,
+            )
+                .into_response())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigFormat {
+    Json,
+    Yaml,
+}
+
+fn parse_format_name(raw: &str) -> Result<ConfigFormat, DomainError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "json" => Ok(ConfigFormat::Json),
+        "yaml" | "yml" => Ok(ConfigFormat::Yaml),
+        other => Err(DomainError::Validation(format!(
+            "unsupported format '{other}': expected 'json' or 'yaml'"
+        ))),
+    }
+}
+
+fn detect_import_format(
+    query_format: Option<&str>,
+    content_type: Option<&str>,
+    body: &str,
+) -> Result<ConfigFormat, DomainError> {
+    if let Some(f) = query_format {
+        return parse_format_name(f);
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("yaml") || lower.contains("yml") {
+            return Ok(ConfigFormat::Yaml);
+        }
+        if lower.contains("json") {
+            return Ok(ConfigFormat::Json);
+        }
+    }
+    if body.trim_start().starts_with('{') {
+        Ok(ConfigFormat::Json)
+    } else {
+        Ok(ConfigFormat::Yaml)
+    }
+}
+
+fn detect_export_format(
+    query_format: Option<&str>,
+    accept: Option<&str>,
+) -> Result<ConfigFormat, DomainError> {
+    if let Some(f) = query_format {
+        return parse_format_name(f);
+    }
+    if let Some(acc) = accept {
+        let lower = acc.to_ascii_lowercase();
+        if lower.contains("application/yaml")
+            || lower.contains("text/yaml")
+            || lower.contains("application/x-yaml")
+        {
+            return Ok(ConfigFormat::Yaml);
+        }
+    }
+    Ok(ConfigFormat::Json)
+}
+

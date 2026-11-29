@@ -1,0 +1,44 @@
+tenants:
+  - slug: dev
+    display_name: "rCIAM Dev Tenant"
+    issuer: "http://localhost:8080/t/dev"
+    enabled: true
+    clients:
+      - id: dev-confidential
+        name: "Dev Confidential Client"
+        secret: "dev-secret"
+        allowed_grants:
+          - client_credentials
+        allowed_scopes: "read:users write:users rciam:admin"
+      - id: dev-spa
+        name: "Dev Public SPA (PKCE)"
+        redirect_uris:
+          - "http://localhost:3000/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email offline_access rciam:admin"
+      - id: rciam-admin-bff
+        name: "rCIAM Management Console BFF"
+        secret: "bff-dev-secret"
+        redirect_uris:
+          - "http://localhost:3000/bff/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email offline_access rciam:admin rciam:admin:global"
+        consent_required: false
+    groups:
+      - name: "global-admins"
+        description: "Global administrators with cross-tenant rciam:admin:global access"
+    users:
+      - email: "admin@example.com"
+        display_name: "Global Admin"
+        password: "password123"
+        email_verified: true
+        groups:
+          - "global-admins"
+      - email: "alice@example.com"
+        display_name: "Alice Developer"
+        password: "password123"
+        email_verified: true

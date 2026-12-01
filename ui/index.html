@@ -1,18 +1,21 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rCIAM Admin Console</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
+
 <body>
   <div id="loginGate" class="login-gate">
     <div class="brand" style="justify-content:center;border:0;padding:0;margin-bottom:0.5rem;">
       <div class="brand-badge">r</div>
       <div class="brand-title">rCIAM Console</div>
     </div>
-    <p style="color:var(--muted);font-size:0.9rem;">Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 + HttpOnly session).</p>
+    <p style="color:var(--muted);font-size:0.9rem;">Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 +
+      HttpOnly session).</p>
     <label for="loginTenant" style="text-align:left;">Tenant Slug</label>
     <input id="loginTenant" type="text" value="dev" />
     <button class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in with OIDC</button>
@@ -50,8 +53,10 @@
           <span id="activeTenantBadge" class="badge badge-blue">dev</span>
         </div>
         <div class="topbar-right">
-          <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">OIDC Discovery</a>
-          <a href="/rapidoc" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">OpenAPI 3.1 (RapiDoc)</a>
+          <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank"
+            class="btn btn-secondary btn-sm" style="text-decoration:none;">OIDC Discovery</a>
+          <a href="/rapidoc" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">OpenAPI 3.1
+            (RapiDoc)</a>
           <button class="btn btn-secondary btn-sm" onclick="bffLogout()">Sign Out</button>
         </div>
       </header>
@@ -59,17 +64,35 @@
       <main class="content">
         <!-- Dashboard -->
         <section id="view-dashboard" class="view">
-          <div class="view-header"><h2>Platform Overview</h2></div>
+          <div class="view-header">
+            <h2>Platform Overview</h2>
+          </div>
           <div class="kpi-grid">
-            <div class="card"><div class="kpi-label">Tenants</div><div id="kpiTenants" class="kpi-value">0</div></div>
-            <div class="card"><div class="kpi-label">Clients</div><div id="kpiClients" class="kpi-value">0</div></div>
-            <div class="card"><div class="kpi-label">Users</div><div id="kpiUsers" class="kpi-value">0</div></div>
-            <div class="card"><div class="kpi-label">Valid Keys</div><div id="kpiKeys" class="kpi-value">0</div></div>
-            <div class="card"><div class="kpi-label">External IdPs</div><div id="kpiIdps" class="kpi-value">0</div></div>
+            <div class="card">
+              <div class="kpi-label">Tenants</div>
+              <div id="kpiTenants" class="kpi-value">0</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">Clients</div>
+              <div id="kpiClients" class="kpi-value">0</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">Users</div>
+              <div id="kpiUsers" class="kpi-value">0</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">Valid Keys</div>
+              <div id="kpiKeys" class="kpi-value">0</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">External IdPs</div>
+              <div id="kpiIdps" class="kpi-value">0</div>
+            </div>
           </div>
           <div class="card">
             <h3 style="margin-top:0;">Quick Endpoints</h3>
-            <p style="color:var(--muted);font-size:0.88rem;">All requests from this console are proxied through <code>rciam-bff</code> with server-side Bearer tokens.</p>
+            <p style="color:var(--muted);font-size:0.88rem;">All requests from this console are proxied through
+              <code>rciam-bff</code> with server-side Bearer tokens.</p>
             <div id="quickEndpoints" style="font-size:0.86rem;line-height:1.9;"></div>
           </div>
         </section>
@@ -78,11 +101,27 @@
         <section id="view-tenants" class="view" style="display:none;">
           <div class="view-header">
             <h2>Tenants</h2>
-            <button class="btn" onclick="openTenantModal()">+ New Tenant</button>
+            <div class="toolbar">
+              <button class="btn btn-secondary" onclick="openConfigImportModal()">Import JSON/YAML</button>
+              <button class="btn btn-secondary" onclick="exportConfig('json')">Export JSON</button>
+              <button class="btn btn-secondary" onclick="exportConfig('yaml')">Export YAML</button>
+              <button class="btn" onclick="openTenantModal()">+ New Tenant</button>
+            </div>
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Slug</th><th>Display Name</th><th>Issuer URL</th><th>Attributes</th><th>Status</th><th>Access TTL</th><th>Actions</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Slug</th>
+                  <th>Display Name</th>
+                  <th>Issuer URL</th>
+                  <th>Capabilities</th>
+                  <th>Attributes</th>
+                  <th>Status</th>
+                  <th>Access TTL</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
               <tbody id="tenantsTable"></tbody>
             </table>
           </div>
@@ -93,13 +132,27 @@
           <div class="view-header">
             <h2>Applications &amp; OAuth Clients</h2>
             <div class="toolbar">
-              <input id="clientSearch" class="search-input" type="text" placeholder="Filter clients..." oninput="renderClients()" />
+              <input id="clientSearch" class="search-input" type="text" placeholder="Filter clients..."
+                oninput="renderClients()" />
               <button class="btn" onclick="openClientModal()">+ New Client</button>
             </div>
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Client ID</th><th>Name</th><th>Type</th><th>Auth Method</th><th>Grants</th><th>Scopes</th><th>Redirect URIs</th><th>Actions</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Client ID</th>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Auth Method</th>
+                  <th>Grants</th>
+                  <th>Scopes</th>
+                  <th>Resources</th>
+                  <th>Redirect URIs</th>
+                  <th>Status / Flags</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
               <tbody id="clientsTable"></tbody>
             </table>
           </div>
@@ -110,13 +163,25 @@
           <div class="view-header">
             <h2>Users</h2>
             <div class="toolbar">
-              <input id="userSearch" class="search-input" type="text" placeholder="Search email or name..." oninput="renderUsers()" />
+              <input id="userSearch" class="search-input" type="text" placeholder="Search email or name..."
+                oninput="renderUsers()" />
               <button class="btn" onclick="openUserModal()">+ Create User</button>
             </div>
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Email</th><th>Display Name</th><th>Groups</th><th>Tags</th><th>Verified</th><th>Status</th><th>User ID</th><th>Actions</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Display Name</th>
+                  <th>Groups</th>
+                  <th>Tags</th>
+                  <th>Verified</th>
+                  <th>Status</th>
+                  <th>User ID</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
               <tbody id="usersTable"></tbody>
             </table>
           </div>
@@ -130,7 +195,13 @@
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Name</th><th>Description</th><th>Group ID</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Description</th>
+                  <th>Group ID</th>
+                </tr>
+              </thead>
               <tbody id="groupsTable"></tbody>
             </table>
           </div>
@@ -147,7 +218,16 @@
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Key ID (kid)</th><th>Algorithm</th><th>Status</th><th>Created At</th><th>Grace Period Until</th><th>Actions</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Key ID (kid)</th>
+                  <th>Algorithm</th>
+                  <th>Status</th>
+                  <th>Created At</th>
+                  <th>Grace Period Until</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
               <tbody id="keysTable"></tbody>
             </table>
           </div>
@@ -161,7 +241,17 @@
           </div>
           <div class="card table-wrap">
             <table>
-              <thead><tr><th>Slug</th><th>Display Name</th><th>Protocol</th><th>Tags</th><th>Status</th><th>Login / ACS</th><th>Actions</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Slug</th>
+                  <th>Display Name</th>
+                  <th>Protocol</th>
+                  <th>Tags</th>
+                  <th>Status</th>
+                  <th>Login / ACS</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
               <tbody id="idpsTable"></tbody>
             </table>
           </div>
@@ -169,7 +259,9 @@
 
         <!-- Scopes & Token Policy -->
         <section id="view-policies" class="view" style="display:none;">
-          <div class="view-header"><h2>Token &amp; Scope Policy</h2></div>
+          <div class="view-header">
+            <h2>Token &amp; Scope Policy</h2>
+          </div>
           <div class="card">
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem;">
               <div><label>Access Token TTL (seconds)</label><input id="polAccessTtl" type="number" /></div>
@@ -191,14 +283,17 @@
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">CIMD Policy (Client ID Metadata Documents)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Control how <code>https://</code> URL-based OAuth clients are resolved and what domains, scopes, and grants they may use.</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Control how <code>https://</code> URL-based
+              OAuth clients are resolved and what domains, scopes, and grants they may use.</p>
             <label class="checkbox-item" style="margin-top:0.5rem;">
               <input id="polCimdEnabled" type="checkbox" /> Enable CIMD (<code>https://</code> client_id resolution)
             </label>
             <label class="checkbox-item" style="margin-top:0.5rem;">
-              <input id="polCimdBlockPrivate" type="checkbox" /> Block private, loopback, and internal networks (SSRF protection)
+              <input id="polCimdBlockPrivate" type="checkbox" /> Block private, loopback, and internal networks (SSRF
+              protection)
             </label>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:1rem;margin-top:0.75rem;">
+            <div
+              style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:1rem;margin-top:0.75rem;">
               <div>
                 <label>Allowed Domains (comma-separated, empty = any public host)</label>
                 <input id="polCimdAllowedDomains" type="text" placeholder="app.example.com, *.partner.org" />
@@ -214,16 +309,22 @@
             </div>
             <label style="margin-top:1rem;">Allowed CIMD Grant Types (empty = authorization_code, refresh_token)</label>
             <div id="polCimdGrantsGrid" class="checkbox-grid"></div>
-            <label class="checkbox-item" style="margin-top:0.75rem;"><input id="polCimdRequireJwtObo" type="checkbox" checked /> Require <code>private_key_jwt</code> for CIMD Token Exchange (OBO)</label>
+            <label class="checkbox-item" style="margin-top:0.75rem;"><input id="polCimdRequireJwtObo" type="checkbox"
+                checked /> Require <code>private_key_jwt</code> for CIMD Token Exchange (OBO)</label>
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Token Exchange &amp; Agentic OBO Policy (RFC 8693)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Tenant-wide guardrails for On-Behalf-Of delegation, scope downscoping, and delegation depth.</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Tenant-wide guardrails for On-Behalf-Of
+              delegation, scope downscoping, and delegation depth.</p>
             <div class="checkbox-grid" style="margin-bottom:0.85rem;">
-              <label class="checkbox-item"><input id="polTeEnabled" type="checkbox" checked /> Token Exchange Enabled</label>
-              <label class="checkbox-item"><input id="polTeDownscope" type="checkbox" checked /> Require Scope Downscoping</label>
-              <label class="checkbox-item"><input id="polTeAllowImpersonation" type="checkbox" /> Allow Impersonation (no <code>act</code>)</label>
-              <label class="checkbox-item"><input id="polTeRequireActorToken" type="checkbox" /> Require <code>actor_token</code></label>
+              <label class="checkbox-item"><input id="polTeEnabled" type="checkbox" checked /> Token Exchange
+                Enabled</label>
+              <label class="checkbox-item"><input id="polTeDownscope" type="checkbox" checked /> Require Scope
+                Downscoping</label>
+              <label class="checkbox-item"><input id="polTeAllowImpersonation" type="checkbox" /> Allow Impersonation
+                (no <code>act</code>)</label>
+              <label class="checkbox-item"><input id="polTeRequireActorToken" type="checkbox" /> Require
+                <code>actor_token</code></label>
             </div>
             <div class="row-2">
               <div>
@@ -236,7 +337,8 @@
               </div>
               <div>
                 <label>Blocked Scopes (space-separated)</label>
-                <input id="polTeBlockedScopes" type="text" placeholder="rciam:admin rciam:admin:global offline_access" />
+                <input id="polTeBlockedScopes" type="text"
+                  placeholder="rciam:admin rciam:admin:global offline_access" />
               </div>
               <div>
                 <label>Allowed Target Audiences (comma-separated, empty = any)</label>
@@ -246,11 +348,14 @@
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">DPoP Proof-of-Possession Policy (RFC 9449)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Sender-constrains access and refresh tokens to the client's DPoP keypair.</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Sender-constrains access and refresh tokens to
+              the client's DPoP keypair.</p>
             <div class="checkbox-grid" style="margin-bottom:0.85rem;">
               <label class="checkbox-item"><input id="polDpopEnabled" type="checkbox" checked /> DPoP Enabled</label>
-              <label class="checkbox-item"><input id="polDpopRequirePublic" type="checkbox" /> Require DPoP for Public Clients</label>
-              <label class="checkbox-item"><input id="polDpopRequireNonce" type="checkbox" /> Require <code>DPoP-Nonce</code></label>
+              <label class="checkbox-item"><input id="polDpopRequirePublic" type="checkbox" /> Require DPoP for Public
+                Clients</label>
+              <label class="checkbox-item"><input id="polDpopRequireNonce" type="checkbox" /> Require
+                <code>DPoP-Nonce</code></label>
             </div>
             <div class="row-2">
               <div>
@@ -262,17 +367,23 @@
                 <input id="polDpopAlgs" type="text" value="ES256 ES384 EdDSA RS256" />
               </div>
             </div>
-            <label style="margin-top:0.85rem;">Allowed Resource Identifiers (RFC 8707, comma-separated; empty = any)</label>
+            <label style="margin-top:0.85rem;">Allowed Resource Identifiers (RFC 8707, comma-separated; empty =
+              any)</label>
             <input id="polAllowedResources" type="text" placeholder="https://api.example.com, orders-db" />
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Dynamic Client Registration (RFC 7591)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Allow OAuth clients to self-register at <code>POST /oauth/register</code>, optionally gated by an Initial Access Token (<code>rciam:dcr</code>).</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Allow OAuth clients to self-register at
+              <code>POST /oauth/register</code>, optionally gated by an Initial Access Token (<code>rciam:dcr</code>).
+            </p>
             <div class="checkbox-grid" style="margin-bottom:0.85rem;">
               <label class="checkbox-item"><input id="polDcrEnabled" type="checkbox" /> DCR Enabled</label>
-              <label class="checkbox-item"><input id="polDcrRequireIat" type="checkbox" checked /> Require Initial Access Token</label>
-              <label class="checkbox-item"><input id="polDcrDefaultConsent" type="checkbox" checked /> Default Consent Required</label>
-              <label class="checkbox-item"><input id="polDcrRequireHttpsRedirect" type="checkbox" /> Require HTTPS Redirect URIs</label>
+              <label class="checkbox-item"><input id="polDcrRequireIat" type="checkbox" checked /> Require Initial
+                Access Token</label>
+              <label class="checkbox-item"><input id="polDcrDefaultConsent" type="checkbox" checked /> Default Consent
+                Required</label>
+              <label class="checkbox-item"><input id="polDcrRequireHttpsRedirect" type="checkbox" /> Require HTTPS
+                Redirect URIs</label>
             </div>
             <div class="row-2">
               <div>
@@ -281,7 +392,8 @@
               </div>
               <div>
                 <label>Allowed Auth Methods (space-separated)</label>
-                <input id="polDcrAllowedAuthMethods" type="text" value="none client_secret_basic client_secret_post private_key_jwt" />
+                <input id="polDcrAllowedAuthMethods" type="text"
+                  value="none client_secret_basic client_secret_post private_key_jwt" />
               </div>
             </div>
             <div class="row-2" style="margin-top:0.75rem;">
@@ -304,11 +416,16 @@
                 <input id="polDcrAllowedResources" type="text" placeholder="https://api.example.com" />
               </div>
             </div>
+            <label style="margin-top:0.75rem;">Trusted Software Statement JWKS (JSON, optional)</label>
+            <textarea id="polDcrSoftwareJwks" rows="3" style="font-family:monospace;"
+              placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "sw-1", "x": "..."}]}'></textarea>
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Tenant Attributes (JSON)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom key-value attributes (e.g. <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.</p>
-            <textarea id="polTenantAttrs" rows="4" style="font-family:monospace;" placeholder='{"customerId": "cust-123"}'></textarea>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom key-value attributes (e.g.
+              <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.</p>
+            <textarea id="polTenantAttrs" rows="4" style="font-family:monospace;"
+              placeholder='{"customerId": "cust-123"}'></textarea>
 
             <div style="margin-top:1.25rem;">
               <button class="btn" onclick="saveTenantPolicy()">Save Token, CIMD &amp; Tenant Policy</button>
@@ -317,32 +434,53 @@
 
           <div class="card" style="margin-bottom:1.25rem;">
             <h3 style="margin-top:0;">Global Scopes (Available to All Tenants)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">All standard OpenID Connect scopes are global. Global custom scopes are automatically published in <code>/.well-known/openid-configuration</code> for every tenant.</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">All standard OpenID Connect scopes are global.
+              Global custom scopes are automatically published in <code>/.well-known/openid-configuration</code> for
+              every tenant.</p>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Scope</th><th>Description</th><th>Type</th><th>Actions</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Description</th>
+                    <th>Type</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
                 <tbody id="globalScopesTable"></tbody>
               </table>
             </div>
             <div style="display:grid;grid-template-columns:1fr 2fr auto;gap:0.65rem;align-items:end;margin-top:1rem;">
-              <div><label style="margin-top:0;">Global Custom Scope Name</label><input id="newGlobalScopeName" type="text" placeholder="read:billing" /></div>
-              <div><label style="margin-top:0;">Description</label><input id="newGlobalScopeDesc" type="text" placeholder="Read billing data across tenants" /></div>
+              <div><label style="margin-top:0;">Global Custom Scope Name</label><input id="newGlobalScopeName"
+                  type="text" placeholder="read:billing" /></div>
+              <div><label style="margin-top:0;">Description</label><input id="newGlobalScopeDesc" type="text"
+                  placeholder="Read billing data across tenants" /></div>
               <button class="btn" onclick="addGlobalScope()">+ Add Global Scope</button>
             </div>
           </div>
 
           <div class="card">
             <h3 style="margin-top:0;">Tenant-Specific Custom Scopes</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom scopes scoped only to the active tenant (not global), merged with global scopes in <code>scopes_supported</code>.</p>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom scopes scoped only to the active tenant
+              (not global), merged with global scopes in <code>scopes_supported</code>.</p>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Scope</th><th>Description</th><th>Type</th><th>Actions</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Description</th>
+                    <th>Type</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
                 <tbody id="scopesTable"></tbody>
               </table>
             </div>
             <div style="display:grid;grid-template-columns:1fr 2fr auto;gap:0.65rem;align-items:end;margin-top:1rem;">
-              <div><label style="margin-top:0;">Tenant Scope Name</label><input id="newScopeName" type="text" placeholder="read:orders" /></div>
-              <div><label style="margin-top:0;">Description</label><input id="newScopeDesc" type="text" placeholder="Read customer orders" /></div>
+              <div><label style="margin-top:0;">Tenant Scope Name</label><input id="newScopeName" type="text"
+                  placeholder="read:orders" /></div>
+              <div><label style="margin-top:0;">Description</label><input id="newScopeDesc" type="text"
+                  placeholder="Read customer orders" /></div>
               <button class="btn" onclick="addCustomScope()">+ Add Tenant Scope</button>
             </div>
           </div>
@@ -350,21 +488,32 @@
 
         <!-- JS Lifecycle Hooks & External REST APIs -->
         <section id="view-hooks" class="view" style="display:none;">
-          <div class="view-header"><h2>Lifecycle Hooks &amp; External REST APIs</h2></div>
+          <div class="view-header">
+            <h2>Lifecycle Hooks &amp; External REST APIs</h2>
+          </div>
 
           <div class="card" style="margin-bottom:1.25rem;">
             <div class="view-header" style="margin-bottom:0.75rem;">
               <div>
                 <h3 style="margin:0;">External REST API Connections</h3>
                 <p style="color:var(--muted);font-size:0.84rem;margin:0.25rem 0 0;">
-                  Configure named APIs with Basic Auth, Static API Key, or internally-minted <code>client_credentials</code> JWTs for REST webhooks and <code>rciam.api.*</code> JS helpers.
+                  Configure named APIs with Basic Auth, Static API Key, or internally-minted
+                  <code>client_credentials</code> JWTs for REST webhooks and <code>rciam.api.*</code> JS helpers.
                 </p>
               </div>
               <button class="btn btn-sm" onclick="openApiModal()">+ Add API Connection</button>
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Name</th><th>Base URL</th><th>Auth Type</th><th>Timeout (ms)</th><th>Actions</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Base URL</th>
+                    <th>Auth Type</th>
+                    <th>Timeout (ms)</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
                 <tbody id="externalApisTable"></tbody>
               </table>
             </div>
@@ -372,17 +521,21 @@
 
           <div class="card">
             <div class="tabs">
-              <button class="tab-btn active" data-stage="pre_auth" onclick="selectHookStage('pre_auth')">pre_auth</button>
+              <button class="tab-btn active" data-stage="pre_auth"
+                onclick="selectHookStage('pre_auth')">pre_auth</button>
               <button class="tab-btn" data-stage="post_auth" onclick="selectHookStage('post_auth')">post_auth</button>
-              <button class="tab-btn" data-stage="pre_token_issue" onclick="selectHookStage('pre_token_issue')">pre_token_issue</button>
+              <button class="tab-btn" data-stage="pre_token_issue"
+                onclick="selectHookStage('pre_token_issue')">pre_token_issue</button>
             </div>
 
-            <div style="border:1px solid var(--border);border-radius:8px;padding:0.9rem;margin-bottom:1rem;background:var(--bg);">
+            <div
+              style="border:1px solid var(--border);border-radius:8px;padding:0.9rem;margin-bottom:1rem;background:var(--bg);">
               <h4 style="margin:0 0 0.5rem;">Optional External REST Webhook (runs before JS hook)</h4>
               <div class="form-grid">
                 <div class="field">
                   <label>Endpoint URL or Relative Path</label>
-                  <input id="restHookUrl" type="text" placeholder="https://api.example.com/hooks/pre-auth or /pre-auth" />
+                  <input id="restHookUrl" type="text"
+                    placeholder="https://api.example.com/hooks/pre-auth or /pre-auth" />
                 </div>
                 <div class="field">
                   <label>External API Connection (optional)</label>
@@ -402,14 +555,19 @@
 
             <h4 style="margin:0 0 0.35rem;">JavaScript Hook (QuickJS)</h4>
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
-              Mutate <code>ctx.access_token_claims</code>, <code>ctx.id_token_claims</code>, <code>ctx.groups</code>, or set <code>ctx.denied_reason = "..."</code>.
-              Call REST APIs via <code>rciam.api.get("name", "/path")</code>, <code>rciam.api.post("name", "/path", payload)</code>, or <code>rciam.http.request(...)</code>.
-              Handle responses with <code>res.json()</code>, <code>res.tryJson()</code>, <code>res.header("...")</code>, <code>res.applyClaims(ctx, opts)</code>, and <code>res.denyOnError(ctx)</code>.
+              Mutate <code>ctx.access_token_claims</code>, <code>ctx.id_token_claims</code>, <code>ctx.groups</code>, or
+              set <code>ctx.denied_reason = "..."</code>.
+              Call REST APIs via <code>rciam.api.get("name", "/path")</code>,
+              <code>rciam.api.post("name", "/path", payload)</code>, or <code>rciam.http.request(...)</code>.
+              Handle responses with <code>res.json()</code>, <code>res.tryJson()</code>, <code>res.header("...")</code>,
+              <code>res.applyClaims(ctx, opts)</code>, and <code>res.denyOnError(ctx)</code>.
             </p>
-            <textarea id="hookEditor" rows="14" style="font-family:monospace;" placeholder="Click 'Insert Starter Template' below for example hook scaffolding, data available on ctx, and response helpers."></textarea>
+            <textarea id="hookEditor" rows="14" style="font-family:monospace;"
+              placeholder="Click 'Insert Starter Template' below for example hook scaffolding, data available on ctx, and response helpers."></textarea>
             <div style="margin-top:1rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
               <button class="btn" onclick="saveHooks()">Save All Hooks</button>
-              <button class="btn btn-secondary" type="button" onclick="insertHookTemplate()">Insert Starter Template</button>
+              <button class="btn btn-secondary" type="button" onclick="insertHookTemplate()">Insert Starter
+                Template</button>
             </div>
           </div>
         </section>
@@ -420,12 +578,17 @@
   <!-- Tenant Modal -->
   <div id="tenantModal" class="modal-backdrop">
     <div class="modal">
-      <div class="modal-header"><h3 id="tenantModalTitle">Create / Update Tenant</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('tenantModal')">✕</button></div>
+      <div class="modal-header">
+        <h3 id="tenantModalTitle">Create / Update Tenant</h3><button class="btn btn-secondary btn-sm"
+          onclick="closeModal('tenantModal')">✕</button>
+      </div>
       <label>Slug</label><input id="tSlug" type="text" placeholder="acme-corp" />
       <label>Display Name</label><input id="tName" type="text" placeholder="Acme Corp" />
       <label>Issuer URL</label><input id="tIssuer" type="text" placeholder="http://localhost:8080/t/acme-corp" />
-      <label>Tenant Attributes (JSON)</label><textarea id="tAttributes" rows="3" style="font-family:monospace;" placeholder='{"customerId": "cust-123"}'></textarea>
-      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="tEnabled" type="checkbox" checked /> Tenant Enabled</label>
+      <label>Tenant Attributes (JSON)</label><textarea id="tAttributes" rows="3" style="font-family:monospace;"
+        placeholder='{"customerId": "cust-123"}'></textarea>
+      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="tEnabled" type="checkbox" checked /> Tenant
+        Enabled</label>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('tenantModal')">Cancel</button>
         <button class="btn" onclick="submitTenant()">Save Tenant</button>
@@ -433,14 +596,55 @@
     </div>
   </div>
 
+  <!-- Bulk Config Import Modal -->
+  <div id="configImportModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Bulk Configuration Import (JSON / YAML)</h3><button class="btn btn-secondary btn-sm"
+          onclick="closeModal('configImportModal')">✕</button>
+      </div>
+      <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Requires <code>rciam:admin:global</code>. Imports
+        global scopes, tenants, settings, groups, clients, users, and identity providers.</p>
+      <div class="row-2">
+        <div>
+          <label>Format</label>
+          <select id="impFormat">
+            <option value="">Auto-detect</option>
+            <option value="yaml">YAML</option>
+            <option value="json">JSON</option>
+          </select>
+        </div>
+        <div>
+          <label>Load from File (.yaml, .yml, .json)</label>
+          <input id="impFile" type="file" accept=".yaml,.yml,.json" onchange="loadConfigImportFile(event)" />
+        </div>
+      </div>
+      <label class="checkbox-item" style="margin-top:0.75rem;"><input id="impOverwrite" type="checkbox" /> Overwrite
+        existing entities</label>
+      <label style="margin-top:0.75rem;">Manifest Payload (YAML or JSON)</label>
+      <textarea id="impPayload" rows="10" style="font-family:monospace;"
+        placeholder="tenants:&#10;  - slug: acme&#10;    display_name: Acme Corp&#10;    issuer: http://localhost:8080/t/acme"></textarea>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('configImportModal')">Cancel</button>
+        <button class="btn" onclick="submitConfigImport()">Import Configuration</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Client Modal -->
   <div id="clientModal" class="modal-backdrop">
     <div class="modal">
-      <div class="modal-header"><h3 id="clientModalTitle">Register / Update OAuth Client</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('clientModal')">✕</button></div>
+      <div class="modal-header">
+        <h3 id="clientModalTitle">Register / Update OAuth Client</h3><button class="btn btn-secondary btn-sm"
+          onclick="closeModal('clientModal')">✕</button>
+      </div>
       <label>Client ID</label><input id="cId" type="text" placeholder="my-web-app" />
       <label>Client Name</label><input id="cName" type="text" placeholder="My Web App" />
       <label>Client Type</label>
-      <select id="cKind"><option value="public">public</option><option value="confidential">confidential</option></select>
+      <select id="cKind">
+        <option value="public">public</option>
+        <option value="confidential">confidential</option>
+      </select>
       <label>Auth Method</label>
       <select id="cAuth" onchange="updateClientAuthFields()">
         <option value="none">none (public)</option>
@@ -451,28 +655,39 @@
       <div id="cSecretSection">
         <label>Client Secret</label><input id="cSecret" type="password" placeholder="Optional" />
       </div>
-      <div id="cJwksSection" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:#f8fafc;">
-        <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.25rem;">Public Keys for <code>private_key_jwt</code> (JWK / PEM)</div>
+      <div id="cJwksSection"
+        style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:#f8fafc;">
+        <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.25rem;">Public Keys for
+          <code>private_key_jwt</code> (JWK / PEM)</div>
         <label>JWKS URI (optional)</label>
         <input id="cJwksUri" type="text" placeholder="https://client.example.com/.well-known/jwks.json" />
         <label>Registered JWKS (JSON)</label>
-        <textarea id="cJwks" rows="4" style="font-family:monospace;" placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "key-1", "x": "..."}]}'></textarea>
+        <textarea id="cJwks" rows="4" style="font-family:monospace;"
+          placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "key-1", "x": "..."}]}'></textarea>
         <label style="margin-top:0.65rem;">Import Public Key (JWK, JWKS, or SPKI PEM)</label>
         <div class="row-2" style="margin-bottom:0.4rem;">
           <input id="cKeyImportKid" type="text" placeholder="Optional Key ID (kid)" />
           <input id="cKeyImportFile" type="file" accept=".pem,.jwk,.json,.pub" onchange="loadClientKeyFile(event)" />
         </div>
-        <textarea id="cKeyImportInput" rows="3" style="font-family:monospace;" placeholder="Paste -----BEGIN PUBLIC KEY----- PEM or JWK JSON"></textarea>
-        <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;" onclick="importClientKey()">Import Key into JWKS</button>
+        <textarea id="cKeyImportInput" rows="3" style="font-family:monospace;"
+          placeholder="Paste -----BEGIN PUBLIC KEY----- PEM or JWK JSON"></textarea>
+        <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;"
+          onclick="importClientKey()">Import Key into JWKS</button>
       </div>
-      <label>Redirect URIs (one per line)</label><textarea id="cRedirects" rows="3" placeholder="http://localhost:3000/callback"></textarea>
-      <label>Allowed Scopes (space-delimited)</label><input id="cScopes" type="text" value="openid profile email offline_access" />
-      <label>Allowed Resources (RFC 8707, comma-separated; empty = any)</label><input id="cResources" type="text" placeholder="https://api.example.com, orders-db" />
+      <label>Redirect URIs (one per line)</label><textarea id="cRedirects" rows="3"
+        placeholder="http://localhost:3000/callback"></textarea>
+      <label>Allowed Scopes (space-delimited)</label><input id="cScopes" type="text"
+        value="openid profile email offline_access" />
+      <label>Allowed Resources (RFC 8707, comma-separated; empty = any)</label><input id="cResources" type="text"
+        placeholder="https://api.example.com, orders-db" />
       <label>Allowed Grants</label>
       <div id="cGrantsGrid" class="checkbox-grid"></div>
-      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="cEnabled" type="checkbox" checked /> Client Enabled</label>
-      <label class="checkbox-item" style="margin-top:0.5rem;"><input id="cConsentRequired" type="checkbox" checked /> Require User Consent</label>
-      <label class="checkbox-item" style="margin-top:0.5rem;"><input id="cDpopBound" type="checkbox" /> Require DPoP-Bound Access Tokens (RFC 9449)</label>
+      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="cEnabled" type="checkbox" checked /> Client
+        Enabled</label>
+      <label class="checkbox-item" style="margin-top:0.5rem;"><input id="cConsentRequired" type="checkbox" checked />
+        Require User Consent</label>
+      <label class="checkbox-item" style="margin-top:0.5rem;"><input id="cDpopBound" type="checkbox" /> Require
+        DPoP-Bound Access Tokens (RFC 9449)</label>
       <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;" />
       <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.35rem;">Agentic OBO Policy (RFC 8693)</div>
       <label>Allowed Subject Clients (comma-separated, empty = any)</label>
@@ -507,11 +722,14 @@
   <!-- User Modal -->
   <div id="userModal" class="modal-backdrop">
     <div class="modal">
-      <div class="modal-header"><h3>Create Local User</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('userModal')">✕</button></div>
+      <div class="modal-header">
+        <h3>Create Local User</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('userModal')">✕</button>
+      </div>
       <label>Email</label><input id="uEmail" type="email" placeholder="bob@example.com" />
       <label>Display Name</label><input id="uName" type="text" placeholder="Bob User" />
       <label>Password</label><input id="uPass" type="password" placeholder="Min 8 characters" />
-      <label>Tags (key=val1,val2 per line)</label><textarea id="uTags" rows="2" placeholder="siteId=site1,site2"></textarea>
+      <label>Tags (key=val1,val2 per line)</label><textarea id="uTags" rows="2"
+        placeholder="siteId=site1,site2"></textarea>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('userModal')">Cancel</button>
         <button class="btn" onclick="submitUser()">Create User</button>
@@ -613,15 +831,21 @@
       </div>
 
       <div id="apiAuthKey" class="form-grid" style="display:none;margin-top:0.5rem;">
-        <div class="field"><label>Header Name</label><input id="apiKeyHeader" type="text" placeholder="X-API-Key" /></div>
-        <div class="field"><label>Prefix (optional)</label><input id="apiKeyPrefix" type="text" placeholder="Bearer or ApiKey" /></div>
-        <div class="field" style="grid-column:span 2;"><label>API Key</label><input id="apiKeyValue" type="password" /></div>
+        <div class="field"><label>Header Name</label><input id="apiKeyHeader" type="text" placeholder="X-API-Key" />
+        </div>
+        <div class="field"><label>Prefix (optional)</label><input id="apiKeyPrefix" type="text"
+            placeholder="Bearer or ApiKey" /></div>
+        <div class="field" style="grid-column:span 2;"><label>API Key</label><input id="apiKeyValue" type="password" />
+        </div>
       </div>
 
       <div id="apiAuthCc" class="form-grid" style="display:none;margin-top:0.5rem;">
-        <div class="field"><label>Client ID / Subject</label><input id="apiCcClientId" type="text" placeholder="rciam-hook-client" /></div>
-        <div class="field"><label>Audience (optional)</label><input id="apiCcAud" type="text" placeholder="Defaults to Base URL" /></div>
-        <div class="field"><label>Scopes (space-separated)</label><input id="apiCcScopes" type="text" placeholder="hooks:write" /></div>
+        <div class="field"><label>Client ID / Subject</label><input id="apiCcClientId" type="text"
+            placeholder="rciam-hook-client" /></div>
+        <div class="field"><label>Audience (optional)</label><input id="apiCcAud" type="text"
+            placeholder="Defaults to Base URL" /></div>
+        <div class="field"><label>Scopes (space-separated)</label><input id="apiCcScopes" type="text"
+            placeholder="hooks:write" /></div>
         <div class="field"><label>Token TTL (secs)</label><input id="apiCcTtl" type="number" value="300" /></div>
       </div>
 
@@ -635,7 +859,10 @@
   <!-- IdP Modal -->
   <div id="idpModal" class="modal-backdrop">
     <div class="modal">
-      <div class="modal-header"><h3 id="idpModalTitle">Add External Identity Provider</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('idpModal')">✕</button></div>
+      <div class="modal-header">
+        <h3 id="idpModalTitle">Add External Identity Provider</h3><button class="btn btn-secondary btn-sm"
+          onclick="closeModal('idpModal')">✕</button>
+      </div>
       <label>Slug</label><input id="iSlug" type="text" placeholder="okta-prod" />
       <label>Display Name</label><input id="iName" type="text" placeholder="Okta Workforce" />
       <label>Protocol</label>
@@ -653,11 +880,13 @@
           <option value="private_key_jwt">private_key_jwt</option>
         </select>
         <div id="oidcSecretGroup">
-          <label>Client Secret</label><input id="iOidcSecret" type="password" placeholder="Leave blank to keep existing when editing" />
+          <label>Client Secret</label><input id="iOidcSecret" type="password"
+            placeholder="Leave blank to keep existing when editing" />
         </div>
         <div id="oidcJwtGroup" style="display:none;">
           <label>Key ID (kid, optional)</label><input id="iOidcKid" type="text" placeholder="key-1" />
-          <label>Client Private Key (PKCS#8 PEM)</label><textarea id="iOidcPrivKey" rows="4" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+          <label>Client Private Key (PKCS#8 PEM)</label><textarea id="iOidcPrivKey" rows="4"
+            placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
         </div>
         <label>Authorization Endpoint</label><input id="iOidcAuthUrl" type="text" />
         <label>Token Endpoint</label><input id="iOidcTokenUrl" type="text" />
@@ -671,7 +900,8 @@
       </div>
       <label>Tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="iTags" rows="2" placeholder="siteId=site1,site2"></textarea>
-      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="iEnabled" type="checkbox" checked /> Identity Provider Enabled</label>
+      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="iEnabled" type="checkbox" checked /> Identity
+        Provider Enabled</label>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('idpModal')">Cancel</button>
         <button class="btn" onclick="submitIdp()">Save Identity Provider</button>
@@ -682,4 +912,5 @@
   <div id="toast" class="toast"></div>
   <script src="app.js"></script>
 </body>
+
 </html>

@@ -139,6 +139,9 @@ function updateClientAuthFields() {
   const isJwt = auth === "private_key_jwt";
   document.getElementById("cSecretSection").style.display = isSecret ? "" : "none";
   document.getElementById("cJwksSection").style.display = isJwt ? "" : "none";
+  if (!document.getElementById("cId").disabled) {
+    document.getElementById("cKind").value = auth === "none" ? "public" : "confidential";
+  }
 }
 
 function editClient(clientId) {
@@ -272,34 +275,68 @@ function renderDashboard() {
 }
 
 function renderTenants() {
-  document.getElementById("tenantsTable").innerHTML = state.tenants.map((t) => `
+  document.getElementById("tenantsTable").innerHTML = state.tenants.map((t) => {
+    const s = t.settings || {};
+    const caps = [];
+    if (s.dpop?.enabled) caps.push('<span class="badge badge-blue">DPoP</span>');
+    if (s.dcr?.enabled) caps.push('<span class="badge badge-green">DCR</span>');
+    if (s.cimd?.enabled) caps.push('<span class="badge badge-amber">CIMD</span>');
+    if ((s.allowed_grants || []).includes("urn:ietf:params:oauth:grant-type:token-exchange")) {
+      caps.push('<span class="badge badge-slate">OBO</span>');
+    }
+    return `
     <tr>
       <td><code>${t.slug}</code></td>
       <td>${t.display_name}</td>
       <td><code>${t.issuer}</code></td>
-      <td><code>${Object.keys(t.settings?.attributes || {}).length ? JSON.stringify(t.settings.attributes) : "-"}</code></td>
+      <td>${caps.join(" ") || "-"}</td>
+      <td><code>${Object.keys(s.attributes || {}).length ? JSON.stringify(s.attributes) : "-"}</code></td>
       <td><span class="badge ${t.enabled ? "badge-green" : "badge-slate"}">${t.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td>${t.settings.access_token_ttl_secs}s</td>
-      <td><button class="btn btn-secondary btn-sm" onclick="editTenant('${t.slug}')">Edit</button></td>
+      <td>${s.access_token_ttl_secs ?? 900}s</td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-secondary btn-sm" onclick="editTenant('${t.slug}')">Edit</button>
+        <button class="btn btn-secondary btn-sm" onclick="exportConfig('yaml', '${t.slug}')">YAML</button>
+        <button class="btn btn-secondary btn-sm" onclick="exportConfig('json', '${t.slug}')">JSON</button>
+      </td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function renderClients() {
   const q = (document.getElementById("clientSearch").value || "").toLowerCase();
   const rows = state.clients.filter((c) => c.id.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
-  document.getElementById("clientsTable").innerHTML = rows.map((c) => `
+  document.getElementById("clientsTable").innerHTML = rows.map((c) => {
+    const keyCount = c.jwks?.keys?.length || 0;
+    const authDetail = c.auth_method === "private_key_jwt"
+      ? `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`
+      : `<code>${c.auth_method}</code>`;
+    const resources = (c.allowed_resources || []).length
+      ? c.allowed_resources.map((r) => `<div><code>${r}</code></div>`).join("")
+      : "-";
+    const flags = [
+      `<span class="badge ${c.enabled ? "badge-green" : "badge-slate"}">${c.enabled ? "Enabled" : "Disabled"}</span>`,
+    ];
+    if (c.dpop_bound_access_tokens) flags.push('<span class="badge badge-blue">DPoP</span>');
+    if (c.consent_required === false) flags.push('<span class="badge badge-amber">No Consent</span>');
+    if (c.obo_policy && ((c.obo_policy.allowed_subject_clients || []).length || (c.obo_policy.allowed_audiences || []).length)) {
+      flags.push('<span class="badge badge-slate">OBO</span>');
+    }
+    return `
     <tr>
       <td><code>${c.id}</code></td>
       <td>${c.name}</td>
       <td><span class="badge ${c.kind === "confidential" ? "badge-amber" : "badge-blue"}">${c.kind}</span></td>
-      <td><code>${c.auth_method}</code></td>
+      <td>${authDetail}</td>
       <td>${c.allowed_grants.map((g) => `<code>${g.replace("urn:ietf:params:oauth:grant-type:", "")}</code>`).join(" ")}</td>
       <td><code>${c.allowed_scopes || "-"}</code></td>
+      <td>${resources}</td>
       <td>${c.redirect_uris.map((u) => `<div><code>${u}</code></div>`).join("") || "-"}</td>
+      <td>${flags.join(" ")}</td>
       <td><button class="btn btn-secondary btn-sm" onclick="editClient('${c.id}')">Edit</button></td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function formatTags(tags) {
@@ -505,6 +542,9 @@ function renderPolicy() {
   document.getElementById("polDcrBlockedScopes").value = (dcr.blocked_scopes || ["rciam:admin", "rciam:admin:global"]).join(" ");
   document.getElementById("polDcrAllowedScopes").value = (dcr.allowed_scopes || []).join(" ");
   document.getElementById("polDcrAllowedResources").value = (dcr.allowed_resources || []).join(", ");
+  document.getElementById("polDcrSoftwareJwks").value = dcr.trusted_software_statement_jwks
+    ? JSON.stringify(dcr.trusted_software_statement_jwks, null, 2)
+    : "";
 
   document.getElementById("polTenantAttrs").value = JSON.stringify(state.settings.attributes || {}, null, 2);
 
@@ -1015,6 +1055,79 @@ async function submitTenant() {
   await refreshAll();
 }
 
+function openConfigImportModal() {
+  document.getElementById("impFormat").value = "";
+  document.getElementById("impFile").value = "";
+  document.getElementById("impOverwrite").checked = false;
+  document.getElementById("impPayload").value = "";
+  openModal("configImportModal");
+}
+
+function loadConfigImportFile(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".json")) document.getElementById("impFormat").value = "json";
+  else if (lower.endsWith(".yaml") || lower.endsWith(".yml")) document.getElementById("impFormat").value = "yaml";
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("impPayload").value = String(reader.result || "");
+  };
+  reader.readAsText(file);
+}
+
+async function submitConfigImport() {
+  const payload = document.getElementById("impPayload").value;
+  if (!payload.trim()) return toast("Please provide a JSON or YAML manifest.", true);
+  const format = document.getElementById("impFormat").value;
+  const overwrite = document.getElementById("impOverwrite").checked;
+  const params = new URLSearchParams();
+  params.set("overwrite", String(overwrite));
+  if (format) params.set("format", format);
+  const contentType = format === "yaml"
+    ? "application/yaml"
+    : format === "json"
+      ? "application/json"
+      : (payload.trimStart().startsWith("{") ? "application/json" : "application/yaml");
+  const res = await fetch(`/bff/api/config/import?${params.toString()}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": contentType },
+    body: payload,
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    return toast(txt || `Import failed (HTTP ${res.status})`, true);
+  }
+  const summary = await res.json();
+  closeModal("configImportModal");
+  toast(`Imported: ${summary.tenants} tenant(s), ${summary.clients} client(s), ${summary.users} user(s), ${summary.groups} group(s), ${summary.identity_providers} IdP(s).`);
+  await refreshAll();
+}
+
+async function exportConfig(format, tenantSlug = null) {
+  const params = new URLSearchParams({ format });
+  if (tenantSlug) params.set("tenant", tenantSlug);
+  const res = await fetch(`/bff/api/config/export?${params.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    return toast(txt || `Export failed (HTTP ${res.status})`, true);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = tenantSlug ? `rciam-${tenantSlug}.${format}` : `rciam-config.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast(`Exported ${tenantSlug || "all tenants"} as ${format.toUpperCase()}.`);
+}
+
 function parseOptionalBool(val) {
   if (val === "true") return true;
   if (val === "false") return false;
@@ -1228,6 +1341,15 @@ async function saveTenantPolicy() {
       return;
     }
   }
+  const swJwksRaw = document.getElementById("polDcrSoftwareJwks").value.trim();
+  let swJwks = null;
+  if (swJwksRaw) {
+    try {
+      swJwks = JSON.parse(swJwksRaw);
+    } catch {
+      return toast("DCR Trusted Software Statement JWKS must be valid JSON.", true);
+    }
+  }
   const updated = {
     access_token_ttl_secs: Number(document.getElementById("polAccessTtl").value),
     id_token_ttl_secs: Number(document.getElementById("polIdTtl").value),
@@ -1280,6 +1402,7 @@ async function saveTenantPolicy() {
       allowed_resources: document.getElementById("polDcrAllowedResources").value.split(",").map((s) => s.trim()).filter(Boolean),
       default_consent_required: document.getElementById("polDcrDefaultConsent").checked,
       require_https_redirect_uris: document.getElementById("polDcrRequireHttpsRedirect").checked,
+      trusted_software_statement_jwks: swJwks,
     },
   };
   await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });

@@ -210,7 +210,14 @@
         <!-- Signing Keys -->
         <section id="view-keys" class="view" style="display:none;">
           <div class="view-header">
-            <h2>Signing Keys &amp; JWKS</h2>
+            <div>
+              <h2>Tenant Token Signing Keys (Published JWKS)</h2>
+              <p style="color:var(--muted);font-size:0.84rem;margin:0.25rem 0 0;">
+                Used by rCIAM to sign Access &amp; ID tokens for this tenant and published at
+                <code>/.well-known/jwks.json</code>. Client credential keys (<code>private_key_jwt</code>) are
+                <strong>not</strong> token signing keys and are never published here.
+              </p>
+            </div>
             <div class="toolbar">
               <button class="btn" onclick="generateActiveKey()">+ Generate Active Key</button>
               <button class="btn btn-secondary" onclick="rotateActiveKey()">Rotate All Keys</button>
@@ -230,6 +237,34 @@
               </thead>
               <tbody id="keysTable"></tbody>
             </table>
+          </div>
+
+          <div class="card">
+            <div class="view-header" style="margin-bottom:0.5rem;">
+              <div>
+                <h3 style="margin:0;">Client Credential Public Keys (<code>private_key_jwt</code>)</h3>
+                <p style="color:var(--muted);font-size:0.84rem;margin:0.25rem 0 0;">
+                  These public keys are client authentication credentials—not tenant token signing keys—and are
+                  <strong>never</strong> published in the tenant's <code>/.well-known/jwks.json</code>. Private keys
+                  must be managed by each client application.
+                </p>
+              </div>
+              <span class="badge badge-slate">Not in Tenant JWKS</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Client ID</th>
+                    <th>Client Name</th>
+                    <th>Registered Public Keys</th>
+                    <th>JWKS URI</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="clientCredentialKeysTable"></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -656,23 +691,82 @@
         <label>Client Secret</label><input id="cSecret" type="password" placeholder="Optional" />
       </div>
       <div id="cJwksSection"
-        style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:#f8fafc;">
-        <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.25rem;">Public Keys for
-          <code>private_key_jwt</code> (JWK / PEM)</div>
+        style="margin-top:0.75rem;padding:0.85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.25rem;">
+          <div style="font-weight:600;font-size:0.9rem;">Client Credential Public Keys (<code>private_key_jwt</code>)
+          </div>
+          <span class="badge badge-slate">Not in Tenant JWKS</span>
+        </div>
+        <p style="margin:0 0 0.6rem;font-size:0.8rem;color:var(--muted);">
+          These public keys are client authentication credentials—not tenant token signing keys—and are
+          <strong>never</strong> published in the tenant's <code>/.well-known/jwks.json</code>. Only public keys are
+          stored by rCIAM; private keys must be managed by your client application.
+        </p>
         <label>JWKS URI (optional)</label>
         <input id="cJwksUri" type="text" placeholder="https://client.example.com/.well-known/jwks.json" />
+        <label>Registered Client Public Keys</label>
+        <div id="cJwksList" style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.35rem;"></div>
         <label>Registered JWKS (JSON)</label>
-        <textarea id="cJwks" rows="4" style="font-family:monospace;"
+        <textarea id="cJwks" rows="4" style="font-family:monospace;" oninput="renderClientJwksList()"
           placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "key-1", "x": "..."}]}'></textarea>
-        <label style="margin-top:0.65rem;">Import Public Key (JWK, JWKS, or SPKI PEM)</label>
-        <div class="row-2" style="margin-bottom:0.4rem;">
-          <input id="cKeyImportKid" type="text" placeholder="Optional Key ID (kid)" />
-          <input id="cKeyImportFile" type="file" accept=".pem,.jwk,.json,.pub" onchange="loadClientKeyFile(event)" />
+
+        <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <div style="font-weight:600;font-size:0.85rem;margin-bottom:0.35rem;">Generate Keypair (Browser-Side)</div>
+          <div class="row-2" style="margin-bottom:0.4rem;">
+            <div>
+              <label style="margin-top:0;">Algorithm</label>
+              <select id="cKeyGenAlg">
+                <option value="ES256">ES256 (ECDSA P-256)</option>
+                <option value="ES384">ES384 (ECDSA P-384)</option>
+                <option value="EdDSA">EdDSA (Ed25519)</option>
+                <option value="RS256">RS256 (RSA 2048-bit)</option>
+              </select>
+            </div>
+            <div>
+              <label style="margin-top:0;">Key ID (optional)</label>
+              <input id="cKeyGenKid" type="text" placeholder="Auto-generated if blank" />
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.25rem;"
+            onclick="generateClientKeypair()">Generate Keypair</button>
+          <div id="cKeyGenError"
+            style="display:none;margin-top:0.5rem;padding:0.55rem 0.7rem;border:1px solid var(--red);border-radius:6px;background:rgba(239, 68, 68, 0.12);color:#fca5a5;font-size:0.82rem;">
+          </div>
+
+          <div id="cGeneratedKeyBox"
+            style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--amber);border-radius:8px;background:rgba(245, 158, 11, 0.08);">
+            <div style="font-weight:600;font-size:0.86rem;color:#fbbf24;margin-bottom:0.25rem;">
+              Private Key Generated — Download Now (Not Stored by rCIAM)
+            </div>
+            <p style="margin:0 0 0.5rem;font-size:0.8rem;color:var(--text);">
+              The <strong>public key</strong> has been added to Registered JWKS above. rCIAM only stores public keys;
+              your client application must securely store and manage this <strong>private key</strong> to sign
+              <code>private_key_jwt</code> assertions. Once you close this dialog, this private key cannot be
+              recovered.
+            </p>
+            <textarea id="cGeneratedPrivKeyPem" rows="4" readonly style="font-family:monospace;"></textarea>
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.5rem;">
+              <button type="button" class="btn btn-sm" onclick="downloadGeneratedPrivateKey('pem')">Download Private Key
+                (.pem)</button>
+              <button type="button" class="btn btn-secondary btn-sm"
+                onclick="downloadGeneratedPrivateKey('jwk')">Download Private JWK (.json)</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyGeneratedPrivateKey()">Copy
+                PEM</button>
+            </div>
+          </div>
         </div>
-        <textarea id="cKeyImportInput" rows="3" style="font-family:monospace;"
-          placeholder="Paste -----BEGIN PUBLIC KEY----- PEM or JWK JSON"></textarea>
-        <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;"
-          onclick="importClientKey()">Import Key into JWKS</button>
+
+        <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <label style="margin-top:0;">Import Existing Public Key (JWK, JWKS, or SPKI PEM)</label>
+          <div class="row-2" style="margin-bottom:0.4rem;">
+            <input id="cKeyImportKid" type="text" placeholder="Optional Key ID (kid)" />
+            <input id="cKeyImportFile" type="file" accept=".pem,.jwk,.json,.pub" onchange="loadClientKeyFile(event)" />
+          </div>
+          <textarea id="cKeyImportInput" rows="3" style="font-family:monospace;"
+            placeholder="Paste -----BEGIN PUBLIC KEY----- PEM or JWK JSON"></textarea>
+          <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;"
+            onclick="importClientKey()">Import Key into JWKS</button>
+        </div>
       </div>
       <label>Redirect URIs (one per line)</label><textarea id="cRedirects" rows="3"
         placeholder="http://localhost:3000/callback"></textarea>
@@ -910,7 +1004,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script src="app.js"></script>
+  <script src="app.js?v=20261201"></script>
 </body>
 
 </html>

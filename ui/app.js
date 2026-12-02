@@ -69,7 +69,12 @@ function switchView(name) {
 }
 
 function openModal(id) { document.getElementById(id).classList.add("open"); }
-function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+function closeModal(id) {
+  document.getElementById(id).classList.remove("open");
+  if (id === "clientModal") {
+    clearGeneratedClientKey();
+  }
+}
 function openTenantModal(existing = null) {
   document.getElementById("tenantModalTitle").textContent = existing
     ? `Edit Tenant: ${existing.slug}`
@@ -106,8 +111,12 @@ function openClientModal(existing = null) {
     : "Optional";
   document.getElementById("cJwksUri").value = existing?.jwks_uri || "";
   document.getElementById("cJwks").value = existing?.jwks ? JSON.stringify(existing.jwks, null, 2) : "";
+  renderClientJwksList();
   document.getElementById("cKeyImportKid").value = "";
   document.getElementById("cKeyImportInput").value = "";
+  document.getElementById("cKeyGenKid").value = "";
+  document.getElementById("cKeyGenAlg").value = "ES256";
+  clearGeneratedClientKey();
   const fileEl = document.getElementById("cKeyImportFile");
   if (fileEl) fileEl.value = "";
   document.getElementById("cRedirects").value = existing ? (existing.redirect_uris || []).join("\n") : "";
@@ -476,6 +485,31 @@ function renderKeys() {
       <td>${k.status === "active" ? `<button class="btn btn-secondary btn-sm" onclick="deactivateKey('${k.id}')">Deactivate</button>` : "-"}</td>
     </tr>
   `).join("");
+
+  const jwtClients = state.clients.filter((c) => c.auth_method === "private_key_jwt");
+  const clientKeysTbody = document.getElementById("clientCredentialKeysTable");
+  if (!jwtClients.length) {
+    clientKeysTbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);">No clients configured with <code>private_key_jwt</code>.</td></tr>`;
+    return;
+  }
+  clientKeysTbody.innerHTML = jwtClients.map((c) => {
+    const keys = Array.isArray(c.jwks?.keys) ? c.jwks.keys : [];
+    const keyBadges = keys.length
+      ? keys.map((k) => {
+        const alg = k.alg || k.crv || k.kty || "JWK";
+        return `<div><code>${k.kid || "(no kid)"}</code> <span class="badge badge-slate">${alg}</span></div>`;
+      }).join("")
+      : `<span style="color:var(--muted);">-</span>`;
+    return `
+      <tr>
+        <td><code>${c.id}</code></td>
+        <td>${c.name}</td>
+        <td>${keyBadges}</td>
+        <td>${c.jwks_uri ? `<code>${c.jwks_uri}</code>` : "-"}</td>
+        <td><button class="btn btn-secondary btn-sm" onclick="editClient('${c.id}')">Manage Keys</button></td>
+      </tr>
+    `;
+  }).join("");
 }
 
 function renderIdps() {
@@ -1179,6 +1213,193 @@ async function pemToJwk(pemText) {
   throw new Error("Unsupported PEM key (expected SPKI Ed25519, EC P-256/P-384, or RSA public key)");
 }
 
+function clearGeneratedClientKey() {
+  state.generatedClientPrivateKey = null;
+  const box = document.getElementById("cGeneratedKeyBox");
+  const pemEl = document.getElementById("cGeneratedPrivKeyPem");
+  if (box) box.style.display = "none";
+  if (pemEl) pemEl.value = "";
+}
+
+function arrayBufferToPkcs8Pem(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64 = btoa(binary);
+  const lines = b64.match(/.{1,64}/g) || [];
+  return `-----BEGIN PRIVATE KEY-----\n${lines.join("\n")}\n-----END PRIVATE KEY-----\n`;
+}
+
+function stripPrivateJwkFields(jwk) {
+  const pub = { ...jwk };
+  for (const field of ["d", "p", "q", "dp", "dq", "qi", "oth"]) {
+    delete pub[field];
+  }
+  return pub;
+}
+
+function renderClientJwksList() {
+  const container = document.getElementById("cJwksList");
+  if (!container) return;
+  const raw = document.getElementById("cJwks").value.trim();
+  if (!raw) {
+    container.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">No inline public keys registered yet.</div>`;
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    container.innerHTML = `<div style="font-size:0.8rem;color:var(--amber);">Invalid JWKS JSON.</div>`;
+    return;
+  }
+  const keys = Array.isArray(parsed?.keys) ? parsed.keys : [];
+  if (!keys.length) {
+    container.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">No inline public keys registered yet.</div>`;
+    return;
+  }
+  container.innerHTML = keys.map((k, idx) => {
+    const label = [k.kty, k.crv, k.alg].filter(Boolean).join(" · ") || "JWK";
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);">
+        <div style="font-size:0.82rem;min-width:0;overflow:hidden;text-overflow:ellipsis;">
+          <code>${k.kid || "(no kid)"}</code>
+          <span style="color:var(--muted);margin-left:0.4rem;">${label}</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="removeClientJwk(${idx})">Remove</button>
+      </div>
+    `;
+  }).join("");
+}
+
+function removeClientJwk(index) {
+  const raw = document.getElementById("cJwks").value.trim();
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.keys)) return;
+    const removed = parsed.keys.splice(index, 1)[0];
+    document.getElementById("cJwks").value = parsed.keys.length ? JSON.stringify(parsed, null, 2) : "";
+    renderClientJwksList();
+    toast(`Removed public key ${removed?.kid || `#${index + 1}`} from JWKS.`);
+  } catch {
+    toast("Unable to update JWKS JSON.", true);
+  }
+}
+
+function mergeKeysIntoClientJwks(keys, kidOverride = "") {
+  const existingRaw = document.getElementById("cJwks").value.trim();
+  let jwks = { keys: [] };
+  if (existingRaw) {
+    const parsedExisting = JSON.parse(existingRaw);
+    if (Array.isArray(parsedExisting.keys)) jwks = parsedExisting;
+  }
+  for (const rawKey of keys) {
+    const k = stripPrivateJwkFields(rawKey);
+    if (kidOverride && keys.length === 1) k.kid = kidOverride;
+    const idx = k.kid ? jwks.keys.findIndex((ex) => ex.kid === k.kid) : -1;
+    if (idx >= 0) jwks.keys[idx] = k;
+    else jwks.keys.push(k);
+  }
+  document.getElementById("cJwks").value = JSON.stringify(jwks, null, 2);
+  renderClientJwksList();
+}
+
+async function generateClientKeypair() {
+  try {
+    if (!window.crypto?.subtle) {
+      throw new Error("WebCrypto is unavailable in this browser context (requires HTTPS or localhost).");
+    }
+    const algName = document.getElementById("cKeyGenAlg").value;
+    const kidInput = document.getElementById("cKeyGenKid").value.trim();
+    const kid = kidInput || `key-${Date.now()}`;
+
+    const algParams = {
+      ES256: { name: "ECDSA", namedCurve: "P-256" },
+      ES384: { name: "ECDSA", namedCurve: "P-384" },
+      EdDSA: { name: "Ed25519" },
+      RS256: {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+    }[algName];
+    if (!algParams) throw new Error(`Unsupported algorithm: ${algName}`);
+
+    const keyPair = await crypto.subtle.generateKey(algParams, true, ["sign", "verify"]);
+    const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    delete pubJwk.key_ops;
+    delete pubJwk.ext;
+    pubJwk.use = "sig";
+    pubJwk.alg = algName;
+    pubJwk.kid = kid;
+
+    const privJwk = await crypto.subtle.exportKey("jwk", keyPair.privateKey);
+    delete privJwk.key_ops;
+    delete privJwk.ext;
+    privJwk.use = "sig";
+    privJwk.alg = algName;
+    privJwk.kid = kid;
+
+    const pkcs8 = await crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+    const pem = arrayBufferToPkcs8Pem(pkcs8);
+
+    mergeKeysIntoClientJwks([pubJwk]);
+
+    state.generatedClientPrivateKey = { kid, alg: algName, pem, jwk: privJwk };
+    document.getElementById("cGeneratedPrivKeyPem").value = pem;
+    document.getElementById("cGeneratedKeyBox").style.display = "block";
+    document.getElementById("cKeyGenKid").value = "";
+    toast(`Generated ${algName} keypair (${kid}). Public key added to JWKS; download your private key now.`);
+  } catch (err) {
+    toast(err.message || "Failed to generate keypair", true);
+  }
+}
+
+function downloadGeneratedPrivateKey(format) {
+  const generated = state.generatedClientPrivateKey;
+  if (!generated) {
+    toast("No generated private key available.", true);
+    return;
+  }
+  const clientId = (document.getElementById("cId").value.trim() || "client").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeKid = generated.kid.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const isJwk = format === "jwk";
+  const content = isJwk ? `${JSON.stringify(generated.jwk, null, 2)}\n` : generated.pem;
+  const mime = isJwk ? "application/json" : "application/x-pem-file";
+  const filename = isJwk ? `${clientId}-${safeKid}-private.jwk.json` : `${clientId}-${safeKid}-private.pem`;
+
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast(`Downloaded ${filename}. Keep this private key secure in your client application.`);
+}
+
+async function copyGeneratedPrivateKey() {
+  const generated = state.generatedClientPrivateKey;
+  if (!generated) {
+    toast("No generated private key available.", true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(generated.pem);
+    toast("Private key PEM copied to clipboard.");
+  } catch {
+    const el = document.getElementById("cGeneratedPrivKeyPem");
+    el.select();
+    toast("Select and copy the PEM text above.", true);
+  }
+}
+
 async function importClientKey() {
   try {
     const raw = document.getElementById("cKeyImportInput").value.trim();
@@ -1203,19 +1424,7 @@ async function importClientKey() {
       }
     }
 
-    const existingRaw = document.getElementById("cJwks").value.trim();
-    let jwks = { keys: [] };
-    if (existingRaw) {
-      const parsedExisting = JSON.parse(existingRaw);
-      if (Array.isArray(parsedExisting.keys)) jwks = parsedExisting;
-    }
-    for (const k of importedKeys) {
-      if (kidOverride && importedKeys.length === 1) k.kid = kidOverride;
-      const idx = k.kid ? jwks.keys.findIndex((ex) => ex.kid === k.kid) : -1;
-      if (idx >= 0) jwks.keys[idx] = k;
-      else jwks.keys.push(k);
-    }
-    document.getElementById("cJwks").value = JSON.stringify(jwks, null, 2);
+    mergeKeysIntoClientJwks(importedKeys, kidOverride);
     document.getElementById("cKeyImportInput").value = "";
     toast(`Imported ${importedKeys.length} key(s) into JWKS.`);
   } catch (err) {

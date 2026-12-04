@@ -171,7 +171,11 @@ impl UserRepository for PostgresUserRepository {
         .bind(user.email.as_str())
         .bind(user.email_verified)
         .bind(&user.display_name)
-        .bind(user.password_hash.as_ref().map(|s| s.expose_secret().to_owned()))
+        .bind(
+            user.password_hash
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        )
         .bind(serde_json::Value::Object(user.attributes.clone()))
         .bind(tags_json)
         .bind(user.enabled)
@@ -331,4 +335,3 @@ impl UserRepository for PostgresUserRepository {
         Ok(())
     }
 }
-

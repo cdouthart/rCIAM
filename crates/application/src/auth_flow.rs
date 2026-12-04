@@ -14,8 +14,8 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::AuthorizationCode;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
-    CimdResolver, ClientRepository, ConsentRepository, SessionRepository, TokenRepository,
-    UserRepository,
+    CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
+    TokenRepository, UserRepository,
 };
 use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, PkceChallenge, ScopeSet};
@@ -23,6 +23,7 @@ use rciam_domain::values::web::{EmailAddress, RedirectUri};
 
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
+use crate::resources::ResourcePolicyService;
 
 /// Input for `GET /oauth/authorize`.
 #[derive(Debug, Clone)]
@@ -67,6 +68,7 @@ pub struct AuthService {
     cimd: Arc<dyn CimdResolver>,
     tokens: Arc<dyn TokenRepository>,
     consents: Option<Arc<dyn ConsentRepository>>,
+    resources: Option<Arc<dyn ResourceRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
@@ -94,6 +96,7 @@ impl AuthService {
             cimd,
             tokens,
             consents: None,
+            resources: None,
             keys,
             signer,
             hasher,
@@ -105,6 +108,19 @@ impl AuthService {
     pub fn with_consents(mut self, consents: Arc<dyn ConsentRepository>) -> Self {
         self.consents = Some(consents);
         self
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    fn resource_policy(&self) -> ResourcePolicyService {
+        match &self.resources {
+            Some(repo) => ResourcePolicyService::new(repo.clone()),
+            None => ResourcePolicyService::without_repo(),
+        }
     }
 
     /// Authenticates a local user with email + password and creates a server-side session.
@@ -130,10 +146,13 @@ impl AuthService {
             });
         }
 
-        let stored_hash = user.password_hash.as_ref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "password login not enabled for user".into(),
-        })?;
+        let stored_hash = user
+            .password_hash
+            .as_ref()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "password login not enabled for user".into(),
+            })?;
 
         if !self.hasher.verify_secret(password, stored_hash).await? {
             return Err(DomainError::OAuth {
@@ -156,7 +175,11 @@ impl AuthService {
         Ok(session)
     }
 
-    pub async fn logout(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError> {
+    pub async fn logout(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<(), DomainError> {
         self.sessions.revoke(tenant_id, session_id).await
     }
 
@@ -168,11 +191,7 @@ impl AuthService {
         session_id: SessionId,
         input: AuthorizeInput,
     ) -> Result<AuthorizeOutcome, DomainError> {
-        let scopes_vec: Vec<String> = input
-            .scope
-            .iter()
-            .map(|s| s.as_str().to_owned())
-            .collect();
+        let scopes_vec: Vec<String> = input.scope.iter().map(|s| s.as_str().to_owned()).collect();
         let pre_ctx = HookPipeline::build_context(
             tenant,
             HookStage::PreAuth,
@@ -195,10 +214,7 @@ impl AuthService {
                 description: "authentication required".into(),
             })?;
 
-        let user = self
-            .users
-            .find_by_id(tenant.id, session.user_id)
-            .await?;
+        let user = self.users.find_by_id(tenant.id, session.user_id).await?;
         let groups = self
             .users
             .list_groups_for_user(tenant.id, session.user_id)
@@ -227,7 +243,10 @@ impl AuthService {
             });
         }
 
-        if !client.allowed_grants.contains(&GrantType::AuthorizationCode) {
+        if !client
+            .allowed_grants
+            .contains(&GrantType::AuthorizationCode)
+        {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnauthorizedClient,
                 description: "client is not authorized for authorization_code".into(),
@@ -259,23 +278,35 @@ impl AuthService {
                 });
             }
         }
-        let validated_resources = crate::grants::validate_resources(tenant, &client, &input.resources)?;
+        let validated_resources = self
+            .resource_policy()
+            .validate_request(
+                tenant,
+                &client,
+                Some(GrantType::AuthorizationCode),
+                Some(&input.scope),
+                &input.resources,
+            )
+            .await?
+            .identifiers;
         let input = AuthorizeInput {
-            resources: validated_resources,
+            resources: validated_resources.clone(),
             ..input
         };
-        let validated_resources = crate::grants::validate_resources(tenant, &client, &input.resources)?;
 
         if client.consent_required {
             let already_consented = match &self.consents {
-                Some(repo) => {
-                    repo.find_by_user_and_client(tenant.id, session.user_id, &client.id)
-                        .await?
-                        .is_some_and(|c| {
-                            c.decision == ConsentDecision::Approved
-                                && input.scope.iter().all(|s| c.granted_scopes.contains(s))
-                        })
-                }
+                Some(repo) => repo
+                    .find_by_user_and_client(tenant.id, session.user_id, &client.id)
+                    .await?
+                    .is_some_and(|c| {
+                        c.decision == ConsentDecision::Approved
+                            && input.scope.iter().all(|s| c.granted_scopes.contains(s))
+                            && input
+                                .resources
+                                .iter()
+                                .all(|r| c.granted_resources.contains(r))
+                    }),
                 None => false,
             };
             if !already_consented {
@@ -323,7 +354,10 @@ impl AuthService {
                 description: "client is disabled".into(),
             });
         }
-        if !client.allowed_grants.contains(&GrantType::AuthorizationCode) {
+        if !client
+            .allowed_grants
+            .contains(&GrantType::AuthorizationCode)
+        {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnauthorizedClient,
                 description: "client is not authorized for authorization_code".into(),
@@ -352,7 +386,17 @@ impl AuthService {
                 });
             }
         }
-        let validated_resources = crate::grants::validate_resources(tenant, &client, &input.resources)?;
+        let validated_resources = self
+            .resource_policy()
+            .validate_request(
+                tenant,
+                &client,
+                Some(GrantType::AuthorizationCode),
+                Some(&input.scope),
+                &input.resources,
+            )
+            .await?
+            .identifiers;
         let input = AuthorizeInput {
             resources: validated_resources,
             ..input
@@ -369,6 +413,11 @@ impl AuthService {
                     input.scope.clone()
                 } else {
                     ScopeSet::default()
+                },
+                granted_resources: if approved {
+                    input.resources.clone()
+                } else {
+                    Vec::new()
                 },
                 decision: if approved {
                     ConsentDecision::Approved
@@ -535,4 +584,3 @@ impl AuthService {
         })
     }
 }
-

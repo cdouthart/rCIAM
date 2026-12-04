@@ -208,12 +208,10 @@ mod tests {
             .uri("/oauth/token")
             .body(Body::empty())
             .unwrap();
-        req_ci
-            .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
-                12345,
-            )));
+        req_ci.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
+            12345,
+        )));
         assert_eq!(
             app.clone().oneshot(req_ci).await.unwrap().status(),
             StatusCode::OK
@@ -224,12 +222,10 @@ mod tests {
             .uri("/oauth/token")
             .body(Body::empty())
             .unwrap();
-        req_ci2
-            .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
-                54321,
-            )));
+        req_ci2.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
+            54321,
+        )));
         assert_eq!(
             app.clone().oneshot(req_ci2).await.unwrap().status(),
             StatusCode::TOO_MANY_REQUESTS

@@ -9,8 +9,10 @@ use rciam_domain::models::client::ClientAuthMethod;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
+use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
+    resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
 
@@ -23,12 +25,23 @@ const JWT_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
 pub struct TokenExchangeGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
+    contracts: Option<TokenContractService>,
 }
 
 impl TokenExchangeGrantHandler {
     #[must_use]
     pub fn new(keys: KeyManagerService, signer: Arc<dyn TokenSigner>) -> Self {
-        Self { keys, signer }
+        Self {
+            keys,
+            signer,
+            contracts: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
+        self
     }
 }
 
@@ -47,10 +60,13 @@ impl GrantHandler for TokenExchangeGrantHandler {
             });
         }
 
-        let subject_token = ctx.subject_token.as_deref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "subject_token is required".into(),
-        })?;
+        let subject_token = ctx
+            .subject_token
+            .as_deref()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "subject_token is required".into(),
+            })?;
         let subject_type = ctx
             .subject_token_type
             .as_deref()
@@ -230,7 +246,10 @@ impl GrantHandler for TokenExchangeGrantHandler {
             .min(policy.max_ttl_secs)
             .max(1);
         let mut exp = now.saturating_add(i64::try_from(configured_ttl).unwrap_or(300));
-        if let Some(subj_exp) = subject_claims.get("exp").and_then(serde_json::Value::as_i64) {
+        if let Some(subj_exp) = subject_claims
+            .get("exp")
+            .and_then(serde_json::Value::as_i64)
+        {
             exp = exp.min(subj_exp);
         }
         let ttl = u64::try_from((exp - now).max(0)).unwrap_or(0);
@@ -238,8 +257,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
         let aud_claim = if !ctx.resources.is_empty() {
             if !allowed_audiences.is_empty() {
                 for r in &ctx.resources {
-                    if r != ctx.tenant.issuer.as_str()
-                        && !allowed_audiences.iter().any(|a| a == r)
+                    if r != ctx.tenant.issuer.as_str() && !allowed_audiences.iter().any(|a| a == r)
                     {
                         return Err(DomainError::OAuth {
                             code: OAuthErrorCode::InvalidTarget,
@@ -270,6 +288,19 @@ impl GrantHandler for TokenExchangeGrantHandler {
         {
             obj.insert("act".into(), act);
         }
+        let scope_list: Vec<String> = scope_str.split_whitespace().map(str::to_owned).collect();
+        apply_token_contract(
+            self.contracts.as_ref(),
+            &ctx.tenant,
+            &ctx.client,
+            GrantType::TokenExchange,
+            &scope_list,
+            None,
+            &[],
+            &mut claims,
+            None,
+        )
+        .await?;
         let token_type = apply_dpop_binding(&mut claims, ctx.dpop_jkt.as_deref());
 
         let access_token = self.signer.sign_jwt(&signing_key, &claims).await?;

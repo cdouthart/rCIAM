@@ -86,4 +86,3 @@ impl IntoResponse for AppError {
             .into_response()
     }
 }
-

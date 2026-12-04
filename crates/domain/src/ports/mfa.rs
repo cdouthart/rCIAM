@@ -67,4 +67,3 @@ pub trait PasskeyProvider: Send + Sync {
         state: serde_json::Value,
     ) -> Result<(), DomainError>;
 }
-

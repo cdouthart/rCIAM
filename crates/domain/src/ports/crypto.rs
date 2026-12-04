@@ -93,7 +93,9 @@ pub trait TokenSigner: Send + Sync {
 #[async_trait]
 pub trait SecretHasher: Send + Sync {
     async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError>;
-    async fn verify_secret(&self, secret: &SecretString, hash: &SecretString)
-    -> Result<bool, DomainError>;
+    async fn verify_secret(
+        &self,
+        secret: &SecretString,
+        hash: &SecretString,
+    ) -> Result<bool, DomainError>;
 }
-

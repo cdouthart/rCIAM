@@ -42,8 +42,8 @@ pub struct UserConsent {
     pub user_id: UserId,
     pub client_id: ClientId,
     pub granted_scopes: ScopeSet,
+    pub granted_resources: Vec<String>,
     pub decision: ConsentDecision,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
-

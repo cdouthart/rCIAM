@@ -4,6 +4,8 @@ pub mod admin;
 pub mod auth_flow;
 pub mod bootstrap;
 pub mod cache;
+pub mod cel;
+pub mod contracts;
 pub mod dcr;
 pub mod discovery;
 pub mod federation;
@@ -11,6 +13,7 @@ pub mod grants;
 pub mod hooks;
 pub mod keys;
 pub mod mfa;
+pub mod resources;
 pub mod tenant;
 
 pub use admin::AdminService;
@@ -20,8 +23,11 @@ pub use bootstrap::{
     BootstrapOidcIdpConfig, BootstrapTenant, BootstrapTenantSettings, BootstrapUser,
 };
 pub use cache::TtlCache;
+pub use contracts::{EvaluatedContractClaims, TokenContractService};
 pub use dcr::{DcrInput, DcrResult, DynamicClientRegistrationService};
-pub use discovery::{DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_global_scopes};
+pub use discovery::{
+    DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_global_scopes,
+};
 pub use federation::FederationService;
 pub use grants::assertion::{JwtBearerGrantHandler, Saml2BearerGrantHandler};
 pub use grants::authorization_code::AuthorizationCodeGrantHandler;
@@ -36,4 +42,5 @@ pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, 
 pub use hooks::HookPipeline;
 pub use keys::{JwksDocument, KeyManagerService};
 pub use mfa::{LoginOutcome, MfaService};
+pub use resources::{ResourcePolicyService, ValidatedResources};
 pub use tenant::TenantService;

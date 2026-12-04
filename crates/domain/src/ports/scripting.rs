@@ -26,4 +26,3 @@ pub trait RestHookClient: Send + Sync {
         apis: &[ResolvedExternalApi],
     ) -> Result<AuthContext, DomainError>;
 }
-

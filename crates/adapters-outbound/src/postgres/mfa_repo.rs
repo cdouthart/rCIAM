@@ -369,4 +369,3 @@ impl PasskeyRepository for PostgresMfaRepository {
         Ok(row.map(WebAuthnCeremonyState::from))
     }
 }
-

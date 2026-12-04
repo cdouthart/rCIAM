@@ -31,4 +31,3 @@ pub struct Group {
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
 }
-

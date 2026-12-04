@@ -50,7 +50,10 @@ impl TenantService {
     }
 
     /// Resolves an active tenant by issuer URL.
-    pub async fn resolve_active_by_issuer(&self, issuer: &IssuerUrl) -> Result<Tenant, DomainError> {
+    pub async fn resolve_active_by_issuer(
+        &self,
+        issuer: &IssuerUrl,
+    ) -> Result<Tenant, DomainError> {
         let tenant = if let Some(cached) = self.by_issuer.get(issuer) {
             cached
         } else {
@@ -86,4 +89,3 @@ impl TenantService {
         self.repo.health_check().await
     }
 }
-

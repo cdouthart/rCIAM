@@ -226,9 +226,9 @@ impl TemplateEngine {
                 .map_err(|e| DomainError::Internal(format!("template compile error: {e}")))?;
         }
 
-        let tmpl = env
-            .get_template(template_name)
-            .map_err(|e| DomainError::Internal(format!("missing template '{template_name}': {e}")))?;
+        let tmpl = env.get_template(template_name).map_err(|e| {
+            DomainError::Internal(format!("missing template '{template_name}': {e}"))
+        })?;
         tmpl.render(ctx)
             .map_err(|e| DomainError::Internal(format!("template render error: {e}")))
     }
@@ -269,4 +269,3 @@ mod tests {
         assert!(!html.contains("<script>alert(1)</script>"));
     }
 }
-

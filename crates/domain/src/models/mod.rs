@@ -4,10 +4,12 @@ pub mod consent;
 pub mod federation;
 pub mod key;
 pub mod mfa;
+pub mod resource;
 pub mod security;
 pub mod session;
 pub mod tenant;
 pub mod token;
+pub mod token_contract;
 pub mod user;
 
 use std::collections::BTreeMap;

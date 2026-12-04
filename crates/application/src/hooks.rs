@@ -79,10 +79,12 @@ impl HookPipeline {
                 issuer: tenant.issuer.as_str().to_owned(),
                 attributes: tenant.settings.attributes.clone(),
             },
+            client: None,
             request: RequestMetadata {
                 client_id: client_id.to_owned(),
                 grant_type: grant_type.map(str::to_owned),
                 scopes,
+                resources: Vec::new(),
             },
             user: user.map(|u| UserContext {
                 id: u.id.as_uuid().to_string(),
@@ -158,11 +160,8 @@ impl HookPipeline {
                     };
 
                     let now = Utc::now().timestamp();
-                    let cached_token = self
-                        .client_credentials_cache
-                        .read()
-                        .ok()
-                        .and_then(|guard| {
+                    let cached_token =
+                        self.client_credentials_cache.read().ok().and_then(|guard| {
                             guard
                                 .get(&(tenant.id, api.name.clone()))
                                 .filter(|(_, exp)| now < exp.saturating_sub(30))
@@ -243,4 +242,3 @@ impl HookPipeline {
         }
     }
 }
-

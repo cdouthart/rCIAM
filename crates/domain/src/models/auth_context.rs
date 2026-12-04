@@ -123,6 +123,8 @@ pub struct RequestMetadata {
     pub client_id: String,
     pub grant_type: Option<String>,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +147,18 @@ pub struct TenantHookContext {
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Coherent, serializable authorization context exposed to embedded JS hooks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientContext {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub allowed_resources: Vec<String>,
+    #[serde(default)]
+    pub software_id: Option<String>,
+}
+
+/// Coherent, serializable authorization context exposed to embedded JS hooks and token contracts.
 /// Mutations to `access_token_claims`, `id_token_claims`, `groups`, and `denied_reason`
 /// are persisted back to downstream token/session components.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +168,8 @@ pub struct AuthContext {
     pub tenant_slug: String,
     #[serde(default)]
     pub tenant: TenantHookContext,
+    #[serde(default)]
+    pub client: Option<ClientContext>,
     pub request: RequestMetadata,
     #[serde(default)]
     pub user: Option<UserContext>,
@@ -171,4 +186,3 @@ pub struct AuthContext {
     #[serde(default)]
     pub denied_reason: Option<String>,
 }
-

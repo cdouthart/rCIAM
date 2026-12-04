@@ -59,7 +59,9 @@ impl FederationService {
         let idps = self.repo.list_idps(tenant_id).await?;
         Ok(idps
             .into_iter()
-            .filter(|i| i.enabled && rciam_domain::models::tags_match_required(&i.tags, required_tags))
+            .filter(|i| {
+                i.enabled && rciam_domain::models::tags_match_required(&i.tags, required_tags)
+            })
             .collect())
     }
 
@@ -85,16 +87,21 @@ impl FederationService {
         return_to: Option<String>,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<String, DomainError> {
-        let idp = self.load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc).await?;
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
+            .await?;
         if !rciam_domain::models::tags_match_required(&idp.tags, required_tags) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: format!("identity provider '{}' does not match required tags", idp.slug),
+                description: format!(
+                    "identity provider '{}' does not match required tags",
+                    idp.slug
+                ),
             });
         }
-        let cfg = idp.oidc.ok_or_else(|| {
-            DomainError::Internal("OIDC IdP missing oidc config".into())
-        })?;
+        let cfg = idp
+            .oidc
+            .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
 
         let state = Uuid::new_v4().simple().to_string();
         let nonce = Uuid::new_v4().simple().to_string();
@@ -145,10 +152,13 @@ impl FederationService {
                 description: "invalid or expired federation state".into(),
             })?;
 
-        let idp = self.load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc).await?;
-        let cfg = idp.oidc.clone().ok_or_else(|| {
-            DomainError::Internal("OIDC IdP missing oidc config".into())
-        })?;
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
+            .await?;
+        let cfg = idp
+            .oidc
+            .clone()
+            .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
         let callback = tenant
             .issuer
             .endpoint(&format!("/federation/oidc/{}/callback", idp.slug));
@@ -186,16 +196,21 @@ impl FederationService {
         return_to: Option<String>,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<String, DomainError> {
-        let idp = self.load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2).await?;
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
+            .await?;
         if !rciam_domain::models::tags_match_required(&idp.tags, required_tags) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: format!("identity provider '{}' does not match required tags", idp.slug),
+                description: format!(
+                    "identity provider '{}' does not match required tags",
+                    idp.slug
+                ),
             });
         }
-        let cfg = idp.saml.ok_or_else(|| {
-            DomainError::Internal("SAML IdP missing saml config".into())
-        })?;
+        let cfg = idp
+            .saml
+            .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
         let relay_state = Uuid::new_v4().simple().to_string();
         let now = Utc::now();
@@ -215,8 +230,12 @@ impl FederationService {
         let acs_url = tenant
             .issuer
             .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
-        self.saml_client
-            .build_authn_request_url(tenant.issuer.as_str(), &acs_url, &cfg, &relay_state)
+        self.saml_client.build_authn_request_url(
+            tenant.issuer.as_str(),
+            &acs_url,
+            &cfg,
+            &relay_state,
+        )
     }
 
     pub async fn finish_saml_login(
@@ -236,10 +255,13 @@ impl FederationService {
                 description: "invalid or expired SAML RelayState".into(),
             })?;
 
-        let idp = self.load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2).await?;
-        let cfg = idp.saml.clone().ok_or_else(|| {
-            DomainError::Internal("SAML IdP missing saml config".into())
-        })?;
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
+            .await?;
+        let cfg = idp
+            .saml
+            .clone()
+            .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
         let ident = self
             .saml_client
@@ -299,7 +321,9 @@ impl FederationService {
             Some(e) => e,
             None => EmailAddress::parse(format!(
                 "{}@{}.federated.local",
-                ident.subject.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                ident
+                    .subject
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
                 idp.slug
             ))?,
         };
@@ -370,4 +394,3 @@ fn apply_attribute_mapping(
         }
     }
 }
-

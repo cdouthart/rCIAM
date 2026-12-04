@@ -50,7 +50,11 @@ impl GrantHandler for JwtBearerGrantHandler {
 
         let claims = self
             .signer
-            .verify_jwt_assertion(&jwks, assertion, &ctx.tenant.issuer.endpoint("/oauth/token"))
+            .verify_jwt_assertion(
+                &jwks,
+                assertion,
+                &ctx.tenant.issuer.endpoint("/oauth/token"),
+            )
             .await?;
 
         let sub = claims
@@ -108,7 +112,10 @@ impl GrantHandler for Saml2BearerGrantHandler {
     }
 }
 
-fn parse_and_validate_saml2_assertion(xml: &str, now: DateTime<Utc>) -> Result<String, DomainError> {
+fn parse_and_validate_saml2_assertion(
+    xml: &str,
+    now: DateTime<Utc>,
+) -> Result<String, DomainError> {
     if !xml.contains("Assertion") {
         return Err(DomainError::OAuth {
             code: OAuthErrorCode::InvalidGrant,
@@ -117,10 +124,11 @@ fn parse_and_validate_saml2_assertion(xml: &str, now: DateTime<Utc>) -> Result<S
     }
 
     if let Some(not_on_or_after) = extract_xml_attr(xml, "NotOnOrAfter") {
-        let exp = DateTime::parse_from_rfc3339(not_on_or_after).map_err(|_| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: "invalid SAML NotOnOrAfter timestamp".into(),
-        })?;
+        let exp =
+            DateTime::parse_from_rfc3339(not_on_or_after).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "invalid SAML NotOnOrAfter timestamp".into(),
+            })?;
         if exp.with_timezone(&Utc) <= now {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidGrant,
@@ -242,4 +250,3 @@ mod tests {
         assert!(parse_and_validate_saml2_assertion(&expired_xml, now).is_err());
     }
 }
-

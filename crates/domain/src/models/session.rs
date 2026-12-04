@@ -14,4 +14,3 @@ pub struct Session {
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
-

@@ -231,9 +231,11 @@ pub async fn login_form(
         .login_with_mfa_check_and_tags(&tenant, &email, &password, &required_tags)
         .await
     {
-        Ok(LoginOutcome::Authenticated(session)) => {
-            Ok((jar.add(build_session_cookie(session.id)), Redirect::to(&return_to)).into_response())
-        }
+        Ok(LoginOutcome::Authenticated(session)) => Ok((
+            jar.add(build_session_cookie(session.id)),
+            Redirect::to(&return_to),
+        )
+            .into_response()),
         Ok(LoginOutcome::MfaRequired(pending)) => {
             let html = templates.render(
                 tenant.slug.as_str(),
@@ -282,7 +284,10 @@ pub async fn mfa_verify_form(
         form.return_to.as_deref(),
         format!("/t/{}/account/security", tenant.slug),
     );
-    Ok((jar.add(build_session_cookie(session.id)), Redirect::to(&return_to)))
+    Ok((
+        jar.add(build_session_cookie(session.id)),
+        Redirect::to(&return_to),
+    ))
 }
 
 /// JSON email/password login (`POST /auth/login`), MFA-aware.
@@ -459,7 +464,8 @@ pub async fn totp_confirm(
     Form(form): Form<TotpConfirmFormInput>,
 ) -> Result<Html<String>, AppError> {
     let sid = extract_session_id(&jar)?;
-    mfa.confirm_totp_enrollment(tenant.id, sid, &form.code).await?;
+    mfa.confirm_totp_enrollment(tenant.id, sid, &form.code)
+        .await?;
     let html = templates.render(
         tenant.slug.as_str(),
         "account_security.html",
@@ -472,7 +478,9 @@ pub async fn totp_confirm(
     Ok(Html(html))
 }
 
-fn rp_params(issuer: &rciam_domain::values::web::IssuerUrl) -> Result<(String, String), DomainError> {
+fn rp_params(
+    issuer: &rciam_domain::values::web::IssuerUrl,
+) -> Result<(String, String), DomainError> {
     let parsed = url::Url::parse(issuer.as_str())
         .map_err(|e| DomainError::Internal(format!("invalid issuer URL: {e}")))?;
     let rp_id = parsed

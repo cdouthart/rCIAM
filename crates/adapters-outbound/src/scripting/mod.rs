@@ -102,10 +102,7 @@ async fn execute_http_request(
         _ => None,
     };
 
-    let target_url = resolve_target_url(
-        &req.url,
-        matched_api.map(|a| a.config.base_url.as_str()),
-    );
+    let target_url = resolve_target_url(&req.url, matched_api.map(|a| a.config.base_url.as_str()));
     let method_str = req.method.as_deref().unwrap_or("GET").to_uppercase();
     let method = reqwest::Method::from_bytes(method_str.as_bytes())
         .map_err(|e| DomainError::Validation(format!("invalid HTTP method '{method_str}': {e}")))?;
@@ -157,10 +154,9 @@ async fn execute_http_request(
         builder = builder.body(body);
     }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| DomainError::Internal(format!("outbound HTTP call to {target_url} failed: {e}")))?;
+    let resp = builder.send().await.map_err(|e| {
+        DomainError::Internal(format!("outbound HTTP call to {target_url} failed: {e}"))
+    })?;
 
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
@@ -595,8 +591,9 @@ impl ScriptEngine for QuickJsScriptEngine {
         .await
         .map_err(|e| DomainError::Internal(format!("JS hook task join error: {e}")))??;
 
-        let updated: AuthContext = serde_json::from_str(&output_json)
-            .map_err(|e| DomainError::Internal(format!("JS hook returned invalid AuthContext: {e}")))?;
+        let updated: AuthContext = serde_json::from_str(&output_json).map_err(|e| {
+            DomainError::Internal(format!("JS hook returned invalid AuthContext: {e}"))
+        })?;
 
         if let Some(reason) = updated.denied_reason {
             return Err(DomainError::HookRejected(reason));
@@ -631,10 +628,12 @@ mod tests {
                 issuer: "https://auth.example.com/t/dev".into(),
                 attributes: tenant_attrs,
             },
+            client: None,
             request: RequestMetadata {
                 client_id: "dev-spa".into(),
                 grant_type: Some("authorization_code".into()),
                 scopes: vec!["openid".into()],
+                resources: Vec::new(),
             },
             user: Some(UserContext {
                 id: "u1".into(),
@@ -785,7 +784,12 @@ mod tests {
 
         let raw_req = rx.await.unwrap();
         assert!(raw_req.contains("POST /evaluate HTTP/1.1"));
-        assert!(raw_req.to_lowercase().contains("x-risk-key: ApiKey top-secret-key") || raw_req.contains("x-risk-key: ApiKey top-secret-key"));
+        assert!(
+            raw_req
+                .to_lowercase()
+                .contains("x-risk-key: ApiKey top-secret-key")
+                || raw_req.contains("x-risk-key: ApiKey top-secret-key")
+        );
     }
 
     #[tokio::test]

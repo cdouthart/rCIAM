@@ -12,6 +12,7 @@ use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
     OidcIdpConfig, SamlIdpConfig,
 };
+use rciam_domain::models::resource::{ClientResourcePolicy, TenantResourcePolicy};
 use rciam_domain::models::tenant::{
     CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, ScopeDefinition, Tenant,
     TenantSettings, TokenExchangePolicy,
@@ -80,7 +81,7 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_scopes: Option<Vec<ScopeDefinition>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_resources: Option<Vec<String>>,
+    pub resource_policy: Option<TenantResourcePolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<TenantHookScripts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,13 +123,14 @@ impl BootstrapTenantSettings {
                 .unwrap_or(base.include_groups_in_id_token),
             allowed_grants: self.allowed_grants.unwrap_or(base.allowed_grants),
             supported_scopes: self.supported_scopes.unwrap_or(base.supported_scopes),
-            allowed_resources: self.allowed_resources.unwrap_or(base.allowed_resources),
+            resource_policy: self.resource_policy.unwrap_or(base.resource_policy),
             hooks: self.hooks.unwrap_or(base.hooks),
             external_apis: self.external_apis.unwrap_or(base.external_apis),
             cimd: self.cimd.unwrap_or(base.cimd),
             token_exchange: self.token_exchange.unwrap_or(base.token_exchange),
             dpop: self.dpop.unwrap_or(base.dpop),
             dcr: self.dcr.unwrap_or(base.dcr),
+            default_token_contract: base.default_token_contract,
             attributes: self.attributes.unwrap_or(base.attributes),
         }
     }
@@ -146,7 +148,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             include_groups_in_id_token: Some(s.include_groups_in_id_token),
             allowed_grants: Some(s.allowed_grants),
             supported_scopes: Some(s.supported_scopes),
-            allowed_resources: Some(s.allowed_resources),
+            resource_policy: Some(s.resource_policy),
             hooks: Some(s.hooks),
             external_apis: Some(s.external_apis),
             cimd: Some(s.cimd),
@@ -185,8 +187,8 @@ pub struct BootstrapClient {
     pub allowed_grants: Vec<String>,
     #[serde(default)]
     pub allowed_scopes: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_resources: Vec<String>,
+    #[serde(default)]
+    pub resource_policy: ClientResourcePolicy,
     #[serde(default = "default_true")]
     pub consent_required: bool,
     #[serde(default)]
@@ -356,9 +358,7 @@ impl AdminService {
 
             for g in entry.groups {
                 if overwrite || !group_ids_by_name.contains_key(&g.name) {
-                    let created = self
-                        .upsert_group(tenant.id, g.name, g.description)
-                        .await?;
+                    let created = self.upsert_group(tenant.id, g.name, g.description).await?;
                     group_ids_by_name.insert(created.name, created.id);
                     summary.groups += 1;
                 }
@@ -414,11 +414,12 @@ impl AdminService {
                     redirect_uris,
                     allowed_grants: grants,
                     allowed_scopes: ScopeSet::parse_space_delimited(&c.allowed_scopes)?,
-                    allowed_resources: c.allowed_resources,
+                    resource_policy: c.resource_policy,
                     consent_required: c.consent_required,
                     dpop_bound_access_tokens: c.dpop_bound_access_tokens,
                     enabled: c.enabled,
                     obo_policy: c.obo_policy,
+                    token_contract: existing.as_ref().and_then(|ex| ex.token_contract.clone()),
                     software_id: existing.as_ref().and_then(|ex| ex.software_id.clone()),
                     client_secret_expires_at: existing
                         .as_ref()
@@ -568,7 +569,7 @@ impl AdminService {
                         .map(|g| g.as_str().to_owned())
                         .collect(),
                     allowed_scopes: c.allowed_scopes.to_space_delimited(),
-                    allowed_resources: c.allowed_resources,
+                    resource_policy: c.resource_policy,
                     consent_required: c.consent_required,
                     dpop_bound_access_tokens: c.dpop_bound_access_tokens,
                     enabled: c.enabled,

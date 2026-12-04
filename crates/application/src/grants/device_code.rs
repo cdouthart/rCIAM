@@ -11,16 +11,19 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::{DeviceCodeRecord, DeviceCodeStatus, RefreshTokenRecord};
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{
-    ClientRepository, ConsentRepository, SessionRepository, TokenRepository, UserRepository,
+    ClientRepository, ConsentRepository, ResourceRepository, SessionRepository, TokenRepository,
+    UserRepository,
 };
 use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
+use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, downscope_resources,
-    resolve_aud_claim, validate_resources,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
+    downscope_resources, resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
+use crate::resources::ResourcePolicyService;
 
 /// RFC 8628 Section 3.2 Device Authorization Response.
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +52,7 @@ pub struct DeviceAuthorizationService {
     sessions: Arc<dyn SessionRepository>,
     tokens: Arc<dyn TokenRepository>,
     consents: Option<Arc<dyn ConsentRepository>>,
+    resources: Option<Arc<dyn ResourceRepository>>,
     signer: Arc<dyn TokenSigner>,
 }
 
@@ -65,6 +69,7 @@ impl DeviceAuthorizationService {
             sessions,
             tokens,
             consents: None,
+            resources: None,
             signer,
         }
     }
@@ -73,6 +78,19 @@ impl DeviceAuthorizationService {
     pub fn with_consents(mut self, consents: Arc<dyn ConsentRepository>) -> Self {
         self.consents = Some(consents);
         self
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    fn resource_policy(&self) -> ResourcePolicyService {
+        match &self.resources {
+            Some(repo) => ResourcePolicyService::new(repo.clone()),
+            None => ResourcePolicyService::without_repo(),
+        }
     }
 
     pub async fn lookup_pending_device_code(
@@ -127,7 +145,17 @@ impl DeviceAuthorizationService {
             None => client.allowed_scopes.clone(),
         };
 
-        let resources = validate_resources(tenant, &client, &raw_resources)?;
+        let resources = self
+            .resource_policy()
+            .validate_request(
+                tenant,
+                &client,
+                Some(GrantType::DeviceCode),
+                Some(&scope),
+                &raw_resources,
+            )
+            .await?
+            .identifiers;
 
         let raw_device_code = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let user_code = format_user_code(&Uuid::new_v4());
@@ -212,6 +240,11 @@ impl DeviceAuthorizationService {
                         } else {
                             ScopeSet::default()
                         },
+                        granted_resources: if approved {
+                            rec.resources.clone()
+                        } else {
+                            Vec::new()
+                        },
                         decision: if approved {
                             ConsentDecision::Approved
                         } else {
@@ -257,6 +290,7 @@ pub struct DeviceCodeGrantHandler {
     users: Arc<dyn UserRepository>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
+    contracts: Option<TokenContractService>,
 }
 
 impl DeviceCodeGrantHandler {
@@ -272,7 +306,14 @@ impl DeviceCodeGrantHandler {
             users,
             keys,
             signer,
+            contracts: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
+        self
     }
 }
 
@@ -283,10 +324,13 @@ impl GrantHandler for DeviceCodeGrantHandler {
     }
 
     async fn handle(&self, ctx: TokenRequestContext) -> Result<TokenResponse, DomainError> {
-        let raw_device_code = ctx.device_code.as_deref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "device_code is required".into(),
-        })?;
+        let raw_device_code = ctx
+            .device_code
+            .as_deref()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "device_code is required".into(),
+            })?;
 
         let hash = self.signer.sha256_hex(raw_device_code);
         let record = self
@@ -388,13 +432,27 @@ impl GrantHandler for DeviceCodeGrantHandler {
         {
             obj.insert("groups".into(), serde_json::json!(group_names));
         }
+        let scope_list: Vec<String> = record.scope.iter().map(|s| s.as_str().to_owned()).collect();
+        apply_token_contract(
+            self.contracts.as_ref(),
+            &ctx.tenant,
+            &ctx.client,
+            GrantType::DeviceCode,
+            &scope_list,
+            Some(&user),
+            &group_names,
+            &mut access_claims,
+            None,
+        )
+        .await?;
         let token_type = apply_dpop_binding(&mut access_claims, ctx.dpop_jkt.as_deref());
         let access_token = self.signer.sign_jwt(&signing_key, &access_claims).await?;
 
         let offline_scope = Scope::parse("offline_access")?;
         let refresh_token = if record.scope.contains(&offline_scope) {
             let raw_rt = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            let rt_ttl = i64::try_from(ctx.tenant.settings.refresh_token_ttl_secs).unwrap_or(2_592_000);
+            let rt_ttl =
+                i64::try_from(ctx.tenant.settings.refresh_token_ttl_secs).unwrap_or(2_592_000);
             self.tokens
                 .save_refresh_token(&RefreshTokenRecord {
                     id: Uuid::new_v4(),
@@ -429,4 +487,3 @@ impl GrantHandler for DeviceCodeGrantHandler {
         })
     }
 }
-

@@ -7,14 +7,20 @@ use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::resource::{
+    ClientResourceAccessMode, ClientResourcePolicy, ClientResourceRule,
+    ExternalResourceDefaultAccess,
+};
 use rciam_domain::models::security::PrincipalClaims;
 use rciam_domain::models::tenant::{
     DynamicClientRegistrationPolicy, Tenant, default_global_scopes,
 };
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
-use rciam_domain::ports::repositories::{CacheInvalidator, ClientRepository, TenantRepository};
+use rciam_domain::ports::repositories::{
+    CacheInvalidator, ClientRepository, ResourceRepository, TenantRepository,
+};
 use rciam_domain::values::ids::ClientId;
-use rciam_domain::values::oauth::{GrantType, ScopeSet};
+use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
 use rciam_domain::values::web::{RedirectUri, TenantSlug};
 
 use crate::keys::KeyManagerService;
@@ -62,6 +68,7 @@ pub struct DcrResult {
 pub struct DynamicClientRegistrationService {
     tenants: Arc<dyn TenantRepository>,
     clients: Arc<dyn ClientRepository>,
+    resources: Option<Arc<dyn ResourceRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
@@ -81,11 +88,18 @@ impl DynamicClientRegistrationService {
         Self {
             tenants,
             clients,
+            resources: None,
             keys,
             signer,
             hasher,
             invalidator,
         }
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = Some(resources);
+        self
     }
 
     /// Registers a new OAuth 2.0 / OIDC client dynamically under the given tenant.
@@ -105,8 +119,12 @@ impl DynamicClientRegistrationService {
         }
 
         if policy.require_initial_access_token {
-            self.verify_initial_access_token(&tenant, policy, input.initial_access_token.as_deref())
-                .await?;
+            self.verify_initial_access_token(
+                &tenant,
+                policy,
+                input.initial_access_token.as_deref(),
+            )
+            .await?;
         }
 
         if let Some(statement) = input.software_statement.take() {
@@ -149,7 +167,9 @@ impl DynamicClientRegistrationService {
             {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::InvalidClientMetadata,
-                    description: format!("grant_type '{g_str}' is not allowed for dynamic registration"),
+                    description: format!(
+                        "grant_type '{g_str}' is not allowed for dynamic registration"
+                    ),
                 });
             }
             allowed_grants.insert(grant);
@@ -174,10 +194,12 @@ impl DynamicClientRegistrationService {
             input.response_types.clone()
         };
 
-        if allowed_grants.contains(&GrantType::AuthorizationCode) && input.redirect_uris.is_empty() {
+        if allowed_grants.contains(&GrantType::AuthorizationCode) && input.redirect_uris.is_empty()
+        {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidRedirectUri,
-                description: "redirect_uris is required when authorization_code grant is requested".into(),
+                description: "redirect_uris is required when authorization_code grant is requested"
+                    .into(),
             });
         }
 
@@ -231,12 +253,12 @@ impl DynamicClientRegistrationService {
 
         // Scope validation
         let requested_scopes = match input.scope.as_deref() {
-            Some(s) if !s.trim().is_empty() => ScopeSet::parse_space_delimited(s).map_err(|e| {
-                DomainError::OAuth {
+            Some(s) if !s.trim().is_empty() => {
+                ScopeSet::parse_space_delimited(s).map_err(|e| DomainError::OAuth {
                     code: OAuthErrorCode::InvalidClientMetadata,
                     description: format!("invalid scope: {e}"),
-                }
-            })?,
+                })?
+            }
             _ => ScopeSet::parse_space_delimited("openid profile email")?,
         };
 
@@ -252,11 +274,12 @@ impl DynamicClientRegistrationService {
             if policy.blocked_scopes.iter().any(|b| b == name) {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::InvalidClientMetadata,
-                    description: format!("scope '{name}' cannot be requested via dynamic registration"),
+                    description: format!(
+                        "scope '{name}' cannot be requested via dynamic registration"
+                    ),
                 });
             }
-            if !policy.allowed_scopes.is_empty()
-                && !policy.allowed_scopes.iter().any(|a| a == name)
+            if !policy.allowed_scopes.is_empty() && !policy.allowed_scopes.iter().any(|a| a == name)
             {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::InvalidClientMetadata,
@@ -271,21 +294,72 @@ impl DynamicClientRegistrationService {
             }
         }
 
-        // Resource identifiers validation
-        let allowed_resources = if input.resource.is_empty() {
-            policy.allowed_resources.clone()
+        // Resource identifiers validation against tenant DCR resource_policy & tenant Resource registry
+        let res_policy = &policy.resource_policy;
+        let requested_resources = if input.resource.is_empty() {
+            res_policy.default_resources.clone()
         } else {
-            if !policy.allowed_resources.is_empty() {
-                for r in &input.resource {
-                    if !policy.allowed_resources.iter().any(|ar| ar == r) {
-                        return Err(DomainError::OAuth {
-                            code: OAuthErrorCode::InvalidClientMetadata,
-                            description: format!("resource '{r}' is not allowed by tenant DCR policy"),
-                        });
-                    }
+            input.resource.clone()
+        };
+
+        let mut validated_resources = Vec::with_capacity(requested_resources.len());
+        for raw in &requested_resources {
+            let parsed =
+                ResourceIndicator::parse(raw.as_str()).map_err(|e| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("invalid resource '{raw}': {e}"),
+                })?;
+            let val = parsed.as_str();
+            if res_policy.blocked_resources.iter().any(|b| b == val) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("resource '{val}' is blocked by tenant DCR policy"),
+                });
+            }
+            let permitted_by_dcr = match res_policy.default_access {
+                ExternalResourceDefaultAccess::DenyAll => false,
+                ExternalResourceDefaultAccess::AllowPolicyList => {
+                    res_policy.allowed_resources.iter().any(|ar| ar == val)
+                }
+                ExternalResourceDefaultAccess::AllowAllTenantResources => true,
+            };
+            if !permitted_by_dcr {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClientMetadata,
+                    description: format!("resource '{val}' is not allowed by tenant DCR policy"),
+                });
+            }
+            if let Some(repo) = &self.resources
+                && tenant.settings.resource_policy.require_registered_resources
+            {
+                let exists_enabled = repo
+                    .find_by_identifier(tenant.id, val)
+                    .await?
+                    .is_some_and(|r| r.enabled);
+                if !exists_enabled {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClientMetadata,
+                        description: format!(
+                            "resource '{val}' is not registered or is disabled for tenant"
+                        ),
+                    });
                 }
             }
-            input.resource.clone()
+            if !validated_resources.iter().any(|existing| existing == val) {
+                validated_resources.push(val.to_owned());
+            }
+        }
+
+        let resource_policy = ClientResourcePolicy {
+            mode: ClientResourceAccessMode::AllowList,
+            rules: validated_resources
+                .into_iter()
+                .map(|resource_identifier| ClientResourceRule {
+                    resource_identifier,
+                    allowed_scopes: None,
+                    allowed_grants: None,
+                })
+                .collect(),
         };
 
         let client_id_str = format!("dcr_{}", Uuid::new_v4().simple());
@@ -297,7 +371,11 @@ impl DynamicClientRegistrationService {
 
         let (plain_secret, secret_hash, client_secret_expires_at) = match auth_method {
             ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
-                let raw = format!("dcrsec_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                let raw = format!(
+                    "dcrsec_{}{}",
+                    Uuid::new_v4().simple(),
+                    Uuid::new_v4().simple()
+                );
                 let secret = SecretString::from(raw.clone());
                 let hash = self.hasher.hash_secret(&secret).await?;
                 (Some(raw), Some(hash), None)
@@ -320,11 +398,12 @@ impl DynamicClientRegistrationService {
             redirect_uris: redirect_uris.clone(),
             allowed_grants: allowed_grants.clone(),
             allowed_scopes: requested_scopes.clone(),
-            allowed_resources,
+            resource_policy,
             consent_required: policy.default_consent_required,
             dpop_bound_access_tokens: dpop_bound,
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
             software_id: input.software_id.clone(),
             client_secret_expires_at,
             created_at: now,
@@ -471,7 +550,10 @@ impl DynamicClientRegistrationService {
 fn parse_auth_method(raw: &str) -> Result<(ClientAuthMethod, ClientKind), DomainError> {
     match raw {
         "none" => Ok((ClientAuthMethod::None, ClientKind::Public)),
-        "client_secret_basic" => Ok((ClientAuthMethod::ClientSecretBasic, ClientKind::Confidential)),
+        "client_secret_basic" => Ok((
+            ClientAuthMethod::ClientSecretBasic,
+            ClientKind::Confidential,
+        )),
         "client_secret_post" => Ok((ClientAuthMethod::ClientSecretPost, ClientKind::Confidential)),
         "private_key_jwt" => Ok((ClientAuthMethod::PrivateKeyJwt, ClientKind::Confidential)),
         _ => Err(DomainError::OAuth {
@@ -482,8 +564,10 @@ fn parse_auth_method(raw: &str) -> Result<(ClientAuthMethod, ClientKind), Domain
 }
 
 fn parse_grant_type(raw: &str) -> Result<GrantType, DomainError> {
-    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|_| DomainError::OAuth {
-        code: OAuthErrorCode::InvalidClientMetadata,
-        description: format!("unsupported grant_type '{raw}'"),
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|_| {
+        DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClientMetadata,
+            description: format!("unsupported grant_type '{raw}'"),
+        }
     })
 }

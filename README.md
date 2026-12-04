@@ -11,7 +11,7 @@ The project is under active development and is also a learning project. Its docu
 - **Tenant-scoped identity:** Tenant-specific issuer URLs, clients, users, sessions, signing keys, and JWKS. Tenant selection supports path-based routing (`/t/{tenant_slug}/...`) and host-based routing.
 - **Local sign-in:** Password-based login, server-side sessions, password self-service, TOTP and email OTP MFA, and WebAuthn passkeys.
 - **Federation:** Upstream OIDC and SAML 2.0 identity providers, just-in-time user provisioning, and attribute mapping.
-- **Token customization:** JavaScript hooks at pre-authentication, post-authentication, and pre-token-issue stages. Hooks receive an authentication context and can contribute custom token claims.
+- **Token customization & contracts:** Global and tenant-scoped **Token Contracts** with single-level inheritance (`extends`), fast native `path`/`static` claim mapping, and save-time type-checked **CEL** expressions evaluated from a cached AST across all grant types—plus optional JavaScript (`rquickjs`) and REST lifecycle hooks.
 - **Key and token lifecycle:** Per-tenant signing keys and JWKS, key lifecycle management, refresh-token rotation, and refresh-token replay detection.
 - **Management API and UI:** Bearer-protected REST management endpoints and a separate SPA. The development BFF uses OIDC Authorization Code with PKCE and keeps OAuth tokens server-side.
 - **Horizontal scaling foundations:** PostgreSQL-backed persistence, database notifications for cache invalidation, and a PostgreSQL-backed background job worker.
@@ -64,6 +64,17 @@ The server is built with Axum and Tokio. The workspace separates:
 - `apps/bff` — optional Backend-for-Frontend for the management SPA.
 
 API contracts are exposed as OpenAPI JSON and OAuth/OIDC discovery metadata. The system uses PostgreSQL as its shared persistence and coordination layer; tenant-scoped data and keys are resolved through the tenant context rather than shared across tenants.
+
+### Token Contracts & Attribute Mapping
+
+Token claim generation follows a two-stage pipeline so that local users, federated OIDC/SAML users, and M2M `client_credentials` flows share a single contract model:
+
+1. **Identity Normalization → `AuthContext`:** Local user records (`user.*`, `groups`), federated IdP `attribute_mapping` + `upstream_claims`, `tenant.*`, `client.*`, and `request.*` are normalized into a unified `AuthContext`.
+2. **Contract Resolution & Evaluation:**
+   - **Scope & Inheritance:** Contracts can be **global** (`global:<slug>`, `tenant_id IS NULL`) or **tenant-scoped** (`tenant:<slug>`). A tenant contract may inherit from a global contract (`extends: "global:default-access-token"`) and override or add claims.
+   - **Client Binding:** Clients select a contract via `client.token_contract`, falling back to `tenant.settings.default_token_contract`, then `global:default-access-token` (or `global:m2m-service` for client-only grants).
+   - **Native Fast-Path & Pre-Compiled CEL:** Each rule targets `access_token`, `id_token`, or `both`, with optional `required_scope` gating and `required` enforcement. `path` and `static` rules resolve directly without a scripting VM; `cel` rules are parsed and statically type-checked against `AuthContext` at save time, cached in memory (invalidated via `pg_notify`), and evaluated from the compiled AST. Reserved OAuth/OIDC claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `azp`, `cnf`, `act`) cannot be overridden.
+   - **Admin UI & Dry-Run Testing:** The Admin Console (`Customization → Token Contracts`) includes an **Attribute Mapping Assistant** that discovers attributes from the local user store (`user.attributes.*`), federated IdPs (`attribute_mapping` & `upstream_claims.*`), tenant, client, and request metadata, plus a dry-run tester (`POST /admin/contracts/{slug}/test`).
 
 ## Technology
 

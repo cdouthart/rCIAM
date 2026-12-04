@@ -151,8 +151,10 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
         state: serde_json::Value,
     ) -> Result<(String, serde_json::Value), DomainError> {
         let webauthn = Self::build_webauthn(rp_id, rp_origin)?;
-        let reg_cred: RegisterPublicKeyCredential = serde_json::from_value(response)
-            .map_err(|e| DomainError::Validation(format!("invalid passkey registration payload: {e}")))?;
+        let reg_cred: RegisterPublicKeyCredential =
+            serde_json::from_value(response).map_err(|e| {
+                DomainError::Validation(format!("invalid passkey registration payload: {e}"))
+            })?;
         let reg_state: PasskeyRegistration = serde_json::from_value(state)
             .map_err(|e| DomainError::Internal(format!("corrupt passkey reg state: {e}")))?;
 
@@ -233,4 +235,3 @@ mod tests {
         assert!(!totp.verify_code(&secret, "000000").await.unwrap());
     }
 }
-

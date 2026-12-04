@@ -43,6 +43,8 @@
 
       <div class="nav-section">Customization</div>
       <button class="nav-item" data-view="policies" onclick="switchView('policies')">Token &amp; Scope Policy</button>
+      <button class="nav-item" data-view="resources" onclick="switchView('resources')">Resources (RFC 8707)</button>
+      <button class="nav-item" data-view="contracts" onclick="switchView('contracts')">Token Contracts</button>
       <button class="nav-item" data-view="hooks" onclick="switchView('hooks')">JS Lifecycle Hooks</button>
     </aside>
 
@@ -92,7 +94,8 @@
           <div class="card">
             <h3 style="margin-top:0;">Quick Endpoints</h3>
             <p style="color:var(--muted);font-size:0.88rem;">All requests from this console are proxied through
-              <code>rciam-bff</code> with server-side Bearer tokens.</p>
+              <code>rciam-bff</code> with server-side Bearer tokens.
+            </p>
             <div id="quickEndpoints" style="font-size:0.86rem;line-height:1.9;"></div>
           </div>
         </section>
@@ -346,6 +349,29 @@
             <div id="polCimdGrantsGrid" class="checkbox-grid"></div>
             <label class="checkbox-item" style="margin-top:0.75rem;"><input id="polCimdRequireJwtObo" type="checkbox"
                 checked /> Require <code>private_key_jwt</code> for CIMD Token Exchange (OBO)</label>
+            <div class="row-2" style="margin-top:0.75rem;">
+              <div>
+                <label>CIMD Resource Default Access</label>
+                <select id="polCimdResDefault">
+                  <option value="deny_all">Deny All (Default)</option>
+                  <option value="allow_policy_list">Allow Policy List</option>
+                  <option value="allow_all_tenant_resources">Allow All Tenant Resources</option>
+                </select>
+              </div>
+              <div style="display:flex;align-items:flex-end;">
+                <label class="checkbox-item"><input id="polCimdResHonorDoc" type="checkbox" checked /> Honor CIMD Document <code>resources</code></label>
+              </div>
+            </div>
+            <div class="row-2" style="margin-top:0.75rem;">
+              <div>
+                <label>CIMD Allowed Resources (comma-separated)</label>
+                <input id="polCimdResAllowed" type="text" placeholder="https://api.example.com" />
+              </div>
+              <div>
+                <label>CIMD Blocked Resources (comma-separated)</label>
+                <input id="polCimdResBlocked" type="text" placeholder="admin-api" />
+              </div>
+            </div>
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Token Exchange &amp; Agentic OBO Policy (RFC 8693)</h3>
@@ -402,9 +428,21 @@
                 <input id="polDpopAlgs" type="text" value="ES256 ES384 EdDSA RS256" />
               </div>
             </div>
-            <label style="margin-top:0.85rem;">Allowed Resource Identifiers (RFC 8707, comma-separated; empty =
-              any)</label>
-            <input id="polAllowedResources" type="text" placeholder="https://api.example.com, orders-db" />
+            <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
+            <h3 style="margin:0 0 0.35rem;">Tenant Resource Policy (RFC 8707)</h3>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Governs tenant-level resource registration and default client access.</p>
+            <div class="row-2">
+              <div style="display:flex;align-items:center;">
+                <label class="checkbox-item"><input id="polResRequireRegistered" type="checkbox" checked /> Require Registered Tenant Resources</label>
+              </div>
+              <div>
+                <label>Default Client Access (for <code>Inherit Tenant Default</code>)</label>
+                <select id="polResDefaultAccess">
+                  <option value="deny_by_default">Deny by Default</option>
+                  <option value="allow_by_default">Allow by Default</option>
+                </select>
+              </div>
+            </div>
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Dynamic Client Registration (RFC 7591)</h3>
@@ -447,10 +485,26 @@
                 <input id="polDcrAllowedScopes" type="text" placeholder="openid profile email" />
               </div>
               <div>
-                <label>Allowed Resources (comma-separated; empty = any)</label>
-                <input id="polDcrAllowedResources" type="text" placeholder="https://api.example.com" />
+                <label>DCR Resource Default Access</label>
+                <select id="polDcrResDefault">
+                  <option value="deny_all">Deny All (Default)</option>
+                  <option value="allow_policy_list">Allow Policy List</option>
+                  <option value="allow_all_tenant_resources">Allow All Tenant Resources</option>
+                </select>
               </div>
             </div>
+            <div class="row-2" style="margin-top:0.75rem;">
+              <div>
+                <label>DCR Allowed Resources (comma-separated)</label>
+                <input id="polDcrResAllowed" type="text" placeholder="https://api.example.com" />
+              </div>
+              <div>
+                <label>DCR Default Resources (comma-separated)</label>
+                <input id="polDcrResDefaultResources" type="text" placeholder="https://api.example.com" />
+              </div>
+            </div>
+            <label style="margin-top:0.75rem;">DCR Blocked Resources (comma-separated)</label>
+            <input id="polDcrResBlocked" type="text" placeholder="admin-api" />
             <label style="margin-top:0.75rem;">Trusted Software Statement JWKS (JSON, optional)</label>
             <textarea id="polDcrSoftwareJwks" rows="3" style="font-family:monospace;"
               placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "sw-1", "x": "..."}]}'></textarea>
@@ -458,7 +512,8 @@
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Tenant Attributes (JSON)</h3>
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom key-value attributes (e.g.
-              <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.</p>
+              <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.
+            </p>
             <textarea id="polTenantAttrs" rows="4" style="font-family:monospace;"
               placeholder='{"customerId": "cust-123"}'></textarea>
 
@@ -606,6 +661,89 @@
             </div>
           </div>
         </section>
+
+        <!-- Resources (RFC 8707) -->
+        <section id="view-resources" class="view" style="display:none;">
+          <div class="view-header">
+            <h2>Tenant Resources (RFC 8707)</h2>
+            <div class="toolbar">
+              <button class="btn" onclick="openResourceModal()">+ New Resource</button>
+            </div>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Identifier</th>
+                  <th>Name</th>
+                  <th>Allowed Scopes</th>
+                  <th>TTL (s)</th>
+                  <th>Token Contract</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="resourcesTable"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Token Contracts -->
+        <section id="view-contracts" class="view" style="display:none;">
+          <div class="view-header">
+            <h2>Token Contracts (Native Path + CEL)</h2>
+            <div class="toolbar">
+              <button class="btn btn-secondary" onclick="openContractModal(null, true)">+ New Global Contract</button>
+              <button class="btn" onclick="openContractModal(null, false)">+ New Tenant Contract</button>
+            </div>
+          </div>
+
+          <div class="card" style="margin-bottom:1.25rem;">
+            <h3 style="margin-top:0;">Tenant Token Contracts</h3>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+              Tenant-scoped contracts can extend a global contract (e.g. <code>global:default-access-token</code>) and
+              map claims using fast native <code>path</code> lookups or save-time type-checked <code>cel</code>
+              expressions.
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Slug</th>
+                    <th>Display Name</th>
+                    <th>Extends</th>
+                    <th>Rules</th>
+                    <th>Version</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="tenantContractsTable"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 style="margin-top:0;">Global Token Contracts (Platform-Wide)</h3>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+              Available to all tenants and clients as <code>global:&lt;slug&gt;</code>. Editing requires
+              <code>rciam:admin:global</code>.
+            </p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Slug</th>
+                    <th>Display Name</th>
+                    <th>Rules</th>
+                    <th>Version</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="globalContractsTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -662,6 +800,42 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('configImportModal')">Cancel</button>
         <button class="btn" onclick="submitConfigImport()">Import Configuration</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Resource Modal -->
+  <div id="resourceModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="resourceModalTitle">Create / Update Tenant Resource</h3><button class="btn btn-secondary btn-sm"
+          onclick="closeModal('resourceModal')">✕</button>
+      </div>
+      <input id="rId" type="hidden" />
+      <label>Resource Identifier (RFC 8707 URI without fragment, or opaque ID)</label>
+      <input id="rIdentifier" type="text" placeholder="https://api.example.com" />
+      <label>Display Name</label>
+      <input id="rName" type="text" placeholder="Orders API" />
+      <label>Description</label>
+      <input id="rDescription" type="text" placeholder="Orders microservice API" />
+      <label>Allowed Scopes (space-delimited; empty = any tenant scope)</label>
+      <input id="rAllowedScopes" type="text" placeholder="orders:read orders:write" />
+      <div class="row-2">
+        <div>
+          <label>Token TTL Override (s, optional)</label>
+          <input id="rTokenTtl" type="number" min="1" placeholder="Inherit tenant" />
+        </div>
+        <div>
+          <label>Token Contract (optional)</label>
+          <select id="rTokenContract">
+            <option value="">Default (Tenant / Client)</option>
+          </select>
+        </div>
+      </div>
+      <label class="checkbox-item" style="margin-top:0.85rem;"><input id="rEnabled" type="checkbox" checked /> Resource Enabled</label>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('resourceModal')">Cancel</button>
+        <button class="btn" onclick="saveResource()">Save Resource</button>
       </div>
     </div>
   </div>
@@ -772,8 +946,26 @@
         placeholder="http://localhost:3000/callback"></textarea>
       <label>Allowed Scopes (space-delimited)</label><input id="cScopes" type="text"
         value="openid profile email offline_access" />
-      <label>Allowed Resources (RFC 8707, comma-separated; empty = any)</label><input id="cResources" type="text"
-        placeholder="https://api.example.com, orders-db" />
+      <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;" />
+      <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.35rem;">Resource Access Policy (RFC 8707)</div>
+      <label>Access Mode</label>
+      <select id="cResourcePolicyMode" onchange="updateClientResourcePolicyVisibility()">
+        <option value="inherit_tenant_default">Inherit Tenant Default</option>
+        <option value="allow_list">Allow List (Explicit Rules)</option>
+        <option value="deny_list">Deny List (Block Listed)</option>
+        <option value="allow_all_registered">Allow All Registered Tenant Resources</option>
+      </select>
+      <div id="cResourceRulesSection" style="margin-top:0.5rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+          <label style="margin:0;">Resource Rules (with optional scope &amp; grant overrides)</label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="addClientResourceRuleRow()">+ Add Rule</button>
+        </div>
+        <div id="cResourceRulesContainer" style="display:flex;flex-direction:column;gap:0.5rem;"></div>
+      </div>
+      <label>Token Contract (optional)</label>
+      <select id="cTokenContract">
+        <option value="">Default (Tenant / Global)</option>
+      </select>
       <label>Allowed Grants</label>
       <div id="cGrantsGrid" class="checkbox-grid"></div>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="cEnabled" type="checkbox" checked /> Client
@@ -1003,8 +1195,98 @@
     </div>
   </div>
 
+  <!-- Token Contract Editor Modal -->
+  <div id="contractModal" class="modal-backdrop">
+    <div class="modal" style="max-width:960px;width:95vw;">
+      <div class="modal-header">
+        <h3 id="contractModalTitle">Create / Update Token Contract</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('contractModal')">✕</button>
+      </div>
+      <div class="row-2">
+        <div>
+          <label>Slug</label>
+          <input id="tcSlug" type="text" placeholder="enterprise-api" />
+        </div>
+        <div>
+          <label>Display Name</label>
+          <input id="tcDisplayName" type="text" placeholder="Enterprise API Access Token" />
+        </div>
+      </div>
+      <label>Extends Parent Contract (optional, max 1 level)</label>
+      <select id="tcExtends">
+        <option value="">None</option>
+      </select>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;margin-bottom:0.4rem;">
+        <h4 style="margin:0;">Claim Rules</h4>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="addContractRuleRow()">+ Add Claim Rule</button>
+      </div>
+      <div id="tcRulesList" style="display:flex;flex-direction:column;gap:0.55rem;max-height:260px;overflow-y:auto;">
+      </div>
+
+      <div
+        style="margin-top:1rem;padding:0.85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.4rem;">
+          <h4 style="margin:0;">Attribute Mapping Assistant (Local Store &amp; Federated IdPs)</h4>
+          <span style="color:var(--muted);font-size:0.78rem;">Click an attribute to add a rule or insert into the
+            focused source input</span>
+        </div>
+        <div id="tcAttributeAssistant"
+          style="display:flex;flex-direction:column;gap:0.55rem;max-height:220px;overflow-y:auto;"></div>
+        <div
+          style="margin-top:0.65rem;padding-top:0.55rem;border-top:1px solid var(--border);display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;">
+          <span style="color:var(--muted);font-size:0.78rem;">CEL Snippets:</span>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('filter_groups')">Filter
+            &amp; Strip Group Prefix</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('has_fallback')">Attribute
+            with Fallback</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('has_scope')">Check
+            Scope</button>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('contractModal')">Cancel</button>
+        <button class="btn" onclick="submitContract()">Save Token Contract</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Token Contract Dry-Run Test Modal -->
+  <div id="contractTestModal" class="modal-backdrop">
+    <div class="modal" style="max-width:780px;width:95vw;">
+      <div class="modal-header">
+        <h3 id="contractTestTitle">Test Token Contract</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('contractTestModal')">✕</button>
+      </div>
+      <div class="row-2">
+        <div>
+          <label>Sample User (auto-fills attributes &amp; groups)</label>
+          <select id="tctUserSelect" onchange="populateTestAuthContext()"></select>
+        </div>
+        <div>
+          <label>Sample Client</label>
+          <select id="tctClientSelect" onchange="populateTestAuthContext()"></select>
+        </div>
+      </div>
+      <label>Scopes (space-separated)</label>
+      <input id="tctScopes" type="text" value="openid profile email" oninput="populateTestAuthContext()" />
+      <label>AuthContext JSON</label>
+      <textarea id="tctContextJson" rows="9" style="font-family:monospace;"></textarea>
+      <div id="tctResultBox"
+        style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <div style="font-weight:600;font-size:0.86rem;margin-bottom:0.35rem;">Evaluated Claims</div>
+        <pre id="tctResultJson" style="margin:0;font-size:0.8rem;white-space:pre-wrap;word-break:break-word;"></pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('contractTestModal')">Close</button>
+        <button class="btn" onclick="runContractTest()">Run Dry-Run Evaluation</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
-  <script src="app.js?v=20261201"></script>
+  <script src="app.js?v=20261202"></script>
 </body>
 
 </html>

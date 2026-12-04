@@ -418,4 +418,3 @@ impl TryFrom<DeviceCodeRow> for DeviceCodeRecord {
         })
     }
 }
-

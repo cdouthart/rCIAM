@@ -70,4 +70,3 @@ pub struct WebAuthnCeremonyState {
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
-

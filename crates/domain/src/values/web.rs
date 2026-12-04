@@ -169,7 +169,11 @@ impl EmailAddress {
         let Some((local, domain)) = normalized.split_once('@') else {
             return Err(DomainError::Validation("invalid email address".into()));
         };
-        if local.is_empty() || domain.is_empty() || !domain.contains('.') || normalized.contains(' ') {
+        if local.is_empty()
+            || domain.is_empty()
+            || !domain.contains('.')
+            || normalized.contains(' ')
+        {
             return Err(DomainError::Validation("invalid email address".into()));
         }
         Ok(Self(normalized))
@@ -218,10 +222,12 @@ mod tests {
     fn issuer_url_strips_trailing_slash_and_rejects_query() {
         let iss = IssuerUrl::parse("https://auth.example.com/t/acme/").unwrap();
         assert_eq!(iss.as_str(), "https://auth.example.com/t/acme");
-        assert_eq!(iss.endpoint("/oauth/token"), "https://auth.example.com/t/acme/oauth/token");
+        assert_eq!(
+            iss.endpoint("/oauth/token"),
+            "https://auth.example.com/t/acme/oauth/token"
+        );
         assert!(IssuerUrl::parse("https://auth.example.com?x=1").is_err());
         assert!(IssuerUrl::parse("http://auth.example.com").is_err());
         assert!(IssuerUrl::parse("http://localhost:8080/t/dev").is_ok());
     }
 }
-

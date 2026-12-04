@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::models::auth_context::{ExternalApiConfig, TenantHookScripts};
+use crate::models::resource::{CimdResourcePolicy, DcrResourcePolicy, TenantResourcePolicy};
+use crate::models::token_contract::ContractRef;
 use crate::values::ids::TenantId;
 use crate::values::oauth::GrantType;
 use crate::values::web::{IssuerUrl, TenantSlug};
@@ -93,6 +95,8 @@ pub struct CimdPolicy {
     pub block_private_networks: bool,
     #[serde(default = "default_true")]
     pub require_private_key_jwt_for_obo: bool,
+    #[serde(default)]
+    pub resource_policy: CimdResourcePolicy,
 }
 
 impl Default for CimdPolicy {
@@ -105,6 +109,7 @@ impl Default for CimdPolicy {
             allowed_grants: Vec::new(),
             block_private_networks: true,
             require_private_key_jwt_for_obo: true,
+            resource_policy: CimdResourcePolicy::default(),
         }
     }
 }
@@ -240,7 +245,7 @@ pub struct DynamicClientRegistrationPolicy {
     #[serde(default = "default_dcr_blocked_scopes")]
     pub blocked_scopes: Vec<String>,
     #[serde(default)]
-    pub allowed_resources: Vec<String>,
+    pub resource_policy: DcrResourcePolicy,
     #[serde(default = "default_true")]
     pub default_consent_required: bool,
     #[serde(default)]
@@ -259,7 +264,7 @@ impl Default for DynamicClientRegistrationPolicy {
             allowed_auth_methods: default_dcr_allowed_auth_methods(),
             allowed_scopes: Vec::new(),
             blocked_scopes: default_dcr_blocked_scopes(),
-            allowed_resources: Vec::new(),
+            resource_policy: DcrResourcePolicy::default(),
             default_consent_required: true,
             require_https_redirect_uris: false,
             trusted_software_statement_jwks: None,
@@ -284,7 +289,7 @@ pub struct TenantSettings {
     #[serde(default)]
     pub supported_scopes: Vec<ScopeDefinition>,
     #[serde(default)]
-    pub allowed_resources: Vec<String>,
+    pub resource_policy: TenantResourcePolicy,
     #[serde(default)]
     pub hooks: TenantHookScripts,
     #[serde(default)]
@@ -297,6 +302,8 @@ pub struct TenantSettings {
     pub dpop: DpopPolicy,
     #[serde(default)]
     pub dcr: DynamicClientRegistrationPolicy,
+    #[serde(default)]
+    pub default_token_contract: Option<ContractRef>,
     #[serde(default)]
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
@@ -321,13 +328,14 @@ impl Default for TenantSettings {
                 GrantType::Saml2Bearer,
             ],
             supported_scopes: Vec::new(),
-            allowed_resources: Vec::new(),
+            resource_policy: TenantResourcePolicy::default(),
             hooks: TenantHookScripts::default(),
             external_apis: Vec::new(),
             cimd: CimdPolicy::default(),
             token_exchange: TokenExchangePolicy::default(),
             dpop: DpopPolicy::default(),
             dcr: DynamicClientRegistrationPolicy::default(),
+            default_token_contract: None,
             attributes: serde_json::Map::new(),
         }
     }
@@ -366,4 +374,3 @@ pub struct Tenant {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
-

@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
-use argon2::Argon2;
 use async_trait::async_trait;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -11,7 +11,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use jsonwebtoken::jwk::{Jwk, JwkSet};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Semaphore;
 
@@ -111,10 +113,7 @@ impl CryptoProvider {
         Ok((alg, encoding_key))
     }
 
-    fn decoding_key_for_jwk(
-        &self,
-        jwk: &Jwk,
-    ) -> Result<DecodingKey, jsonwebtoken::errors::Error> {
+    fn decoding_key_for_jwk(&self, jwk: &Jwk) -> Result<DecodingKey, jsonwebtoken::errors::Error> {
         let cache_key = serde_json::to_vec(jwk).ok().map(|bytes| {
             let kid = jwk.common.key_id.as_deref().unwrap_or("");
             format!("{kid}:{}", Self::sha256_hex_bytes(&bytes))
@@ -175,9 +174,8 @@ impl CryptoProvider {
         if let Some(a) = ath {
             payload["ath"] = serde_json::Value::String(a.to_owned());
         }
-        let h_b64 = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&hdr).map_err(|e| DomainError::Internal(e.to_string()))?,
-        );
+        let h_b64 = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&hdr).map_err(|e| DomainError::Internal(e.to_string()))?);
         let p_b64 = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&payload).map_err(|e| DomainError::Internal(e.to_string()))?,
         );
@@ -277,10 +275,12 @@ impl TokenSigner for CryptoProvider {
             description: "matching JWK not found for client_assertion".into(),
         })?;
 
-        let decoding_key = self.decoding_key_for_jwk(jwk).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: format!("unsupported client JWK: {e}"),
-        })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("unsupported client JWK: {e}"),
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[expected_client_id.as_str()]);
@@ -365,10 +365,12 @@ impl TokenSigner for CryptoProvider {
             description: "matching JWK not found for assertion".into(),
         })?;
 
-        let decoding_key = self.decoding_key_for_jwk(jwk).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("unsupported JWK: {e}"),
-        })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("unsupported JWK: {e}"),
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.set_audience(&[expected_audience]);
@@ -408,10 +410,12 @@ impl TokenSigner for CryptoProvider {
             description: "matching JWK not found for software_statement".into(),
         })?;
 
-        let decoding_key = self.decoding_key_for_jwk(jwk).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidSoftwareStatement,
-            description: format!("unsupported JWK for software_statement: {e}"),
-        })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidSoftwareStatement,
+                description: format!("unsupported JWK for software_statement: {e}"),
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.validate_aud = false;
@@ -452,10 +456,12 @@ impl TokenSigner for CryptoProvider {
             description: "matching JWK not found for token".into(),
         })?;
 
-        let decoding_key = self.decoding_key_for_jwk(jwk).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("unsupported JWK: {e}"),
-        })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("unsupported JWK: {e}"),
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[expected_issuer]);
@@ -510,16 +516,20 @@ impl TokenSigner for CryptoProvider {
             });
         }
 
-        let raw_hdr_b64 = proof_jwt.split('.').next().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidDpopProof,
-            description: "malformed DPoP proof JWT".into(),
-        })?;
-        let raw_hdr_bytes = URL_SAFE_NO_PAD
-            .decode(raw_hdr_b64)
-            .map_err(|e| DomainError::OAuth {
+        let raw_hdr_b64 = proof_jwt
+            .split('.')
+            .next()
+            .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidDpopProof,
-                description: format!("invalid DPoP header encoding: {e}"),
+                description: "malformed DPoP proof JWT".into(),
             })?;
+        let raw_hdr_bytes =
+            URL_SAFE_NO_PAD
+                .decode(raw_hdr_b64)
+                .map_err(|e| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidDpopProof,
+                    description: format!("invalid DPoP header encoding: {e}"),
+                })?;
         let raw_hdr_json: serde_json::Value =
             serde_json::from_slice(&raw_hdr_bytes).map_err(|e| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidDpopProof,
@@ -546,10 +556,12 @@ impl TokenSigner for CryptoProvider {
             code: OAuthErrorCode::InvalidDpopProof,
             description: "DPoP proof header missing jwk".into(),
         })?;
-        let decoding_key = self.decoding_key_for_jwk(jwk).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidDpopProof,
-            description: format!("unsupported DPoP jwk: {e}"),
-        })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                description: format!("unsupported DPoP jwk: {e}"),
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.validate_exp = false;
@@ -868,7 +880,10 @@ mod tests {
         );
 
         let jwks = vec![key.public_jwk.clone()];
-        let verified1 = crypto.verify_bearer_jwt(&jwks, &jwt1, &issuer).await.unwrap();
+        let verified1 = crypto
+            .verify_bearer_jwt(&jwks, &jwt1, &issuer)
+            .await
+            .unwrap();
         assert_eq!(verified1["sub"], "user-123");
         assert_eq!(
             crypto
@@ -894,4 +909,3 @@ mod tests {
         );
     }
 }
-

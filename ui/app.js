@@ -12,11 +12,19 @@ const state = {
   tenant: "dev",
   tenants: [],
   clients: [],
+  resources: [],
   users: [],
   groups: [],
   editingUserGroupsId: null,
   keys: [],
   idps: [],
+  contracts: [],
+  globalContracts: [],
+  editingContractGlobal: false,
+  editingContractSlug: null,
+  focusedContractSourceInput: null,
+  testingContractSlug: null,
+  testingContractGlobal: false,
   settings: null,
   hooks: {
     pre_auth: "",
@@ -123,7 +131,13 @@ function openClientModal(existing = null) {
   document.getElementById("cScopes").value = existing
     ? existing.allowed_scopes
     : "openid profile email offline_access";
-  document.getElementById("cResources").value = (existing?.allowed_resources || []).join(", ");
+  const resPol = existing?.resource_policy || { mode: "inherit_tenant_default", rules: [] };
+  document.getElementById("cResourcePolicyMode").value = resPol.mode || "inherit_tenant_default";
+  const rulesContainer = document.getElementById("cResourceRulesContainer");
+  rulesContainer.innerHTML = "";
+  (resPol.rules || []).forEach((rule) => addClientResourceRuleRow(rule));
+  updateClientResourcePolicyVisibility();
+  populateClientContractDropdown(existing?.token_contract || "");
   document.getElementById("cEnabled").checked = existing ? existing.enabled : true;
   document.getElementById("cConsentRequired").checked = existing ? (existing.consent_required ?? true) : true;
   document.getElementById("cDpopBound").checked = existing ? (existing.dpop_bound_access_tokens ?? false) : false;
@@ -228,22 +242,28 @@ function getCheckedGrants(containerId) {
 }
 
 async function refreshAll() {
-  const [tenants, clients, users, groups, keys, idps, tenantInfo, globalScopes] = await Promise.all([
+  const [tenants, clients, resources, users, groups, keys, idps, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
     api("/tenants"),
     api("/clients"),
+    api("/resources").catch(() => []),
     api("/users"),
     api("/groups"),
     api("/keys"),
     api("/idps"),
     api("/tenant/settings"),
     api("/scopes/global"),
+    api("/contracts").catch(() => []),
+    api("/global-contracts").catch(() => []),
   ]);
   state.tenants = tenants;
   state.clients = clients;
+  state.resources = resources || [];
   state.users = users;
   state.groups = groups;
   state.keys = keys;
   state.idps = idps;
+  state.contracts = contracts || [];
+  state.globalContracts = globalContracts || [];
   state.settings = tenantInfo.settings;
   state.globalScopes = globalScopes || [];
   state.hooks = {
@@ -258,11 +278,13 @@ async function refreshAll() {
   renderDashboard();
   renderTenants();
   renderClients();
+  renderResources();
   renderUsers();
   renderGroups();
   renderKeys();
   renderIdps();
   renderPolicy();
+  renderContracts();
   renderExternalApis();
   selectHookStage(state.activeHookStage, false);
 }
@@ -320,9 +342,12 @@ function renderClients() {
     const authDetail = c.auth_method === "private_key_jwt"
       ? `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`
       : `<code>${c.auth_method}</code>`;
-    const resources = (c.allowed_resources || []).length
-      ? c.allowed_resources.map((r) => `<div><code>${r}</code></div>`).join("")
-      : "-";
+    const resPol = c.resource_policy || { mode: "inherit_tenant_default", rules: [] };
+    const modeLabel = (resPol.mode || "inherit_tenant_default").replace(/_/g, " ");
+    const rulesHtml = (resPol.rules || []).length
+      ? resPol.rules.map((r) => `<div><code>${r.resource_identifier}</code></div>`).join("")
+      : "";
+    const resources = `<div><span class="badge badge-slate">${modeLabel}</span></div>${rulesHtml}`;
     const flags = [
       `<span class="badge ${c.enabled ? "badge-green" : "badge-slate"}">${c.enabled ? "Enabled" : "Disabled"}</span>`,
     ];
@@ -545,6 +570,11 @@ function renderPolicy() {
   document.getElementById("polCimdAllowedScopes").value = (cimd.allowed_scopes || []).join(" ");
   renderGrantCheckboxes("polCimdGrantsGrid", cimd.allowed_grants || []);
   document.getElementById("polCimdRequireJwtObo").checked = cimd.require_private_key_jwt_for_obo ?? true;
+  const cimdRes = cimd.resource_policy || {};
+  document.getElementById("polCimdResDefault").value = cimdRes.default_access || "deny_all";
+  document.getElementById("polCimdResHonorDoc").checked = cimdRes.honor_document_resources ?? true;
+  document.getElementById("polCimdResAllowed").value = (cimdRes.allowed_resources || []).join(", ");
+  document.getElementById("polCimdResBlocked").value = (cimdRes.blocked_resources || []).join(", ");
 
   const te = state.settings.token_exchange || {};
   document.getElementById("polTeEnabled").checked = te.enabled ?? true;
@@ -563,7 +593,9 @@ function renderPolicy() {
   document.getElementById("polDpopRequireNonce").checked = dpop.require_nonce ?? false;
   document.getElementById("polDpopMaxAge").value = dpop.proof_max_age_secs ?? 60;
   document.getElementById("polDpopAlgs").value = (dpop.allowed_algs || ["ES256", "ES384", "EdDSA", "RS256"]).join(" ");
-  document.getElementById("polAllowedResources").value = (state.settings.allowed_resources || []).join(", ");
+  const resPolicy = state.settings.resource_policy || {};
+  document.getElementById("polResRequireRegistered").checked = resPolicy.require_registered_resources ?? true;
+  document.getElementById("polResDefaultAccess").value = resPolicy.default_client_access || "deny_by_default";
 
   const dcr = state.settings.dcr || {};
   document.getElementById("polDcrEnabled").checked = dcr.enabled ?? false;
@@ -575,7 +607,11 @@ function renderPolicy() {
   document.getElementById("polDcrAllowedGrants").value = (dcr.allowed_grants || ["authorization_code", "refresh_token"]).join(" ");
   document.getElementById("polDcrBlockedScopes").value = (dcr.blocked_scopes || ["rciam:admin", "rciam:admin:global"]).join(" ");
   document.getElementById("polDcrAllowedScopes").value = (dcr.allowed_scopes || []).join(" ");
-  document.getElementById("polDcrAllowedResources").value = (dcr.allowed_resources || []).join(", ");
+  const dcrRes = dcr.resource_policy || {};
+  document.getElementById("polDcrResDefault").value = dcrRes.default_access || "deny_all";
+  document.getElementById("polDcrResAllowed").value = (dcrRes.allowed_resources || []).join(", ");
+  document.getElementById("polDcrResDefaultResources").value = (dcrRes.default_resources || []).join(", ");
+  document.getElementById("polDcrResBlocked").value = (dcrRes.blocked_resources || []).join(", ");
   document.getElementById("polDcrSoftwareJwks").value = dcr.trusted_software_statement_jwks
     ? JSON.stringify(dcr.trusted_software_statement_jwks, null, 2)
     : "";
@@ -1464,7 +1500,8 @@ async function submitClient() {
       redirect_uris: redirects,
       allowed_grants: getCheckedGrants("cGrantsGrid"),
       allowed_scopes: document.getElementById("cScopes").value.trim(),
-      allowed_resources: document.getElementById("cResources").value.split(",").map((s) => s.trim()).filter(Boolean),
+      resource_policy: collectClientResourcePolicy(),
+      token_contract: document.getElementById("cTokenContract").value || null,
       consent_required: document.getElementById("cConsentRequired").checked,
       dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
       enabled: document.getElementById("cEnabled").checked,
@@ -1569,7 +1606,10 @@ async function saveTenantPolicy() {
     include_groups_in_id_token: document.getElementById("polGroupsId").checked,
     allowed_grants: getCheckedGrants("polGrantsGrid"),
     supported_scopes: state.settings.supported_scopes || [],
-    allowed_resources: document.getElementById("polAllowedResources").value.split(",").map((s) => s.trim()).filter(Boolean),
+    resource_policy: {
+      require_registered_resources: document.getElementById("polResRequireRegistered").checked,
+      default_client_access: document.getElementById("polResDefaultAccess").value || "deny_by_default",
+    },
     hooks: state.settings.hooks,
     external_apis: state.settings.external_apis || [],
     attributes,
@@ -1581,6 +1621,12 @@ async function saveTenantPolicy() {
       allowed_scopes: document.getElementById("polCimdAllowedScopes").value.split(/\s+/).filter(Boolean),
       allowed_grants: getCheckedGrants("polCimdGrantsGrid"),
       require_private_key_jwt_for_obo: document.getElementById("polCimdRequireJwtObo").checked,
+      resource_policy: {
+        default_access: document.getElementById("polCimdResDefault").value || "deny_all",
+        honor_document_resources: document.getElementById("polCimdResHonorDoc").checked,
+        allowed_resources: document.getElementById("polCimdResAllowed").value.split(",").map((s) => s.trim()).filter(Boolean),
+        blocked_resources: document.getElementById("polCimdResBlocked").value.split(",").map((s) => s.trim()).filter(Boolean),
+      },
     },
     token_exchange: {
       enabled: document.getElementById("polTeEnabled").checked,
@@ -1608,7 +1654,12 @@ async function saveTenantPolicy() {
       allowed_auth_methods: document.getElementById("polDcrAllowedAuthMethods").value.split(/\s+/).filter(Boolean),
       allowed_scopes: document.getElementById("polDcrAllowedScopes").value.split(/\s+/).filter(Boolean),
       blocked_scopes: document.getElementById("polDcrBlockedScopes").value.split(/\s+/).filter(Boolean),
-      allowed_resources: document.getElementById("polDcrAllowedResources").value.split(",").map((s) => s.trim()).filter(Boolean),
+      resource_policy: {
+        default_access: document.getElementById("polDcrResDefault").value || "deny_all",
+        allowed_resources: document.getElementById("polDcrResAllowed").value.split(",").map((s) => s.trim()).filter(Boolean),
+        default_resources: document.getElementById("polDcrResDefaultResources").value.split(",").map((s) => s.trim()).filter(Boolean),
+        blocked_resources: document.getElementById("polDcrResBlocked").value.split(",").map((s) => s.trim()).filter(Boolean),
+      },
       default_consent_required: document.getElementById("polDcrDefaultConsent").checked,
       require_https_redirect_uris: document.getElementById("polDcrRequireHttpsRedirect").checked,
       trusted_software_statement_jwks: swJwks,
@@ -1634,6 +1685,601 @@ async function saveHooks() {
   });
   toast("Lifecycle hooks saved.");
   await refreshAll();
+}
+
+function populateClientContractDropdown(selected) {
+  const sel = document.getElementById("cTokenContract");
+  if (!sel) return;
+  const opts = ['<option value="">Default (Tenant / Global)</option>'];
+  for (const gc of state.globalContracts) {
+    const ref = `global:${gc.slug}`;
+    opts.push(`<option value="${esc(ref)}">${esc(ref)} — ${esc(gc.display_name || gc.slug)}</option>`);
+  }
+  for (const tc of state.contracts) {
+    const ref = `tenant:${tc.slug}`;
+    opts.push(`<option value="${esc(ref)}">${esc(ref)} — ${esc(tc.display_name || tc.slug)}</option>`);
+  }
+  if (selected && !opts.some((o) => o.includes(`value="${esc(selected)}"`))) {
+    opts.push(`<option value="${esc(selected)}">${esc(selected)}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  sel.value = selected || "";
+}
+
+function renderContracts() {
+  const tenantBody = document.getElementById("tenantContractsTable");
+  if (tenantBody) {
+    tenantBody.innerHTML = state.contracts.length
+      ? state.contracts
+        .map(
+          (c) => `<tr>
+              <td><code>${esc(c.slug)}</code></td>
+              <td>${esc(c.display_name || "")}</td>
+              <td>${c.extends ? `<code>${esc(c.extends)}</code>` : '<span style="color:var(--muted);">—</span>'}</td>
+              <td><span class="badge badge-blue">${(c.claims || []).length} rules</span></td>
+              <td>v${c.version || 1}</td>
+              <td style="display:flex;gap:0.4rem;">
+                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', false)">Edit</button>
+                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', false)">Test</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteContract('${esc(c.slug)}')">Delete</button>
+              </td>
+            </tr>`,
+        )
+        .join("")
+      : '<tr><td colspan="6" style="color:var(--muted);">No tenant contracts defined yet.</td></tr>';
+  }
+
+  const globalBody = document.getElementById("globalContractsTable");
+  if (globalBody) {
+    globalBody.innerHTML = state.globalContracts.length
+      ? state.globalContracts
+        .map(
+          (c) => `<tr>
+              <td><code>global:${esc(c.slug)}</code></td>
+              <td>${esc(c.display_name || "")}</td>
+              <td><span class="badge badge-slate">${(c.claims || []).length} rules</span></td>
+              <td>v${c.version || 1}</td>
+              <td style="display:flex;gap:0.4rem;">
+                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', true)">Edit</button>
+                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', true)">Test</button>
+              </td>
+            </tr>`,
+        )
+        .join("")
+      : '<tr><td colspan="5" style="color:var(--muted);">No global contracts visible (requires <code>rciam:admin:global</code>).</td></tr>';
+  }
+}
+
+function editContract(slug, isGlobal) {
+  const list = isGlobal ? state.globalContracts : state.contracts;
+  const existing = list.find((c) => c.slug === slug) || null;
+  openContractModal(existing, isGlobal);
+}
+
+function openContractModal(existing = null, isGlobal = false) {
+  state.editingContractGlobal = isGlobal;
+  state.editingContractSlug = existing ? existing.slug : null;
+  state.focusedContractSourceInput = null;
+  document.getElementById("contractModalTitle").textContent = existing
+    ? `Edit ${isGlobal ? "Global" : "Tenant"} Contract: ${existing.slug}`
+    : `New ${isGlobal ? "Global" : "Tenant"} Token Contract`;
+  const slugEl = document.getElementById("tcSlug");
+  slugEl.value = existing ? existing.slug : "";
+  slugEl.disabled = Boolean(existing);
+  document.getElementById("tcDisplayName").value = existing ? existing.display_name || "" : "";
+
+  const extEl = document.getElementById("tcExtends");
+  const extOpts = ['<option value="">None</option>'];
+  if (!isGlobal) {
+    for (const gc of state.globalContracts) {
+      const ref = `global:${gc.slug}`;
+      extOpts.push(`<option value="${esc(ref)}">${esc(ref)}</option>`);
+    }
+  }
+  extEl.innerHTML = extOpts.join("");
+  extEl.value = existing?.extends || "";
+  extEl.disabled = isGlobal;
+
+  const list = document.getElementById("tcRulesList");
+  list.innerHTML = "";
+  const rules = existing?.claims || [];
+  if (rules.length === 0) {
+    addContractRuleRow();
+  } else {
+    for (const r of rules) {
+      addContractRuleRow(r);
+    }
+  }
+  renderAttributeAssistant();
+  openModal("contractModal");
+}
+
+function addContractRuleRow(rule = null) {
+  const list = document.getElementById("tcRulesList");
+  const row = document.createElement("div");
+  row.className = "tc-rule-row";
+  row.style.cssText =
+    "display:grid;grid-template-columns:1.1fr 0.85fr 0.85fr 0.75fr 0.7fr 1.8fr auto;gap:0.4rem;align-items:center;padding:0.45rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);";
+
+  const srcKind = rule?.source?.kind || "path";
+  let srcVal = "";
+  if (rule?.source) {
+    srcVal =
+      srcKind === "static"
+        ? JSON.stringify(rule.source.value)
+        : String(rule.source.value ?? "");
+  }
+
+  row.innerHTML = `
+    <input class="tc-r-name" type="text" placeholder="claim_name" value="${esc(rule?.name || "")}" />
+    <select class="tc-r-target">
+      <option value="access_token" ${rule?.target === "access_token" || !rule?.target ? "selected" : ""}>access_token</option>
+      <option value="id_token" ${rule?.target === "id_token" ? "selected" : ""}>id_token</option>
+      <option value="both" ${rule?.target === "both" ? "selected" : ""}>both</option>
+    </select>
+    <select class="tc-r-type">
+      <option value="string" ${rule?.claim_type === "string" || !rule?.claim_type ? "selected" : ""}>string</option>
+      <option value="bool" ${rule?.claim_type === "bool" ? "selected" : ""}>bool</option>
+      <option value="int" ${rule?.claim_type === "int" ? "selected" : ""}>int</option>
+      <option value="string_list" ${rule?.claim_type === "string_list" ? "selected" : ""}>string_list</option>
+      <option value="json" ${rule?.claim_type === "json" ? "selected" : ""}>json</option>
+    </select>
+    <input class="tc-r-scope" type="text" placeholder="scope (opt)" value="${esc(rule?.required_scope || "")}" />
+    <select class="tc-r-kind">
+      <option value="path" ${srcKind === "path" ? "selected" : ""}>path</option>
+      <option value="cel" ${srcKind === "cel" ? "selected" : ""}>cel</option>
+      <option value="static" ${srcKind === "static" ? "selected" : ""}>static</option>
+    </select>
+    <input class="tc-r-val" type="text" placeholder="user.attributes.dept or CEL expr" style="font-family:monospace;" value="${esc(srcVal)}" />
+    <div style="display:flex;gap:0.3rem;align-items:center;">
+      <label title="Required claim" style="margin:0;font-size:0.75rem;display:flex;align-items:center;gap:0.2rem;">
+        <input class="tc-r-req" type="checkbox" ${rule?.required ? "checked" : ""} /> req
+      </label>
+      <button type="button" class="btn btn-danger btn-sm" onclick="this.closest('.tc-rule-row').remove()">✕</button>
+    </div>
+  `;
+
+  const valInput = row.querySelector(".tc-r-val");
+  valInput.addEventListener("focus", () => {
+    state.focusedContractSourceInput = valInput;
+  });
+  list.appendChild(row);
+}
+
+function discoverAvailableAttributes() {
+  const coreUser = [
+    { path: "user.id", claim: "user_id", type: "string", hint: "Local/JIT User UUID" },
+    { path: "user.email", claim: "email", type: "string", hint: "Verified email" },
+    { path: "user.email_verified", claim: "email_verified", type: "bool", hint: "Boolean" },
+    { path: "user.display_name", claim: "name", type: "string", hint: "Display name" },
+    { path: "groups", claim: "groups", type: "string_list", hint: "Tenant group names" },
+  ];
+
+  const localUserAttrKeys = new Set();
+  for (const u of state.users || []) {
+    if (u.attributes && typeof u.attributes === "object") {
+      for (const k of Object.keys(u.attributes)) {
+        localUserAttrKeys.add(k);
+      }
+    }
+  }
+  const localUserAttrs = Array.from(localUserAttrKeys)
+    .sort()
+    .map((k) => ({
+      path: `user.attributes.${k}`,
+      claim: k,
+      type: "json",
+      hint: "Local user attribute",
+    }));
+
+  const fedAttrs = [];
+  const seenFed = new Set();
+  for (const idp of state.idps || []) {
+    for (const m of idp.attribute_mapping || []) {
+      const targetKey = `user.attributes.${m.target_attribute}`;
+      if (!seenFed.has(`${idp.slug}:${targetKey}`)) {
+        seenFed.add(`${idp.slug}:${targetKey}`);
+        fedAttrs.push({
+          path: targetKey,
+          claim: m.target_attribute,
+          type: "string",
+          hint: `IdP "${idp.slug}" ← ${m.source_claim}`,
+        });
+      }
+      const rawKey = `upstream_claims.${m.source_claim}`;
+      if (!seenFed.has(`${idp.slug}:${rawKey}`)) {
+        seenFed.add(`${idp.slug}:${rawKey}`);
+        fedAttrs.push({
+          path: rawKey,
+          claim: m.source_claim,
+          type: "json",
+          hint: `Raw IdP "${idp.slug}" claim`,
+        });
+      }
+    }
+  }
+
+  const tenantAndClient = [
+    { path: "tenant.id", claim: "tenant_id", type: "string", hint: "Tenant UUID" },
+    { path: "tenant.slug", claim: "tenant_slug", type: "string", hint: "Tenant slug" },
+    { path: "tenant.display_name", claim: "tenant_name", type: "string", hint: "Tenant name" },
+    { path: "client.id", claim: "azp_client", type: "string", hint: "Client ID" },
+    { path: "client.kind", claim: "client_kind", type: "string", hint: "public | confidential" },
+    { path: "request.grant_type", claim: "grant_type", type: "string", hint: "OAuth grant type" },
+    { path: "request.scopes", claim: "scopes", type: "string_list", hint: "Granted scopes" },
+  ];
+  const tAttrs = state.settings?.attributes || {};
+  for (const k of Object.keys(tAttrs).sort()) {
+    tenantAndClient.push({
+      path: `tenant.attributes.${k}`,
+      claim: k,
+      type: "json",
+      hint: "Tenant attribute",
+    });
+  }
+
+  return [
+    { title: "Local User Store (Core)", items: coreUser },
+    { title: "Local User Custom Attributes (user.attributes.*)", items: localUserAttrs },
+    { title: "Federated Identity Providers (Mapped & Upstream Claims)", items: fedAttrs },
+    { title: "Tenant, Client & Request", items: tenantAndClient },
+  ];
+}
+
+function renderAttributeAssistant() {
+  const container = document.getElementById("tcAttributeAssistant");
+  if (!container) return;
+  const groups = discoverAvailableAttributes();
+  container.innerHTML = groups
+    .map((g) => {
+      const pills = g.items.length
+        ? g.items
+          .map(
+            (item) => `<button type="button" class="btn btn-secondary btn-sm"
+                title="${esc(item.hint)} (${esc(item.type)})"
+                onclick="applyDiscoveredAttribute('${esc(item.path)}', '${esc(item.claim)}', '${esc(item.type)}')">
+                <code>${esc(item.path)}</code>
+                <span style="color:var(--muted);font-size:0.72rem;margin-left:0.25rem;">${esc(item.hint)}</span>
+              </button>`,
+          )
+          .join("")
+        : '<span style="color:var(--muted);font-size:0.78rem;">None discovered yet in this tenant.</span>';
+      return `<div>
+        <div style="font-size:0.78rem;font-weight:600;color:var(--muted);margin-bottom:0.25rem;">${esc(g.title)}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:0.35rem;">${pills}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+function applyDiscoveredAttribute(path, claimName, claimType) {
+  const focused = state.focusedContractSourceInput;
+  if (focused && document.body.contains(focused)) {
+    const row = focused.closest(".tc-rule-row");
+    const kind = row?.querySelector(".tc-r-kind")?.value;
+    if (kind === "cel") {
+      const pos = focused.selectionStart ?? focused.value.length;
+      focused.value = focused.value.slice(0, pos) + path + focused.value.slice(pos);
+    } else {
+      focused.value = path;
+      if (row && !row.querySelector(".tc-r-name").value.trim()) {
+        row.querySelector(".tc-r-name").value = claimName;
+      }
+    }
+    focused.focus();
+    return;
+  }
+  addContractRuleRow({
+    name: claimName,
+    target: "access_token",
+    claim_type: claimType,
+    required: false,
+    required_scope: null,
+    source: { kind: "path", value: path },
+  });
+}
+
+function insertCelSnippet(kind) {
+  let expr = "";
+  let name = "";
+  let claimType = "string";
+  if (kind === "filter_groups") {
+    name = "roles";
+    claimType = "string_list";
+    expr = "groups.filter(g, g.startsWith('app:')).map(g, g.substring(4))";
+  } else if (kind === "has_fallback") {
+    name = "department";
+    claimType = "string";
+    expr = "has(user.attributes.dept) ? user.attributes.dept : 'general'";
+  } else if (kind === "has_scope") {
+    name = "can_bill";
+    claimType = "bool";
+    expr = "'billing:write' in request.scopes";
+  }
+  addContractRuleRow({
+    name,
+    target: "access_token",
+    claim_type: claimType,
+    required: false,
+    required_scope: null,
+    source: { kind: "cel", value: expr },
+  });
+}
+
+async function submitContract() {
+  const slug = document.getElementById("tcSlug").value.trim();
+  if (!slug) return toast("Contract slug is required.", true);
+  const displayName = document.getElementById("tcDisplayName").value.trim() || slug;
+  const extendsRef = document.getElementById("tcExtends").value || null;
+  const rows = Array.from(document.querySelectorAll("#tcRulesList .tc-rule-row"));
+  const claims = [];
+  for (const row of rows) {
+    const name = row.querySelector(".tc-r-name").value.trim();
+    const valRaw = row.querySelector(".tc-r-val").value.trim();
+    if (!name && !valRaw) continue;
+    const kind = row.querySelector(".tc-r-kind").value;
+    let sourceValue = valRaw;
+    if (kind === "static") {
+      try {
+        sourceValue = JSON.parse(valRaw);
+      } catch {
+        sourceValue = valRaw;
+      }
+    }
+    claims.push({
+      name,
+      target: row.querySelector(".tc-r-target").value,
+      claim_type: row.querySelector(".tc-r-type").value,
+      required: row.querySelector(".tc-r-req").checked,
+      required_scope: row.querySelector(".tc-r-scope").value.trim() || null,
+      source: { kind, value: sourceValue },
+    });
+  }
+
+  const endpoint = state.editingContractGlobal
+    ? `/global-contracts/${encodeURIComponent(slug)}`
+    : `/contracts/${encodeURIComponent(slug)}`;
+
+  await api(endpoint, {
+    method: "PUT",
+    body: JSON.stringify({
+      display_name: displayName,
+      extends: extendsRef,
+      claims,
+    }),
+  });
+  closeModal("contractModal");
+  toast("Token contract saved and CEL validated.");
+  await refreshAll();
+}
+
+async function deleteContract(slug) {
+  await api(`/contracts/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  toast(`Deleted contract ${slug}.`);
+  await refreshAll();
+}
+
+function openContractTestModal(slug, isGlobal) {
+  state.testingContractSlug = slug;
+  state.testingContractGlobal = isGlobal;
+  document.getElementById("contractTestTitle").textContent = `Dry-Run Test: ${isGlobal ? "global:" : ""}${slug}`;
+  document.getElementById("tctResultBox").style.display = "none";
+
+  const userSel = document.getElementById("tctUserSelect");
+  userSel.innerHTML = (state.users || [])
+    .map((u) => `<option value="${esc(u.id)}">${esc(u.email)}</option>`)
+    .join("");
+  const clientSel = document.getElementById("tctClientSelect");
+  clientSel.innerHTML = (state.clients || [])
+    .map((c) => `<option value="${esc(c.id)}">${esc(c.id)} (${esc(c.name)})</option>`)
+    .join("");
+
+  populateTestAuthContext();
+  openModal("contractTestModal");
+}
+
+function populateTestAuthContext() {
+  const userId = document.getElementById("tctUserSelect").value;
+  const clientId = document.getElementById("tctClientSelect").value || "test-client";
+  const scopes = document.getElementById("tctScopes").value.split(/\s+/).filter(Boolean);
+  const user = (state.users || []).find((u) => u.id === userId) || null;
+  const client = (state.clients || []).find((c) => c.id === clientId) || null;
+  const tenantObj = (state.tenants || []).find((t) => t.slug === state.tenant) || {};
+
+  const ctx = {
+    stage: "pre_token_issue",
+    tenant_id: tenantObj.id || "00000000-0000-0000-0000-000000000000",
+    tenant_slug: state.tenant,
+    tenant: {
+      id: tenantObj.id || "00000000-0000-0000-0000-000000000000",
+      slug: state.tenant,
+      display_name: tenantObj.display_name || state.tenant,
+      issuer: tenantObj.issuer || `http://localhost:8080/t/${state.tenant}`,
+      attributes: state.settings?.attributes || {},
+    },
+    client: client
+      ? {
+        id: client.id,
+        name: client.name,
+        kind: client.kind,
+        allowed_resources: (client.resource_policy?.rules || []).map((r) => r.resource_identifier),
+        software_id: null,
+      }
+      : null,
+    request: {
+      client_id: clientId,
+      grant_type: "authorization_code",
+      scopes,
+    },
+    user: user
+      ? {
+        id: user.id,
+        email: user.email,
+        email_verified: user.email_verified,
+        display_name: user.display_name || null,
+        attributes: user.attributes || {},
+      }
+      : null,
+    groups: user ? user.groups || [] : [],
+    upstream_claims: null,
+    access_token_claims: {},
+    id_token_claims: {},
+    rest_response: null,
+    denied_reason: null,
+  };
+  document.getElementById("tctContextJson").value = JSON.stringify(ctx, null, 2);
+}
+
+async function runContractTest() {
+  let ctx;
+  try {
+    ctx = JSON.parse(document.getElementById("tctContextJson").value);
+  } catch {
+    return toast("Invalid AuthContext JSON.", true);
+  }
+  const res = await api(`/contracts/${encodeURIComponent(state.testingContractSlug)}/test`, {
+    method: "POST",
+    body: JSON.stringify({
+      global: state.testingContractGlobal,
+      context: ctx,
+    }),
+  });
+  document.getElementById("tctResultJson").textContent = JSON.stringify(res, null, 2);
+  document.getElementById("tctResultBox").style.display = "block";
+}
+
+// --- Tenant Resources (RFC 8707) & Client Resource Rules ---
+
+function renderResources() {
+  const tbody = document.getElementById("resourcesTable");
+  if (!tbody) return;
+  tbody.innerHTML = (state.resources || []).map((r) => `
+    <tr>
+      <td><code>${r.identifier}</code></td>
+      <td>${r.name || "-"}</td>
+      <td><code>${r.allowed_scopes || "*"}</code></td>
+      <td>${r.token_ttl_secs ?? "Tenant default"}</td>
+      <td><code>${r.token_contract || "-"}</code></td>
+      <td><span class="badge ${r.enabled ? "badge-green" : "badge-slate"}">${r.enabled ? "Enabled" : "Disabled"}</span></td>
+      <td>
+        <button class="btn btn-secondary btn-sm" onclick="editResource('${r.id}')">Edit</button>
+        <button class="btn btn-secondary btn-sm" onclick="deleteResource('${r.id}')">Delete</button>
+      </td>
+    </tr>
+  `).join("") || '<tr><td colspan="7" style="color:var(--muted);">No resources registered for this tenant yet.</td></tr>';
+}
+
+function populateResourceContractDropdown(selected = "") {
+  const sel = document.getElementById("rTokenContract");
+  if (!sel) return;
+  const opts = ['<option value="">Default (Tenant / Client)</option>'];
+  (state.contracts || []).forEach((c) => {
+    const val = `tenant:${c.slug}`;
+    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Tenant: ${c.slug}</option>`);
+  });
+  (state.globalContracts || []).forEach((c) => {
+    const val = `global:${c.slug}`;
+    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Global: ${c.slug}</option>`);
+  });
+  sel.innerHTML = opts.join("");
+}
+
+function openResourceModal(existing = null) {
+  document.getElementById("resourceModalTitle").textContent = existing
+    ? `Edit Resource: ${existing.identifier}`
+    : "Create Tenant Resource";
+  document.getElementById("rId").value = existing?.id || "";
+  document.getElementById("rIdentifier").value = existing?.identifier || "";
+  document.getElementById("rIdentifier").disabled = !!existing;
+  document.getElementById("rName").value = existing?.name || "";
+  document.getElementById("rDescription").value = existing?.description || "";
+  document.getElementById("rAllowedScopes").value = existing?.allowed_scopes || "";
+  document.getElementById("rTokenTtl").value = existing?.token_ttl_secs ?? "";
+  populateResourceContractDropdown(existing?.token_contract || "");
+  document.getElementById("rEnabled").checked = existing ? existing.enabled : true;
+  openModal("resourceModal");
+}
+
+function editResource(id) {
+  const found = (state.resources || []).find((r) => r.id === id);
+  if (found) openResourceModal(found);
+}
+
+async function saveResource() {
+  const id = document.getElementById("rId").value.trim() || null;
+  const ttlRaw = document.getElementById("rTokenTtl").value.trim();
+  const payload = {
+    id,
+    identifier: document.getElementById("rIdentifier").value.trim(),
+    name: document.getElementById("rName").value.trim(),
+    description: document.getElementById("rDescription").value.trim(),
+    allowed_scopes: document.getElementById("rAllowedScopes").value.trim(),
+    token_ttl_secs: ttlRaw ? Number(ttlRaw) : null,
+    token_contract: document.getElementById("rTokenContract").value || null,
+    enabled: document.getElementById("rEnabled").checked,
+  };
+  await api("/resources", { method: "POST", body: JSON.stringify(payload) });
+  closeModal("resourceModal");
+  toast("Resource saved.");
+  await refreshAll();
+}
+
+async function deleteResource(id) {
+  if (!confirm("Delete this tenant resource?")) return;
+  await api(`/resources/${encodeURIComponent(id)}`, { method: "DELETE" });
+  toast("Resource deleted.");
+  await refreshAll();
+}
+
+function updateClientResourcePolicyVisibility() {
+  const mode = document.getElementById("cResourcePolicyMode")?.value || "inherit_tenant_default";
+  const sec = document.getElementById("cResourceRulesSection");
+  if (sec) {
+    sec.style.display = (mode === "allow_list" || mode === "deny_list") ? "" : "none";
+  }
+}
+
+function addClientResourceRuleRow(rule = null) {
+  const container = document.getElementById("cResourceRulesContainer");
+  if (!container) return;
+  const row = document.createElement("div");
+  row.className = "client-resource-rule-row";
+  row.style.cssText = "display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:0.4rem;align-items:center;";
+  const datalistId = `res-options-${Math.random().toString(36).slice(2, 8)}`;
+  const optionsHtml = (state.resources || [])
+    .map((r) => `<option value="${r.identifier}">${r.name || r.identifier}</option>`)
+    .join("");
+  const scopesVal = Array.isArray(rule?.allowed_scopes)
+    ? rule.allowed_scopes.join(" ")
+    : (typeof rule?.allowed_scopes === "string" ? rule.allowed_scopes : "");
+  const grantsVal = Array.isArray(rule?.allowed_grants) ? rule.allowed_grants.join(", ") : "";
+  row.innerHTML = `
+    <div>
+      <input type="text" class="crr-id" list="${datalistId}" placeholder="Resource identifier" value="${rule?.resource_identifier || ""}" />
+      <datalist id="${datalistId}">${optionsHtml}</datalist>
+    </div>
+    <input type="text" class="crr-scopes" placeholder="Scopes override (space-sep)" value="${scopesVal}" />
+    <input type="text" class="crr-grants" placeholder="Grants override (comma-sep)" value="${grantsVal}" />
+    <button type="button" class="btn btn-secondary btn-sm" onclick="this.parentElement.remove()">✕</button>
+  `;
+  container.appendChild(row);
+}
+
+function collectClientResourcePolicy() {
+  const mode = document.getElementById("cResourcePolicyMode")?.value || "inherit_tenant_default";
+  const rows = Array.from(document.querySelectorAll("#cResourceRulesContainer .client-resource-rule-row"));
+  const rules = rows
+    .map((row) => {
+      const resource_identifier = row.querySelector(".crr-id").value.trim();
+      if (!resource_identifier) return null;
+      const scopesRaw = row.querySelector(".crr-scopes").value.trim();
+      const grantsRaw = row.querySelector(".crr-grants").value.trim();
+      const allowed_scopes = scopesRaw ? scopesRaw.split(/\s+/).filter(Boolean) : null;
+      const allowed_grants = grantsRaw ? grantsRaw.split(",").map((s) => s.trim()).filter(Boolean) : null;
+      return { resource_identifier, allowed_scopes, allowed_grants };
+    })
+    .filter(Boolean);
+  return { mode, rules };
 }
 
 async function init() {

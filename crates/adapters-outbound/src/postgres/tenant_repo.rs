@@ -219,4 +219,3 @@ impl GlobalScopeRepository for PostgresGlobalScopeRepository {
         Ok(res.rows_affected() > 0)
     }
 }
-

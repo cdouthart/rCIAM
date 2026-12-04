@@ -54,7 +54,10 @@ impl KeyManagerService {
     }
 
     /// Generates and saves a new `Active` key, adding it to the tenant's active key set.
-    pub async fn generate_active_key(&self, tenant_id: TenantId) -> Result<SigningKey, DomainError> {
+    pub async fn generate_active_key(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<SigningKey, DomainError> {
         let kid = KeyId::parse(format!("k-{}", Uuid::new_v4().simple()))?;
         let new_key = self
             .signer
@@ -67,11 +70,7 @@ impl KeyManagerService {
 
     /// Deactivates a specific `Active` key, transitioning it to `Retiring` for the tenant's grace period.
     /// It will no longer be used to sign tokens, but remains in JWKS until `retires_at`.
-    pub async fn deactivate_key(
-        &self,
-        tenant: &Tenant,
-        key_id: &KeyId,
-    ) -> Result<(), DomainError> {
+    pub async fn deactivate_key(&self, tenant: &Tenant, key_id: &KeyId) -> Result<(), DomainError> {
         let grace = i64::try_from(tenant.settings.key_grace_period_secs).unwrap_or(86_400);
         let retires_at = Utc::now() + Duration::seconds(grace);
         let updated = self.keys.deactivate(tenant.id, key_id, retires_at).await?;
@@ -90,7 +89,10 @@ impl KeyManagerService {
         let grace = i64::try_from(tenant.settings.key_grace_period_secs).unwrap_or(86_400);
         let retires_at = Utc::now() + Duration::seconds(grace);
         for active in self.keys.list_active(tenant.id).await? {
-            let _ = self.keys.deactivate(tenant.id, &active.id, retires_at).await?;
+            let _ = self
+                .keys
+                .deactivate(tenant.id, &active.id, retires_at)
+                .await?;
         }
         self.invalidate_tenant(tenant.id);
         self.generate_active_key(tenant.id).await

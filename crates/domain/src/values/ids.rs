@@ -9,7 +9,9 @@ use crate::error::DomainError;
 macro_rules! uuid_newtype {
     ($name:ident, $doc:expr) => {
         #[doc = $doc]
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
         #[serde(transparent)]
         pub struct $name(Uuid);
 
@@ -118,7 +120,12 @@ pub struct KeyId(String);
 impl KeyId {
     pub fn parse(raw: impl Into<String>) -> Result<Self, DomainError> {
         let s = raw.into();
-        if s.is_empty() || s.len() > 128 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if s.is_empty()
+            || s.len() > 128
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err(DomainError::Validation(
                 "key_id must be 1..=128 ASCII alphanumeric, '-', or '_' characters".into(),
             ));
@@ -151,4 +158,3 @@ impl fmt::Display for KeyId {
         f.write_str(&self.0)
     }
 }
-

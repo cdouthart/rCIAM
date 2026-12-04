@@ -14,15 +14,17 @@ use uuid::Uuid;
 
 use rciam_application::{AdminService, BootstrapManifest};
 use rciam_domain::error::DomainError;
-use rciam_domain::models::auth_context::TenantHookScripts;
+use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
     OidcIdpConfig, SamlIdpConfig,
 };
+use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::tenant::TenantSettings;
+use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
 use rciam_domain::values::ids::{ClientId, GroupId, KeyId, UserId};
-use rciam_domain::values::oauth::{GrantType, ScopeSet};
+use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
 
 use crate::error::AppError;
@@ -59,12 +61,15 @@ pub struct ClientSummaryDto {
     #[schema(value_type = Vec<String>)]
     pub allowed_grants: BTreeSet<GrantType>,
     pub allowed_scopes: String,
-    pub allowed_resources: Vec<String>,
+    #[schema(value_type = Object)]
+    pub resource_policy: ClientResourcePolicy,
     pub consent_required: bool,
     pub dpop_bound_access_tokens: bool,
     pub enabled: bool,
     #[schema(value_type = Object)]
     pub obo_policy: ClientOboPolicy,
+    #[serde(default)]
+    pub token_contract: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
 }
@@ -86,7 +91,8 @@ pub struct UpsertClientRequest {
     #[serde(default)]
     pub allowed_scopes: String,
     #[serde(default)]
-    pub allowed_resources: Vec<String>,
+    #[schema(value_type = Object)]
+    pub resource_policy: ClientResourcePolicy,
     #[serde(default = "default_true")]
     pub consent_required: bool,
     #[serde(default)]
@@ -96,6 +102,8 @@ pub struct UpsertClientRequest {
     #[serde(default)]
     #[schema(value_type = Object)]
     pub obo_policy: ClientOboPolicy,
+    #[serde(default)]
+    pub token_contract: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
 }
@@ -128,11 +136,12 @@ pub async fn list_clients(
                 redirect_uris: c.redirect_uris.into_iter().map(String::from).collect(),
                 allowed_grants: c.allowed_grants,
                 allowed_scopes: c.allowed_scopes.to_space_delimited(),
-                allowed_resources: c.allowed_resources,
+                resource_policy: c.resource_policy,
                 consent_required: c.consent_required,
                 dpop_bound_access_tokens: c.dpop_bound_access_tokens,
                 enabled: c.enabled,
                 obo_policy: c.obo_policy,
+                token_contract: c.token_contract.map(|r| r.to_string()),
                 jwks: c.jwks,
                 jwks_uri: c.jwks_uri,
             })
@@ -173,6 +182,13 @@ pub async fn upsert_client(
         .into_iter()
         .map(RedirectUri::parse)
         .collect::<Result<Vec<_>, _>>()?;
+    let token_contract = match body.token_contract {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(ContractRef::parse(&raw).map_err(DomainError::Validation)?)
+        }
+        Some(_) => None,
+        None => existing.as_ref().and_then(|c| c.token_contract.clone()),
+    };
     let client = Client {
         id: client_id,
         tenant_id: tenant.id,
@@ -180,18 +196,21 @@ pub async fn upsert_client(
         kind: body.kind,
         auth_method: body.auth_method,
         secret_hash,
-        jwks: body.jwks.or_else(|| existing.as_ref().and_then(|c| c.jwks.clone())),
+        jwks: body
+            .jwks
+            .or_else(|| existing.as_ref().and_then(|c| c.jwks.clone())),
         jwks_uri: body
             .jwks_uri
             .or_else(|| existing.as_ref().and_then(|c| c.jwks_uri.clone())),
         redirect_uris,
         allowed_grants: body.allowed_grants,
         allowed_scopes: ScopeSet::parse_space_delimited(&body.allowed_scopes)?,
-        allowed_resources: body.allowed_resources,
+        resource_policy: body.resource_policy,
         consent_required: body.consent_required,
         dpop_bound_access_tokens: body.dpop_bound_access_tokens,
         enabled: body.enabled,
         obo_policy: body.obo_policy,
+        token_contract,
         software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
         client_secret_expires_at: existing.as_ref().and_then(|c| c.client_secret_expires_at),
         created_at: existing.map_or(now, |c| c.created_at),
@@ -212,6 +231,8 @@ pub struct UserSummaryDto {
     pub group_ids: Vec<Uuid>,
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
+    #[schema(value_type = Object)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -222,6 +243,9 @@ pub struct CreateUserRequest {
     #[serde(default)]
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -271,6 +295,7 @@ pub async fn list_users(
                 groups: user_groups.iter().map(|g| g.name.clone()).collect(),
                 group_ids: user_groups.iter().map(|g| g.id.as_uuid()).collect(),
                 tags: u.tags,
+                attributes: u.attributes,
             }
         })
         .collect();
@@ -318,6 +343,7 @@ pub async fn create_user(
             groups: vec![],
             group_ids: vec![],
             tags: user.tags,
+            attributes: user.attributes,
         }),
     ))
 }
@@ -326,6 +352,8 @@ pub async fn create_user(
 pub struct SetUserTagsRequest {
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
+    #[schema(value_type = Object)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Replaces runtime selection tags on a user.
@@ -1026,7 +1054,13 @@ pub async fn upsert_global_scope(
     State(admin): State<AdminService>,
     _auth: Authorized<GlobalAdmin>,
     Json(body): Json<UpsertGlobalScopeRequest>,
-) -> Result<(StatusCode, Json<rciam_domain::models::tenant::ScopeDefinition>), AppError> {
+) -> Result<
+    (
+        StatusCode,
+        Json<rciam_domain::models::tenant::ScopeDefinition>,
+    ),
+    AppError,
+> {
     let scope = admin
         .upsert_global_scope(body.name, body.description)
         .await?;
@@ -1059,10 +1093,9 @@ pub async fn delete_global_scope(
         .ok_or_else(|| DomainError::Validation("missing scope name".into()))?;
     let deleted = admin.delete_global_scope(name).await?;
     if !deleted {
-        return Err(DomainError::Validation(format!(
-            "global custom scope '{name}' not found"
-        ))
-        .into());
+        return Err(
+            DomainError::Validation(format!("global custom scope '{name}' not found")).into(),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1264,3 +1297,424 @@ fn detect_export_format(
     Ok(ConfigFormat::Json)
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TokenContractDto {
+    pub id: String,
+    pub scope: String,
+    pub slug: String,
+    pub display_name: String,
+    pub extends: Option<String>,
+    #[schema(value_type = Vec<Object>)]
+    pub claims: Vec<ContractClaimRule>,
+    pub version: i64,
+}
+
+impl From<TokenContract> for TokenContractDto {
+    fn from(c: TokenContract) -> Self {
+        Self {
+            id: c.id.to_string(),
+            scope: if c.tenant_id.is_some() {
+                "tenant".into()
+            } else {
+                "global".into()
+            },
+            slug: c.slug,
+            display_name: c.display_name,
+            extends: c.extends.map(|r| r.to_string()),
+            claims: c.claims,
+            version: c.version,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertTokenContractRequest {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub extends: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub claims: Vec<ContractClaimRule>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestTokenContractRequest {
+    #[serde(default)]
+    pub global: bool,
+    #[schema(value_type = Object)]
+    pub context: AuthContext,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TestTokenContractResponse {
+    pub access_token_claims: serde_json::Map<String, serde_json::Value>,
+    pub id_token_claims: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Lists tenant-scoped token contracts.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/contracts",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant token contracts", body = [TokenContractDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_contracts(
+    auth: Authorized<TenantAdmin>,
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<TokenContractDto>>, AppError> {
+    let _ = auth;
+    let items = admin.list_contracts(Some(tenant.id)).await?;
+    Ok(Json(
+        items.into_iter().map(TokenContractDto::from).collect(),
+    ))
+}
+
+/// Lists global token contracts.
+#[utoipa::path(
+    get,
+    path = "/admin/global-contracts",
+    tag = "admin",
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Global token contracts", body = [TokenContractDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_global_contracts(
+    auth: Authorized<GlobalAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<TokenContractDto>>, AppError> {
+    let _ = auth;
+    let items = admin.list_contracts(None).await?;
+    Ok(Json(
+        items.into_iter().map(TokenContractDto::from).collect(),
+    ))
+}
+
+/// Creates or updates a tenant-scoped token contract (validating and type-checking CEL rules).
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/contracts/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Contract slug")
+    ),
+    request_body = UpsertTokenContractRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Saved token contract", body = TokenContractDto),
+        (status = 400, description = "Validation or CEL type error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_contract(
+    auth: Authorized<TenantAdmin>,
+    TenantContext(tenant): TenantContext,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertTokenContractRequest>,
+) -> Result<Json<TokenContractDto>, AppError> {
+    let _ = auth;
+    let slug = params
+        .get("slug")
+        .cloned()
+        .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
+    let extends = body
+        .extends
+        .as_deref()
+        .map(ContractRef::parse)
+        .transpose()
+        .map_err(DomainError::Validation)?;
+    let now = Utc::now();
+    let contract = TokenContract {
+        id: Uuid::new_v4(),
+        tenant_id: Some(tenant.id),
+        slug,
+        display_name: body.display_name,
+        extends,
+        claims: body.claims,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let saved = admin.upsert_contract(contract).await?;
+    Ok(Json(TokenContractDto::from(saved)))
+}
+
+/// Creates or updates a global token contract (requires `rciam:admin:global`).
+#[utoipa::path(
+    put,
+    path = "/admin/global-contracts/{slug}",
+    tag = "admin",
+    params(("slug" = String, Path, description = "Global contract slug")),
+    request_body = UpsertTokenContractRequest,
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Saved global token contract", body = TokenContractDto),
+        (status = 400, description = "Validation or CEL type error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_global_contract(
+    auth: Authorized<GlobalAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertTokenContractRequest>,
+) -> Result<Json<TokenContractDto>, AppError> {
+    let _ = auth;
+    let slug = params
+        .get("slug")
+        .cloned()
+        .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
+    let extends = body
+        .extends
+        .as_deref()
+        .map(ContractRef::parse)
+        .transpose()
+        .map_err(DomainError::Validation)?;
+    let now = Utc::now();
+    let contract = TokenContract {
+        id: Uuid::new_v4(),
+        tenant_id: None,
+        slug,
+        display_name: body.display_name,
+        extends,
+        claims: body.claims,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    let saved = admin.upsert_contract(contract).await?;
+    Ok(Json(TokenContractDto::from(saved)))
+}
+
+/// Deletes a tenant-scoped token contract.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/contracts/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Contract slug")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_contract(
+    auth: Authorized<TenantAdmin>,
+    TenantContext(tenant): TenantContext,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<StatusCode, AppError> {
+    let _ = auth;
+    let slug = params
+        .get("slug")
+        .cloned()
+        .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
+    if admin.delete_contract(Some(tenant.id), &slug).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(DomainError::Validation(format!("token contract '{slug}' not found")).into())
+    }
+}
+
+/// Dry-run evaluates a global or tenant token contract against a sample `AuthContext`.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/contracts/{slug}/test",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Contract slug")
+    ),
+    request_body = TestTokenContractRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Evaluated claims", body = TestTokenContractResponse),
+        (status = 400, description = "Evaluation error", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Contract not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn test_contract(
+    auth: Authorized<TenantAdmin>,
+    TenantContext(tenant): TenantContext,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+    Json(body): Json<TestTokenContractRequest>,
+) -> Result<Json<TestTokenContractResponse>, AppError> {
+    let _ = auth;
+    let slug = params
+        .get("slug")
+        .cloned()
+        .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
+    let scope_tenant = if body.global { None } else { Some(tenant.id) };
+    let evaluated = admin
+        .test_contract(scope_tenant, &slug, &body.context)
+        .await?;
+    Ok(Json(TestTokenContractResponse {
+        access_token_claims: evaluated.access_token_claims,
+        id_token_claims: evaluated.id_token_claims,
+    }))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ResourceDto {
+    pub id: Uuid,
+    pub identifier: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub allowed_scopes: String,
+    pub token_ttl_secs: Option<u64>,
+    pub token_contract: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<Resource> for ResourceDto {
+    fn from(r: Resource) -> Self {
+        Self {
+            id: r.id,
+            identifier: r.identifier.as_str().to_owned(),
+            name: r.name,
+            description: r.description,
+            enabled: r.enabled,
+            allowed_scopes: r.allowed_scopes.to_space_delimited(),
+            token_ttl_secs: r.token_ttl_secs,
+            token_contract: r.token_contract.map(|c| c.to_string()),
+            created_at: r.created_at.to_rfc3339(),
+            updated_at: r.updated_at.to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertResourceRequest {
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    pub identifier: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_scopes: String,
+    #[serde(default)]
+    pub token_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub token_contract: Option<String>,
+}
+
+/// Lists all tenant-level RFC 8707 Resource definitions.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/resources",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Tenant resources", body = [ResourceDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_resources(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<ResourceDto>>, AppError> {
+    let items = admin.list_resources(&auth.context()).await?;
+    Ok(Json(items.into_iter().map(ResourceDto::from).collect()))
+}
+
+/// Creates or updates a tenant-level RFC 8707 Resource definition.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/resources",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertResourceRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "Resource saved", body = ResourceDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn upsert_resource(
+    auth: Authorized<TenantAdmin>,
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertResourceRequest>,
+) -> Result<(StatusCode, Json<ResourceDto>), AppError> {
+    let identifier = ResourceIndicator::parse(body.identifier)?;
+    let name = if body.name.trim().is_empty() {
+        identifier.as_str().to_owned()
+    } else {
+        body.name.trim().to_owned()
+    };
+    let token_contract = match body.token_contract {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(ContractRef::parse(&raw).map_err(DomainError::Validation)?)
+        }
+        _ => None,
+    };
+    let now = Utc::now();
+    let resource = Resource {
+        id: body.id.unwrap_or_else(Uuid::new_v4),
+        tenant_id: tenant.id,
+        identifier,
+        name,
+        description: body.description,
+        enabled: body.enabled,
+        allowed_scopes: ScopeSet::parse_space_delimited(&body.allowed_scopes)?,
+        token_ttl_secs: body.token_ttl_secs,
+        token_contract,
+        created_at: now,
+        updated_at: now,
+    };
+    let saved = admin.upsert_resource(&auth.context(), &resource).await?;
+    Ok((StatusCode::CREATED, Json(ResourceDto::from(saved))))
+}
+
+/// Deletes a tenant-level RFC 8707 Resource definition by ID.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/resources/{id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("id" = Uuid, Path, description = "Resource ID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_resource(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<StatusCode, AppError> {
+    let raw_id = params
+        .get("id")
+        .ok_or_else(|| DomainError::Validation("missing resource id".into()))?;
+    let id = Uuid::parse_str(raw_id)
+        .map_err(|_| DomainError::Validation("invalid resource id".into()))?;
+    if admin.delete_resource(&auth.context(), id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(DomainError::Validation("resource not found".into()).into())
+    }
+}

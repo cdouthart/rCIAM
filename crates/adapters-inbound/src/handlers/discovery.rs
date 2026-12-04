@@ -54,4 +54,3 @@ pub async fn oauth_authorization_server(
         .unwrap_or_else(|_| default_global_scopes());
     Json(build_oidc_discovery_with_global_scopes(&tenant, &global_scopes).into())
 }
-

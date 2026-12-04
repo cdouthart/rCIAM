@@ -32,11 +32,12 @@ pub async fn healthz() -> Json<HealthResponse> {
         (status = 500, description = "Dependency unavailable", body = crate::error::ErrorResponseBody)
     )
 )]
-pub async fn readyz(State(tenants): State<TenantService>) -> Result<Json<HealthResponse>, AppError> {
+pub async fn readyz(
+    State(tenants): State<TenantService>,
+) -> Result<Json<HealthResponse>, AppError> {
     tenants.health_check().await?;
     Ok(Json(HealthResponse {
         status: "ok",
         database: "ok",
     }))
 }
-

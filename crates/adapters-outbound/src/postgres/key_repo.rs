@@ -162,4 +162,3 @@ impl KeyRepository for PostgresKeyRepository {
         Ok(())
     }
 }
-

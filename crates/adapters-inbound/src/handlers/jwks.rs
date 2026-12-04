@@ -27,4 +27,3 @@ pub async fn jwks(
     let doc = keys.jwks_document(tenant.id).await?;
     Ok(Json(doc.into()))
 }
-

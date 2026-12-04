@@ -28,4 +28,3 @@ pub fn spawn_workers(pool: PgPool) {
         }
     });
 }
-

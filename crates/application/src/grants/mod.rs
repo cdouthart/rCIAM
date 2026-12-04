@@ -16,13 +16,21 @@ use serde::Serialize;
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind};
 use rciam_domain::models::tenant::Tenant;
+use rciam_domain::models::token_contract::ContractRef;
+use rciam_domain::models::user::User;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
-use rciam_domain::ports::repositories::{CimdResolver, ClientRepository, TokenRepository};
+use rciam_domain::ports::repositories::{
+    CimdResolver, ClientRepository, ResourceRepository, TokenRepository,
+};
 use rciam_domain::values::ids::ClientId;
-use rciam_domain::values::oauth::{CodeVerifier, GrantType, ResourceIndicator, ScopeSet};
+use rciam_domain::values::oauth::{CodeVerifier, GrantType, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
 const JWT_BEARER_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+use crate::contracts::TokenContractService;
+use crate::hooks::HookPipeline;
+use crate::resources::ResourcePolicyService;
 
 /// Normalized input to `/oauth/token` after inbound parsing.
 #[derive(Debug, Clone)]
@@ -67,6 +75,8 @@ pub struct TokenRequestContext {
     pub actor_token_type: Option<String>,
     pub audience: Option<String>,
     pub resources: Vec<String>,
+    pub resource_ttl_secs: Option<u64>,
+    pub resource_token_contract: Option<ContractRef>,
     pub assertion: Option<String>,
     pub dpop_jkt: Option<String>,
 }
@@ -125,6 +135,7 @@ pub struct TokenService {
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     registry: GrantRegistry,
+    resource_policy: ResourcePolicyService,
 }
 
 impl TokenService {
@@ -144,7 +155,14 @@ impl TokenService {
             signer,
             hasher,
             registry,
+            resource_policy: ResourcePolicyService::without_repo(),
         }
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, repo: Arc<dyn ResourceRepository>) -> Self {
+        self.resource_policy = ResourcePolicyService::new(repo);
+        self
     }
 
     pub async fn exchange_token(
@@ -155,7 +173,10 @@ impl TokenService {
         if !tenant.settings.allowed_grants.contains(&input.grant_type) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnsupportedGrantType,
-                description: format!("grant_type '{}' is not enabled for tenant", input.grant_type),
+                description: format!(
+                    "grant_type '{}' is not enabled for tenant",
+                    input.grant_type
+                ),
             });
         }
 
@@ -191,13 +212,27 @@ impl TokenService {
             });
         }
 
-        let dpop_jkt = self.verify_dpop_for_token_request(&tenant, &client, &input).await?;
-        let resources = validate_resources(&tenant, &client, &input.resources)?;
+        let dpop_jkt = self
+            .verify_dpop_for_token_request(&tenant, &client, &input)
+            .await?;
+        let validated_resources = self
+            .resource_policy
+            .validate_request(
+                &tenant,
+                &client,
+                Some(input.grant_type.clone()),
+                input.scope.as_ref(),
+                &input.resources,
+            )
+            .await?;
 
-        let handler = self.registry.get(&input.grant_type).ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::UnsupportedGrantType,
-            description: format!("unsupported grant_type '{}'", input.grant_type),
-        })?;
+        let handler = self
+            .registry
+            .get(&input.grant_type)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::UnsupportedGrantType,
+                description: format!("unsupported grant_type '{}'", input.grant_type),
+            })?;
 
         handler
             .handle(TokenRequestContext {
@@ -214,7 +249,9 @@ impl TokenService {
                 actor_token: input.actor_token,
                 actor_token_type: input.actor_token_type,
                 audience: input.audience,
-                resources,
+                resources: validated_resources.identifiers,
+                resource_ttl_secs: validated_resources.min_ttl_secs,
+                resource_token_contract: validated_resources.token_contract,
                 assertion: input.assertion,
                 dpop_jkt,
             })
@@ -291,7 +328,9 @@ impl TokenService {
             }
         }
 
-        let ttl = i64::try_from(policy.proof_max_age_secs).unwrap_or(60).saturating_add(60);
+        let ttl = i64::try_from(policy.proof_max_age_secs)
+            .unwrap_or(60)
+            .saturating_add(60);
         let fresh = self
             .tokens
             .consume_dpop_jti(tenant.id, &claims.jti, Utc::now() + Duration::seconds(ttl))
@@ -331,14 +370,21 @@ impl TokenService {
                 Ok(())
             }
             ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
-                let provided = input.client_secret.as_ref().ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidClient,
-                    description: "client_secret is required".into(),
-                })?;
-                let stored_hash = client.secret_hash.as_ref().ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidClient,
-                    description: "client has no configured secret".into(),
-                })?;
+                let provided = input
+                    .client_secret
+                    .as_ref()
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClient,
+                        description: "client_secret is required".into(),
+                    })?;
+                let stored_hash =
+                    client
+                        .secret_hash
+                        .as_ref()
+                        .ok_or_else(|| DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidClient,
+                            description: "client has no configured secret".into(),
+                        })?;
                 if !self.hasher.verify_secret(provided, stored_hash).await? {
                     return Err(DomainError::OAuth {
                         code: OAuthErrorCode::InvalidClient,
@@ -354,12 +400,14 @@ impl TokenService {
                         description: "invalid or missing client_assertion_type".into(),
                     });
                 }
-                let assertion = input.client_assertion.as_deref().ok_or_else(|| {
-                    DomainError::OAuth {
-                        code: OAuthErrorCode::InvalidClient,
-                        description: "client_assertion is required".into(),
-                    }
-                })?;
+                let assertion =
+                    input
+                        .client_assertion
+                        .as_deref()
+                        .ok_or_else(|| DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidClient,
+                            description: "client_assertion is required".into(),
+                        })?;
                 let jwks = client.jwks.as_ref().ok_or_else(|| DomainError::OAuth {
                     code: OAuthErrorCode::InvalidClient,
                     description: "client has no registered JWKS for private_key_jwt".into(),
@@ -374,39 +422,6 @@ impl TokenService {
             }
         }
     }
-}
-
-/// Validates RFC 8707 `resource` identifiers against syntax rules and tenant/client allowlists.
-pub fn validate_resources(
-    tenant: &Tenant,
-    client: &Client,
-    raw_resources: &[String],
-) -> Result<Vec<String>, DomainError> {
-    let mut validated = Vec::with_capacity(raw_resources.len());
-    for raw in raw_resources {
-        let parsed = ResourceIndicator::parse(raw.as_str())?;
-        let val = parsed.as_str();
-        if !tenant.settings.allowed_resources.is_empty()
-            && !tenant.settings.allowed_resources.iter().any(|r| r == val)
-        {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::InvalidTarget,
-                description: format!("resource '{val}' is not allowed for tenant"),
-            });
-        }
-        if !client.allowed_resources.is_empty()
-            && !client.allowed_resources.iter().any(|r| r == val)
-        {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::InvalidTarget,
-                description: format!("resource '{val}' is not allowed for client"),
-            });
-        }
-        if !validated.iter().any(|existing| existing == val) {
-            validated.push(val.to_owned());
-        }
-    }
-    Ok(validated)
 }
 
 /// Downscopes requested `resources` against previously granted `granted_resources`
@@ -452,6 +467,41 @@ pub fn apply_dpop_binding(claims: &mut serde_json::Value, dpop_jkt: Option<&str>
     } else {
         "Bearer"
     }
+}
+
+/// Evaluates the effective `TokenContract` (if configured) and merges claims into `access_claims` / `id_claims`.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_token_contract(
+    contracts: Option<&TokenContractService>,
+    tenant: &Tenant,
+    client: &Client,
+    grant_type: GrantType,
+    scopes: &[String],
+    user: Option<&User>,
+    groups: &[String],
+    access_claims: &mut serde_json::Value,
+    id_claims: Option<&mut serde_json::Value>,
+) -> Result<(), DomainError> {
+    let Some(service) = contracts else {
+        return Ok(());
+    };
+    let auth_ctx = TokenContractService::build_auth_context(
+        tenant,
+        client,
+        Some(grant_type.as_str()),
+        scopes.to_vec(),
+        user,
+        groups.to_vec(),
+        None,
+    );
+    let evaluated = service
+        .resolve_and_evaluate(tenant, client, &auth_ctx)
+        .await?;
+    HookPipeline::merge_custom_claims(access_claims, &evaluated.access_token_claims);
+    if let Some(id_target) = id_claims {
+        HookPipeline::merge_custom_claims(id_target, &evaluated.id_token_claims);
+    }
+    Ok(())
 }
 
 /// Validates RFC 9449 sender-constrained access token binding (`cnf.jkt`, `DPoP` scheme, and `ath`)

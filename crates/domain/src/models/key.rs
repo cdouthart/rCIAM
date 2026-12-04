@@ -58,4 +58,3 @@ pub struct SigningKey {
     pub created_at: DateTime<Utc>,
     pub retires_at: Option<DateTime<Utc>>,
 }
-

@@ -18,8 +18,9 @@ use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
     BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest, EffectiveScopesDto,
     GroupSummaryDto, IdpSummaryDto, KeySummaryDto, OidcIdpSummaryDto, SetUserGroupsRequest,
-    SetUserTagsRequest, TenantSummaryDto, UpsertClientRequest, UpsertGlobalScopeRequest,
-    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UserSummaryDto,
+    SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
+    TokenContractDto, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
+    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
 };
 use crate::handlers::auth_ui::{LoginRequest, LoginResponse};
 use crate::handlers::oauth::{
@@ -90,6 +91,15 @@ impl Modify for SecurityAddon {
         admin::delete_global_scope,
         admin::import_config,
         admin::export_config,
+        admin::list_contracts,
+        admin::list_global_contracts,
+        admin::upsert_contract,
+        admin::upsert_global_contract,
+        admin::delete_contract,
+        admin::test_contract,
+        admin::list_resources,
+        admin::upsert_resource,
+        admin::delete_resource,
     ),
     components(schemas(
         HealthResponse,
@@ -121,7 +131,13 @@ impl Modify for SecurityAddon {
         UpsertTenantRequest,
         UpsertGlobalScopeRequest,
         EffectiveScopesDto,
-        BootstrapImportSummaryDto
+        BootstrapImportSummaryDto,
+        TokenContractDto,
+        UpsertTokenContractRequest,
+        TestTokenContractRequest,
+        TestTokenContractResponse,
+        admin::ResourceDto,
+        admin::UpsertResourceRequest
     ))
 )]
 pub struct ApiDoc;
@@ -150,7 +166,10 @@ where
             "/t/{tenant_slug}/auth/login",
             get(auth_ui::login_page).post(auth_ui::login),
         )
-        .route("/t/{tenant_slug}/auth/login/form", post(auth_ui::login_form))
+        .route(
+            "/t/{tenant_slug}/auth/login/form",
+            post(auth_ui::login_form),
+        )
         .route("/t/{tenant_slug}/oauth/token", post(oauth::token))
         .layer(axum::middleware::from_fn_with_state(
             rate_limiter,
@@ -191,7 +210,10 @@ where
         )
         .route("/oauth/authorize", get(oauth::authorize))
         .route("/oauth/consent", post(oauth::consent_submit))
-        .route("/oauth/device_authorization", post(oauth::device_authorization))
+        .route(
+            "/oauth/device_authorization",
+            post(oauth::device_authorization),
+        )
         .route(
             "/oauth/device",
             get(oauth::device_page).post(oauth::device_verify),
@@ -199,13 +221,22 @@ where
         .route("/oauth/revoke", post(oauth::revoke))
         .route("/oauth/userinfo", get(oauth::userinfo))
         .route("/oauth/register", post(oauth::register_client))
-        .route("/federation/oidc/{idp_slug}/login", get(federation::oidc_login))
+        .route(
+            "/federation/oidc/{idp_slug}/login",
+            get(federation::oidc_login),
+        )
         .route(
             "/federation/oidc/{idp_slug}/callback",
             get(federation::oidc_callback),
         )
-        .route("/federation/saml/{idp_slug}/login", get(federation::saml_login))
-        .route("/federation/saml/{idp_slug}/acs", post(federation::saml_acs))
+        .route(
+            "/federation/saml/{idp_slug}/login",
+            get(federation::saml_login),
+        )
+        .route(
+            "/federation/saml/{idp_slug}/acs",
+            post(federation::saml_acs),
+        )
         .route(
             "/federation/saml/{idp_slug}/metadata",
             get(federation::saml_metadata),
@@ -232,12 +263,12 @@ where
         )
         .route("/admin/keys", get(admin::list_keys))
         .route("/admin/keys/generate", post(admin::generate_key))
-        .route("/admin/keys/{key_id}/deactivate", post(admin::deactivate_key))
-        .route("/admin/keys/rotate", post(admin::rotate_key))
         .route(
-            "/admin/idps",
-            get(admin::list_idps).post(admin::upsert_idp),
+            "/admin/keys/{key_id}/deactivate",
+            post(admin::deactivate_key),
         )
+        .route("/admin/keys/rotate", post(admin::rotate_key))
+        .route("/admin/idps", get(admin::list_idps).post(admin::upsert_idp))
         .route(
             "/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
@@ -261,6 +292,17 @@ where
         )
         .route("/admin/config/import", post(admin::import_config))
         .route("/admin/config/export", get(admin::export_config))
+        .route("/admin/contracts", get(admin::list_contracts))
+        .route(
+            "/admin/contracts/{slug}",
+            axum::routing::put(admin::upsert_contract).delete(admin::delete_contract),
+        )
+        .route("/admin/contracts/{slug}/test", post(admin::test_contract))
+        .route("/admin/global-contracts", get(admin::list_global_contracts))
+        .route(
+            "/admin/global-contracts/{slug}",
+            axum::routing::put(admin::upsert_global_contract),
+        )
         .route(
             "/t/{tenant_slug}/.well-known/openid-configuration",
             get(discovery::openid_configuration),
@@ -270,7 +312,10 @@ where
             get(discovery::oauth_authorization_server),
         )
         .route("/t/{tenant_slug}/.well-known/jwks.json", get(jwks::jwks))
-        .route("/t/{tenant_slug}/auth/mfa/verify", post(auth_ui::mfa_verify_form))
+        .route(
+            "/t/{tenant_slug}/auth/mfa/verify",
+            post(auth_ui::mfa_verify_form),
+        )
         .route("/t/{tenant_slug}/auth/logout", post(auth_ui::logout))
         .route(
             "/t/{tenant_slug}/auth/passkey/start",
@@ -284,8 +329,14 @@ where
             "/t/{tenant_slug}/account/password",
             get(auth_ui::password_page).post(auth_ui::password_change),
         )
-        .route("/t/{tenant_slug}/account/security", get(auth_ui::security_page))
-        .route("/t/{tenant_slug}/account/mfa/totp/start", post(auth_ui::totp_start))
+        .route(
+            "/t/{tenant_slug}/account/security",
+            get(auth_ui::security_page),
+        )
+        .route(
+            "/t/{tenant_slug}/account/mfa/totp/start",
+            post(auth_ui::totp_start),
+        )
         .route(
             "/t/{tenant_slug}/account/mfa/totp/confirm",
             post(auth_ui::totp_confirm),
@@ -299,7 +350,10 @@ where
             post(auth_ui::passkey_reg_finish),
         )
         .route("/t/{tenant_slug}/oauth/authorize", get(oauth::authorize))
-        .route("/t/{tenant_slug}/oauth/consent", post(oauth::consent_submit))
+        .route(
+            "/t/{tenant_slug}/oauth/consent",
+            post(oauth::consent_submit),
+        )
         .route(
             "/t/{tenant_slug}/oauth/device_authorization",
             post(oauth::device_authorization),
@@ -355,12 +409,18 @@ where
             get(admin::list_groups).post(admin::upsert_group),
         )
         .route("/t/{tenant_slug}/admin/keys", get(admin::list_keys))
-        .route("/t/{tenant_slug}/admin/keys/generate", post(admin::generate_key))
+        .route(
+            "/t/{tenant_slug}/admin/keys/generate",
+            post(admin::generate_key),
+        )
         .route(
             "/t/{tenant_slug}/admin/keys/{key_id}/deactivate",
             post(admin::deactivate_key),
         )
-        .route("/t/{tenant_slug}/admin/keys/rotate", post(admin::rotate_key))
+        .route(
+            "/t/{tenant_slug}/admin/keys/rotate",
+            post(admin::rotate_key),
+        )
         .route(
             "/t/{tenant_slug}/admin/idps",
             get(admin::list_idps).post(admin::upsert_idp),
@@ -368,6 +428,26 @@ where
         .route(
             "/t/{tenant_slug}/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/contracts",
+            get(admin::list_contracts),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/contracts/{slug}",
+            axum::routing::put(admin::upsert_contract).delete(admin::delete_contract),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/contracts/{slug}/test",
+            post(admin::test_contract),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/resources",
+            get(admin::list_resources).post(admin::upsert_resource),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/resources/{id}",
+            axum::routing::delete(admin::delete_resource),
         )
         .route(
             "/t/{tenant_slug}/admin/tenants",
@@ -479,6 +559,7 @@ mod tests {
         EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment,
         WebAuthnCeremonyState,
     };
+    use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
     use rciam_domain::models::session::Session;
     use rciam_domain::models::tenant::{Tenant, TenantSettings};
     use rciam_domain::models::token::{
@@ -488,8 +569,8 @@ mod tests {
     use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
     use rciam_domain::ports::repositories::{
         CacheInvalidator, CimdResolver, ClientRepository, FederationRepository, KeyRepository,
-        MfaRepository, PasskeyRepository, SessionRepository, TenantRepository, TokenRepository,
-        UserRepository,
+        MfaRepository, PasskeyRepository, ResourceRepository, SessionRepository, TenantRepository,
+        TokenRepository, UserRepository,
     };
     use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
     use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -519,13 +600,83 @@ mod tests {
 
     struct InMemoryTenantRepo(RwLock<Vec<Tenant>>);
 
+    #[derive(Default)]
+    struct InMemoryResourceRepo(RwLock<Vec<Resource>>);
+
+    #[async_trait::async_trait]
+    impl ResourceRepository for InMemoryResourceRepo {
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<Resource>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|r| r.tenant_id == tenant_id && r.id == id)
+                .cloned())
+        }
+        async fn find_by_identifier(
+            &self,
+            tenant_id: TenantId,
+            identifier: &str,
+        ) -> Result<Option<Resource>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|r| r.tenant_id == tenant_id && r.identifier.as_str() == identifier)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Resource>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .filter(|r| r.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, resource: &Resource) -> Result<Resource, DomainError> {
+            let mut guard = self.0.write().await;
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|r| r.tenant_id == resource.tenant_id && r.identifier == resource.identifier)
+            {
+                let mut updated = resource.clone();
+                updated.id = existing.id;
+                updated.created_at = existing.created_at;
+                *existing = updated.clone();
+                return Ok(updated);
+            }
+            guard.push(resource.clone());
+            Ok(resource.clone())
+        }
+        async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
+            let mut guard = self.0.write().await;
+            let before = guard.len();
+            guard.retain(|r| !(r.tenant_id == tenant_id && r.id == id));
+            Ok(guard.len() < before)
+        }
+    }
+
     #[async_trait::async_trait]
     impl TenantRepository for InMemoryTenantRepo {
         async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError> {
             Ok(self.0.read().await.iter().find(|t| t.id == id).cloned())
         }
         async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
-            Ok(self.0.read().await.iter().find(|t| &t.slug == slug).cloned())
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|t| &t.slug == slug)
+                .cloned())
         }
         async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
             Ok(self
@@ -541,7 +692,10 @@ mod tests {
         }
         async fn upsert(&self, tenant: &Tenant) -> Result<(), DomainError> {
             let mut guard = self.0.write().await;
-            if let Some(existing) = guard.iter_mut().find(|t| t.id == tenant.id || t.slug == tenant.slug) {
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|t| t.id == tenant.id || t.slug == tenant.slug)
+            {
                 *existing = tenant.clone();
             } else {
                 guard.push(tenant.clone());
@@ -824,7 +978,11 @@ mod tests {
                 })
                 .cloned())
         }
-        async fn revoke(&self, _tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError> {
+        async fn revoke(
+            &self,
+            _tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<(), DomainError> {
             if let Some(s) = self.0.write().await.get_mut(&session_id) {
                 s.revoked_at = Some(Utc::now());
             }
@@ -995,7 +1153,10 @@ mod tests {
             let now = Utc::now();
             let mut guard = self.dpop_jtis.write().await;
             guard.retain(|(_, _, exp)| *exp > now);
-            if guard.iter().any(|(tid, id, _)| *tid == tenant_id && id == jti) {
+            if guard
+                .iter()
+                .any(|(tid, id, _)| *tid == tenant_id && id == jti)
+            {
                 return Ok(false);
             }
             guard.push((tenant_id, jti.to_owned(), expires_at));
@@ -1069,7 +1230,9 @@ mod tests {
     impl MfaRepository for InMemoryMfaRepo {
         async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError> {
             let mut guard = self.totp.write().await;
-            guard.retain(|t| !(t.tenant_id == enrollment.tenant_id && t.user_id == enrollment.user_id));
+            guard.retain(|t| {
+                !(t.tenant_id == enrollment.tenant_id && t.user_id == enrollment.user_id)
+            });
             guard.push(enrollment.clone());
             Ok(())
         }
@@ -1182,7 +1345,10 @@ mod tests {
         ) -> Result<Option<WebAuthnCeremonyState>, DomainError> {
             let mut guard = self.ceremonies.write().await;
             if let Some(pos) = guard.iter().position(|c| {
-                c.tenant_id == tenant_id && c.id == id && c.kind == kind && c.expires_at > Utc::now()
+                c.tenant_id == tenant_id
+                    && c.id == id
+                    && c.kind == kind
+                    && c.expires_at > Utc::now()
             }) {
                 return Ok(Some(guard.remove(pos)));
             }
@@ -1211,7 +1377,10 @@ mod tests {
                 .find(|i| i.tenant_id == tenant_id && i.slug == slug)
                 .cloned())
         }
-        async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+        async fn list_idps(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<IdentityProvider>, DomainError> {
             Ok(self
                 .idps
                 .read()
@@ -1235,10 +1404,9 @@ mod tests {
             state: &str,
         ) -> Result<Option<FederationAuthState>, DomainError> {
             let mut guard = self.states.write().await;
-            if let Some(pos) = guard
-                .iter()
-                .position(|s| s.tenant_id == tenant_id && s.state == state && s.expires_at > Utc::now())
-            {
+            if let Some(pos) = guard.iter().position(|s| {
+                s.tenant_id == tenant_id && s.state == state && s.expires_at > Utc::now()
+            }) {
                 return Ok(Some(guard.remove(pos)));
             }
             Ok(None)
@@ -1302,11 +1470,12 @@ mod tests {
                 Scope::parse("rciam:admin").unwrap(),
                 Scope::parse("rciam:admin:global").unwrap(),
             ]),
-            allowed_resources: Vec::new(),
+            resource_policy: ClientResourcePolicy::default(),
             consent_required: true,
             dpop_bound_access_tokens: false,
             enabled: true,
             obo_policy: Default::default(),
+            token_contract: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -1336,11 +1505,12 @@ mod tests {
                 Scope::parse("email").unwrap(),
                 Scope::parse("offline_access").unwrap(),
             ]),
-            allowed_resources: Vec::new(),
+            resource_policy: ClientResourcePolicy::default(),
             consent_required: false,
             dpop_bound_access_tokens: false,
             enabled: true,
             obo_policy: Default::default(),
+            token_contract: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -1410,6 +1580,7 @@ mod tests {
             crypto.clone(),
         )));
 
+        let resource_repo = Arc::new(InMemoryResourceRepo::default());
         let tokens = TokenService::new(
             client_repo.clone(),
             cimd.clone(),
@@ -1417,7 +1588,8 @@ mod tests {
             crypto.clone(),
             crypto.clone(),
             registry,
-        );
+        )
+        .with_resources(resource_repo.clone());
         let consent_repo = Arc::new(InMemoryConsentRepo::default());
         let auth = AuthService::new(
             user_repo.clone(),
@@ -1430,14 +1602,16 @@ mod tests {
             crypto.clone(),
             hooks.clone(),
         )
-        .with_consents(consent_repo.clone());
+        .with_consents(consent_repo.clone())
+        .with_resources(resource_repo.clone());
         let device = DeviceAuthorizationService::new(
             client_repo.clone(),
             session_repo.clone(),
             token_repo,
             crypto.clone(),
         )
-        .with_consents(consent_repo);
+        .with_consents(consent_repo)
+        .with_resources(resource_repo.clone());
         let mfa_repo = Arc::new(InMemoryMfaRepo::default());
         let mfa = MfaService::new(
             user_repo.clone(),
@@ -1495,7 +1669,8 @@ mod tests {
             crypto.clone(),
             Arc::new(NoopCacheInvalidator),
         )
-        .with_tenant_service(tenants.clone());
+        .with_tenant_service(tenants.clone())
+        .with_resources(resource_repo.clone());
         let dcr = DynamicClientRegistrationService::new(
             tenant_repo,
             client_repo.clone(),
@@ -1503,7 +1678,8 @@ mod tests {
             crypto.clone(),
             crypto.clone(),
             Arc::new(NoopCacheInvalidator),
-        );
+        )
+        .with_resources(resource_repo);
 
         let app = build_router(TestState {
             tenants,
@@ -1526,7 +1702,12 @@ mod tests {
 
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -1604,11 +1785,12 @@ mod tests {
             redirect_uris: vec![],
             allowed_grants: grants,
             allowed_scopes: ScopeSet::from_scopes([Scope::parse("read:users").unwrap()]),
-            allowed_resources: Vec::new(),
+            resource_policy: ClientResourcePolicy::default(),
             consent_required: true,
             dpop_bound_access_tokens: false,
             enabled: true,
             obo_policy: Default::default(),
+            token_contract: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -1890,9 +2072,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dev_res.status(), StatusCode::OK);
-        let dev_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(dev_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let dev_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let device_code = dev_json["device_code"].as_str().unwrap().to_owned();
         let user_code = dev_json["user_code"].as_str().unwrap().to_owned();
 
@@ -1947,7 +2132,9 @@ mod tests {
                     .uri("/t/dev/oauth/device")
                     .header(COOKIE, &sid_cookie)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("user_code={user_code}&decision=approve")))
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
                     .unwrap(),
             )
             .await
@@ -1969,9 +2156,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let cc_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(cc_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let cc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cc_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let subject_token = cc_json["access_token"].as_str().unwrap();
 
         let ex_res = app
@@ -2106,9 +2296,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let tok_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(tok_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let non_admin_bearer = tok_json["access_token"].as_str().unwrap();
 
         let missing_scope = app
@@ -2132,7 +2325,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -2151,10 +2346,7 @@ mod tests {
             payload["tenant_id"].as_str(),
             Some(tenant.id.as_uuid().to_string().as_str())
         );
-        assert_eq!(
-            payload["tenant_slug"].as_str(),
-            Some(tenant.slug.as_str())
-        );
+        assert_eq!(payload["tenant_slug"].as_str(), Some(tenant.slug.as_str()));
         let payload_b64 = bearer.split('.').nth(1).unwrap();
         let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
@@ -2162,10 +2354,7 @@ mod tests {
             payload["tenant_id"].as_str(),
             Some(tenant.id.as_uuid().to_string().as_str())
         );
-        assert_eq!(
-            payload["tenant_slug"].as_str(),
-            Some(tenant.slug.as_str())
-        );
+        assert_eq!(payload["tenant_slug"].as_str(), Some(tenant.slug.as_str()));
 
         let clients_res = app
             .clone()
@@ -2222,7 +2411,9 @@ mod tests {
                         format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret")),
                     )
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin:global"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin:global",
+                    ))
                     .unwrap(),
             )
             .await
@@ -2337,9 +2528,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let tok_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(tok_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let non_admin_bearer = tok_json["access_token"].as_str().unwrap();
 
         let missing_scope = app
@@ -2363,7 +2557,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -2390,9 +2586,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gen_res.status(), StatusCode::CREATED);
-        let gen_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(gen_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let gen_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(gen_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let kid2 = gen_json["id"].as_str().unwrap().to_owned();
 
         let jwks_res = app
@@ -2405,9 +2604,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let jwks_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(jwks_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let jwks_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(jwks_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(jwks_json["keys"].as_array().unwrap().len(), 2);
 
         // Deactivate second key -> status becomes retiring with retires_at, still published in JWKS
@@ -2461,9 +2663,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let tok_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(tok_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let non_admin_bearer = tok_json["access_token"].as_str().unwrap();
 
         let missing_scope = app
@@ -2487,7 +2692,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -2509,15 +2716,20 @@ mod tests {
                     .uri("/t/dev/admin/groups")
                     .header(AUTHORIZATION, format!("Bearer {bearer}"))
                     .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"platform-admins","description":"Platform Admins"}"#))
+                    .body(Body::from(
+                        r#"{"name":"platform-admins","description":"Platform Admins"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(grp_res.status(), StatusCode::CREATED);
-        let grp_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(grp_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let grp_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(grp_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let group_id = grp_json["id"].as_str().unwrap();
 
         // 2. Find alice user_id and assign her to platform-admins
@@ -2533,7 +2745,9 @@ mod tests {
             .await
             .unwrap();
         let users_json: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(users_res.into_body(), 16_384).await.unwrap(),
+            &axum::body::to_bytes(users_res.into_body(), 16_384)
+                .await
+                .unwrap(),
         )
         .unwrap();
         let alice_id = users_json[0]["id"].as_str().unwrap();
@@ -2561,7 +2775,9 @@ mod tests {
                     .method("POST")
                     .uri("/t/dev/auth/login")
                     .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"email":"alice@example.com","password":"password123"}"#))
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -2614,9 +2830,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let ex_json: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(ex_res.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let ex_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ex_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let access_jwt = ex_json["access_token"].as_str().unwrap();
         let payload_b64 = access_jwt.split('.').nth(1).unwrap();
         let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
@@ -2772,7 +2991,9 @@ mod tests {
                     .method("POST")
                     .uri("/t/dev/auth/login")
                     .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"email":"alice@example.com","password":"password123"}"#))
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -2835,7 +3056,14 @@ mod tests {
 
         let access_payload: serde_json::Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
-                .decode(ex_json["access_token"].as_str().unwrap().split('.').nth(1).unwrap())
+                .decode(
+                    ex_json["access_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -2844,7 +3072,14 @@ mod tests {
 
         let id_payload: serde_json::Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
-                .decode(ex_json["id_token"].as_str().unwrap().split('.').nth(1).unwrap())
+                .decode(
+                    ex_json["id_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -2873,7 +3108,10 @@ mod tests {
 
         let req3 = rx.recv().await.unwrap();
         assert!(req3.starts_with("GET /extra "));
-        assert!(req3.to_ascii_lowercase().contains("x-api-key: secret-key-123"));
+        assert!(
+            req3.to_ascii_lowercase()
+                .contains("x-api-key: secret-key-123")
+        );
     }
 
     #[tokio::test]
@@ -3085,7 +3323,9 @@ mod tests {
             .to_owned();
 
         // 5. Bob's session succeeds for /oauth/authorize?siteId=site2, but is denied for siteId=site9
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(
+            b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        ));
         let auth_ok = app
             .clone()
             .oneshot(
@@ -3154,7 +3394,14 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap().to_owned())
             .collect();
-        for std_scope in ["openid", "profile", "email", "address", "phone", "offline_access"] {
+        for std_scope in [
+            "openid",
+            "profile",
+            "email",
+            "address",
+            "phone",
+            "offline_access",
+        ] {
             assert!(scopes.contains(&std_scope.to_owned()));
         }
 
@@ -3219,16 +3466,20 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(eff_json["effective"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["name"] == "tenant:orders"));
-        assert!(eff_json["effective"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["name"] == "openid"));
+        assert!(
+            eff_json["effective"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "tenant:orders")
+        );
+        assert!(
+            eff_json["effective"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "openid")
+        );
 
         let disc2_res = app
             .oneshot(
@@ -3245,11 +3496,13 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(disc2_json["scopes_supported"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s == "tenant:orders"));
+        assert!(
+            disc2_json["scopes_supported"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "tenant:orders")
+        );
     }
 
     #[tokio::test]
@@ -3325,7 +3578,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, basic_auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -3471,7 +3726,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deny_res.status(), StatusCode::SEE_OTHER);
-        let deny_loc = deny_res.headers().get("location").unwrap().to_str().unwrap();
+        let deny_loc = deny_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(deny_loc.contains("error=access_denied"));
         assert!(deny_loc.contains("state=st1"));
 
@@ -3498,7 +3758,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(approve_res.status(), StatusCode::SEE_OTHER);
-        let approve_loc = approve_res.headers().get("location").unwrap().to_str().unwrap();
+        let approve_loc = approve_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(approve_loc.contains("code="));
         assert!(approve_loc.contains("state=st2"));
 
@@ -3558,7 +3823,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, &basic_auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -3647,7 +3914,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let loc = auth_res.headers().get("location").unwrap().to_str().unwrap();
+        let loc = auth_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let code = url::Url::parse(loc)
             .unwrap()
             .query_pairs()
@@ -3869,7 +4141,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let loc = auth_res.headers().get("location").unwrap().to_str().unwrap();
+        let loc = auth_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let code = url::Url::parse(loc)
             .unwrap()
             .query_pairs()
@@ -4016,7 +4293,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, &basic_auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -4029,7 +4308,35 @@ mod tests {
         .unwrap();
         let admin_bearer = format!("Bearer {}", tok_json["access_token"].as_str().unwrap());
 
-        // 1. Register a client with both URI and opaque resource identifiers.
+        // 0. Register tenant-level RFC 8707 resources.
+        for (identifier, name) in [
+            ("https://api.example.com", "Example API"),
+            ("orders-db", "Orders DB"),
+        ] {
+            let res_create = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/admin/resources")
+                        .header(AUTHORIZATION, &admin_bearer)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "identifier": identifier,
+                                "name": name,
+                                "enabled": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res_create.status(), StatusCode::CREATED);
+        }
+
+        // 1. Register a client with an explicit allow-list policy for both resources.
         let reg = app
             .clone()
             .oneshot(
@@ -4047,7 +4354,13 @@ mod tests {
                             "redirect_uris": ["http://localhost:3000/callback"],
                             "allowed_grants": ["authorization_code", "refresh_token"],
                             "allowed_scopes": "openid offline_access",
-                            "allowed_resources": ["https://api.example.com", "orders-db"],
+                            "resource_policy": {
+                                "mode": "allow_list",
+                                "rules": [
+                                    { "resource_identifier": "https://api.example.com" },
+                                    { "resource_identifier": "orders-db" }
+                                ]
+                            },
                             "consent_required": false
                         })
                         .to_string(),
@@ -4165,7 +4478,14 @@ mod tests {
         .unwrap();
         let at_payload: serde_json::Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
-                .decode(tok_out_json["access_token"].as_str().unwrap().split('.').nth(1).unwrap())
+                .decode(
+                    tok_out_json["access_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -4198,7 +4518,14 @@ mod tests {
         .unwrap();
         let rt_at_payload: serde_json::Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
-                .decode(rt_json["access_token"].as_str().unwrap().split('.').nth(1).unwrap())
+                .decode(
+                    rt_json["access_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -4514,7 +4841,10 @@ mod tests {
         )
         .unwrap();
         assert!(pkey_ok_json.get("client_secret").is_none());
-        assert_eq!(pkey_ok_json["token_endpoint_auth_method"], "private_key_jwt");
+        assert_eq!(
+            pkey_ok_json["token_endpoint_auth_method"],
+            "private_key_jwt"
+        );
     }
 
     #[tokio::test]
@@ -4531,7 +4861,9 @@ mod tests {
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, format!("Basic {basic}"))
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await

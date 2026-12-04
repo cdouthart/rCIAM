@@ -99,7 +99,10 @@ impl SecurityPolicy {
         endpoint_tenant_slug: &str,
     ) -> Result<(), DomainError> {
         if !self.any_scopes.is_empty()
-            && !self.any_scopes.iter().any(|s| principal.scopes.contains(*s))
+            && !self
+                .any_scopes
+                .iter()
+                .any(|s| principal.scopes.contains(*s))
         {
             return Err(access_denied(format!(
                 "missing required scope (one of: {})",
@@ -233,7 +236,9 @@ impl PrincipalClaims {
 /// allows `rciam:admin` (with tenant binding) or `rciam:admin:global` (cross-tenant).
 pub const TENANT_ADMIN_POLICY: SecurityPolicy = SecurityPolicy::new()
     .any_scopes(&["rciam:admin", "rciam:admin:global"])
-    .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&["rciam:admin:global"]));
+    .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&[
+        "rciam:admin:global",
+    ]));
 
 /// Standard policy for global administrative routes:
 /// requires `rciam:admin:global` without tenant binding.
@@ -293,7 +298,9 @@ mod tests {
             .all_roles(&["billing_admin"])
             .any_roles(&["auditor", "operator"])
             .all_permissions(&["users:read"])
-            .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&["rciam:admin:global"]));
+            .tenant_isolation(TenantIsolation::EnforceUnlessAnyScope(&[
+                "rciam:admin:global",
+            ]));
 
         let ok_principal = PrincipalClaims::from_jwt_claims(serde_json::json!({
             "sub": "u1",
@@ -340,4 +347,3 @@ mod tests {
         assert!(policy.evaluate(&global_bypass, "t-1", "acme").is_ok());
     }
 }
-

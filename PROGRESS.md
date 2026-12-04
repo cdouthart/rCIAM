@@ -61,3 +61,10 @@ This file tracks milestone progress so any agent or developer can pick up seamle
   - `background_jobs` table (`0007_background_jobs.sql`) + `FOR UPDATE SKIP LOCKED` job worker & expired-record GC (`apps/server/src/workers/mod.rs`)
   - `AdminService` + Bearer-JWT-protected `/admin/{clients,users,keys,keys/rotate,idps,hooks}` REST APIs
   - Decoupled Management SPA (`ui/index.html`, `ui/app.js`) authenticating via OIDC Authorization Code + PKCE (`rciam-admin-ui`)
+- [x] **Milestone 8: Global & Tenant Token Contracts (Native Path + CEL)**
+  - `TokenContract`, `ContractRef`, `ContractClaimRule`, `ClaimSource` (`Path`, `Static`, `Cel`), `ClientContext` on `AuthContext`
+  - Migration `0016_token_contracts.sql` (`token_contracts` table, `clients.token_contract`, seeded `global:default-access-token` & `global:m2m-service`)
+  - `PostgresTokenContractRepository` + `pg_notify` `"token_contracts"` cache invalidation
+  - Zero-dependency CEL compiler/type-checker (`crates/application/src/cel.rs`) & `TokenContractService` (`crates/application/src/contracts.rs`) with single-level `extends` inheritance and reserved-claim protection
+  - Wired into `authorization_code`, `client_credentials`, `refresh_token`, `device_code`, and `token_exchange` grant handlers
+  - Admin CRUD & dry-run endpoints (`/admin/contracts`, `/admin/contracts/{slug}/test`, `/admin/global-contracts`) + Admin UI Token Contracts view with Local/Federated Attribute Mapping Assistant

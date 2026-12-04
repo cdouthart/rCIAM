@@ -55,7 +55,12 @@ pub async fn oidc_login(
 ) -> Result<Redirect, AppError> {
     let required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
     let url = fed
-        .start_oidc_login_with_tags(&tenant, idp_slug_from_path(&params), q.return_to, &required_tags)
+        .start_oidc_login_with_tags(
+            &tenant,
+            idp_slug_from_path(&params),
+            q.return_to,
+            &required_tags,
+        )
         .await?;
     Ok(Redirect::to(&url))
 }
@@ -92,7 +97,12 @@ pub async fn saml_login(
 ) -> Result<Redirect, AppError> {
     let required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
     let url = fed
-        .start_saml_login_with_tags(&tenant, idp_slug_from_path(&params), q.return_to, &required_tags)
+        .start_saml_login_with_tags(
+            &tenant,
+            idp_slug_from_path(&params),
+            q.return_to,
+            &required_tags,
+        )
         .await?;
     Ok(Redirect::to(&url))
 }
@@ -134,4 +144,3 @@ pub async fn saml_metadata(
     let xml = fed.sp_metadata_xml(&tenant, idp_slug_from_path(&params));
     ([(CONTENT_TYPE, "application/samlmetadata+xml")], xml).into_response()
 }
-

@@ -47,8 +47,7 @@ impl BffConfig {
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
             public_url: std::env::var("BFF_PUBLIC_URL")
                 .unwrap_or_else(|_| "http://localhost:3000".into()),
-            client_id: std::env::var("BFF_CLIENT_ID")
-                .unwrap_or_else(|_| "rciam-admin-bff".into()),
+            client_id: std::env::var("BFF_CLIENT_ID").unwrap_or_else(|_| "rciam-admin-bff".into()),
             client_secret: std::env::var("BFF_CLIENT_SECRET")
                 .unwrap_or_else(|_| "bff-dev-secret".into()),
             scope: std::env::var("BFF_SCOPE").unwrap_or_else(|_| {
@@ -164,14 +163,22 @@ async fn bff_callback(
     jar: CookieJar,
     Query(q): Query<CallbackQuery>,
 ) -> Result<(CookieJar, Redirect), (StatusCode, String)> {
-    let tx_cookie = jar
-        .get(BFF_TX_COOKIE)
-        .ok_or((StatusCode::BAD_REQUEST, "missing PKCE transaction cookie".into()))?;
-    let tx_bytes = URL_SAFE_NO_PAD
-        .decode(tx_cookie.value())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid PKCE transaction cookie".into()))?;
-    let tx: PkceTx = serde_json::from_slice(&tx_bytes)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "corrupt PKCE transaction cookie".into()))?;
+    let tx_cookie = jar.get(BFF_TX_COOKIE).ok_or((
+        StatusCode::BAD_REQUEST,
+        "missing PKCE transaction cookie".into(),
+    ))?;
+    let tx_bytes = URL_SAFE_NO_PAD.decode(tx_cookie.value()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid PKCE transaction cookie".into(),
+        )
+    })?;
+    let tx: PkceTx = serde_json::from_slice(&tx_bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "corrupt PKCE transaction cookie".into(),
+        )
+    })?;
 
     if tx.state != q.state {
         return Err((StatusCode::BAD_REQUEST, "OIDC state mismatch".into()));
@@ -197,11 +204,19 @@ async fn bff_callback(
         ])
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("token exchange failed: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("token exchange failed: {e}"),
+            )
+        })?;
 
     if !res.status().is_success() {
         let txt = res.text().await.unwrap_or_default();
-        return Err((StatusCode::BAD_GATEWAY, format!("token endpoint error: {txt}")));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("token endpoint error: {txt}"),
+        ));
     }
 
     let tok: TokenResponse = res
@@ -453,10 +468,20 @@ async fn verify_admin_access_token(
         .get(&disc_url)
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("discovery fetch failed: {e}")))?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("discovery fetch failed: {e}"),
+            )
+        })?
         .json()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid discovery JSON: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("invalid discovery JSON: {e}"),
+            )
+        })?;
 
     let jwks_url = format!("{base}/t/{tenant}/.well-known/jwks.json");
     let jwks: jsonwebtoken::jwk::JwkSet = st
@@ -560,10 +585,14 @@ mod tests {
         };
         let app = build_router(state);
         let res = app
-            .oneshot(Request::builder().uri("/bff/me").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/bff/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 }
-

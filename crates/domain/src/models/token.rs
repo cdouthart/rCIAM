@@ -92,4 +92,3 @@ pub struct DpopProofClaims {
     pub ath: Option<String>,
     pub nonce: Option<String>,
 }
-

@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::resource::ClientResourcePolicy;
+use rciam_domain::models::token_contract::ContractRef;
 use rciam_domain::ports::repositories::ClientRepository;
 use rciam_domain::values::ids::{ClientId, TenantId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
@@ -26,11 +28,12 @@ struct ClientRow {
     redirect_uris: Vec<String>,
     allowed_grants: serde_json::Value,
     allowed_scopes: String,
-    allowed_resources: Vec<String>,
+    resource_policy: serde_json::Value,
     consent_required: bool,
     dpop_bound_access_tokens: bool,
     enabled: bool,
     obo_policy: serde_json::Value,
+    token_contract: Option<String>,
     software_id: Option<String>,
     client_secret_expires_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -55,6 +58,14 @@ impl TryFrom<ClientRow> for Client {
             .collect::<Result<Vec<_>, _>>()?;
         let obo_policy: ClientOboPolicy = serde_json::from_value(row.obo_policy)
             .map_err(|e| DomainError::Internal(format!("corrupt obo_policy: {e}")))?;
+        let resource_policy: ClientResourcePolicy = serde_json::from_value(row.resource_policy)
+            .map_err(|e| DomainError::Internal(format!("corrupt resource_policy: {e}")))?;
+        let token_contract = row
+            .token_contract
+            .as_deref()
+            .map(ContractRef::parse)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("corrupt token_contract: {e}")))?;
 
         Ok(Self {
             id: ClientId::parse(row.id)?,
@@ -68,11 +79,12 @@ impl TryFrom<ClientRow> for Client {
             redirect_uris,
             allowed_grants,
             allowed_scopes: ScopeSet::parse_space_delimited(&row.allowed_scopes)?,
-            allowed_resources: row.allowed_resources,
+            resource_policy,
             consent_required: row.consent_required,
             dpop_bound_access_tokens: row.dpop_bound_access_tokens,
             enabled: row.enabled,
             obo_policy,
+            token_contract,
             software_id: row.software_id,
             client_secret_expires_at: row.client_secret_expires_at,
             created_at: row.created_at,
@@ -102,7 +114,7 @@ impl ClientRepository for PostgresClientRepository {
     ) -> Result<Option<Client>, DomainError> {
         let row: Option<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, allowed_resources, consent_required, dpop_bound_access_tokens, enabled, obo_policy, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -117,7 +129,7 @@ impl ClientRepository for PostgresClientRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
         let rows: Vec<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, allowed_resources, consent_required, dpop_bound_access_tokens, enabled, obo_policy, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -141,14 +153,22 @@ impl ClientRepository for PostgresClientRepository {
         };
         let allowed_grants = serde_json::to_value(&client.allowed_grants)
             .map_err(|e| DomainError::Internal(format!("serialize allowed_grants: {e}")))?;
-        let redirect_uris: Vec<&str> = client.redirect_uris.iter().map(RedirectUri::as_str).collect();
+        let redirect_uris: Vec<&str> = client
+            .redirect_uris
+            .iter()
+            .map(RedirectUri::as_str)
+            .collect();
         let obo_policy = serde_json::to_value(&client.obo_policy)
             .map_err(|e| DomainError::Internal(format!("serialize obo_policy: {e}")))?;
+        let resource_policy = serde_json::to_value(&client.resource_policy)
+            .map_err(|e| DomainError::Internal(format!("serialize resource_policy: {e}")))?;
+
+        let token_contract = client.token_contract.as_ref().map(ToString::to_string);
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, allowed_resources, consent_required, dpop_bound_access_tokens, enabled, obo_policy, software_id, client_secret_expires_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                name = EXCLUDED.name, \
                kind = EXCLUDED.kind, \
@@ -159,11 +179,12 @@ impl ClientRepository for PostgresClientRepository {
                redirect_uris = EXCLUDED.redirect_uris, \
                allowed_grants = EXCLUDED.allowed_grants, \
                allowed_scopes = EXCLUDED.allowed_scopes, \
-               allowed_resources = EXCLUDED.allowed_resources, \
+               resource_policy = EXCLUDED.resource_policy, \
                consent_required = EXCLUDED.consent_required, \
                dpop_bound_access_tokens = EXCLUDED.dpop_bound_access_tokens, \
                enabled = EXCLUDED.enabled, \
                obo_policy = EXCLUDED.obo_policy, \
+               token_contract = EXCLUDED.token_contract, \
                software_id = EXCLUDED.software_id, \
                client_secret_expires_at = EXCLUDED.client_secret_expires_at, \
                updated_at = EXCLUDED.updated_at",
@@ -179,11 +200,12 @@ impl ClientRepository for PostgresClientRepository {
         .bind(&redirect_uris)
         .bind(allowed_grants)
         .bind(client.allowed_scopes.to_space_delimited())
-        .bind(&client.allowed_resources)
+        .bind(resource_policy)
         .bind(client.consent_required)
         .bind(client.dpop_bound_access_tokens)
         .bind(client.enabled)
         .bind(obo_policy)
+        .bind(token_contract)
         .bind(&client.software_id)
         .bind(client.client_secret_expires_at)
         .bind(client.created_at)
@@ -195,4 +217,3 @@ impl ClientRepository for PostgresClientRepository {
         Ok(())
     }
 }
-

@@ -144,7 +144,9 @@ pub async fn authorize(
         .authorize(&tenant, SessionId::from_uuid(sid_uuid), input)
         .await
     {
-        Ok(AuthorizeOutcome::Redirect(redirect_to)) => Ok(Redirect::to(&redirect_to).into_response()),
+        Ok(AuthorizeOutcome::Redirect(redirect_to)) => {
+            Ok(Redirect::to(&redirect_to).into_response())
+        }
         Ok(AuthorizeOutcome::ConsentRequired(prompt)) => {
             let global_scopes = admin.list_global_scopes().await?;
             let scope_items: Vec<serde_json::Value> = prompt
@@ -482,7 +484,12 @@ pub async fn device_verify(
 
     let approved = form.decision.as_deref() != Some("deny");
     let res = device
-        .authorize_user_code(&tenant, SessionId::from_uuid(sid_uuid), &form.user_code, approved)
+        .authorize_user_code(
+            &tenant,
+            SessionId::from_uuid(sid_uuid),
+            &form.user_code,
+            approved,
+        )
         .await;
 
     let (message, error) = match res {
@@ -496,7 +503,10 @@ pub async fn device_verify(
                 "oauth device consent decision"
             );
             if outcome.approved {
-                (Some("Device authorized. You may close this window.".to_owned()), None)
+                (
+                    Some("Device authorized. You may close this window.".to_owned()),
+                    None,
+                )
             } else {
                 (Some("Device authorization denied.".to_owned()), None)
             }

@@ -5,23 +5,28 @@ use chrono::Utc;
 use secrecy::SecretString;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::auth_context::TenantHookScripts;
+use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::client::Client;
 use rciam_domain::models::federation::IdentityProvider;
 use rciam_domain::models::key::SigningKey;
+use rciam_domain::models::resource::Resource;
 use rciam_domain::models::security::{
     GLOBAL_ADMIN_POLICY, PrincipalClaims, RequestContext, SecurityPolicy, TENANT_ADMIN_POLICY,
 };
-use rciam_domain::models::tenant::{ScopeDefinition, Tenant, TenantSettings, default_global_scopes};
+use rciam_domain::models::tenant::{
+    ScopeDefinition, Tenant, TenantSettings, default_global_scopes,
+};
+use rciam_domain::models::token_contract::{ContractScope, TokenContract};
 use rciam_domain::models::user::{Group, User};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CacheInvalidator, ClientRepository, FederationRepository, GlobalScopeRepository, KeyRepository,
-    TenantRepository, UserRepository,
+    ResourceRepository, TenantRepository, TokenContractRepository, UserRepository,
 };
 use rciam_domain::values::ids::{ClientId, GroupId, KeyId, TenantId, UserId};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
+use crate::contracts::{EvaluatedContractClaims, TokenContractService};
 use crate::keys::KeyManagerService;
 use crate::tenant::TenantService;
 
@@ -36,6 +41,9 @@ pub struct AdminService {
     pub(crate) key_manager: KeyManagerService,
     tenant_cache: Option<TenantService>,
     global_scopes: Option<Arc<dyn GlobalScopeRepository>>,
+    token_contracts: Option<Arc<dyn TokenContractRepository>>,
+    contract_service: Option<TokenContractService>,
+    resources: Option<Arc<dyn ResourceRepository>>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
@@ -64,6 +72,9 @@ impl AdminService {
             key_manager,
             tenant_cache: None,
             global_scopes: None,
+            token_contracts: None,
+            contract_service: None,
+            resources: None,
             signer,
             hasher,
             invalidator,
@@ -79,6 +90,23 @@ impl AdminService {
     #[must_use]
     pub fn with_global_scope_repo(mut self, repo: Arc<dyn GlobalScopeRepository>) -> Self {
         self.global_scopes = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_resources(mut self, repo: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(
+        mut self,
+        repo: Arc<dyn TokenContractRepository>,
+        service: TokenContractService,
+    ) -> Self {
+        self.token_contracts = Some(repo);
+        self.contract_service = Some(service);
         self
     }
 
@@ -129,7 +157,11 @@ impl AdminService {
         }
     }
 
-    pub async fn verify_bearer(&self, tenant: &Tenant, bearer_token: &str) -> Result<(), DomainError> {
+    pub async fn verify_bearer(
+        &self,
+        tenant: &Tenant,
+        bearer_token: &str,
+    ) -> Result<(), DomainError> {
         self.authorize(tenant, bearer_token, &TENANT_ADMIN_POLICY)
             .await
             .map(|_| ())
@@ -171,14 +203,14 @@ impl AdminService {
         policy: &SecurityPolicy,
     ) -> Result<PrincipalClaims, DomainError> {
         let issuing_tenant = match extract_unverified_issuer(token) {
-            Some(iss) if iss != tenant.issuer => {
-                self.tenants.find_by_issuer(&iss).await?.ok_or_else(|| {
-                    DomainError::OAuth {
-                        code: rciam_domain::error::OAuthErrorCode::AccessDenied,
-                        description: "unknown token issuer".into(),
-                    }
-                })?
-            }
+            Some(iss) if iss != tenant.issuer => self
+                .tenants
+                .find_by_issuer(&iss)
+                .await?
+                .ok_or_else(|| DomainError::OAuth {
+                    code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                    description: "unknown token issuer".into(),
+                })?,
             _ => tenant.clone(),
         };
 
@@ -407,7 +439,10 @@ impl AdminService {
         Ok(key)
     }
 
-    pub async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+    pub async fn list_idps(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<IdentityProvider>, DomainError> {
         self.federation.list_idps(tenant_id).await
     }
 
@@ -442,6 +477,160 @@ impl AdminService {
     pub async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
         self.hasher.hash_secret(secret).await
     }
+
+    fn require_contract_repo(&self) -> Result<&Arc<dyn TokenContractRepository>, DomainError> {
+        self.token_contracts.as_ref().ok_or_else(|| {
+            DomainError::Internal("token contract repository is not configured".into())
+        })
+    }
+
+    pub async fn list_contracts(
+        &self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<TokenContract>, DomainError> {
+        let repo = self.require_contract_repo()?;
+        match tenant_id {
+            Some(tid) => repo.list_for_tenant(tid).await,
+            None => repo.list_global().await,
+        }
+    }
+
+    pub async fn get_contract(
+        &self,
+        tenant_id: Option<TenantId>,
+        slug: &str,
+    ) -> Result<Option<TokenContract>, DomainError> {
+        self.require_contract_repo()?
+            .find_by_slug(tenant_id, slug)
+            .await
+    }
+
+    pub async fn upsert_contract(
+        &self,
+        contract: TokenContract,
+    ) -> Result<TokenContract, DomainError> {
+        let repo = self.require_contract_repo()?;
+        let parent = match &contract.extends {
+            Some(parent_ref) => {
+                let parent_tenant = match parent_ref.scope {
+                    ContractScope::Global => None,
+                    ContractScope::Tenant => contract.tenant_id,
+                };
+                Some(
+                    repo.find_by_slug(parent_tenant, &parent_ref.slug)
+                        .await?
+                        .ok_or_else(|| {
+                            DomainError::Validation(format!(
+                                "parent token contract '{parent_ref}' not found"
+                            ))
+                        })?,
+                )
+            }
+            None => None,
+        };
+        let _ = TokenContractService::validate_and_compile(&contract, parent.as_ref())?;
+        let saved = repo.upsert(&contract).await?;
+        if let Some(svc) = &self.contract_service {
+            svc.invalidate_all();
+        }
+        if let Some(tid) = saved.tenant_id {
+            self.invalidator.notify("token_contracts", tid).await?;
+        }
+        Ok(saved)
+    }
+
+    pub async fn delete_contract(
+        &self,
+        tenant_id: Option<TenantId>,
+        slug: &str,
+    ) -> Result<bool, DomainError> {
+        let deleted = self
+            .require_contract_repo()?
+            .delete(tenant_id, slug)
+            .await?;
+        if deleted {
+            if let Some(svc) = &self.contract_service {
+                svc.invalidate_all();
+            }
+            if let Some(tid) = tenant_id {
+                self.invalidator.notify("token_contracts", tid).await?;
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub async fn test_contract(
+        &self,
+        tenant_id: Option<TenantId>,
+        slug: &str,
+        ctx: &AuthContext,
+    ) -> Result<EvaluatedContractClaims, DomainError> {
+        let repo = self.require_contract_repo()?;
+        let contract = repo
+            .find_by_slug(tenant_id, slug)
+            .await?
+            .ok_or_else(|| DomainError::Validation(format!("token contract '{slug}' not found")))?;
+        let parent = match &contract.extends {
+            Some(parent_ref) => {
+                let parent_tenant = match parent_ref.scope {
+                    ContractScope::Global => None,
+                    ContractScope::Tenant => tenant_id,
+                };
+                Some(
+                    repo.find_by_slug(parent_tenant, &parent_ref.slug)
+                        .await?
+                        .ok_or_else(|| {
+                            DomainError::Validation(format!(
+                                "parent token contract '{parent_ref}' not found"
+                            ))
+                        })?,
+                )
+            }
+            None => None,
+        };
+        let compiled = TokenContractService::validate_and_compile(&contract, parent.as_ref())?;
+        TokenContractService::evaluate(&compiled, ctx)
+    }
+
+    fn require_resource_repo(&self) -> Result<&Arc<dyn ResourceRepository>, DomainError> {
+        self.resources
+            .as_ref()
+            .ok_or_else(|| DomainError::Internal("resource repository is not configured".into()))
+    }
+
+    pub async fn list_resources(&self, ctx: &RequestContext) -> Result<Vec<Resource>, DomainError> {
+        let repo = self.require_resource_repo()?;
+        repo.list_for_tenant(ctx.tenant.id).await
+    }
+
+    pub async fn upsert_resource(
+        &self,
+        ctx: &RequestContext,
+        resource: &Resource,
+    ) -> Result<Resource, DomainError> {
+        if resource.tenant_id != ctx.tenant.id {
+            return Err(DomainError::Validation(
+                "cannot modify resource in another tenant".into(),
+            ));
+        }
+        let repo = self.require_resource_repo()?;
+        let saved = repo.upsert(resource).await?;
+        self.invalidator.notify("resources", ctx.tenant.id).await?;
+        Ok(saved)
+    }
+
+    pub async fn delete_resource(
+        &self,
+        ctx: &RequestContext,
+        id: uuid::Uuid,
+    ) -> Result<bool, DomainError> {
+        let repo = self.require_resource_repo()?;
+        let deleted = repo.delete(ctx.tenant.id, id).await?;
+        if deleted {
+            self.invalidator.notify("resources", ctx.tenant.id).await?;
+        }
+        Ok(deleted)
+    }
 }
 
 fn extract_unverified_issuer(bearer_token: &str) -> Option<IssuerUrl> {
@@ -454,4 +643,3 @@ fn extract_unverified_issuer(bearer_token: &str) -> Option<IssuerUrl> {
     let iss_str = payload.get("iss").and_then(|v| v.as_str())?;
     IssuerUrl::parse(iss_str).ok()
 }
-

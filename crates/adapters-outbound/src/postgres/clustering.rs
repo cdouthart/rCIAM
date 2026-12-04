@@ -117,10 +117,15 @@ pub fn spawn_cache_invalidation_listener(pool: PgPool) {
             tracing::warn!(error = %e, "failed to LISTEN on cache invalidation channel");
             return;
         }
-        tracing::info!(channel = CHANNEL, "listening for distributed cache invalidations");
+        tracing::info!(
+            channel = CHANNEL,
+            "listening for distributed cache invalidations"
+        );
         while let Ok(notif) = listener.recv().await {
-            tracing::info!(payload = notif.payload(), "received cluster cache invalidation");
+            tracing::info!(
+                payload = notif.payload(),
+                "received cluster cache invalidation"
+            );
         }
     });
 }
-

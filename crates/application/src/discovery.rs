@@ -122,4 +122,3 @@ mod tests {
         assert!(doc.client_id_metadata_document_supported);
     }
 }
-

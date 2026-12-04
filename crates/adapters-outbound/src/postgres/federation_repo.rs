@@ -7,8 +7,8 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
 use rciam_domain::models::federation::{
-    AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider,
-    OidcIdpConfig, SamlIdpConfig,
+    AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider, OidcIdpConfig,
+    SamlIdpConfig,
 };
 use rciam_domain::ports::repositories::FederationRepository;
 use rciam_domain::values::ids::TenantId;
@@ -38,16 +38,18 @@ impl TryFrom<IdpRow> for IdentityProvider {
         let (oidc, saml) = match protocol {
             FederationProtocol::Oidc => (
                 Some(
-                    serde_json::from_value::<OidcIdpConfig>(row.config_json)
-                        .map_err(|e| DomainError::Internal(format!("corrupt OIDC IdP config: {e}")))?,
+                    serde_json::from_value::<OidcIdpConfig>(row.config_json).map_err(|e| {
+                        DomainError::Internal(format!("corrupt OIDC IdP config: {e}"))
+                    })?,
                 ),
                 None,
             ),
             FederationProtocol::Saml2 => (
                 None,
                 Some(
-                    serde_json::from_value::<SamlIdpConfig>(row.config_json)
-                        .map_err(|e| DomainError::Internal(format!("corrupt SAML IdP config: {e}")))?,
+                    serde_json::from_value::<SamlIdpConfig>(row.config_json).map_err(|e| {
+                        DomainError::Internal(format!("corrupt SAML IdP config: {e}"))
+                    })?,
                 ),
             ),
         };
@@ -251,4 +253,3 @@ impl FederationRepository for PostgresFederationRepository {
         Ok(row.map(FederationAuthState::from))
     }
 }
-

@@ -114,10 +114,13 @@ impl MfaService {
             });
         }
 
-        let stored_hash = user.password_hash.as_ref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "password login not enabled for user".into(),
-        })?;
+        let stored_hash = user
+            .password_hash
+            .as_ref()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "password login not enabled for user".into(),
+            })?;
 
         if !self.hasher.verify_secret(password, stored_hash).await? {
             return Err(DomainError::OAuth {
@@ -261,15 +264,25 @@ impl MfaService {
             .await?
             .ok_or_else(|| DomainError::Validation("no pending TOTP enrollment".into()))?;
 
-        if !self.totp.verify_code(&enrollment.secret_base32, code).await? {
-            return Err(DomainError::Validation("invalid TOTP verification code".into()));
+        if !self
+            .totp
+            .verify_code(&enrollment.secret_base32, code)
+            .await?
+        {
+            return Err(DomainError::Validation(
+                "invalid TOTP verification code".into(),
+            ));
         }
 
         self.mfa_repo.mark_totp_verified(enrollment.id).await
     }
 
     /// Generates and sends a 6-digit Email OTP challenge.
-    pub async fn send_email_otp(&self, tenant: &Tenant, user_id: UserId) -> Result<(), DomainError> {
+    pub async fn send_email_otp(
+        &self,
+        tenant: &Tenant,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
         let user = self
             .users
             .find_by_id(tenant.id, user_id)
@@ -487,7 +500,9 @@ impl MfaService {
             .list_passkeys_for_user(tenant_id, user.id)
             .await?;
         if creds.is_empty() {
-            return Err(DomainError::Validation("no passkeys registered for user".into()));
+            return Err(DomainError::Validation(
+                "no passkeys registered for user".into(),
+            ));
         }
 
         let passkeys = creds.into_iter().map(|c| c.passkey_json).collect();
@@ -554,4 +569,3 @@ impl MfaService {
         Ok(session)
     }
 }
-

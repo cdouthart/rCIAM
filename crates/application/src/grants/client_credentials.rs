@@ -9,8 +9,10 @@ use rciam_domain::models::client::ClientKind;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
+use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
+    resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
 
@@ -19,12 +21,23 @@ use crate::keys::KeyManagerService;
 pub struct ClientCredentialsGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
+    contracts: Option<TokenContractService>,
 }
 
 impl ClientCredentialsGrantHandler {
     #[must_use]
     pub fn new(keys: KeyManagerService, signer: Arc<dyn TokenSigner>) -> Self {
-        Self { keys, signer }
+        Self {
+            keys,
+            signer,
+            contracts: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
+        self
     }
 }
 
@@ -75,6 +88,22 @@ impl GrantHandler for ClientCredentialsGrantHandler {
             "tenant_slug": ctx.tenant.slug.as_str(),
             "scope": scope_str,
         });
+        let scope_list: Vec<String> = granted_scopes
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect();
+        apply_token_contract(
+            self.contracts.as_ref(),
+            &ctx.tenant,
+            &ctx.client,
+            GrantType::ClientCredentials,
+            &scope_list,
+            None,
+            &[],
+            &mut claims,
+            None,
+        )
+        .await?;
         let token_type = apply_dpop_binding(&mut claims, ctx.dpop_jkt.as_deref());
 
         let access_token = self.signer.sign_jwt(&signing_key, &claims).await?;
@@ -90,4 +119,3 @@ impl GrantHandler for ClientCredentialsGrantHandler {
         })
     }
 }
-

@@ -94,4 +94,3 @@ pub struct FederatedIdentity {
     pub display_name: Option<String>,
     pub raw_claims: serde_json::Map<String, serde_json::Value>,
 }
-

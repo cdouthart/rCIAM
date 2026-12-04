@@ -10,9 +10,10 @@ use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
+use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, downscope_resources,
-    resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
+    downscope_resources, resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
 
@@ -23,6 +24,7 @@ pub struct RefreshTokenGrantHandler {
     users: Arc<dyn UserRepository>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
+    contracts: Option<TokenContractService>,
 }
 
 impl RefreshTokenGrantHandler {
@@ -38,7 +40,14 @@ impl RefreshTokenGrantHandler {
             users,
             keys,
             signer,
+            contracts: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
+        self
     }
 }
 
@@ -49,10 +58,13 @@ impl GrantHandler for RefreshTokenGrantHandler {
     }
 
     async fn handle(&self, ctx: TokenRequestContext) -> Result<TokenResponse, DomainError> {
-        let raw_rt = ctx.refresh_token.as_deref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "refresh_token is required".into(),
-        })?;
+        let raw_rt = ctx
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "refresh_token is required".into(),
+            })?;
 
         let token_hash = self.signer.sha256_hex(raw_rt);
         let record = self
@@ -141,11 +153,9 @@ impl GrantHandler for RefreshTokenGrantHandler {
         {
             obj.insert("groups".into(), serde_json::json!(group_names));
         }
-        let token_type = apply_dpop_binding(&mut access_claims, ctx.dpop_jkt.as_deref());
-        let access_token = self.signer.sign_jwt(&signing_key, &access_claims).await?;
 
         let openid_scope = Scope::parse("openid")?;
-        let id_token = if record.scope.contains(&openid_scope) {
+        let mut maybe_id_claims = if record.scope.contains(&openid_scope) {
             let id_ttl = ctx.tenant.settings.id_token_ttl_secs;
             let id_exp = now_ts.saturating_add(i64::try_from(id_ttl).unwrap_or(900));
             let mut id_claims = serde_json::json!({
@@ -163,6 +173,29 @@ impl GrantHandler for RefreshTokenGrantHandler {
             {
                 obj.insert("groups".into(), serde_json::json!(group_names));
             }
+            Some(id_claims)
+        } else {
+            None
+        };
+
+        let scope_list: Vec<String> = record.scope.iter().map(|s| s.as_str().to_owned()).collect();
+        apply_token_contract(
+            self.contracts.as_ref(),
+            &ctx.tenant,
+            &ctx.client,
+            GrantType::RefreshToken,
+            &scope_list,
+            Some(&user),
+            &group_names,
+            &mut access_claims,
+            maybe_id_claims.as_mut(),
+        )
+        .await?;
+
+        let token_type = apply_dpop_binding(&mut access_claims, ctx.dpop_jkt.as_deref());
+        let access_token = self.signer.sign_jwt(&signing_key, &access_claims).await?;
+
+        let id_token = if let Some(id_claims) = maybe_id_claims {
             Some(self.signer.sign_jwt(&signing_key, &id_claims).await?)
         } else {
             None
@@ -199,4 +232,3 @@ impl GrantHandler for RefreshTokenGrantHandler {
         })
     }
 }
-

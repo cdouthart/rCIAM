@@ -10,6 +10,10 @@ use url::Url;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::resource::{
+    ClientResourceAccessMode, ClientResourcePolicy, ClientResourceRule,
+    ExternalResourceDefaultAccess,
+};
 use rciam_domain::models::tenant::{CimdPolicy, Tenant, default_global_scopes};
 use rciam_domain::ports::repositories::CimdResolver;
 use rciam_domain::values::ids::ClientId;
@@ -28,6 +32,8 @@ struct CimdDocument {
     token_endpoint_auth_method: Option<String>,
     jwks: Option<serde_json::Value>,
     jwks_uri: Option<String>,
+    #[serde(default)]
+    resources: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -242,7 +248,8 @@ impl HttpCimdResolver {
             }
         } else {
             for g in doc.grant_types {
-                if let Ok(parsed) = serde_json::from_value::<GrantType>(serde_json::Value::String(g))
+                if let Ok(parsed) =
+                    serde_json::from_value::<GrantType>(serde_json::Value::String(g))
                     && permitted_grants.contains(&parsed)
                 {
                     allowed_grants.insert(parsed);
@@ -256,7 +263,9 @@ impl HttpCimdResolver {
         {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnauthorizedClient,
-                description: "CIMD clients using token-exchange must authenticate with private_key_jwt".into(),
+                description:
+                    "CIMD clients using token-exchange must authenticate with private_key_jwt"
+                        .into(),
             });
         }
 
@@ -288,6 +297,67 @@ impl HttpCimdResolver {
                 .cloned(),
         );
 
+        let res_pol = &policy.resource_policy;
+        let resource_policy = match res_pol.default_access {
+            ExternalResourceDefaultAccess::DenyAll => ClientResourcePolicy {
+                mode: ClientResourceAccessMode::AllowList,
+                rules: Vec::new(),
+            },
+            ExternalResourceDefaultAccess::AllowPolicyList => {
+                let rules = res_pol
+                    .allowed_resources
+                    .iter()
+                    .filter(|r| !res_pol.blocked_resources.iter().any(|b| b == *r))
+                    .filter(|r| {
+                        !res_pol.honor_document_resources
+                            || doc.resources.is_empty()
+                            || doc.resources.iter().any(|dr| dr == *r)
+                    })
+                    .map(|r| ClientResourceRule {
+                        resource_identifier: r.clone(),
+                        allowed_scopes: None,
+                        allowed_grants: None,
+                    })
+                    .collect();
+                ClientResourcePolicy {
+                    mode: ClientResourceAccessMode::AllowList,
+                    rules,
+                }
+            }
+            ExternalResourceDefaultAccess::AllowAllTenantResources => {
+                if res_pol.honor_document_resources && !doc.resources.is_empty() {
+                    let rules = doc
+                        .resources
+                        .into_iter()
+                        .filter(|r| !res_pol.blocked_resources.iter().any(|b| b == r))
+                        .map(|r| ClientResourceRule {
+                            resource_identifier: r,
+                            allowed_scopes: None,
+                            allowed_grants: None,
+                        })
+                        .collect();
+                    ClientResourcePolicy {
+                        mode: ClientResourceAccessMode::AllowList,
+                        rules,
+                    }
+                } else {
+                    let rules = res_pol
+                        .blocked_resources
+                        .iter()
+                        .map(|r| ClientResourceRule {
+                            resource_identifier: r.clone(),
+                            allowed_scopes: None,
+                            allowed_grants: None,
+                        })
+                        .collect();
+                    ClientResourcePolicy {
+                        mode: ClientResourceAccessMode::DenyList,
+                        rules,
+                    }
+                }
+            }
+        };
+
         let now = Utc::now();
         Ok(Client {
             id: expected_client_id.clone(),
@@ -303,11 +373,12 @@ impl HttpCimdResolver {
             redirect_uris,
             allowed_grants,
             allowed_scopes,
-            allowed_resources: Vec::new(),
+            resource_policy,
             consent_required: true,
             dpop_bound_access_tokens: false,
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -318,11 +389,7 @@ impl HttpCimdResolver {
 
 #[async_trait]
 impl CimdResolver for HttpCimdResolver {
-    async fn resolve(
-        &self,
-        tenant: &Tenant,
-        client_id: &ClientId,
-    ) -> Result<Client, DomainError> {
+    async fn resolve(&self, tenant: &Tenant, client_id: &ClientId) -> Result<Client, DomainError> {
         Self::validate_policy(&tenant.settings.cimd, client_id)?;
 
         let cache_key = format!("{}:{}", tenant.id.as_uuid(), client_id.as_str());
@@ -379,8 +446,8 @@ impl CimdResolver for HttpCimdResolver {
         })?;
 
         let client = Self::parse_document(tenant, client_id, doc.clone())?;
-        let expires_at =
-            Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or(chrono::Duration::minutes(5));
+        let expires_at = Utc::now()
+            + chrono::Duration::from_std(self.ttl).unwrap_or(chrono::Duration::minutes(5));
         self.insert_cache(cache_key, doc, expires_at).await;
         Ok(client)
     }
@@ -457,15 +524,36 @@ mod tests {
             token_endpoint_auth_method: Some("none".into()),
             jwks: None,
             jwks_uri: None,
+            resources: Vec::new(),
         };
 
         let client = HttpCimdResolver::parse_document(&tenant, &cid, doc).unwrap();
         assert_eq!(client.allowed_grants.len(), 1);
-        assert!(client.allowed_grants.contains(&GrantType::AuthorizationCode));
-        assert!(client.allowed_scopes.contains(&Scope::parse("openid").unwrap()));
-        assert!(client.allowed_scopes.contains(&Scope::parse("profile").unwrap()));
-        assert!(!client.allowed_scopes.contains(&Scope::parse("email").unwrap()));
-        assert!(!client.allowed_scopes.contains(&Scope::parse("admin:all").unwrap()));
+        assert!(
+            client
+                .allowed_grants
+                .contains(&GrantType::AuthorizationCode)
+        );
+        assert!(
+            client
+                .allowed_scopes
+                .contains(&Scope::parse("openid").unwrap())
+        );
+        assert!(
+            client
+                .allowed_scopes
+                .contains(&Scope::parse("profile").unwrap())
+        );
+        assert!(
+            !client
+                .allowed_scopes
+                .contains(&Scope::parse("email").unwrap())
+        );
+        assert!(
+            !client
+                .allowed_scopes
+                .contains(&Scope::parse("admin:all").unwrap())
+        );
     }
 
     #[test]
@@ -486,6 +574,7 @@ mod tests {
             token_endpoint_auth_method: Some("none".into()),
             jwks: None,
             jwks_uri: None,
+            resources: Vec::new(),
         };
         assert!(HttpCimdResolver::parse_document(&tenant, &cid, public_doc).is_err());
 
@@ -499,10 +588,50 @@ mod tests {
             token_endpoint_auth_method: Some("private_key_jwt".into()),
             jwks: None,
             jwks_uri: Some("https://agent.example.com/jwks.json".into()),
+            resources: Vec::new(),
         };
         let resolved = HttpCimdResolver::parse_document(&tenant, &cid, jwt_doc).unwrap();
         assert!(resolved.allowed_grants.contains(&GrantType::TokenExchange));
         assert_eq!(resolved.auth_method, ClientAuthMethod::PrivateKeyJwt);
+    }
+
+    #[test]
+    fn cimd_resource_policy_enforces_deny_all_and_policy_list() {
+        use rciam_domain::models::resource::{
+            CimdResourcePolicy, ClientResourceAccessMode, ExternalResourceDefaultAccess,
+        };
+
+        let cid = ClientId::parse("https://app.example.com/client.json").unwrap();
+        let mut doc = sample_doc(cid.as_str());
+        doc.resources = vec!["https://api.example.com".into(), "admin-api".into()];
+
+        // Default DenyAll produces empty allow list
+        let deny_tenant = sample_tenant(CimdPolicy::default());
+        let deny_client = HttpCimdResolver::parse_document(&deny_tenant, &cid, doc.clone()).unwrap();
+        assert_eq!(deny_client.resource_policy.mode, ClientResourceAccessMode::AllowList);
+        assert!(deny_client.resource_policy.rules.is_empty());
+
+        // AllowPolicyList intersects policy allowed_resources, excludes blocked, and honors doc.resources
+        let allow_tenant = sample_tenant(CimdPolicy {
+            resource_policy: CimdResourcePolicy {
+                default_access: ExternalResourceDefaultAccess::AllowPolicyList,
+                allowed_resources: vec![
+                    "https://api.example.com".into(),
+                    "https://other.example.com".into(),
+                    "admin-api".into(),
+                ],
+                blocked_resources: vec!["admin-api".into()],
+                honor_document_resources: true,
+            },
+            ..Default::default()
+        });
+        let allow_client = HttpCimdResolver::parse_document(&allow_tenant, &cid, doc).unwrap();
+        assert_eq!(allow_client.resource_policy.mode, ClientResourceAccessMode::AllowList);
+        assert_eq!(allow_client.resource_policy.rules.len(), 1);
+        assert_eq!(
+            allow_client.resource_policy.rules[0].resource_identifier,
+            "https://api.example.com"
+        );
     }
 
     fn sample_doc(id: &str) -> CimdDocument {
@@ -515,6 +644,7 @@ mod tests {
             token_endpoint_auth_method: Some("none".into()),
             jwks: None,
             jwks_uri: None,
+            resources: Vec::new(),
         }
     }
 

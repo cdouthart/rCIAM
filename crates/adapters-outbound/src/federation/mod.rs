@@ -5,7 +5,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
@@ -82,10 +84,13 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 }
             }
             OidcClientAuthMethod::PrivateKeyJwt => {
-                let pem = cfg.private_key_pem.as_ref().ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidClient,
-                    description: "OIDC IdP missing private_key_pem for private_key_jwt".into(),
-                })?;
+                let pem = cfg
+                    .private_key_pem
+                    .as_ref()
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClient,
+                        description: "OIDC IdP missing private_key_pem for private_key_jwt".into(),
+                    })?;
                 let assertion = build_client_assertion_jwt(
                     &cfg.client_id,
                     &cfg.token_endpoint,
@@ -259,10 +264,11 @@ impl SamlFederationClient for Saml2SpClient {
         }
 
         if let Some(not_on_or_after) = extract_xml_attr(&xml, "NotOnOrAfter") {
-            let exp = DateTime::parse_from_rfc3339(not_on_or_after).map_err(|_| DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "invalid SAML NotOnOrAfter".into(),
-            })?;
+            let exp =
+                DateTime::parse_from_rfc3339(not_on_or_after).map_err(|_| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "invalid SAML NotOnOrAfter".into(),
+                })?;
             if exp.with_timezone(&Utc) <= Utc::now() {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::AccessDenied,
@@ -395,7 +401,12 @@ mod tests {
         };
 
         let url = sp
-            .build_authn_request_url("http://localhost:8080/t/dev", "http://localhost:8080/t/dev/federation/saml/okta/acs", &idp, "relay123")
+            .build_authn_request_url(
+                "http://localhost:8080/t/dev",
+                "http://localhost:8080/t/dev/federation/saml/okta/acs",
+                &idp,
+                "relay123",
+            )
             .unwrap();
         assert!(url.contains("SAMLRequest="));
         assert!(url.contains("RelayState=relay123"));

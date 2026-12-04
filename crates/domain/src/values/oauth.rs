@@ -14,7 +14,9 @@ impl Scope {
     pub fn parse(raw: impl Into<String>) -> Result<Self, DomainError> {
         let s = raw.into();
         if s.is_empty() || !s.bytes().all(is_nqchar) {
-            return Err(DomainError::Validation(format!("invalid OAuth scope token: '{s}'")));
+            return Err(DomainError::Validation(format!(
+                "invalid OAuth scope token: '{s}'"
+            )));
         }
         Ok(Self(s))
     }
@@ -226,7 +228,8 @@ impl ResourceIndicator {
         if s.contains('#') || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(DomainError::OAuth {
                 code: crate::error::OAuthErrorCode::InvalidTarget,
-                description: "resource identifier must not contain whitespace or '#' fragment".into(),
+                description: "resource identifier must not contain whitespace or '#' fragment"
+                    .into(),
             });
         }
         if s.contains("://") {
@@ -269,4 +272,3 @@ impl std::fmt::Display for ResourceIndicator {
         f.write_str(&self.0)
     }
 }
-

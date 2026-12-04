@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
+use crate::models::resource::ClientResourcePolicy;
+use crate::models::token_contract::ContractRef;
 use crate::values::ids::{ClientId, TenantId};
 use crate::values::oauth::{GrantType, ScopeSet};
 use crate::values::web::RedirectUri;
@@ -53,14 +55,14 @@ pub struct Client {
     pub redirect_uris: Vec<RedirectUri>,
     pub allowed_grants: BTreeSet<GrantType>,
     pub allowed_scopes: ScopeSet,
-    pub allowed_resources: Vec<String>,
+    pub resource_policy: ClientResourcePolicy,
     pub consent_required: bool,
     pub dpop_bound_access_tokens: bool,
     pub enabled: bool,
     pub obo_policy: ClientOboPolicy,
+    pub token_contract: Option<ContractRef>,
     pub software_id: Option<String>,
     pub client_secret_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
-

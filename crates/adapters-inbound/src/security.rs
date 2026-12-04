@@ -73,7 +73,13 @@ where
             .map(str::trim);
         let htu = format!(
             "{}{}",
-            tenant.issuer.as_str().trim_end_matches("/t/").split("/t/").next().unwrap_or(tenant.issuer.as_str()),
+            tenant
+                .issuer
+                .as_str()
+                .trim_end_matches("/t/")
+                .split("/t/")
+                .next()
+                .unwrap_or(tenant.issuer.as_str()),
             parts.uri.path()
         );
         let admin = AdminService::from_ref(state);
@@ -126,7 +132,13 @@ where
         .map(str::trim);
     let htu = format!(
         "{}{}",
-        tenant.issuer.as_str().trim_end_matches("/t/").split("/t/").next().unwrap_or(tenant.issuer.as_str()),
+        tenant
+            .issuer
+            .as_str()
+            .trim_end_matches("/t/")
+            .split("/t/")
+            .next()
+            .unwrap_or(tenant.issuer.as_str()),
         parts.uri.path()
     );
     let admin = AdminService::from_ref(&state);
@@ -154,7 +166,9 @@ where
     Ok(next.run(req).await)
 }
 
-fn extract_auth_from_headers(headers: &axum::http::HeaderMap) -> Result<(&'static str, &str), AppError> {
+fn extract_auth_from_headers(
+    headers: &axum::http::HeaderMap,
+) -> Result<(&'static str, &str), AppError> {
     let raw = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

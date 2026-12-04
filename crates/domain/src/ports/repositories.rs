@@ -14,9 +14,11 @@ use crate::models::key::{KeyStatus, SigningKey};
 use crate::models::mfa::{
     EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment, WebAuthnCeremonyState,
 };
+use crate::models::resource::Resource;
 use crate::models::session::Session;
 use crate::models::tenant::{ScopeDefinition, Tenant};
 use crate::models::token::{AuthorizationCode, DeviceCodeRecord, RefreshTokenRecord};
+use crate::models::token_contract::TokenContract;
 use crate::models::user::{Group, User};
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
 use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
@@ -209,11 +211,7 @@ pub trait ConsentRepository: Send + Sync {
 /// Outbound port for resolving OAuth Client ID Metadata Documents (`https://` client IDs).
 #[async_trait]
 pub trait CimdResolver: Send + Sync {
-    async fn resolve(
-        &self,
-        tenant: &Tenant,
-        client_id: &ClientId,
-    ) -> Result<Client, DomainError>;
+    async fn resolve(&self, tenant: &Tenant, client_id: &ClientId) -> Result<Client, DomainError>;
 }
 
 /// Outbound persistence port for MFA enrollments, Email OTP challenges, and pending MFA logins.
@@ -290,4 +288,45 @@ pub trait FederationRepository: Send + Sync {
 #[async_trait]
 pub trait CacheInvalidator: Send + Sync {
     async fn notify(&self, topic: &str, tenant_id: TenantId) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for global (`tenant_id = None`) and tenant-scoped token contracts.
+#[async_trait]
+pub trait TokenContractRepository: Send + Sync {
+    async fn find_by_slug(
+        &self,
+        tenant_id: Option<TenantId>,
+        slug: &str,
+    ) -> Result<Option<TokenContract>, DomainError>;
+
+    async fn list_global(&self) -> Result<Vec<TokenContract>, DomainError>;
+
+    async fn list_for_tenant(&self, tenant_id: TenantId)
+    -> Result<Vec<TokenContract>, DomainError>;
+
+    async fn upsert(&self, contract: &TokenContract) -> Result<TokenContract, DomainError>;
+
+    async fn delete(&self, tenant_id: Option<TenantId>, slug: &str) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped RFC 8707 Resource definitions.
+#[async_trait]
+pub trait ResourceRepository: Send + Sync {
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<Resource>, DomainError>;
+
+    async fn find_by_identifier(
+        &self,
+        tenant_id: TenantId,
+        identifier: &str,
+    ) -> Result<Option<Resource>, DomainError>;
+
+    async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Resource>, DomainError>;
+
+    async fn upsert(&self, resource: &Resource) -> Result<Resource, DomainError>;
+
+    async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
 }

@@ -32,4 +32,3 @@ pub trait SamlFederationClient: Send + Sync {
         idp: &SamlIdpConfig,
     ) -> Result<FederatedIdentity, DomainError>;
 }
-

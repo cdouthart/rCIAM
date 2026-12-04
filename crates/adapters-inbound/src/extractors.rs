@@ -37,7 +37,11 @@ where
             let first_label = host
                 .split('.')
                 .next()
-                .filter(|lbl| !lbl.is_empty() && *lbl != "localhost" && !lbl.chars().all(|c| c.is_ascii_digit()))
+                .filter(|lbl| {
+                    !lbl.is_empty()
+                        && *lbl != "localhost"
+                        && !lbl.chars().all(|c| c.is_ascii_digit())
+                })
                 .ok_or(DomainError::TenantNotFound)?;
             TenantSlug::parse(first_label)?
         } else {
@@ -49,4 +53,3 @@ where
         Ok(Self(tenant))
     }
 }
-

@@ -48,6 +48,15 @@ async function bffLogout() {
   window.location.reload();
 }
 
+function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;

@@ -87,6 +87,23 @@ impl EmailSender for LoggingEmailSender {
         );
         Ok(())
     }
+
+    async fn send_verification_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        verify_url: &str,
+        token: &str,
+    ) -> Result<(), DomainError> {
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            verify_url = verify_url,
+            verification_token = token,
+            "dispatched email verification link"
+        );
+        Ok(())
+    }
 }
 
 /// WebAuthn / FIDO2 passkey adapter powered by `webauthn-rs`.

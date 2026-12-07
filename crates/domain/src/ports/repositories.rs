@@ -10,7 +10,7 @@ use crate::error::DomainError;
 use crate::models::client::Client;
 use crate::models::consent::UserConsent;
 use crate::models::federation::{FederationAuthState, IdentityProvider};
-use crate::models::key::{KeyStatus, SigningKey};
+use crate::models::key::{EncryptionKey, KeyStatus, SigningKey};
 use crate::models::mfa::{
     EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment, WebAuthnCeremonyState,
 };
@@ -19,7 +19,7 @@ use crate::models::session::Session;
 use crate::models::tenant::{ScopeDefinition, Tenant};
 use crate::models::token::{AuthorizationCode, DeviceCodeRecord, RefreshTokenRecord};
 use crate::models::token_contract::TokenContract;
-use crate::models::user::{Group, User};
+use crate::models::user::{EmailVerificationToken, Group, User};
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
 use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
@@ -76,6 +76,29 @@ pub trait KeyRepository: Send + Sync {
         key_id: &KeyId,
         status: KeyStatus,
     ) -> Result<(), DomainError>;
+
+    /// Returns `Active` and `Retiring` encryption keys still within their grace period.
+    async fn list_valid_encryption_keys(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<EncryptionKey>, DomainError>;
+    /// Returns all `Active` encryption keys for the tenant.
+    async fn list_active_encryption_keys(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<EncryptionKey>, DomainError>;
+    /// Returns an `Active` encryption key for the tenant.
+    async fn get_active_encryption_key(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Option<EncryptionKey>, DomainError>;
+    async fn save_encryption_key(&self, key: &EncryptionKey) -> Result<(), DomainError>;
+    async fn deactivate_encryption_key(
+        &self,
+        tenant_id: TenantId,
+        key_id: &KeyId,
+        retires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
 }
 
 /// Outbound persistence port for tenant-scoped users and groups.
@@ -99,6 +122,11 @@ pub trait UserRepository: Send + Sync {
         user_id: UserId,
         password_hash: SecretString,
     ) -> Result<(), DomainError>;
+    async fn mark_email_verified(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError>;
     async fn list_groups_for_user(
         &self,
         tenant_id: TenantId,
@@ -116,6 +144,23 @@ pub trait UserRepository: Send + Sync {
         tenant_id: TenantId,
         user_id: UserId,
         group_ids: &[GroupId],
+    ) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for single-use email verification tokens.
+#[async_trait]
+pub trait EmailVerificationRepository: Send + Sync {
+    async fn save(&self, token: &EmailVerificationToken) -> Result<(), DomainError>;
+    async fn consume(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<EmailVerificationToken>, DomainError>;
+    async fn invalidate_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
     ) -> Result<(), DomainError>;
 }
 

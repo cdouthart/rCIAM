@@ -5,7 +5,9 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::key::{KeyStatus, SigningAlgorithm, SigningKey};
+use rciam_domain::models::key::{
+    EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+};
 use rciam_domain::ports::repositories::KeyRepository;
 use rciam_domain::values::ids::{KeyId, TenantId};
 
@@ -30,6 +32,30 @@ impl TryFrom<KeyRow> for SigningKey {
                 .map_err(|e| DomainError::Internal(format!("corrupt key algorithm: {e}")))?;
         let status: KeyStatus = serde_json::from_value(serde_json::Value::String(row.status))
             .map_err(|e| DomainError::Internal(format!("corrupt key status: {e}")))?;
+
+        Ok(Self {
+            id: KeyId::parse(row.id)?,
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            algorithm,
+            status,
+            public_jwk: row.public_jwk,
+            private_pkcs8_pem: SecretString::from(row.private_pkcs8_pem),
+            created_at: row.created_at,
+            retires_at: row.retires_at,
+        })
+    }
+}
+
+impl TryFrom<KeyRow> for EncryptionKey {
+    type Error = DomainError;
+
+    fn try_from(row: KeyRow) -> Result<Self, Self::Error> {
+        let algorithm: EncryptionAlgorithm =
+            serde_json::from_value(serde_json::Value::String(row.algorithm)).map_err(|e| {
+                DomainError::Internal(format!("corrupt encryption key algorithm: {e}"))
+            })?;
+        let status: KeyStatus = serde_json::from_value(serde_json::Value::String(row.status))
+            .map_err(|e| DomainError::Internal(format!("corrupt encryption key status: {e}")))?;
 
         Ok(Self {
             id: KeyId::parse(row.id)?,
@@ -160,5 +186,101 @@ impl KeyRepository for PostgresKeyRepository {
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         Ok(())
+    }
+
+    async fn list_valid_encryption_keys(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<EncryptionKey>, DomainError> {
+        let rows: Vec<KeyRow> = sqlx::query_as(
+            "SELECT id, tenant_id, algorithm, status, public_jwk, private_pkcs8_pem, created_at, retires_at \
+             FROM encryption_keys \
+             WHERE tenant_id = $1 \
+               AND (status = 'active' OR (status = 'retiring' AND (retires_at IS NULL OR retires_at > NOW()))) \
+             ORDER BY created_at DESC",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        rows.into_iter().map(EncryptionKey::try_from).collect()
+    }
+
+    async fn list_active_encryption_keys(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<EncryptionKey>, DomainError> {
+        let rows: Vec<KeyRow> = sqlx::query_as(
+            "SELECT id, tenant_id, algorithm, status, public_jwk, private_pkcs8_pem, created_at, retires_at \
+             FROM encryption_keys \
+             WHERE tenant_id = $1 AND status = 'active' \
+             ORDER BY created_at DESC",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        rows.into_iter().map(EncryptionKey::try_from).collect()
+    }
+
+    async fn get_active_encryption_key(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Option<EncryptionKey>, DomainError> {
+        let row: Option<KeyRow> = sqlx::query_as(
+            "SELECT id, tenant_id, algorithm, status, public_jwk, private_pkcs8_pem, created_at, retires_at \
+             FROM encryption_keys \
+             WHERE tenant_id = $1 AND status = 'active' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        row.map(EncryptionKey::try_from).transpose()
+    }
+
+    async fn save_encryption_key(&self, key: &EncryptionKey) -> Result<(), DomainError> {
+        sqlx::query(
+            "INSERT INTO encryption_keys (id, tenant_id, algorithm, status, public_jwk, private_pkcs8_pem, created_at, retires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (tenant_id, id) DO NOTHING",
+        )
+        .bind(key.id.as_str())
+        .bind(key.tenant_id.as_uuid())
+        .bind(key.algorithm.as_str())
+        .bind(key.status.as_str())
+        .bind(&key.public_jwk)
+        .bind(key.private_pkcs8_pem.expose_secret())
+        .bind(key.created_at)
+        .bind(key.retires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn deactivate_encryption_key(
+        &self,
+        tenant_id: TenantId,
+        key_id: &KeyId,
+        retires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE encryption_keys SET status = 'retiring', retires_at = $3 \
+             WHERE tenant_id = $1 AND id = $2 AND status = 'active'",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(key_id.as_str())
+        .bind(retires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(res.rows_affected() > 0)
     }
 }

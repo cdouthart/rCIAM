@@ -19,6 +19,7 @@ use rciam_domain::values::ids::{SessionId, UserId};
 use rciam_domain::values::web::EmailAddress;
 
 use crate::hooks::HookPipeline;
+use crate::keys::KeyManagerService;
 
 /// Orchestrates upstream OIDC Relying Party and SAML 2.0 Service Provider login flows.
 #[derive(Clone)]
@@ -29,6 +30,7 @@ pub struct FederationService {
     oidc_client: Arc<dyn OidcFederationClient>,
     saml_client: Arc<dyn SamlFederationClient>,
     hooks: HookPipeline,
+    key_manager: Option<KeyManagerService>,
 }
 
 impl FederationService {
@@ -48,7 +50,14 @@ impl FederationService {
             oidc_client,
             saml_client,
             hooks,
+            key_manager: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_key_manager(mut self, key_manager: KeyManagerService) -> Self {
+        self.key_manager = Some(key_manager);
+        self
     }
 
     pub async fn list_enabled_idps_for_tags(
@@ -163,9 +172,21 @@ impl FederationService {
             .issuer
             .endpoint(&format!("/federation/oidc/{}/callback", idp.slug));
 
+        let decrypt_keys = if let Some(km) = &self.key_manager {
+            km.list_valid_encryption_keys(tenant.id).await?
+        } else {
+            Vec::new()
+        };
+
         let ident = self
             .oidc_client
-            .exchange_code(&cfg, code, &callback, auth_state.code_verifier.as_deref())
+            .exchange_code_with_keys(
+                &cfg,
+                code,
+                &callback,
+                auth_state.code_verifier.as_deref(),
+                &decrypt_keys,
+            )
             .await?;
 
         let session = self

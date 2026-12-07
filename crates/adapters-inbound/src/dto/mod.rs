@@ -90,12 +90,15 @@ pub struct DiscoveryResponse {
     pub grant_types_supported: Vec<String>,
     pub subject_types_supported: Vec<String>,
     pub id_token_signing_alg_values_supported: Vec<String>,
+    pub id_token_encryption_alg_values_supported: Vec<String>,
+    pub id_token_encryption_enc_values_supported: Vec<String>,
     pub scopes_supported: Vec<String>,
     pub token_endpoint_auth_methods_supported: Vec<String>,
     pub code_challenge_methods_supported: Vec<String>,
     pub client_id_metadata_document_supported: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dpop_signing_alg_values_supported: Vec<String>,
+    pub prompt_values_supported: Vec<String>,
 }
 
 impl From<DiscoveryDocument> for DiscoveryResponse {
@@ -113,11 +116,14 @@ impl From<DiscoveryDocument> for DiscoveryResponse {
             grant_types_supported: doc.grant_types_supported,
             subject_types_supported: doc.subject_types_supported,
             id_token_signing_alg_values_supported: doc.id_token_signing_alg_values_supported,
+            id_token_encryption_alg_values_supported: doc.id_token_encryption_alg_values_supported,
+            id_token_encryption_enc_values_supported: doc.id_token_encryption_enc_values_supported,
             scopes_supported: doc.scopes_supported,
             token_endpoint_auth_methods_supported: doc.token_endpoint_auth_methods_supported,
             code_challenge_methods_supported: doc.code_challenge_methods_supported,
             client_id_metadata_document_supported: doc.client_id_metadata_document_supported,
             dpop_signing_alg_values_supported: doc.dpop_signing_alg_values_supported,
+            prompt_values_supported: doc.prompt_values_supported,
         }
     }
 }

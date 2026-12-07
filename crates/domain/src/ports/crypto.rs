@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use secrecy::SecretString;
 
 use crate::error::DomainError;
-use crate::models::key::{SigningAlgorithm, SigningKey};
+use crate::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
 use crate::models::token::DpopProofClaims;
 use crate::values::ids::{ClientId, KeyId, TenantId};
 use crate::values::oauth::{CodeVerifier, PkceChallenge};
@@ -18,12 +18,32 @@ pub trait TokenSigner: Send + Sync {
         algorithm: SigningAlgorithm,
     ) -> Result<SigningKey, DomainError>;
 
+    /// Generates a new post-quantum encryption (ML-KEM) keypair for the given tenant and algorithm.
+    async fn generate_encryption_key(
+        &self,
+        tenant_id: TenantId,
+        key_id: KeyId,
+        algorithm: EncryptionAlgorithm,
+    ) -> Result<EncryptionKey, DomainError>;
+
     /// Signs a JSON claims payload into a compact JWS string using the given key.
     async fn sign_jwt(
         &self,
         key: &SigningKey,
         claims: &serde_json::Value,
     ) -> Result<String, DomainError>;
+
+    /// Encrypts `plaintext` (e.g., a signed JWT when `cty = Some("JWT")`, or JSON claims)
+    /// into a compact JWE string (`ML-KEM-*` + `A256GCM`) for `recipient_jwk`.
+    async fn encrypt_jwe(
+        &self,
+        recipient_jwk: &serde_json::Value,
+        plaintext: &[u8],
+        cty: Option<&str>,
+    ) -> Result<String, DomainError>;
+
+    /// Decrypts a compact JWE string using the matching `EncryptionKey` from `keys`.
+    async fn decrypt_jwe(&self, keys: &[EncryptionKey], jwe: &str) -> Result<Vec<u8>, DomainError>;
 
     /// Verifies a `private_key_jwt` client assertion against a client's JWK Set.
     async fn verify_private_key_jwt(

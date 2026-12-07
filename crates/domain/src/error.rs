@@ -79,6 +79,9 @@ pub enum DomainError {
     #[error("hook rejected request: {0}")]
     HookRejected(String),
 
+    #[error("rate limit exceeded; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
+
     #[error("conflict: {0}")]
     Conflict(String),
 

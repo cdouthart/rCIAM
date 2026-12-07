@@ -1,7 +1,10 @@
+use std::net::IpAddr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::models::auth_context::{ExternalApiConfig, TenantHookScripts};
+use crate::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use crate::models::resource::{CimdResourcePolicy, DcrResourcePolicy, TenantResourcePolicy};
 use crate::models::token_contract::ContractRef;
 use crate::values::ids::TenantId;
@@ -176,6 +179,9 @@ fn default_dpop_allowed_algs() -> Vec<String> {
         "ES384".into(),
         "EdDSA".into(),
         "RS256".into(),
+        "ML-DSA-44".into(),
+        "ML-DSA-65".into(),
+        "ML-DSA-87".into(),
     ]
 }
 
@@ -272,7 +278,293 @@ impl Default for DynamicClientRegistrationPolicy {
     }
 }
 
+fn default_password_min_length() -> usize {
+    8
+}
+
+fn default_password_max_length() -> usize {
+    128
+}
+
+/// Per-tenant password complexity policy, starting from a reasonable security baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordPolicy {
+    #[serde(default = "default_password_min_length")]
+    pub min_length: usize,
+    #[serde(default = "default_password_max_length")]
+    pub max_length: usize,
+    #[serde(default = "default_true")]
+    pub require_uppercase: bool,
+    #[serde(default = "default_true")]
+    pub require_lowercase: bool,
+    #[serde(default = "default_true")]
+    pub require_digit: bool,
+    #[serde(default = "default_true")]
+    pub require_special: bool,
+    #[serde(default = "default_true")]
+    pub disallow_email_substring: bool,
+    #[serde(default)]
+    pub forbidden_passwords: Vec<String>,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self {
+            min_length: default_password_min_length(),
+            max_length: default_password_max_length(),
+            require_uppercase: true,
+            require_lowercase: true,
+            require_digit: true,
+            require_special: true,
+            disallow_email_substring: true,
+            forbidden_passwords: Vec::new(),
+        }
+    }
+}
+
+impl PasswordPolicy {
+    /// Validates the policy configuration itself.
+    pub fn validate_policy(&self) -> Result<(), String> {
+        if self.min_length < 8 {
+            return Err("password_policy.min_length must be at least 8".into());
+        }
+        if self.max_length < self.min_length || self.max_length > 256 {
+            return Err("password_policy.max_length must be >= min_length and at most 256".into());
+        }
+        Ok(())
+    }
+
+    /// Evaluates a candidate password against this policy, returning a list of violated rules.
+    #[must_use]
+    pub fn check_password(&self, password: &str, email: Option<&str>) -> Vec<String> {
+        let mut violations = Vec::new();
+        let char_len = password.chars().count();
+        if char_len < self.min_length {
+            violations.push(format!(
+                "Password must be at least {} characters long",
+                self.min_length
+            ));
+        }
+        if char_len > self.max_length {
+            violations.push(format!(
+                "Password must be at most {} characters long",
+                self.max_length
+            ));
+        }
+        if self.require_uppercase && !password.chars().any(|c| c.is_ascii_uppercase()) {
+            violations.push("Password must contain at least one uppercase letter (A-Z)".into());
+        }
+        if self.require_lowercase && !password.chars().any(|c| c.is_ascii_lowercase()) {
+            violations.push("Password must contain at least one lowercase letter (a-z)".into());
+        }
+        if self.require_digit && !password.chars().any(|c| c.is_ascii_digit()) {
+            violations.push("Password must contain at least one digit (0-9)".into());
+        }
+        if self.require_special
+            && !password
+                .chars()
+                .any(|c| !c.is_ascii_alphanumeric() && !c.is_whitespace())
+        {
+            violations.push("Password must contain at least one special character".into());
+        }
+        if self.disallow_email_substring
+            && let Some(raw_email) = email
+        {
+            let lower_pw = password.to_ascii_lowercase();
+            let lower_email = raw_email.trim().to_ascii_lowercase();
+            if !lower_email.is_empty() && lower_pw.contains(&lower_email) {
+                violations.push("Password must not contain your email address".into());
+            } else if let Some((local, _)) = lower_email.split_once('@')
+                && local.len() >= 3
+                && lower_pw.contains(local)
+            {
+                violations.push("Password must not contain your email username".into());
+            }
+        }
+        if !self.forbidden_passwords.is_empty() {
+            let lower_pw = password.to_ascii_lowercase();
+            if self
+                .forbidden_passwords
+                .iter()
+                .any(|f| f.trim().eq_ignore_ascii_case(&lower_pw))
+            {
+                violations.push("Password is too common or forbidden by tenant policy".into());
+            }
+        }
+        violations
+    }
+}
+
+/// Supported CAPTCHA providers for user self-registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptchaProvider {
+    #[default]
+    Builtin,
+    Turnstile,
+    Hcaptcha,
+    Recaptcha,
+}
+
+/// Per-tenant CAPTCHA configuration for self-registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CaptchaPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider: CaptchaProvider,
+    #[serde(default)]
+    pub site_key: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+}
+
+const fn default_min_submit_secs() -> u64 {
+    2
+}
+
+/// Per-tenant bot-detection configuration for self-registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDetectionPolicy {
+    #[serde(default = "default_true")]
+    pub honeypot_enabled: bool,
+    #[serde(default = "default_min_submit_secs")]
+    pub min_submit_secs: u64,
+    #[serde(default = "default_true")]
+    pub block_suspicious_user_agents: bool,
+}
+
+impl Default for BotDetectionPolicy {
+    fn default() -> Self {
+        Self {
+            honeypot_enabled: true,
+            min_submit_secs: default_min_submit_secs(),
+            block_suspicious_user_agents: true,
+        }
+    }
+}
+
+const fn default_verification_token_ttl_secs() -> u64 {
+    86_400
+}
+
+const fn default_reg_rate_limit_max() -> u32 {
+    10
+}
+
+const fn default_reg_rate_limit_window_secs() -> u64 {
+    300
+}
+
+/// Per-tenant policy governing user self-registration (`prompt=create` and `/auth/register`).
+/// Disabled by default; must be explicitly enabled by a tenant administrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfRegistrationPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_email_domains: Vec<String>,
+    #[serde(default)]
+    pub blocked_email_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_ip_cidrs: Vec<String>,
+    #[serde(default)]
+    pub blocked_ip_cidrs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_email_verification: bool,
+    #[serde(default = "default_verification_token_ttl_secs")]
+    pub verification_token_ttl_secs: u64,
+    #[serde(default)]
+    pub default_groups: Vec<String>,
+    #[serde(default = "default_reg_rate_limit_max")]
+    pub rate_limit_max_requests: u32,
+    #[serde(default = "default_reg_rate_limit_window_secs")]
+    pub rate_limit_window_secs: u64,
+    #[serde(default)]
+    pub captcha: CaptchaPolicy,
+    #[serde(default)]
+    pub bot_detection: BotDetectionPolicy,
+}
+
+impl Default for SelfRegistrationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_email_domains: Vec::new(),
+            blocked_email_domains: Vec::new(),
+            allowed_ip_cidrs: Vec::new(),
+            blocked_ip_cidrs: Vec::new(),
+            require_email_verification: true,
+            verification_token_ttl_secs: default_verification_token_ttl_secs(),
+            default_groups: Vec::new(),
+            rate_limit_max_requests: default_reg_rate_limit_max(),
+            rate_limit_window_secs: default_reg_rate_limit_window_secs(),
+            captcha: CaptchaPolicy::default(),
+            bot_detection: BotDetectionPolicy::default(),
+        }
+    }
+}
+
+/// Parses an IPv4 or IPv6 CIDR string (or bare IP address) and checks if `ip` matches it.
+pub fn ip_matches_cidr(ip: IpAddr, cidr: &str) -> Result<bool, String> {
+    let trimmed = cidr.trim();
+    if let Some((addr_str, prefix_str)) = trimmed.split_once('/') {
+        let net_ip: IpAddr = addr_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid CIDR network address: '{cidr}'"))?;
+        let prefix: u32 = prefix_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid CIDR prefix length: '{cidr}'"))?;
+        match (ip, net_ip) {
+            (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+                if prefix > 32 {
+                    return Err(format!("invalid IPv4 CIDR prefix length: '{cidr}'"));
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                Ok((u32::from(ip4) & mask) == (u32::from(net4) & mask))
+            }
+            (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+                if prefix > 128 {
+                    return Err(format!("invalid IPv6 CIDR prefix length: '{cidr}'"));
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                Ok((u128::from(ip6) & mask) == (u128::from(net6) & mask))
+            }
+            _ => Ok(false),
+        }
+    } else {
+        let net_ip: IpAddr = trimmed
+            .parse()
+            .map_err(|_| format!("invalid IP/CIDR entry: '{cidr}'"))?;
+        Ok(ip == net_ip)
+    }
+}
+
+/// Validates a CIDR string syntax without needing a target IP.
+pub fn validate_cidr(cidr: &str) -> Result<(), String> {
+    let probe: IpAddr = if cidr.contains(':') {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    ip_matches_cidr(probe, cidr).map(|_| ())
+}
+
 /// Per-tenant policy and token configuration.
+const fn default_signing_algorithm() -> SigningAlgorithm {
+    SigningAlgorithm::EdDSA
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantSettings {
     pub access_token_ttl_secs: u64,
@@ -280,6 +572,10 @@ pub struct TenantSettings {
     pub refresh_token_ttl_secs: u64,
     #[serde(default = "default_key_grace_period_secs")]
     pub key_grace_period_secs: u64,
+    #[serde(default = "default_signing_algorithm")]
+    pub default_signing_algorithm: SigningAlgorithm,
+    #[serde(default)]
+    pub default_encryption_algorithm: Option<EncryptionAlgorithm>,
     pub require_pkce_for_public_clients: bool,
     #[serde(default = "default_true")]
     pub include_groups_in_access_token: bool,
@@ -303,6 +599,10 @@ pub struct TenantSettings {
     #[serde(default)]
     pub dcr: DynamicClientRegistrationPolicy,
     #[serde(default)]
+    pub self_registration: SelfRegistrationPolicy,
+    #[serde(default)]
+    pub password_policy: PasswordPolicy,
+    #[serde(default)]
     pub default_token_contract: Option<ContractRef>,
     #[serde(default)]
     pub attributes: serde_json::Map<String, serde_json::Value>,
@@ -315,6 +615,8 @@ impl Default for TenantSettings {
             id_token_ttl_secs: 900,
             refresh_token_ttl_secs: 86_400 * 30,
             key_grace_period_secs: default_key_grace_period_secs(),
+            default_signing_algorithm: default_signing_algorithm(),
+            default_encryption_algorithm: None,
             require_pkce_for_public_clients: true,
             include_groups_in_access_token: true,
             include_groups_in_id_token: true,
@@ -335,6 +637,8 @@ impl Default for TenantSettings {
             token_exchange: TokenExchangePolicy::default(),
             dpop: DpopPolicy::default(),
             dcr: DynamicClientRegistrationPolicy::default(),
+            self_registration: SelfRegistrationPolicy::default(),
+            password_policy: PasswordPolicy::default(),
             default_token_contract: None,
             attributes: serde_json::Map::new(),
         }
@@ -373,4 +677,39 @@ pub struct Tenant {
     pub settings: TenantSettings,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_policy_enforces_baseline_and_custom_rules() {
+        let policy = PasswordPolicy::default();
+        assert!(policy.validate_policy().is_ok());
+
+        let bad = policy.check_password("alice", Some("alice@example.com"));
+        assert!(bad.len() >= 4);
+
+        let ok = policy.check_password("S3cure!Pass99", Some("alice@example.com"));
+        assert!(ok.is_empty(), "expected no violations, got {ok:?}");
+
+        let mut custom = policy;
+        custom.min_length = 4;
+        assert!(custom.validate_policy().is_err());
+    }
+
+    #[test]
+    fn cidr_matching_supports_ipv4_and_ipv6() {
+        let v4: IpAddr = "192.168.10.42".parse().unwrap();
+        assert!(ip_matches_cidr(v4, "192.168.10.0/24").unwrap());
+        assert!(!ip_matches_cidr(v4, "10.0.0.0/8").unwrap());
+        assert!(ip_matches_cidr(v4, "192.168.10.42").unwrap());
+
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(ip_matches_cidr(v6, "2001:db8::/32").unwrap());
+        assert!(!ip_matches_cidr(v6, "2001:db9::/32").unwrap());
+        assert!(validate_cidr("not-a-cidr").is_err());
+    }
 }

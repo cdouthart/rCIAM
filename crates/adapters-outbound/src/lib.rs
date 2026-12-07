@@ -1,5 +1,6 @@
 //! Outbound infrastructure adapters: PostgreSQL, crypto, HTTP clients, and scripting.
 
+pub mod captcha;
 pub mod cimd;
 pub mod crypto;
 pub mod federation;
@@ -7,6 +8,7 @@ pub mod mfa;
 pub mod postgres;
 pub mod scripting;
 
+pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
 pub use crypto::CryptoProvider;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
@@ -17,6 +19,7 @@ pub use postgres::clustering::{
     spawn_cache_invalidation_listener,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;
+pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;
 pub use postgres::federation_repo::PostgresFederationRepository;
 pub use postgres::key_repo::PostgresKeyRepository;
 pub use postgres::mfa_repo::PostgresMfaRepository;

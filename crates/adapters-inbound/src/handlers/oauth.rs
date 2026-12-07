@@ -40,6 +40,7 @@ pub struct AuthorizeQuery {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub dpop_jkt: Option<String>,
+    pub prompt: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
 }
@@ -89,6 +90,46 @@ pub async fn authorize(
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/html"));
+
+    if let Some(raw_prompt) = q.prompt.as_deref() {
+        let prompts: Vec<&str> = raw_prompt.split_whitespace().collect();
+        if prompts.contains(&"none") && prompts.len() > 1 {
+            return Err(AppError(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "prompt=none cannot be combined with other prompt values".into(),
+            }));
+        }
+        if prompts.contains(&"create") {
+            if !tenant.settings.self_registration.enabled {
+                return Err(AppError(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "self-registration is disabled for this tenant".into(),
+                }));
+            }
+            let remaining_prompts: Vec<&str> =
+                prompts.into_iter().filter(|p| *p != "create").collect();
+            let mut qs = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(raw_qs) = orig_uri.query() {
+                for (k, v) in url::form_urlencoded::parse(raw_qs.as_bytes()) {
+                    if k == "prompt" {
+                        if !remaining_prompts.is_empty() {
+                            qs.append_pair("prompt", &remaining_prompts.join(" "));
+                        }
+                    } else {
+                        qs.append_pair(&k, &v);
+                    }
+                }
+            }
+            let return_to = format!("{}?{}", orig_uri.path(), qs.finish());
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("return_to", &return_to)
+                .finish();
+            return Ok(
+                Redirect::to(&format!("/t/{}/auth/register?{encoded}", tenant.slug))
+                    .into_response(),
+            );
+        }
+    }
 
     let login_redirect = || -> Redirect {
         let return_to = orig_uri

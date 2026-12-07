@@ -42,6 +42,7 @@ perf.data*
 Thumbs.db
 .vscode/
 .idea/
+.openidea/
 *.iml
 .direnv/
 

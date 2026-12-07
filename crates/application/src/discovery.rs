@@ -18,12 +18,15 @@ pub struct DiscoveryDocument {
     pub grant_types_supported: Vec<String>,
     pub subject_types_supported: Vec<String>,
     pub id_token_signing_alg_values_supported: Vec<String>,
+    pub id_token_encryption_alg_values_supported: Vec<String>,
+    pub id_token_encryption_enc_values_supported: Vec<String>,
     pub scopes_supported: Vec<String>,
     pub token_endpoint_auth_methods_supported: Vec<String>,
     pub code_challenge_methods_supported: Vec<String>,
     pub client_id_metadata_document_supported: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dpop_signing_alg_values_supported: Vec<String>,
+    pub prompt_values_supported: Vec<String>,
 }
 
 /// Builds a tenant-scoped OIDC/OAuth discovery document from the tenant's issuer and settings,
@@ -62,7 +65,20 @@ pub fn build_oidc_discovery_with_global_scopes(
             .map(|g| g.as_str().to_owned())
             .collect(),
         subject_types_supported: vec!["public".into()],
-        id_token_signing_alg_values_supported: vec!["RS256".into(), "ES256".into(), "EdDSA".into()],
+        id_token_signing_alg_values_supported: vec![
+            "RS256".into(),
+            "ES256".into(),
+            "EdDSA".into(),
+            "ML-DSA-44".into(),
+            "ML-DSA-65".into(),
+            "ML-DSA-87".into(),
+        ],
+        id_token_encryption_alg_values_supported: vec![
+            "ML-KEM-512".into(),
+            "ML-KEM-768".into(),
+            "ML-KEM-1024".into(),
+        ],
+        id_token_encryption_enc_values_supported: vec!["A256GCM".into()],
         scopes_supported: tenant
             .settings
             .effective_scopes(global_scopes)
@@ -81,6 +97,11 @@ pub fn build_oidc_discovery_with_global_scopes(
             tenant.settings.dpop.allowed_algs.clone()
         } else {
             Vec::new()
+        },
+        prompt_values_supported: if tenant.settings.self_registration.enabled {
+            vec!["login".into(), "consent".into(), "create".into()]
+        } else {
+            vec!["login".into(), "consent".into()]
         },
     }
 }

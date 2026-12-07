@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -61,6 +62,18 @@ impl IntoResponse for AppError {
                 OAuthErrorCode::AccessDenied.as_str().to_owned(),
                 Some(reason.clone()),
             ),
+            DomainError::RateLimited { retry_after_secs } => {
+                let retry_header = (*retry_after_secs).max(1).to_string();
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(RETRY_AFTER, retry_header)],
+                    Json(ErrorResponseBody {
+                        error: "too_many_requests".to_owned(),
+                        error_description: Some("rate limit exceeded".to_owned()),
+                    }),
+                )
+                    .into_response();
+            }
             DomainError::Conflict(msg) => (
                 StatusCode::CONFLICT,
                 "conflict".to_owned(),

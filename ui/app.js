@@ -625,6 +625,37 @@ function renderPolicy() {
     ? JSON.stringify(dcr.trusted_software_statement_jwks, null, 2)
     : "";
 
+  const reg = state.settings.self_registration || {};
+  document.getElementById("polRegEnabled").checked = reg.enabled ?? false;
+  document.getElementById("polRegRequireEmailVerif").checked = reg.require_email_verification ?? true;
+  document.getElementById("polRegAllowedDomains").value = (reg.allowed_email_domains || []).join(", ");
+  document.getElementById("polRegBlockedDomains").value = (reg.blocked_email_domains || []).join(", ");
+  document.getElementById("polRegAllowedCidrs").value = (reg.allowed_ip_cidrs || []).join(", ");
+  document.getElementById("polRegBlockedCidrs").value = (reg.blocked_ip_cidrs || []).join(", ");
+  document.getElementById("polRegDefaultGroups").value = (reg.default_groups || []).join(", ");
+  document.getElementById("polRegVerifTtl").value = reg.verification_token_ttl_secs ?? 86400;
+  document.getElementById("polRegRateMax").value = reg.rate_limit_max_requests ?? 10;
+  document.getElementById("polRegRateWindow").value = reg.rate_limit_window_secs ?? 300;
+  const regCap = reg.captcha || {};
+  document.getElementById("polRegCaptchaEnabled").checked = regCap.enabled ?? false;
+  document.getElementById("polRegCaptchaProvider").value = regCap.provider || "builtin";
+  document.getElementById("polRegCaptchaSiteKey").value = regCap.site_key || "";
+  document.getElementById("polRegCaptchaSecretKey").value = regCap.secret_key || "";
+  const regBot = reg.bot_detection || {};
+  document.getElementById("polRegBotHoneypot").checked = regBot.honeypot_enabled ?? true;
+  document.getElementById("polRegBotMinSecs").value = regBot.min_submit_secs ?? 2;
+  document.getElementById("polRegBotUa").checked = regBot.block_suspicious_user_agents ?? true;
+
+  const pw = state.settings.password_policy || {};
+  document.getElementById("polPwMinLen").value = pw.min_length ?? 8;
+  document.getElementById("polPwMaxLen").value = pw.max_length ?? 128;
+  document.getElementById("polPwUpper").checked = pw.require_uppercase ?? true;
+  document.getElementById("polPwLower").checked = pw.require_lowercase ?? true;
+  document.getElementById("polPwDigit").checked = pw.require_digit ?? true;
+  document.getElementById("polPwSpecial").checked = pw.require_special ?? true;
+  document.getElementById("polPwNoEmail").checked = pw.disallow_email_substring ?? true;
+  document.getElementById("polPwForbidden").value = (pw.forbidden_passwords || []).join(", ");
+
   document.getElementById("polTenantAttrs").value = JSON.stringify(state.settings.attributes || {}, null, 2);
 
   renderScopes();
@@ -1579,7 +1610,7 @@ async function submitIdp() {
   await refreshAll();
 }
 
-async function saveTenantPolicy() {
+async function saveTenantPolicy(successMessage = "Token policy updated.") {
   let attributes = {};
   const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
   if (rawAttrs) {
@@ -1673,9 +1704,42 @@ async function saveTenantPolicy() {
       require_https_redirect_uris: document.getElementById("polDcrRequireHttpsRedirect").checked,
       trusted_software_statement_jwks: swJwks,
     },
+    self_registration: {
+      enabled: document.getElementById("polRegEnabled").checked,
+      allowed_email_domains: document.getElementById("polRegAllowedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
+      blocked_email_domains: document.getElementById("polRegBlockedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
+      allowed_ip_cidrs: document.getElementById("polRegAllowedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
+      blocked_ip_cidrs: document.getElementById("polRegBlockedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
+      require_email_verification: document.getElementById("polRegRequireEmailVerif").checked,
+      verification_token_ttl_secs: Number(document.getElementById("polRegVerifTtl").value) || 86400,
+      default_groups: document.getElementById("polRegDefaultGroups").value.split(",").map((s) => s.trim()).filter(Boolean),
+      rate_limit_max_requests: Number(document.getElementById("polRegRateMax").value) || 10,
+      rate_limit_window_secs: Number(document.getElementById("polRegRateWindow").value) || 300,
+      captcha: {
+        enabled: document.getElementById("polRegCaptchaEnabled").checked,
+        provider: document.getElementById("polRegCaptchaProvider").value || "builtin",
+        site_key: document.getElementById("polRegCaptchaSiteKey").value.trim() || null,
+        secret_key: document.getElementById("polRegCaptchaSecretKey").value.trim() || null,
+      },
+      bot_detection: {
+        honeypot_enabled: document.getElementById("polRegBotHoneypot").checked,
+        min_submit_secs: Number(document.getElementById("polRegBotMinSecs").value) || 0,
+        block_suspicious_user_agents: document.getElementById("polRegBotUa").checked,
+      },
+    },
+    password_policy: {
+      min_length: Number(document.getElementById("polPwMinLen").value) || 8,
+      max_length: Number(document.getElementById("polPwMaxLen").value) || 128,
+      require_uppercase: document.getElementById("polPwUpper").checked,
+      require_lowercase: document.getElementById("polPwLower").checked,
+      require_digit: document.getElementById("polPwDigit").checked,
+      require_special: document.getElementById("polPwSpecial").checked,
+      disallow_email_substring: document.getElementById("polPwNoEmail").checked,
+      forbidden_passwords: document.getElementById("polPwForbidden").value.split(",").map((s) => s.trim()).filter(Boolean),
+    },
   };
   await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });
-  toast("Token & scope policy updated.");
+  toast(successMessage);
   await refreshAll();
 }
 

@@ -407,7 +407,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             .map(|g| g.name)
             .collect();
 
-        let signing_key = self.keys.ensure_active_key(ctx.tenant.id).await?;
+        let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
         let ttl = ctx.tenant.settings.access_token_ttl_secs;
         let exp = now_ts.saturating_add(i64::try_from(ttl).unwrap_or(900));

@@ -6,20 +6,20 @@ use sqlx::PgPool;
 
 use rciam_adapters_inbound::TemplateEngine;
 use rciam_adapters_outbound::{
-    CryptoProvider, HttpCimdResolver, HttpOidcFederationClient, HttpRestHookClient,
-    LoggingEmailSender, PostgresCacheInvalidator, PostgresClientRepository,
-    PostgresConsentRepository, PostgresFederationRepository, PostgresGlobalScopeRepository,
-    PostgresKeyRepository, PostgresMfaRepository, PostgresResourceRepository,
-    PostgresSessionRepository, PostgresTenantRepository, PostgresTokenContractRepository,
-    PostgresTokenRepository, PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient,
-    TotpAdapter, WebAuthnPasskeyProvider,
+    CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpOidcFederationClient,
+    HttpRestHookClient, LoggingEmailSender, PostgresCacheInvalidator, PostgresClientRepository,
+    PostgresConsentRepository, PostgresEmailVerificationRepository, PostgresFederationRepository,
+    PostgresGlobalScopeRepository, PostgresKeyRepository, PostgresMfaRepository,
+    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
+    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
+    QuickJsScriptEngine, Saml2SpClient, TotpAdapter, WebAuthnPasskeyProvider,
 };
 use rciam_application::{
     AdminService, AuthService, AuthorizationCodeGrantHandler, ClientCredentialsGrantHandler,
     DeviceAuthorizationService, DeviceCodeGrantHandler, DynamicClientRegistrationService,
     FederationService, GrantRegistry, HookPipeline, JwtBearerGrantHandler, KeyManagerService,
-    MfaService, RefreshTokenGrantHandler, Saml2BearerGrantHandler, TenantService,
-    TokenContractService, TokenExchangeGrantHandler, TokenService,
+    MfaService, RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
+    TenantService, TokenContractService, TokenExchangeGrantHandler, TokenService,
 };
 use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::repositories::{ClientRepository, UserRepository};
@@ -36,6 +36,7 @@ pub struct AppState {
     pub federation_service: FederationService,
     pub admin_service: AdminService,
     pub dcr_service: DynamicClientRegistrationService,
+    pub registration_service: RegistrationService,
     pub token_contract_service: TokenContractService,
     pub templates: TemplateEngine,
     pub client_repo: Arc<dyn ClientRepository>,
@@ -58,6 +59,8 @@ impl AppState {
         let mfa_repo = Arc::new(PostgresMfaRepository::new(pool.clone()));
         let fed_repo = Arc::new(PostgresFederationRepository::new(pool.clone()));
         let consent_repo = Arc::new(PostgresConsentRepository::new(pool.clone()));
+        let email_verification_repo =
+            Arc::new(PostgresEmailVerificationRepository::new(pool.clone()));
         let contract_repo = Arc::new(PostgresTokenContractRepository::new(pool.clone()));
         let resource_repo = Arc::new(PostgresResourceRepository::new(pool.clone()));
         let token_contract_service = TokenContractService::new(contract_repo.clone());
@@ -149,10 +152,18 @@ impl AppState {
             mfa_repo.clone(),
             mfa_repo,
             totp,
-            email_sender,
+            email_sender.clone(),
             passkeys,
             crypto.clone(),
             crypto.clone(),
+        );
+
+        let registration_service = RegistrationService::new(
+            user_repo.clone(),
+            email_verification_repo,
+            crypto.clone(),
+            email_sender,
+            Arc::new(HttpCaptchaVerifier::new()),
         );
 
         let device_service = DeviceAuthorizationService::new(
@@ -171,7 +182,8 @@ impl AppState {
             Arc::new(HttpOidcFederationClient::new()),
             Arc::new(Saml2SpClient::new()),
             hooks,
-        );
+        )
+        .with_key_manager(key_manager.clone());
 
         let admin_service = AdminService::new(
             tenant_repo.clone(),
@@ -216,6 +228,7 @@ impl AppState {
             federation_service,
             admin_service,
             dcr_service,
+            registration_service,
             token_contract_service,
             templates: TemplateEngine::default(),
             client_repo,

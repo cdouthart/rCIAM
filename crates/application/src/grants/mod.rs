@@ -566,3 +566,53 @@ pub async fn verify_dpop_resource_binding(
 
     Ok(())
 }
+
+/// Finds a post-quantum encryption JWK (`use == "enc"`, `kty == "AKP"`, `ML-KEM-*`) in `client.jwks`.
+#[must_use]
+pub fn find_client_encryption_jwk(client: &Client) -> Option<&serde_json::Value> {
+    let keys = client.jwks.as_ref()?.get("keys")?.as_array()?;
+    keys.iter().find(|jwk| {
+        jwk.get("use").and_then(|v| v.as_str()) == Some("enc")
+            && jwk.get("kty").and_then(|v| v.as_str()) == Some("AKP")
+            && jwk
+                .get("alg")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.starts_with("ML-KEM-"))
+    })
+}
+
+/// Signs an ID token with `signing_key`, and if `client` publishes a post-quantum encryption JWK
+/// (`use: "enc"`), wraps the signed JWT in a nested JWE (`cty: "JWT"`).
+pub async fn sign_and_maybe_encrypt_id_token(
+    signer: &dyn TokenSigner,
+    client: &Client,
+    signing_key: &rciam_domain::models::key::SigningKey,
+    id_claims: &serde_json::Value,
+) -> Result<String, DomainError> {
+    let signed = signer.sign_jwt(signing_key, id_claims).await?;
+    if let Some(enc_jwk) = find_client_encryption_jwk(client) {
+        signer
+            .encrypt_jwe(enc_jwk, signed.as_bytes(), Some("JWT"))
+            .await
+    } else {
+        Ok(signed)
+    }
+}
+
+/// If `token` is a JWE Compact Serialization (5 segments), decrypts it using `keys`.
+pub async fn maybe_decrypt_jwe_token(
+    signer: &dyn TokenSigner,
+    keys: &crate::keys::KeyManagerService,
+    tenant_id: rciam_domain::values::ids::TenantId,
+    token: &str,
+) -> Result<String, DomainError> {
+    if token.split('.').count() != 5 {
+        return Ok(token.to_owned());
+    }
+    let enc_keys = keys.list_valid_encryption_keys(tenant_id).await?;
+    let bytes = signer.decrypt_jwe(&enc_keys, token).await?;
+    String::from_utf8(bytes).map_err(|_| DomainError::OAuth {
+        code: OAuthErrorCode::AccessDenied,
+        description: "decrypted token is not valid UTF-8".into(),
+    })
+}

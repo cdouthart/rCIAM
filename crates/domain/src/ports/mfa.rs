@@ -1,7 +1,10 @@
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use secrecy::SecretString;
 
 use crate::error::DomainError;
+use crate::models::tenant::CaptchaPolicy;
 use crate::values::ids::UserId;
 use crate::values::web::EmailAddress;
 
@@ -21,7 +24,7 @@ pub trait TotpProvider: Send + Sync {
     ) -> Result<bool, DomainError>;
 }
 
-/// Outbound port for sending transactional emails (e.g., Email OTP).
+/// Outbound port for sending transactional emails (e.g., Email OTP, email verification).
 #[async_trait]
 pub trait EmailSender: Send + Sync {
     async fn send_otp(
@@ -30,6 +33,27 @@ pub trait EmailSender: Send + Sync {
         tenant_name: &str,
         code: &str,
     ) -> Result<(), DomainError>;
+
+    async fn send_verification_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        verify_url: &str,
+        _token: &str,
+    ) -> Result<(), DomainError> {
+        self.send_otp(to, tenant_name, verify_url).await
+    }
+}
+
+/// Outbound port for verifying CAPTCHA responses during self-registration.
+#[async_trait]
+pub trait CaptchaVerifier: Send + Sync {
+    async fn verify(
+        &self,
+        policy: &CaptchaPolicy,
+        response_token: &str,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<bool, DomainError>;
 }
 
 /// Outbound port for WebAuthn / Passkey registration and authentication ceremonies.

@@ -188,6 +188,25 @@ impl UserRepository for PostgresUserRepository {
         Ok(())
     }
 
+    async fn mark_email_verified(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE users SET email_verified = TRUE, updated_at = $3 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(chrono::Utc::now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
     async fn list_groups_for_user(
         &self,
         tenant_id: TenantId,

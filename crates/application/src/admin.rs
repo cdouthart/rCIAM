@@ -8,13 +8,13 @@ use rciam_domain::error::DomainError;
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::client::Client;
 use rciam_domain::models::federation::IdentityProvider;
-use rciam_domain::models::key::SigningKey;
+use rciam_domain::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
 use rciam_domain::models::resource::Resource;
 use rciam_domain::models::security::{
     GLOBAL_ADMIN_POLICY, PrincipalClaims, RequestContext, SecurityPolicy, TENANT_ADMIN_POLICY,
 };
 use rciam_domain::models::tenant::{
-    ScopeDefinition, Tenant, TenantSettings, default_global_scopes,
+    ScopeDefinition, Tenant, TenantSettings, default_global_scopes, validate_cidr,
 };
 use rciam_domain::models::token_contract::{ContractScope, TokenContract};
 use rciam_domain::models::user::{Group, User};
@@ -202,7 +202,23 @@ impl AdminService {
         htu: &str,
         policy: &SecurityPolicy,
     ) -> Result<PrincipalClaims, DomainError> {
-        let issuing_tenant = match extract_unverified_issuer(token) {
+        let decrypted_token: Option<String> = if token.split('.').count() == 5 {
+            let enc_keys = self
+                .key_manager
+                .list_valid_encryption_keys(tenant.id)
+                .await?;
+            let bytes = self.signer.decrypt_jwe(&enc_keys, token).await?;
+            let inner = String::from_utf8(bytes).map_err(|_| DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                description: "decrypted bearer token is not valid UTF-8".into(),
+            })?;
+            Some(inner)
+        } else {
+            None
+        };
+        let effective_token = decrypted_token.as_deref().unwrap_or(token);
+
+        let issuing_tenant = match extract_unverified_issuer(effective_token) {
             Some(iss) if iss != tenant.issuer => self
                 .tenants
                 .find_by_issuer(&iss)
@@ -217,7 +233,7 @@ impl AdminService {
         let jwks = self.key_manager.jwks_document(issuing_tenant.id).await?;
         let claims = self
             .signer
-            .verify_bearer_jwt(&jwks.keys, token, issuing_tenant.issuer.as_str())
+            .verify_bearer_jwt(&jwks.keys, effective_token, issuing_tenant.issuer.as_str())
             .await?;
 
         crate::grants::verify_dpop_resource_binding(
@@ -285,6 +301,18 @@ impl AdminService {
         mut tenant: Tenant,
         settings: TenantSettings,
     ) -> Result<TenantSettings, DomainError> {
+        settings
+            .password_policy
+            .validate_policy()
+            .map_err(DomainError::Validation)?;
+        for cidr in settings
+            .self_registration
+            .allowed_ip_cidrs
+            .iter()
+            .chain(settings.self_registration.blocked_ip_cidrs.iter())
+        {
+            validate_cidr(cidr).map_err(DomainError::Validation)?;
+        }
         tenant.settings = settings.clone();
         tenant.updated_at = Utc::now();
         self.tenants.upsert(&tenant).await?;
@@ -422,8 +450,41 @@ impl AdminService {
         self.keys_repo.list_valid(tenant_id).await
     }
 
+    pub async fn list_encryption_keys(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<EncryptionKey>, DomainError> {
+        self.keys_repo.list_valid_encryption_keys(tenant_id).await
+    }
+
     pub async fn generate_key(&self, tenant_id: TenantId) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.generate_active_key(tenant_id).await?;
+        self.invalidator.notify("jwks", tenant_id).await?;
+        Ok(key)
+    }
+
+    pub async fn generate_key_with_algorithm(
+        &self,
+        tenant_id: TenantId,
+        algorithm: SigningAlgorithm,
+    ) -> Result<SigningKey, DomainError> {
+        let key = self
+            .key_manager
+            .generate_active_key_with_algorithm(tenant_id, algorithm)
+            .await?;
+        self.invalidator.notify("jwks", tenant_id).await?;
+        Ok(key)
+    }
+
+    pub async fn generate_encryption_key(
+        &self,
+        tenant_id: TenantId,
+        algorithm: EncryptionAlgorithm,
+    ) -> Result<EncryptionKey, DomainError> {
+        let key = self
+            .key_manager
+            .generate_encryption_key(tenant_id, algorithm)
+            .await?;
         self.invalidator.notify("jwks", tenant_id).await?;
         Ok(key)
     }
@@ -435,6 +496,32 @@ impl AdminService {
 
     pub async fn rotate_key(&self, tenant: &Tenant) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.rotate_key(tenant).await?;
+        self.invalidator.notify("jwks", tenant.id).await?;
+        Ok(key)
+    }
+
+    pub async fn rotate_key_with_algorithm(
+        &self,
+        tenant: &Tenant,
+        algorithm: SigningAlgorithm,
+    ) -> Result<SigningKey, DomainError> {
+        let key = self
+            .key_manager
+            .rotate_key_with_algorithm(tenant, algorithm)
+            .await?;
+        self.invalidator.notify("jwks", tenant.id).await?;
+        Ok(key)
+    }
+
+    pub async fn rotate_encryption_key(
+        &self,
+        tenant: &Tenant,
+        algorithm: EncryptionAlgorithm,
+    ) -> Result<EncryptionKey, DomainError> {
+        let key = self
+            .key_manager
+            .rotate_encryption_key(tenant, algorithm)
+            .await?;
         self.invalidator.notify("jwks", tenant.id).await?;
         Ok(key)
     }

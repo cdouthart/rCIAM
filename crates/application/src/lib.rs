@@ -13,6 +13,7 @@ pub mod grants;
 pub mod hooks;
 pub mod keys;
 pub mod mfa;
+pub mod registration;
 pub mod resources;
 pub mod tenant;
 
@@ -42,5 +43,8 @@ pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, 
 pub use hooks::HookPipeline;
 pub use keys::{JwksDocument, KeyManagerService};
 pub use mfa::{LoginOutcome, MfaService};
+pub use registration::{
+    RegisterOutcome, RegisterUserInput, RegistrationChallenge, RegistrationService,
+};
 pub use resources::{ResourcePolicyService, ValidatedResources};
 pub use tenant::TenantService;

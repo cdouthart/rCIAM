@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::token::RefreshTokenRecord;
+use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -122,13 +123,20 @@ impl GrantHandler for RefreshTokenGrantHandler {
                 description: "user not found".into(),
             })?;
 
+        if !user.email_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before tokens can be issued".into(),
+            });
+        }
+
         let groups = self
             .users
             .list_groups_for_user(ctx.tenant.id, user.id)
             .await?;
         let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
 
-        let signing_key = self.keys.ensure_active_key(ctx.tenant.id).await?;
+        let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
         let access_ttl = ctx.tenant.settings.access_token_ttl_secs;
         let access_exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
@@ -168,6 +176,12 @@ impl GrantHandler for RefreshTokenGrantHandler {
                 "email_verified": user.email_verified,
                 "name": user.display_name,
             });
+            let profile_scope = Scope::parse("profile")?;
+            if record.scope.contains(&profile_scope)
+                && let Some(obj) = id_claims.as_object_mut()
+            {
+                populate_oidc_profile_claims(&user, obj);
+            }
             if ctx.tenant.settings.include_groups_in_id_token
                 && let Some(obj) = id_claims.as_object_mut()
             {
@@ -196,7 +210,15 @@ impl GrantHandler for RefreshTokenGrantHandler {
         let access_token = self.signer.sign_jwt(&signing_key, &access_claims).await?;
 
         let id_token = if let Some(id_claims) = maybe_id_claims {
-            Some(self.signer.sign_jwt(&signing_key, &id_claims).await?)
+            Some(
+                crate::grants::sign_and_maybe_encrypt_id_token(
+                    self.signer.as_ref(),
+                    &ctx.client,
+                    &signing_key,
+                    &id_claims,
+                )
+                .await?,
+            )
         } else {
             None
         };

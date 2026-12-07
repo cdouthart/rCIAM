@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::models::TagMap;
 use crate::values::ids::{GroupId, TenantId, UserId};
@@ -30,4 +31,54 @@ pub struct Group {
     pub name: String,
     pub description: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Single-use email verification token issued during user self-registration.
+#[derive(Debug, Clone)]
+pub struct EmailVerificationToken {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
+    pub email: EmailAddress,
+    pub token_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Standard OpenID Connect Core 1.0 `profile` scope claim keys stored in `User.attributes`.
+pub const OIDC_PROFILE_ATTRIBUTE_KEYS: &[&str] = &[
+    "given_name",
+    "family_name",
+    "middle_name",
+    "nickname",
+    "preferred_username",
+    "profile",
+    "picture",
+    "website",
+    "gender",
+    "birthdate",
+    "zoneinfo",
+    "locale",
+];
+
+/// Populates standard OIDC `profile` claims from a `User` into a JSON claims object.
+pub fn populate_oidc_profile_claims(
+    user: &User,
+    target: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(name) = &user.display_name {
+        target.insert("name".into(), serde_json::Value::String(name.clone()));
+    }
+    for key in OIDC_PROFILE_ATTRIBUTE_KEYS {
+        if let Some(val) = user.attributes.get(*key)
+            && !val.is_null()
+        {
+            target.insert((*key).to_owned(), val.clone());
+        }
+    }
+    target.insert(
+        "updated_at".into(),
+        serde_json::Value::Number(user.updated_at.timestamp().into()),
+    );
 }

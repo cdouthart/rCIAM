@@ -43,6 +43,12 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
   <button type="submit">Sign In</button>
 </form>
 <button type="button" class="secondary" onclick="signInWithPasskey()">Sign in with Passkey</button>
+{% if self_registration_enabled %}
+<p style="text-align:center;margin-top:1rem;font-size:0.875rem;">
+  Don't have an account?
+  <a href="/t/{{ tenant_slug }}/auth/register?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Create an account</a>
+</p>
+{% endif %}
 {% if idps %}
 <div style="margin-top:1.25rem;border-top:1px solid #e5e7eb;padding-top:1rem;">
   <div style="font-size:0.8rem;color:#6b7280;margin-bottom:0.5rem;">Or continue with</div>
@@ -175,6 +181,186 @@ const CONSENT_HTML: &str = r#"{% extends "base.html" %}
 {% endblock %}
 "#;
 
+const REGISTER_HTML: &str = r#"{% extends "base.html" %}
+{% block title %}{{ tenant_name }} — Create Account{% endblock %}
+{% block content %}
+<h1>Create your {{ tenant_name }} account</h1>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if message %}
+<div class="ok">{{ message }}</div>
+<p style="font-size:0.875rem;color:#374151;">
+  Didn't receive an email?
+  <a href="/t/{{ tenant_slug }}/auth/verify-email?{{ return_to_encoded | default('') }}" style="color:#2563eb;">Resend verification email</a>
+</p>
+<p style="font-size:0.875rem;">
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;">Back to Sign In</a>
+</p>
+{% else %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/register/form" id="registerForm">
+  <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
+  <input type="hidden" name="form_token" value="{{ form_token | default('') }}" />
+  <div style="position:absolute;left:-9999px;top:-9999px;" aria-hidden="true">
+    <label for="website_url">Leave blank</label>
+    <input id="website_url" name="website_url" type="text" tabindex="-1" autocomplete="off" />
+  </div>
+
+  <label for="email">Email *</label>
+  <input id="email" name="email" type="email" required autocomplete="email" oninput="updatePasswordFeedback()" />
+
+  <label for="given_name">First Name (given_name) *</label>
+  <input id="given_name" name="given_name" type="text" required autocomplete="given-name" />
+
+  <label for="family_name">Last Name (family_name) *</label>
+  <input id="family_name" name="family_name" type="text" required autocomplete="family-name" />
+
+  <label for="name">Full Name (name)</label>
+  <input id="name" name="name" type="text" autocomplete="name" placeholder="Optional — defaults to First + Last Name" />
+
+  <label for="preferred_username">Preferred Username</label>
+  <input id="preferred_username" name="preferred_username" type="text" autocomplete="username" />
+
+  <details style="margin-top:0.85rem;font-size:0.85rem;">
+    <summary style="cursor:pointer;color:#374151;font-weight:600;">Additional OIDC Profile Details (optional)</summary>
+    <label for="middle_name">Middle Name</label>
+    <input id="middle_name" name="middle_name" type="text" autocomplete="additional-name" />
+    <label for="nickname">Nickname</label>
+    <input id="nickname" name="nickname" type="text" />
+    <label for="locale">Locale (e.g. en-US)</label>
+    <input id="locale" name="locale" type="text" />
+    <label for="zoneinfo">Time Zone (e.g. America/New_York)</label>
+    <input id="zoneinfo" name="zoneinfo" type="text" />
+    <label for="birthdate">Birthdate (YYYY-MM-DD)</label>
+    <input id="birthdate" name="birthdate" type="date" />
+    <label for="gender">Gender</label>
+    <input id="gender" name="gender" type="text" />
+    <label for="website">Website URL</label>
+    <input id="website" name="website" type="url" placeholder="https://..." />
+    <label for="picture">Picture URL</label>
+    <input id="picture" name="picture" type="url" placeholder="https://..." />
+    <label for="profile">Profile URL</label>
+    <input id="profile" name="profile" type="url" placeholder="https://..." />
+  </details>
+
+  <label for="password">Password *</label>
+  <input id="password" name="password" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
+
+  <div id="pwRules" style="margin-top:0.5rem;padding:0.65rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;font-size:0.8rem;">
+    <div style="font-weight:600;margin-bottom:0.35rem;color:#374151;">Password requirements:</div>
+    <div id="rule-length" style="color:#6b7280;">• At least {{ password_policy.min_length }} characters (max {{ password_policy.max_length }})</div>
+    {% if password_policy.require_uppercase %}<div id="rule-upper" style="color:#6b7280;">• At least one uppercase letter (A-Z)</div>{% endif %}
+    {% if password_policy.require_lowercase %}<div id="rule-lower" style="color:#6b7280;">• At least one lowercase letter (a-z)</div>{% endif %}
+    {% if password_policy.require_digit %}<div id="rule-digit" style="color:#6b7280;">• At least one digit (0-9)</div>{% endif %}
+    {% if password_policy.require_special %}<div id="rule-special" style="color:#6b7280;">• At least one special character</div>{% endif %}
+    {% if password_policy.disallow_email_substring %}<div id="rule-email" style="color:#6b7280;">• Must not contain your email address</div>{% endif %}
+  </div>
+
+  <label for="password_confirm">Confirm Password *</label>
+  <input id="password_confirm" name="password_confirm" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
+  <div id="pwMatchMsg" style="font-size:0.8rem;margin-top:0.25rem;"></div>
+
+  {% if captcha_enabled %}
+  <div style="margin-top:1rem;padding:0.75rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;">
+    {% if captcha_provider == "builtin" %}
+      <input type="hidden" name="captcha_token" value="{{ captcha_token | default('') }}" />
+      <label for="captcha_response" style="margin-top:0;">Security Check: {{ captcha_question }}</label>
+      <input id="captcha_response" name="captcha_response" type="text" required autocomplete="off" />
+    {% elif captcha_provider == "turnstile" %}
+      <div class="cf-turnstile" data-sitekey="{{ captcha_site_key }}"></div>
+      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+    {% elif captcha_provider == "hcaptcha" %}
+      <div class="h-captcha" data-sitekey="{{ captcha_site_key }}"></div>
+      <script src="https://js.hcaptcha.com/1/api.js" async defer></script>
+    {% elif captcha_provider == "recaptcha" %}
+      <div class="g-recaptcha" data-sitekey="{{ captcha_site_key }}"></div>
+      <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <button type="submit" id="submitBtn">Create Account</button>
+</form>
+<p style="text-align:center;margin-top:1rem;font-size:0.875rem;">
+  Already have an account?
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Sign In</a>
+</p>
+<script>
+const PW_POLICY = {
+  minLen: {{ password_policy.min_length }},
+  maxLen: {{ password_policy.max_length }},
+  upper: {% if password_policy.require_uppercase %}true{% else %}false{% endif %},
+  lower: {% if password_policy.require_lowercase %}true{% else %}false{% endif %},
+  digit: {% if password_policy.require_digit %}true{% else %}false{% endif %},
+  special: {% if password_policy.require_special %}true{% else %}false{% endif %},
+  noEmail: {% if password_policy.disallow_email_substring %}true{% else %}false{% endif %}
+};
+function setRuleState(id, ok) {
+  const el = document.getElementById(id);
+  if (!el) return true;
+  const text = el.textContent.replace(/^[✓✗•]\s*/, '');
+  el.textContent = (ok ? '✓ ' : '✗ ') + text;
+  el.style.color = ok ? '#166534' : '#991b1b';
+  return ok;
+}
+function updatePasswordFeedback() {
+  const pw = document.getElementById('password').value || '';
+  const confirm = document.getElementById('password_confirm').value || '';
+  const email = (document.getElementById('email').value || '').trim().toLowerCase();
+  const pwLower = pw.toLowerCase();
+  let allOk = true;
+  allOk = setRuleState('rule-length', pw.length >= PW_POLICY.minLen && pw.length <= PW_POLICY.maxLen) && allOk;
+  if (PW_POLICY.upper) allOk = setRuleState('rule-upper', /[A-Z]/.test(pw)) && allOk;
+  if (PW_POLICY.lower) allOk = setRuleState('rule-lower', /[a-z]/.test(pw)) && allOk;
+  if (PW_POLICY.digit) allOk = setRuleState('rule-digit', /[0-9]/.test(pw)) && allOk;
+  if (PW_POLICY.special) allOk = setRuleState('rule-special', /[^A-Za-z0-9\s]/.test(pw)) && allOk;
+  if (PW_POLICY.noEmail) {
+    let emailOk = true;
+    if (email && pwLower.includes(email)) emailOk = false;
+    const local = email.split('@')[0] || '';
+    if (local.length >= 3 && pwLower.includes(local)) emailOk = false;
+    allOk = setRuleState('rule-email', emailOk && pw.length > 0) && allOk;
+  }
+  const matchEl = document.getElementById('pwMatchMsg');
+  if (confirm.length > 0) {
+    const matches = pw === confirm;
+    matchEl.textContent = matches ? '✓ Passwords match' : '✗ Passwords do not match';
+    matchEl.style.color = matches ? '#166534' : '#991b1b';
+    allOk = allOk && matches;
+  } else {
+    matchEl.textContent = '';
+  }
+  const btn = document.getElementById('submitBtn');
+  if (btn && pw.length > 0) {
+    btn.disabled = !allOk;
+    btn.style.opacity = allOk ? '1' : '0.6';
+  }
+}
+</script>
+{% endif %}
+{% endblock %}
+"#;
+
+const VERIFY_EMAIL_HTML: &str = r#"{% extends "base.html" %}
+{% block title %}{{ tenant_name }} — Verify Email{% endblock %}
+{% block content %}
+<h1>Email Verification ({{ tenant_name }})</h1>
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if message %}
+<div class="ok">{{ message }}</div>
+<p style="font-size:0.875rem;">
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Continue to Sign In</a>
+</p>
+{% endif %}
+{% if show_resend %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/verify-email/resend">
+  <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
+  <label for="email">Resend verification email</label>
+  <input id="email" name="email" type="email" required placeholder="you@example.com" />
+  <button type="submit">Send Verification Link</button>
+</form>
+{% endif %}
+{% endblock %}
+"#;
+
 /// Customizable Jinja2-compatible HTML template renderer with per-tenant override support.
 #[derive(Clone)]
 pub struct TemplateEngine {
@@ -216,6 +402,8 @@ impl TemplateEngine {
             ("account_security.html", ACCOUNT_SECURITY_HTML),
             ("device.html", DEVICE_HTML),
             ("consent.html", CONSENT_HTML),
+            ("register.html", REGISTER_HTML),
+            ("verify_email.html", VERIFY_EMAIL_HTML),
         ];
 
         for (name, default_src) in builtins {

@@ -92,9 +92,20 @@ impl GrantHandler for TokenExchangeGrantHandler {
         }
 
         let jwks = self.keys.jwks_document(ctx.tenant.id).await?;
+        let effective_subject_token = crate::grants::maybe_decrypt_jwe_token(
+            self.signer.as_ref(),
+            &self.keys,
+            ctx.tenant.id,
+            subject_token,
+        )
+        .await?;
         let subject_claims = self
             .signer
-            .verify_exchange_subject_token(&jwks.keys, subject_token, ctx.tenant.issuer.as_str())
+            .verify_exchange_subject_token(
+                &jwks.keys,
+                &effective_subject_token,
+                ctx.tenant.issuer.as_str(),
+            )
             .await?;
 
         let sub = subject_claims
@@ -130,9 +141,20 @@ impl GrantHandler for TokenExchangeGrantHandler {
             .unwrap_or(policy.allow_impersonation);
 
         let act_claim = if let Some(actor_token) = ctx.actor_token.as_deref() {
+            let effective_actor_token = crate::grants::maybe_decrypt_jwe_token(
+                self.signer.as_ref(),
+                &self.keys,
+                ctx.tenant.id,
+                actor_token,
+            )
+            .await?;
             let actor_claims = self
                 .signer
-                .verify_exchange_subject_token(&jwks.keys, actor_token, ctx.tenant.issuer.as_str())
+                .verify_exchange_subject_token(
+                    &jwks.keys,
+                    &effective_actor_token,
+                    ctx.tenant.issuer.as_str(),
+                )
                 .await?;
             let actor_sub = actor_claims
                 .get("sub")
@@ -237,7 +259,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
         };
         let scope_str = ScopeSet::to_space_delimited(&effective_scopes);
 
-        let signing_key = self.keys.ensure_active_key(ctx.tenant.id).await?;
+        let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now = Utc::now().timestamp();
         let configured_ttl = ctx
             .tenant

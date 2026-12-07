@@ -1,3 +1,5 @@
+pub mod jwt;
+
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -5,34 +7,47 @@ use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
 use async_trait::async_trait;
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
-use jsonwebtoken::jwk::{Jwk, JwkSet};
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+use ed25519_dalek::SigningKey as EdSigningKey;
+use ml_dsa::{
+    Generate as _, Keypair as _, MlDsa44, MlDsa65, MlDsa87, MlDsaParams,
+    SigningKey as MlDsaSigningKey,
 };
-use secrecy::{ExposeSecret, SecretString};
+use p256::ecdsa::SigningKey as P256SigningKey;
+use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+use rsa::RsaPrivateKey;
+use rsa::pkcs8::EncodePrivateKey as RsaEncodePrivateKey;
+use rsa::traits::PublicKeyParts;
+use secrecy::SecretString;
+use sha2::{Digest, Sha256};
+use signature::Signer;
 use tokio::sync::Semaphore;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
-use rciam_domain::models::key::{KeyStatus, SigningAlgorithm, SigningKey};
+use rciam_domain::models::key::{
+    EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+};
 use rciam_domain::models::token::DpopProofClaims;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::values::ids::{ClientId, KeyId, TenantId};
 use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
-use sha2::{Digest, Sha256};
+
+use self::jwt::{
+    JwtHeader, JwtValidation, ParsedDecodingKey, ParsedEncodingKey, decode_header, decode_jws,
+    decrypt_jwe_ml_kem, encode_jws, encrypt_jwe_ml_kem, find_jwk_in_list, generate_ml_kem_keypair,
+};
 
 const MAX_KEY_CACHE_ENTRIES: usize = 512;
 
-/// Cryptography adapter powered by `aws-lc-rs`, `jsonwebtoken`, and `argon2`.
+/// Pure-RustCrypto cryptography adapter powered by `ml-dsa`, `ml-kem`, `aes-gcm`, `ed25519-dalek`,
+/// `p256`, `rsa`, and `argon2`.
 #[derive(Clone)]
 pub struct CryptoProvider {
     argon2_semaphore: Arc<Semaphore>,
-    encoding_key_cache: Arc<RwLock<HashMap<String, EncodingKey>>>,
-    decoding_key_cache: Arc<RwLock<HashMap<String, DecodingKey>>>,
+    encoding_key_cache: Arc<RwLock<HashMap<String, ParsedEncodingKey>>>,
+    decoding_key_cache: Arc<RwLock<HashMap<String, ParsedDecodingKey>>>,
 }
 
 impl Default for CryptoProvider {
@@ -75,19 +90,14 @@ impl CryptoProvider {
         guard.insert(key, value);
     }
 
-    fn encoding_key_for(&self, key: &SigningKey) -> Result<(Algorithm, EncodingKey), DomainError> {
-        let alg = match key.algorithm {
-            SigningAlgorithm::EdDSA => Algorithm::EdDSA,
-            SigningAlgorithm::RS256 => Algorithm::RS256,
-            SigningAlgorithm::ES256 => Algorithm::ES256,
-        };
-
-        let pem_bytes = key.private_pkcs8_pem.expose_secret().as_bytes();
+    fn encoding_key_for(&self, key: &SigningKey) -> Result<ParsedEncodingKey, DomainError> {
+        use secrecy::ExposeSecret;
+        let pem = key.private_pkcs8_pem.expose_secret();
         let cache_key = format!(
             "{}:{:?}:{}",
             key.id.as_str(),
             key.algorithm,
-            Self::sha256_hex_bytes(pem_bytes)
+            Self::sha256_hex_bytes(pem.as_bytes())
         );
 
         {
@@ -96,26 +106,18 @@ impl CryptoProvider {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(cached) = guard.get(&cache_key) {
-                return Ok((alg, cached.clone()));
+                return Ok(cached.clone());
             }
         }
 
-        let encoding_key = match key.algorithm {
-            SigningAlgorithm::EdDSA => EncodingKey::from_ed_pem(pem_bytes)
-                .map_err(|e| DomainError::Internal(format!("invalid EdDSA PEM: {e}")))?,
-            SigningAlgorithm::RS256 => EncodingKey::from_rsa_pem(pem_bytes)
-                .map_err(|e| DomainError::Internal(format!("invalid RS256 PEM: {e}")))?,
-            SigningAlgorithm::ES256 => EncodingKey::from_ec_pem(pem_bytes)
-                .map_err(|e| DomainError::Internal(format!("invalid ES256 PEM: {e}")))?,
-        };
-
+        let encoding_key = ParsedEncodingKey::from_pkcs8_pem(key.algorithm, pem)?;
         Self::cache_insert(&self.encoding_key_cache, cache_key, encoding_key.clone());
-        Ok((alg, encoding_key))
+        Ok(encoding_key)
     }
 
-    fn decoding_key_for_jwk(&self, jwk: &Jwk) -> Result<DecodingKey, jsonwebtoken::errors::Error> {
+    fn decoding_key_for_jwk(&self, jwk: &serde_json::Value) -> Result<ParsedDecodingKey, String> {
         let cache_key = serde_json::to_vec(jwk).ok().map(|bytes| {
-            let kid = jwk.common.key_id.as_deref().unwrap_or("");
+            let kid = jwk.get("kid").and_then(|v| v.as_str()).unwrap_or("");
             format!("{kid}:{}", Self::sha256_hex_bytes(&bytes))
         });
 
@@ -129,7 +131,7 @@ impl CryptoProvider {
             }
         }
 
-        let decoding_key = DecodingKey::from_jwk(jwk)?;
+        let decoding_key = ParsedDecodingKey::from_jwk(jwk)?;
         if let Some(key) = cache_key {
             Self::cache_insert(&self.decoding_key_cache, key, decoding_key.clone());
         }
@@ -138,10 +140,14 @@ impl CryptoProvider {
 
     /// Generates an ephemeral Ed25519 PKCS#8 keypair for testing DPoP proofs.
     pub fn generate_test_ed25519_pkcs8() -> Result<Vec<u8>, DomainError> {
-        let rng = SystemRandom::new();
-        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|e| DomainError::Internal(format!("ed25519 keygen failed: {e}")))?;
-        Ok(doc.as_ref().to_vec())
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed)
+            .map_err(|e| DomainError::Internal(format!("getrandom failed: {e}")))?;
+        let sk = EdSigningKey::from_bytes(&seed);
+        let doc = sk
+            .to_pkcs8_der()
+            .map_err(|e| DomainError::Internal(format!("ed25519 pkcs8 encode failed: {e}")))?;
+        Ok(doc.as_bytes().to_vec())
     }
 
     /// Signs a compact RFC 9449 `dpop+jwt` proof and returns `(proof_jwt, jkt)` for tests.
@@ -152,9 +158,9 @@ impl CryptoProvider {
         jti: &str,
         ath: Option<&str>,
     ) -> Result<(String, String), DomainError> {
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8_der)
+        let sk = EdSigningKey::from_pkcs8_der(pkcs8_der)
             .map_err(|e| DomainError::Internal(format!("invalid ed25519 pkcs8: {e}")))?;
-        let x = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+        let x = URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes());
         let jwk = serde_json::json!({
             "kty": "OKP",
             "crv": "Ed25519",
@@ -180,10 +186,34 @@ impl CryptoProvider {
             serde_json::to_vec(&payload).map_err(|e| DomainError::Internal(e.to_string()))?,
         );
         let signing_input = format!("{h_b64}.{p_b64}");
-        let sig = kp.sign(signing_input.as_bytes());
-        let jwt = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+        let sig = sk.sign(signing_input.as_bytes());
+        let jwt = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
         Ok((jwt, jkt))
     }
+}
+
+fn generate_mldsa_keypair_and_jwk<P: MlDsaParams>(
+    alg_str: &str,
+    kid: &KeyId,
+) -> Result<(serde_json::Value, String), DomainError>
+where
+    MlDsaSigningKey<P>: EncodePrivateKey,
+{
+    let sk = MlDsaSigningKey::<P>::generate();
+    let pub_bytes = sk.verifying_key().encode();
+    let pub_b64 = URL_SAFE_NO_PAD.encode(pub_bytes.as_slice());
+    let pem = sk
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| DomainError::Internal(format!("{alg_str} PKCS#8 PEM encode failed: {e}")))?
+        .to_string();
+    let jwk = serde_json::json!({
+        "kty": "AKP",
+        "use": "sig",
+        "alg": alg_str,
+        "kid": kid.as_str(),
+        "pub": pub_b64,
+    });
+    Ok((jwk, pem))
 }
 
 #[async_trait]
@@ -194,34 +224,118 @@ impl TokenSigner for CryptoProvider {
         key_id: KeyId,
         algorithm: SigningAlgorithm,
     ) -> Result<SigningKey, DomainError> {
-        if algorithm != SigningAlgorithm::EdDSA {
-            return Err(DomainError::Validation(format!(
-                "key generation currently supports EdDSA only, got {algorithm:?}"
-            )));
-        }
-
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-            .map_err(|e| DomainError::Internal(format!("Ed25519 keygen failed: {e}")))?;
-        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|e| DomainError::Internal(format!("Ed25519 parse failed: {e}")))?;
-
-        let x_b64 = URL_SAFE_NO_PAD.encode(key_pair.public_key().as_ref());
-        let public_jwk = serde_json::json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "use": "sig",
-            "alg": "EdDSA",
-            "kid": key_id.as_str(),
-            "x": x_b64,
-        });
-
-        let pem = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            STANDARD.encode(pkcs8.as_ref())
-        );
+        let (public_jwk, pem) = match algorithm {
+            SigningAlgorithm::EdDSA => {
+                let mut seed = [0u8; 32];
+                getrandom::fill(&mut seed)
+                    .map_err(|e| DomainError::Internal(format!("getrandom failed: {e}")))?;
+                let sk = EdSigningKey::from_bytes(&seed);
+                let x_b64 = URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes());
+                let jwk = serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": key_id.as_str(),
+                    "x": x_b64,
+                });
+                let pem = sk
+                    .to_pkcs8_pem(LineEnding::LF)
+                    .map_err(|e| DomainError::Internal(format!("Ed25519 PKCS#8 failed: {e}")))?
+                    .to_string();
+                (jwk, pem)
+            }
+            SigningAlgorithm::ES256 => {
+                let sk = P256SigningKey::generate();
+                let vk = sk.verifying_key();
+                let point = vk.to_sec1_point(false);
+                let x_b64 = URL_SAFE_NO_PAD.encode(
+                    point
+                        .x()
+                        .ok_or_else(|| DomainError::Internal("P-256 missing x".into()))?,
+                );
+                let y_b64 = URL_SAFE_NO_PAD.encode(
+                    point
+                        .y()
+                        .ok_or_else(|| DomainError::Internal("P-256 missing y".into()))?,
+                );
+                let jwk = serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "use": "sig",
+                    "alg": "ES256",
+                    "kid": key_id.as_str(),
+                    "x": x_b64,
+                    "y": y_b64,
+                });
+                let pem = sk
+                    .to_pkcs8_pem(LineEnding::LF)
+                    .map_err(|e| DomainError::Internal(format!("ES256 PKCS#8 failed: {e}")))?
+                    .to_string();
+                (jwk, pem)
+            }
+            SigningAlgorithm::RS256 => {
+                let sk = tokio::task::spawn_blocking(|| {
+                    let mut rng = OsRng;
+                    RsaPrivateKey::new(&mut rng, 2048)
+                })
+                .await
+                .map_err(|e| DomainError::Internal(format!("RSA keygen task failed: {e}")))?
+                .map_err(|e| DomainError::Internal(format!("RSA keygen failed: {e}")))?;
+                let pub_key = sk.to_public_key();
+                let jwk = serde_json::json!({
+                    "kty": "RSA",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "kid": key_id.as_str(),
+                    "n": URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be()),
+                    "e": URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be()),
+                });
+                let pem = sk
+                    .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+                    .map_err(|e| DomainError::Internal(format!("RSA PKCS#8 failed: {e}")))?
+                    .to_string();
+                (jwk, pem)
+            }
+            SigningAlgorithm::MlDsa44 => {
+                generate_mldsa_keypair_and_jwk::<MlDsa44>("ML-DSA-44", &key_id)?
+            }
+            SigningAlgorithm::MlDsa65 => {
+                generate_mldsa_keypair_and_jwk::<MlDsa65>("ML-DSA-65", &key_id)?
+            }
+            SigningAlgorithm::MlDsa87 => {
+                generate_mldsa_keypair_and_jwk::<MlDsa87>("ML-DSA-87", &key_id)?
+            }
+        };
 
         Ok(SigningKey {
+            id: key_id,
+            tenant_id,
+            algorithm,
+            status: KeyStatus::Active,
+            public_jwk,
+            private_pkcs8_pem: SecretString::from(pem),
+            created_at: Utc::now(),
+            retires_at: None,
+        })
+    }
+
+    async fn generate_encryption_key(
+        &self,
+        tenant_id: TenantId,
+        key_id: KeyId,
+        algorithm: EncryptionAlgorithm,
+    ) -> Result<EncryptionKey, DomainError> {
+        let (pub_bytes, pem) = generate_ml_kem_keypair(algorithm)?;
+        let public_jwk = serde_json::json!({
+            "kty": "AKP",
+            "use": "enc",
+            "alg": algorithm.as_str(),
+            "kid": key_id.as_str(),
+            "pub": URL_SAFE_NO_PAD.encode(pub_bytes),
+        });
+
+        Ok(EncryptionKey {
             id: key_id,
             tenant_id,
             algorithm,
@@ -238,13 +352,29 @@ impl TokenSigner for CryptoProvider {
         key: &SigningKey,
         claims: &serde_json::Value,
     ) -> Result<String, DomainError> {
-        let (alg, encoding_key) = self.encoding_key_for(key)?;
+        let encoding_key = self.encoding_key_for(key)?;
+        let header = JwtHeader {
+            alg: key.algorithm.as_str().to_owned(),
+            typ: Some("JWT".to_owned()),
+            kid: Some(key.id.as_str().to_owned()),
+            cty: None,
+            enc: None,
+            jwk: None,
+        };
+        encode_jws(&header, claims, &encoding_key)
+    }
 
-        let mut header = Header::new(alg);
-        header.kid = Some(key.id.as_str().to_owned());
+    async fn encrypt_jwe(
+        &self,
+        recipient_jwk: &serde_json::Value,
+        plaintext: &[u8],
+        cty: Option<&str>,
+    ) -> Result<String, DomainError> {
+        encrypt_jwe_ml_kem(recipient_jwk, plaintext, cty)
+    }
 
-        encode(&header, claims, &encoding_key)
-            .map_err(|e| DomainError::Internal(format!("JWT signing failed: {e}")))
+    async fn decrypt_jwe(&self, keys: &[EncryptionKey], jwe: &str) -> Result<Vec<u8>, DomainError> {
+        decrypt_jwe_ml_kem(keys, jwe)
     }
 
     async fn verify_private_key_jwt(
@@ -259,21 +389,19 @@ impl TokenSigner for CryptoProvider {
             description: format!("invalid client_assertion header: {e}"),
         })?;
 
-        let jwk_set: JwkSet =
-            serde_json::from_value(jwks.clone()).map_err(|e| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidClient,
-                description: format!("invalid client JWKS: {e}"),
-            })?;
+        let keys =
+            jwks.get("keys")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    description: "invalid client JWKS: missing keys array".into(),
+                })?;
 
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: "matching JWK not found for client_assertion".into(),
-        })?;
+        let jwk =
+            find_jwk_in_list(keys, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "matching JWK not found for client_assertion".into(),
+            })?;
 
         let decoding_key = self
             .decoding_key_for_jwk(jwk)
@@ -282,17 +410,16 @@ impl TokenSigner for CryptoProvider {
                 description: format!("unsupported client JWK: {e}"),
             })?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[expected_client_id.as_str()]);
-        validation.set_audience(expected_audiences);
-        validation.sub = Some(expected_client_id.as_str().to_owned());
-        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![expected_client_id.as_str().to_owned()];
+        validation.expected_audiences = expected_audiences.to_vec();
+        validation.expected_sub = Some(expected_client_id.as_str().to_owned());
+        validation.required_spec_claims =
+            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
 
-        decode::<serde_json::Value>(assertion, &decoding_key, &validation).map_err(|e| {
-            DomainError::OAuth {
-                code: OAuthErrorCode::InvalidClient,
-                description: format!("client_assertion verification failed: {e}"),
-            }
+        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: format!("client_assertion verification failed: {e}"),
         })?;
 
         Ok(())
@@ -309,36 +436,25 @@ impl TokenSigner for CryptoProvider {
             description: format!("invalid bearer token header: {e}"),
         })?;
 
-        let jwk_set: JwkSet = serde_json::from_value(serde_json::json!({ "keys": jwks }))
-            .map_err(|e| DomainError::Internal(format!("invalid tenant JWKS: {e}")))?;
-
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "signing key not found".into(),
-        })?;
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "signing key not found".into(),
+            })?;
 
         let decoding_key = self
             .decoding_key_for_jwk(jwk)
             .map_err(|e| DomainError::Internal(format!("unsupported JWK: {e}")))?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[expected_issuer]);
-        validation.set_audience(&[expected_issuer]);
-        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![expected_issuer.to_owned()];
+        validation.expected_audiences = vec![expected_issuer.to_owned()];
+        validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
 
-        let data = decode::<serde_json::Value>(token, &decoding_key, &validation).map_err(|e| {
-            DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: format!("invalid or expired bearer token: {e}"),
-            }
-        })?;
-
-        Ok(data.claims)
+        decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: format!("invalid or expired bearer token: {e}"),
+        })
     }
 
     async fn verify_jwt_assertion(
@@ -352,18 +468,11 @@ impl TokenSigner for CryptoProvider {
             description: format!("invalid assertion header: {e}"),
         })?;
 
-        let jwk_set: JwkSet = serde_json::from_value(serde_json::json!({ "keys": jwks }))
-            .map_err(|e| DomainError::Internal(format!("invalid JWKS: {e}")))?;
-
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: "matching JWK not found for assertion".into(),
-        })?;
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "matching JWK not found for assertion".into(),
+            })?;
 
         let decoding_key = self
             .decoding_key_for_jwk(jwk)
@@ -372,19 +481,15 @@ impl TokenSigner for CryptoProvider {
                 description: format!("unsupported JWK: {e}"),
             })?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_audience(&[expected_audience]);
-        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_audiences = vec![expected_audience.to_owned()];
+        validation.required_spec_claims =
+            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
 
-        let data =
-            decode::<serde_json::Value>(assertion, &decoding_key, &validation).map_err(|e| {
-                DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidGrant,
-                    description: format!("JWT assertion verification failed: {e}"),
-                }
-            })?;
-
-        Ok(data.claims)
+        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!("JWT assertion verification failed: {e}"),
+        })
     }
 
     async fn verify_software_statement(
@@ -397,18 +502,11 @@ impl TokenSigner for CryptoProvider {
             description: format!("invalid software_statement header: {e}"),
         })?;
 
-        let jwk_set: JwkSet = serde_json::from_value(serde_json::json!({ "keys": jwks }))
-            .map_err(|e| DomainError::Internal(format!("invalid software statement JWKS: {e}")))?;
-
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidSoftwareStatement,
-            description: "matching JWK not found for software_statement".into(),
-        })?;
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidSoftwareStatement,
+                description: "matching JWK not found for software_statement".into(),
+            })?;
 
         let decoding_key = self
             .decoding_key_for_jwk(jwk)
@@ -417,19 +515,15 @@ impl TokenSigner for CryptoProvider {
                 description: format!("unsupported JWK for software_statement: {e}"),
             })?;
 
-        let mut validation = Validation::new(header.alg);
+        let mut validation = JwtValidation::new(header.alg);
         validation.validate_aud = false;
         validation.validate_exp = true;
-        validation.set_required_spec_claims(&[] as &[&str]);
+        validation.required_spec_claims.clear();
 
-        let data = decode::<serde_json::Value>(token, &decoding_key, &validation).map_err(|e| {
-            DomainError::OAuth {
-                code: OAuthErrorCode::InvalidSoftwareStatement,
-                description: format!("software_statement verification failed: {e}"),
-            }
-        })?;
-
-        Ok(data.claims)
+        decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidSoftwareStatement,
+            description: format!("software_statement verification failed: {e}"),
+        })
     }
 
     async fn verify_exchange_subject_token(
@@ -443,18 +537,11 @@ impl TokenSigner for CryptoProvider {
             description: format!("invalid token header: {e}"),
         })?;
 
-        let jwk_set: JwkSet = serde_json::from_value(serde_json::json!({ "keys": jwks }))
-            .map_err(|e| DomainError::Internal(format!("invalid JWKS: {e}")))?;
-
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: "matching JWK not found for token".into(),
-        })?;
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "matching JWK not found for token".into(),
+            })?;
 
         let decoding_key = self
             .decoding_key_for_jwk(jwk)
@@ -463,19 +550,15 @@ impl TokenSigner for CryptoProvider {
                 description: format!("unsupported JWK: {e}"),
             })?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[expected_issuer]);
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![expected_issuer.to_owned()];
         validation.validate_aud = false;
-        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
+        validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
 
-        let data = decode::<serde_json::Value>(token, &decoding_key, &validation).map_err(|e| {
-            DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: format!("token verification failed: {e}"),
-            }
-        })?;
-
-        Ok(data.claims)
+        decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!("token verification failed: {e}"),
+        })
     }
 
     async fn verify_dpop_proof(
@@ -499,11 +582,8 @@ impl TokenSigner for CryptoProvider {
             });
         }
 
-        let alg_name = format!("{:?}", header.alg);
-        if matches!(
-            header.alg,
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
-        ) {
+        let alg_name = header.alg.clone();
+        if matches!(alg_name.as_str(), "HS256" | "HS384" | "HS512") {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidDpopProof,
                 description: "symmetric algorithms are not allowed for DPoP".into(),
@@ -516,33 +596,15 @@ impl TokenSigner for CryptoProvider {
             });
         }
 
-        let raw_hdr_b64 = proof_jwt
-            .split('.')
-            .next()
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidDpopProof,
-                description: "malformed DPoP proof JWT".into(),
-            })?;
-        let raw_hdr_bytes =
-            URL_SAFE_NO_PAD
-                .decode(raw_hdr_b64)
-                .map_err(|e| DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidDpopProof,
-                    description: format!("invalid DPoP header encoding: {e}"),
-                })?;
-        let raw_hdr_json: serde_json::Value =
-            serde_json::from_slice(&raw_hdr_bytes).map_err(|e| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidDpopProof,
-                description: format!("invalid DPoP header JSON: {e}"),
-            })?;
-        let raw_jwk = raw_hdr_json
-            .get("jwk")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidDpopProof,
-                description: "DPoP proof header missing jwk".into(),
-            })?;
-        for priv_field in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+        let raw_jwk_val = header.jwk.as_ref().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidDpopProof,
+            description: "DPoP proof header missing jwk".into(),
+        })?;
+        let raw_jwk = raw_jwk_val.as_object().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidDpopProof,
+            description: "DPoP proof header jwk must be an object".into(),
+        })?;
+        for priv_field in ["d", "p", "q", "dp", "dq", "qi", "oth", "priv"] {
             if raw_jwk.contains_key(priv_field) {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::InvalidDpopProof,
@@ -552,30 +614,23 @@ impl TokenSigner for CryptoProvider {
         }
         let jkt = compute_jwk_thumbprint(raw_jwk)?;
 
-        let jwk = header.jwk.as_ref().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidDpopProof,
-            description: "DPoP proof header missing jwk".into(),
-        })?;
-        let decoding_key = self
-            .decoding_key_for_jwk(jwk)
-            .map_err(|e| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidDpopProof,
-                description: format!("unsupported DPoP jwk: {e}"),
-            })?;
+        let decoding_key =
+            self.decoding_key_for_jwk(raw_jwk_val)
+                .map_err(|e| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidDpopProof,
+                    description: format!("unsupported DPoP jwk: {e}"),
+                })?;
 
-        let mut validation = Validation::new(header.alg);
+        let mut validation = JwtValidation::new(header.alg);
         validation.validate_exp = false;
         validation.validate_aud = false;
         validation.required_spec_claims.clear();
 
-        let data =
-            decode::<serde_json::Value>(proof_jwt, &decoding_key, &validation).map_err(|e| {
-                DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidDpopProof,
-                    description: format!("DPoP proof signature verification failed: {e}"),
-                }
+        let claims =
+            decode_jws(proof_jwt, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                description: format!("DPoP proof signature verification failed: {e}"),
             })?;
-        let claims = &data.claims;
 
         let jti = claims
             .get("jti")
@@ -679,6 +734,7 @@ impl TokenSigner for CryptoProvider {
 #[async_trait]
 impl SecretHasher for CryptoProvider {
     async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+        use secrecy::ExposeSecret;
         let _permit = self
             .argon2_semaphore
             .acquire()
@@ -702,6 +758,7 @@ impl SecretHasher for CryptoProvider {
         secret: &SecretString,
         hash: &SecretString,
     ) -> Result<bool, DomainError> {
+        use secrecy::ExposeSecret;
         let _permit = self
             .argon2_semaphore
             .acquire()
@@ -756,6 +813,11 @@ fn compute_jwk_thumbprint(
             "kty": "RSA",
             "n": req("n")?,
         }),
+        "AKP" => serde_json::json!({
+            "alg": req("alg")?,
+            "kty": "AKP",
+            "pub": req("pub")?,
+        }),
         other => {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidDpopProof,
@@ -806,6 +868,97 @@ mod tests {
             .verify_private_key_jwt(&jwks, &jwt, &client_id, &[aud])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_quantum_mldsa_all_variants_sign_and_verify() {
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let issuer = "https://auth.example.com/t/pq".to_owned();
+        let now = Utc::now().timestamp();
+
+        for alg in [
+            SigningAlgorithm::MlDsa44,
+            SigningAlgorithm::MlDsa65,
+            SigningAlgorithm::MlDsa87,
+        ] {
+            let key_id = KeyId::parse(format!("pq-{}", alg.as_str().to_lowercase())).unwrap();
+            let key = crypto
+                .generate_signing_key(tenant_id, key_id, alg)
+                .await
+                .unwrap();
+            assert_eq!(key.public_jwk["kty"], "AKP");
+            assert_eq!(key.public_jwk["alg"], alg.as_str());
+            assert_eq!(key.public_jwk["use"], "sig");
+
+            let claims = serde_json::json!({
+                "iss": issuer,
+                "sub": "user-pq",
+                "aud": issuer,
+                "iat": now,
+                "exp": now + 60,
+            });
+            let jwt = crypto.sign_jwt(&key, &claims).await.unwrap();
+            let verified = crypto
+                .verify_bearer_jwt(std::slice::from_ref(&key.public_jwk), &jwt, &issuer)
+                .await
+                .unwrap();
+            assert_eq!(verified["sub"], "user-pq");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_quantum_mlkem_jwe_encrypt_decrypt_nested_jwt_roundtrip() {
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let sig_key = crypto
+            .generate_signing_key(
+                tenant_id,
+                KeyId::parse("pq-sig-65").unwrap(),
+                SigningAlgorithm::MlDsa65,
+            )
+            .await
+            .unwrap();
+
+        for enc_alg in [
+            EncryptionAlgorithm::MlKem512,
+            EncryptionAlgorithm::MlKem768,
+            EncryptionAlgorithm::MlKem1024,
+        ] {
+            let enc_key = crypto
+                .generate_encryption_key(
+                    tenant_id,
+                    KeyId::parse(format!("pq-enc-{}", enc_alg.as_str().to_lowercase())).unwrap(),
+                    enc_alg,
+                )
+                .await
+                .unwrap();
+            assert_eq!(enc_key.public_jwk["kty"], "AKP");
+            assert_eq!(enc_key.public_jwk["alg"], enc_alg.as_str());
+            assert_eq!(enc_key.public_jwk["use"], "enc");
+
+            let now = Utc::now().timestamp();
+            let claims = serde_json::json!({
+                "iss": "https://idp.example.com",
+                "sub": "fed-user-1",
+                "aud": "client-1",
+                "iat": now,
+                "exp": now + 60,
+            });
+            let signed_jwt = crypto.sign_jwt(&sig_key, &claims).await.unwrap();
+            let jwe = crypto
+                .encrypt_jwe(&enc_key.public_jwk, signed_jwt.as_bytes(), Some("JWT"))
+                .await
+                .unwrap();
+            assert_eq!(jwe.split('.').count(), 5);
+
+            let decrypted = crypto
+                .decrypt_jwe(std::slice::from_ref(&enc_key), &jwe)
+                .await
+                .unwrap();
+            let inner_jwt = String::from_utf8(decrypted).unwrap();
+            assert_eq!(inner_jwt, signed_jwt);
+        }
     }
 
     #[tokio::test]

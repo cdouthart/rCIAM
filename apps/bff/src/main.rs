@@ -484,7 +484,7 @@ async fn verify_admin_access_token(
         })?;
 
     let jwks_url = format!("{base}/t/{tenant}/.well-known/jwks.json");
-    let jwks: jsonwebtoken::jwk::JwkSet = st
+    let jwks: serde_json::Value = st
         .http
         .get(&jwks_url)
         .send()
@@ -494,43 +494,47 @@ async fn verify_admin_access_token(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("invalid JWKS JSON: {e}")))?;
 
-    let header = jsonwebtoken::decode_header(access_token).map_err(|e| {
-        (
-            StatusCode::FORBIDDEN,
-            format!("invalid admin access token header: {e}"),
-        )
-    })?;
-    let jwk = match &header.kid {
-        Some(kid) => jwks.find(kid),
-        None if jwks.keys.len() == 1 => jwks.keys.first(),
-        None => None,
-    }
-    .ok_or((
+    let keys = jwks
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .ok_or((StatusCode::BAD_GATEWAY, "JWKS missing keys array".into()))?;
+
+    let header =
+        rciam_adapters_outbound::crypto::jwt::decode_header(access_token).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("invalid admin access token header: {e}"),
+            )
+        })?;
+    let jwk = rciam_adapters_outbound::crypto::jwt::find_jwk_in_list(keys, header.kid.as_deref())
+        .ok_or((
         StatusCode::FORBIDDEN,
         "admin access token signing key not found in instance JWKS".into(),
     ))?;
 
-    let decoding_key = jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|e| {
-        (
-            StatusCode::FORBIDDEN,
-            format!("unsupported JWK for admin token: {e}"),
-        )
-    })?;
-
-    let mut validation = jsonwebtoken::Validation::new(header.alg);
-    validation.set_issuer(&[&disc.issuer]);
-    validation.set_audience(&[&disc.issuer]);
-    validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-
-    let data = jsonwebtoken::decode::<serde_json::Value>(access_token, &decoding_key, &validation)
+    let decoding_key = rciam_adapters_outbound::crypto::jwt::ParsedDecodingKey::from_jwk(jwk)
         .map_err(|e| {
             (
                 StatusCode::FORBIDDEN,
-                format!("admin access token verification failed: {e}"),
+                format!("unsupported JWK for admin token: {e}"),
             )
         })?;
 
-    if !has_rciam_admin_scope(&data.claims) {
+    let mut validation = rciam_adapters_outbound::crypto::jwt::JwtValidation::new(header.alg);
+    validation.expected_issuers = vec![disc.issuer.clone()];
+    validation.expected_audiences = vec![disc.issuer];
+    validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
+
+    let claims =
+        rciam_adapters_outbound::crypto::jwt::decode_jws(access_token, &decoding_key, &validation)
+            .map_err(|e| {
+                (
+                    StatusCode::FORBIDDEN,
+                    format!("admin access token verification failed: {e}"),
+                )
+            })?;
+
+    if !has_rciam_admin_scope(&claims) {
         return Err((
             StatusCode::FORBIDDEN,
             "access token is missing required scope 'rciam:admin'".into(),

@@ -4,10 +4,6 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
-};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use url::Url;
@@ -17,8 +13,14 @@ use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::federation::{
     FederatedIdentity, OidcClientAuthMethod, OidcIdpConfig, SamlIdpConfig,
 };
+use rciam_domain::models::key::EncryptionKey;
 use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
 use rciam_domain::values::web::EmailAddress;
+
+use crate::crypto::jwt::{
+    JwtHeader, JwtValidation, ParsedDecodingKey, ParsedEncodingKey, decode_header, decode_jws,
+    decrypt_jwe_ml_kem, encode_jws, find_jwk_in_list, is_jwe_compact,
+};
 
 /// Upstream OIDC Relying Party HTTP client.
 #[derive(Clone)]
@@ -56,6 +58,18 @@ impl OidcFederationClient for HttpOidcFederationClient {
         code: &str,
         redirect_uri: &str,
         code_verifier: Option<&str>,
+    ) -> Result<FederatedIdentity, DomainError> {
+        self.exchange_code_with_keys(cfg, code, redirect_uri, code_verifier, &[])
+            .await
+    }
+
+    async fn exchange_code_with_keys(
+        &self,
+        cfg: &OidcIdpConfig,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        decrypt_keys: &[EncryptionKey],
     ) -> Result<FederatedIdentity, DomainError> {
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".into()),
@@ -123,10 +137,20 @@ impl OidcFederationClient for HttpOidcFederationClient {
             .await
             .map_err(|e| DomainError::Internal(format!("invalid upstream token JSON: {e}")))?;
 
-        let id_token = body.id_token.ok_or_else(|| DomainError::OAuth {
+        let raw_id_token = body.id_token.ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
             description: "upstream OIDC response missing id_token".into(),
         })?;
+
+        let id_token = if is_jwe_compact(&raw_id_token) {
+            let bytes = decrypt_jwe_ml_kem(decrypt_keys, &raw_id_token)?;
+            String::from_utf8(bytes).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "decrypted upstream id_token is not valid UTF-8".into(),
+            })?
+        } else {
+            raw_id_token
+        };
 
         let jwks_res = self
             .http
@@ -134,45 +158,48 @@ impl OidcFederationClient for HttpOidcFederationClient {
             .send()
             .await
             .map_err(|e| DomainError::Internal(format!("upstream JWKS fetch error: {e}")))?;
-        let jwk_set: JwkSet = jwks_res
+        let jwk_set: serde_json::Value = jwks_res
             .json()
             .await
             .map_err(|e| DomainError::Internal(format!("invalid upstream JWKS JSON: {e}")))?;
+        let jwks_keys = jwk_set
+            .get("keys")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| DomainError::Internal("upstream JWKS missing keys array".into()))?;
 
         let header = decode_header(&id_token).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
             description: format!("invalid upstream id_token header: {e}"),
         })?;
 
-        let jwk = match &header.kid {
-            Some(kid) => jwk_set.find(kid),
-            None if jwk_set.keys.len() == 1 => jwk_set.keys.first(),
-            None => None,
-        }
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "upstream JWK not found".into(),
+        let jwk = find_jwk_in_list(jwks_keys, header.kid.as_deref()).ok_or_else(|| {
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "upstream JWK not found".into(),
+            }
         })?;
 
-        let decoding_key = DecodingKey::from_jwk(jwk)
+        let decoding_key = ParsedDecodingKey::from_jwk(jwk)
             .map_err(|e| DomainError::Internal(format!("unsupported upstream JWK: {e}")))?;
 
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[&cfg.issuer_url]);
-        validation.set_audience(&[&cfg.client_id]);
-        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![cfg.issuer_url.clone()];
+        validation.expected_audiences = vec![cfg.client_id.clone()];
+        validation.required_spec_claims =
+            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
 
-        let data = decode::<serde_json::Map<String, serde_json::Value>>(
-            &id_token,
-            &decoding_key,
-            &validation,
-        )
-        .map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: format!("upstream id_token verification failed: {e}"),
-        })?;
-
-        let claims = data.claims;
+        let claims_val =
+            decode_jws(&id_token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: format!("upstream id_token verification failed: {e}"),
+            })?;
+        let claims = claims_val
+            .as_object()
+            .cloned()
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "upstream id_token claims must be a JSON object".into(),
+            })?;
         let subject = claims
             .get("sub")
             .and_then(|v| v.as_str())
@@ -311,22 +338,15 @@ fn build_client_assertion_jwt(
     pem: &str,
     kid: Option<&str>,
 ) -> Result<String, DomainError> {
-    let (alg, key) = if let Ok(k) = EncodingKey::from_ed_pem(pem.as_bytes()) {
-        (Algorithm::EdDSA, k)
-    } else if let Ok(k) = EncodingKey::from_ec_pem(pem.as_bytes()) {
-        (Algorithm::ES256, k)
-    } else if let Ok(k) = EncodingKey::from_rsa_pem(pem.as_bytes()) {
-        (Algorithm::RS256, k)
-    } else {
-        return Err(DomainError::Validation(
-            "invalid PEM private key for OIDC private_key_jwt".into(),
-        ));
+    let (alg, key) = ParsedEncodingKey::detect_from_pkcs8_pem(pem)?;
+    let header = JwtHeader {
+        alg: alg.as_str().to_owned(),
+        typ: Some("JWT".to_owned()),
+        kid: kid.filter(|s| !s.is_empty()).map(str::to_owned),
+        cty: None,
+        enc: None,
+        jwk: None,
     };
-
-    let mut header = Header::new(alg);
-    if let Some(k) = kid.filter(|s| !s.is_empty()) {
-        header.kid = Some(k.to_owned());
-    }
     let now = Utc::now().timestamp();
     let claims = serde_json::json!({
         "iss": client_id,
@@ -336,8 +356,7 @@ fn build_client_assertion_jwt(
         "exp": now + 60,
         "jti": Uuid::new_v4().to_string(),
     });
-    encode(&header, &claims, &key)
-        .map_err(|e| DomainError::Internal(format!("failed to sign private_key_jwt: {e}")))
+    encode_jws(&header, &claims, &key)
 }
 
 fn extract_xml_attr<'a>(xml: &'a str, attr: &str) -> Option<&'a str> {
@@ -419,5 +438,108 @@ mod tests {
         let ident = sp.parse_saml_response(&b64, &idp).await.unwrap();
         assert_eq!(ident.subject, "fed-alice@example.com");
         assert_eq!(ident.raw_claims["department"], "engineering");
+    }
+
+    #[tokio::test]
+    async fn oidc_federation_verifies_pq_mldsa_jwks_and_decrypts_mlkem_jwe() {
+        use crate::crypto::CryptoProvider;
+        use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{KeyId, TenantId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let idp_sig_key = crypto
+            .generate_signing_key(
+                tenant_id,
+                KeyId::parse("idp-pq-1").unwrap(),
+                SigningAlgorithm::MlDsa65,
+            )
+            .await
+            .unwrap();
+        let sp_enc_key = crypto
+            .generate_encryption_key(
+                tenant_id,
+                KeyId::parse("sp-enc-1").unwrap(),
+                EncryptionAlgorithm::MlKem768,
+            )
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+
+        let now = Utc::now().timestamp();
+        let id_claims = serde_json::json!({
+            "iss": issuer,
+            "sub": "pq-fed-user-42",
+            "aud": "rciam-rp-client",
+            "email": "pq-fed@example.com",
+            "email_verified": true,
+            "name": "PQ Federated User",
+            "iat": now,
+            "exp": now + 300,
+        });
+        let signed_id_token = crypto.sign_jwt(&idp_sig_key, &id_claims).await.unwrap();
+        let encrypted_id_token = crypto
+            .encrypt_jwe(&sp_enc_key.public_jwk, signed_id_token.as_bytes(), Some("JWT"))
+            .await
+            .unwrap();
+
+        let jwks_body = serde_json::json!({ "keys": [idp_sig_key.public_jwk] }).to_string();
+        let token_body = serde_json::json!({ "id_token": encrypted_id_token }).to_string();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /token") {
+                    &token_body
+                } else {
+                    &jwks_body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = HttpOidcFederationClient::new();
+        let cfg = OidcIdpConfig {
+            issuer_url: issuer.clone(),
+            client_id: "rciam-rp-client".into(),
+            auth_method: OidcClientAuthMethod::ClientSecretPost,
+            client_secret: Some(secrecy::SecretString::from("secret".to_owned())),
+            private_key_pem: None,
+            private_key_kid: None,
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            scopes: "openid email profile".into(),
+        };
+
+        let ident = client
+            .exchange_code_with_keys(
+                &cfg,
+                "code-123",
+                "http://localhost/callback",
+                None,
+                &[sp_enc_key],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ident.subject, "pq-fed-user-42");
+        assert_eq!(ident.email.unwrap().as_str(), "pq-fed@example.com");
+        assert!(ident.email_verified);
+        assert_eq!(ident.display_name.as_deref(), Some("PQ Federated User"));
+        server.await.unwrap();
     }
 }

@@ -12,6 +12,7 @@ use rciam_domain::models::consent::{ConsentDecision, UserConsent};
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::AuthorizationCode;
+use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
@@ -161,6 +162,13 @@ impl AuthService {
             });
         }
 
+        if !user.email_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before signing in".into(),
+            });
+        }
+
         let now = Utc::now();
         let session = Session {
             id: SessionId::new(),
@@ -215,6 +223,14 @@ impl AuthService {
             })?;
 
         let user = self.users.find_by_id(tenant.id, session.user_id).await?;
+        if let Some(ref u) = user
+            && !u.email_verified
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before tokens can be issued".into(),
+            });
+        }
         let groups = self
             .users
             .list_groups_for_user(tenant.id, session.user_id)
@@ -514,9 +530,16 @@ impl AuthService {
         htu: &str,
     ) -> Result<serde_json::Value, DomainError> {
         let jwks = self.keys.jwks_document(tenant.id).await?;
+        let effective_token = crate::grants::maybe_decrypt_jwe_token(
+            self.signer.as_ref(),
+            &self.keys,
+            tenant.id,
+            token,
+        )
+        .await?;
         let claims = self
             .signer
-            .verify_bearer_jwt(&jwks.keys, token, tenant.issuer.as_str())
+            .verify_bearer_jwt(&jwks.keys, &effective_token, tenant.issuer.as_str())
             .await?;
 
         crate::grants::verify_dpop_resource_binding(
@@ -558,13 +581,20 @@ impl AuthService {
         let groups = self.users.list_groups_for_user(tenant.id, user.id).await?;
         let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
 
-        Ok(serde_json::json!({
-            "sub": user.id.as_uuid().to_string(),
-            "email": user.email.as_str(),
-            "email_verified": user.email_verified,
-            "name": user.display_name,
-            "groups": group_names,
-        }))
+        let mut claims_obj = serde_json::Map::new();
+        claims_obj.insert(
+            "sub".into(),
+            serde_json::json!(user.id.as_uuid().to_string()),
+        );
+        claims_obj.insert("email".into(), serde_json::json!(user.email.as_str()));
+        claims_obj.insert(
+            "email_verified".into(),
+            serde_json::json!(user.email_verified),
+        );
+        populate_oidc_profile_claims(&user, &mut claims_obj);
+        claims_obj.insert("groups".into(), serde_json::json!(group_names));
+
+        Ok(serde_json::Value::Object(claims_obj))
     }
 
     async fn resolve_client(

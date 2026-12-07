@@ -42,15 +42,24 @@ thiserror = "2.0"
 anyhow = "1.0"
 async-trait = "0.1"
 
-# Types, Security & Crypto
+# Types, Security & Crypto (RustCrypto)
 uuid = { version = "1.16", features = ["v4", "v7", "serde"] }
 url = { version = "2.5", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 secrecy = { version = "0.10", features = ["serde"] }
-jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
-aws-lc-rs = "1.13"
 argon2 = "0.5"
 sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes-gcm = "0.11.1"
+ml-dsa = { version = "0.1.2", features = ["pkcs8", "getrandom"] }
+ml-kem = { version = "0.3.4", features = ["pkcs8", "pem", "getrandom"] }
+ed25519-dalek = { version = "3.0.0", features = ["pem", "pkcs8", "rand_core", "signature"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+pkcs8 = { version = "0.11", features = ["pem", "alloc"] }
+signature = "3.0"
+getrandom = "0.4"
 base64 = "0.22"
 
 # Persistence & HTTP Client

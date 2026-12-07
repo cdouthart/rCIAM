@@ -607,8 +607,12 @@ mod tests {
 
         // Default DenyAll produces empty allow list
         let deny_tenant = sample_tenant(CimdPolicy::default());
-        let deny_client = HttpCimdResolver::parse_document(&deny_tenant, &cid, doc.clone()).unwrap();
-        assert_eq!(deny_client.resource_policy.mode, ClientResourceAccessMode::AllowList);
+        let deny_client =
+            HttpCimdResolver::parse_document(&deny_tenant, &cid, doc.clone()).unwrap();
+        assert_eq!(
+            deny_client.resource_policy.mode,
+            ClientResourceAccessMode::AllowList
+        );
         assert!(deny_client.resource_policy.rules.is_empty());
 
         // AllowPolicyList intersects policy allowed_resources, excludes blocked, and honors doc.resources
@@ -626,7 +630,10 @@ mod tests {
             ..Default::default()
         });
         let allow_client = HttpCimdResolver::parse_document(&allow_tenant, &cid, doc).unwrap();
-        assert_eq!(allow_client.resource_policy.mode, ClientResourceAccessMode::AllowList);
+        assert_eq!(
+            allow_client.resource_policy.mode,
+            ClientResourceAccessMode::AllowList
+        );
         assert_eq!(allow_client.resource_policy.rules.len(), 1);
         assert_eq!(
             allow_client.resource_policy.rules[0].resource_identifier,

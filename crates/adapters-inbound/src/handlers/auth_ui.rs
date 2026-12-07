@@ -206,6 +206,7 @@ pub async fn login_page(
             return_to => return_to,
             return_to_encoded => return_to_encoded,
             idps => idp_views,
+            self_registration_enabled => tenant.settings.self_registration.enabled,
         },
     )?;
     Ok(Html(html))

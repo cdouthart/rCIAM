@@ -20,6 +20,7 @@ use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
     OidcIdpConfig, SamlIdpConfig,
 };
+use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::tenant::TenantSettings;
 use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
@@ -502,16 +503,25 @@ pub async fn set_user_groups(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct KeyOperationRequestDto {
+    /// Signing (`EdDSA`, `RS256`, `ES256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`) or
+    /// encryption (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`) algorithm.
+    #[serde(default)]
+    pub algorithm: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct KeySummaryDto {
     pub id: String,
     pub algorithm: String,
+    pub key_use: String,
     pub status: String,
     pub created_at: String,
     pub retires_at: Option<String>,
 }
 
-/// Lists active and retiring signing keys for the tenant.
+/// Lists active and retiring signing and encryption keys for the tenant.
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/admin/keys",
@@ -519,7 +529,7 @@ pub struct KeySummaryDto {
     params(("tenant_slug" = String, Path, description = "Tenant slug")),
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
-        (status = 200, description = "Tenant signing keys", body = [KeySummaryDto]),
+        (status = 200, description = "Tenant signing and encryption keys", body = [KeySummaryDto]),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
@@ -528,29 +538,40 @@ pub async fn list_keys(
     State(admin): State<AdminService>,
     _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<Vec<KeySummaryDto>>, AppError> {
-    let keys = admin.list_keys(tenant.id).await?;
-    Ok(Json(
-        keys.into_iter()
-            .map(|k| KeySummaryDto {
-                id: k.id.as_str().to_owned(),
-                algorithm: k.algorithm.as_str().to_owned(),
-                status: k.status.as_str().to_owned(),
-                created_at: k.created_at.to_rfc3339(),
-                retires_at: k.retires_at.map(|t| t.to_rfc3339()),
-            })
-            .collect(),
-    ))
+    let sig_keys = admin.list_keys(tenant.id).await?;
+    let enc_keys = admin.list_encryption_keys(tenant.id).await?;
+    let mut out: Vec<KeySummaryDto> = sig_keys
+        .into_iter()
+        .map(|k| KeySummaryDto {
+            id: k.id.as_str().to_owned(),
+            algorithm: k.algorithm.as_str().to_owned(),
+            key_use: "sig".to_owned(),
+            status: k.status.as_str().to_owned(),
+            created_at: k.created_at.to_rfc3339(),
+            retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+        })
+        .collect();
+    out.extend(enc_keys.into_iter().map(|k| KeySummaryDto {
+        id: k.id.as_str().to_owned(),
+        algorithm: k.algorithm.as_str().to_owned(),
+        key_use: "enc".to_owned(),
+        status: k.status.as_str().to_owned(),
+        created_at: k.created_at.to_rfc3339(),
+        retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+    }));
+    Ok(Json(out))
 }
 
-/// Generates a new active signing key and adds it to the tenant's active key set.
+/// Generates a new active signing or encryption key and adds it to the tenant's active key set.
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/keys/generate",
     tag = "admin",
     params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body(content = Option<KeyOperationRequestDto>, description = "Optional algorithm selection"),
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
-        (status = 201, description = "New active signing key generated", body = KeySummaryDto),
+        (status = 201, description = "New active key generated", body = KeySummaryDto),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
@@ -558,13 +579,52 @@ pub async fn generate_key(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
     _auth: Authorized<TenantAdmin>,
+    body: Option<Json<KeyOperationRequestDto>>,
 ) -> Result<(StatusCode, Json<KeySummaryDto>), AppError> {
-    let k = admin.generate_key(tenant.id).await?;
+    let req_alg = body.and_then(|Json(b)| b.algorithm);
+    if let Some(ref alg_str) = req_alg {
+        if let Some(enc_alg) = EncryptionAlgorithm::from_alg_str(alg_str) {
+            let k = admin.generate_encryption_key(tenant.id, enc_alg).await?;
+            return Ok((
+                StatusCode::CREATED,
+                Json(KeySummaryDto {
+                    id: k.id.as_str().to_owned(),
+                    algorithm: k.algorithm.as_str().to_owned(),
+                    key_use: "enc".to_owned(),
+                    status: k.status.as_str().to_owned(),
+                    created_at: k.created_at.to_rfc3339(),
+                    retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+                }),
+            ));
+        }
+        let sig_alg = SigningAlgorithm::from_alg_str(alg_str).ok_or_else(|| {
+            DomainError::Validation(format!("unsupported key algorithm '{alg_str}'"))
+        })?;
+        let k = admin
+            .generate_key_with_algorithm(tenant.id, sig_alg)
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(KeySummaryDto {
+                id: k.id.as_str().to_owned(),
+                algorithm: k.algorithm.as_str().to_owned(),
+                key_use: "sig".to_owned(),
+                status: k.status.as_str().to_owned(),
+                created_at: k.created_at.to_rfc3339(),
+                retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+            }),
+        ));
+    }
+
+    let k = admin
+        .generate_key_with_algorithm(tenant.id, tenant.settings.default_signing_algorithm)
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(KeySummaryDto {
             id: k.id.as_str().to_owned(),
             algorithm: k.algorithm.as_str().to_owned(),
+            key_use: "sig".to_owned(),
             status: k.status.as_str().to_owned(),
             created_at: k.created_at.to_rfc3339(),
             retires_at: k.retires_at.map(|t| t.to_rfc3339()),
@@ -599,15 +659,16 @@ pub async fn deactivate_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Rotates all active signing keys for the tenant with grace period retention.
+/// Rotates all active signing (or encryption) keys for the tenant with grace period retention.
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/keys/rotate",
     tag = "admin",
     params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body(content = Option<KeyOperationRequestDto>, description = "Optional algorithm selection"),
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
-        (status = 200, description = "New active signing key", body = KeySummaryDto),
+        (status = 200, description = "New active key", body = KeySummaryDto),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
@@ -615,11 +676,39 @@ pub async fn rotate_key(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
     _auth: Authorized<TenantAdmin>,
+    body: Option<Json<KeyOperationRequestDto>>,
 ) -> Result<Json<KeySummaryDto>, AppError> {
+    if let Some(alg_str) = body.and_then(|Json(b)| b.algorithm) {
+        if let Some(enc_alg) = EncryptionAlgorithm::from_alg_str(&alg_str) {
+            let k = admin.rotate_encryption_key(&tenant, enc_alg).await?;
+            return Ok(Json(KeySummaryDto {
+                id: k.id.as_str().to_owned(),
+                algorithm: k.algorithm.as_str().to_owned(),
+                key_use: "enc".to_owned(),
+                status: k.status.as_str().to_owned(),
+                created_at: k.created_at.to_rfc3339(),
+                retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+            }));
+        }
+        let sig_alg = SigningAlgorithm::from_alg_str(&alg_str).ok_or_else(|| {
+            DomainError::Validation(format!("unsupported key algorithm '{alg_str}'"))
+        })?;
+        let k = admin.rotate_key_with_algorithm(&tenant, sig_alg).await?;
+        return Ok(Json(KeySummaryDto {
+            id: k.id.as_str().to_owned(),
+            algorithm: k.algorithm.as_str().to_owned(),
+            key_use: "sig".to_owned(),
+            status: k.status.as_str().to_owned(),
+            created_at: k.created_at.to_rfc3339(),
+            retires_at: k.retires_at.map(|t| t.to_rfc3339()),
+        }));
+    }
+
     let k = admin.rotate_key(&tenant).await?;
     Ok(Json(KeySummaryDto {
         id: k.id.as_str().to_owned(),
         algorithm: k.algorithm.as_str().to_owned(),
+        key_use: "sig".to_owned(),
         status: k.status.as_str().to_owned(),
         created_at: k.created_at.to_rfc3339(),
         retires_at: k.retires_at.map(|t| t.to_rfc3339()),

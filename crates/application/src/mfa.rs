@@ -129,6 +129,13 @@ impl MfaService {
             });
         }
 
+        if !user.email_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before signing in".into(),
+            });
+        }
+
         let now = Utc::now();
         if let Some(totp) = self.mfa_repo.find_totp_for_user(tenant.id, user.id).await?
             && totp.verified

@@ -7,7 +7,8 @@ use utoipa::{Modify, OpenApi};
 
 use rciam_application::{
     AdminService, AuthService, DeviceAuthorizationService, DynamicClientRegistrationService,
-    FederationService, KeyManagerService, MfaService, TenantService, TokenService,
+    FederationService, KeyManagerService, MfaService, RegistrationService, TenantService,
+    TokenService,
 };
 
 use crate::dto::{
@@ -17,17 +18,21 @@ use crate::dto::{
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
     BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest, EffectiveScopesDto,
-    GroupSummaryDto, IdpSummaryDto, KeySummaryDto, OidcIdpSummaryDto, SetUserGroupsRequest,
-    SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
-    TokenContractDto, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
-    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
+    GroupSummaryDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcIdpSummaryDto,
+    SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
+    TestTokenContractResponse, TokenContractDto, UpsertClientRequest, UpsertGlobalScopeRequest,
+    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
+    UserSummaryDto,
 };
 use crate::handlers::auth_ui::{LoginRequest, LoginResponse};
 use crate::handlers::oauth::{
     DeviceAuthFormRequest, DynamicClientRegistrationRequest, DynamicClientRegistrationResponse,
     RevokeFormRequest, TokenFormRequest,
 };
-use crate::handlers::{admin, auth_ui, discovery, federation, health, jwks, oauth};
+use crate::handlers::registration::{
+    RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
+};
+use crate::handlers::{admin, auth_ui, discovery, federation, health, jwks, oauth, registration};
 use crate::templates::TemplateEngine;
 
 struct SecurityAddon;
@@ -59,6 +64,8 @@ impl Modify for SecurityAddon {
         jwks::jwks,
         auth_ui::login,
         auth_ui::logout,
+        registration::register_api,
+        registration::verify_email_api,
         oauth::authorize,
         oauth::device_authorization,
         oauth::token,
@@ -109,6 +116,10 @@ impl Modify for SecurityAddon {
         DeviceAuthorizationResponseDto,
         LoginRequest,
         LoginResponse,
+        RegisterApiRequest,
+        RegisterApiResponse,
+        VerifyEmailApiRequest,
+        VerifyEmailApiResponse,
         TokenFormRequest,
         RevokeFormRequest,
         DynamicClientRegistrationRequest,
@@ -123,6 +134,7 @@ impl Modify for SecurityAddon {
         SetUserTagsRequest,
         GroupSummaryDto,
         UpsertGroupRequest,
+        KeyOperationRequestDto,
         KeySummaryDto,
         OidcIdpSummaryDto,
         IdpSummaryDto,
@@ -155,12 +167,26 @@ where
     FederationService: FromRef<S>,
     AdminService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
+    RegistrationService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
     let rate_limiter = crate::rate_limit::RateLimiter::new(120, std::time::Duration::from_secs(60));
     let rate_limited_routes = Router::new()
         .route("/auth/login", get(auth_ui::login_page).post(auth_ui::login))
         .route("/auth/login/form", post(auth_ui::login_form))
+        .route(
+            "/auth/register",
+            get(registration::register_page).post(registration::register_api),
+        )
+        .route("/auth/register/form", post(registration::register_form))
+        .route(
+            "/auth/verify-email",
+            get(registration::verify_email_page).post(registration::verify_email_api),
+        )
+        .route(
+            "/auth/verify-email/resend",
+            post(registration::resend_verification_form),
+        )
         .route("/oauth/token", post(oauth::token))
         .route(
             "/t/{tenant_slug}/auth/login",
@@ -169,6 +195,22 @@ where
         .route(
             "/t/{tenant_slug}/auth/login/form",
             post(auth_ui::login_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/register",
+            get(registration::register_page).post(registration::register_api),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/register/form",
+            post(registration::register_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/verify-email",
+            get(registration::verify_email_page).post(registration::verify_email_api),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/verify-email/resend",
+            post(registration::resend_verification_form),
         )
         .route("/t/{tenant_slug}/oauth/token", post(oauth::token))
         .layer(axum::middleware::from_fn_with_state(
@@ -554,7 +596,7 @@ mod tests {
         AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider,
         SamlIdpConfig,
     };
-    use rciam_domain::models::key::{KeyStatus, SigningAlgorithm, SigningKey};
+    use rciam_domain::models::key::{EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey};
     use rciam_domain::models::mfa::{
         EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment,
         WebAuthnCeremonyState,
@@ -595,6 +637,7 @@ mod tests {
         federation: FederationService,
         admin: AdminService,
         dcr: DynamicClientRegistrationService,
+        registration: RegistrationService,
         templates: TemplateEngine,
     }
 
@@ -744,14 +787,17 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct InMemoryKeyRepo(RwLock<Vec<SigningKey>>);
+    struct InMemoryKeyRepo {
+        signing: RwLock<Vec<SigningKey>>,
+        encryption: RwLock<Vec<EncryptionKey>>,
+    }
 
     #[async_trait::async_trait]
     impl KeyRepository for InMemoryKeyRepo {
         async fn list_valid(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError> {
             let now = Utc::now();
             Ok(self
-                .0
+                .signing
                 .read()
                 .await
                 .iter()
@@ -766,7 +812,7 @@ mod tests {
         }
         async fn list_active(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError> {
             Ok(self
-                .0
+                .signing
                 .read()
                 .await
                 .iter()
@@ -776,7 +822,7 @@ mod tests {
         }
         async fn get_active(&self, tenant_id: TenantId) -> Result<Option<SigningKey>, DomainError> {
             Ok(self
-                .0
+                .signing
                 .read()
                 .await
                 .iter()
@@ -784,7 +830,7 @@ mod tests {
                 .cloned())
         }
         async fn save(&self, key: &SigningKey) -> Result<(), DomainError> {
-            self.0.write().await.push(key.clone());
+            self.signing.write().await.push(key.clone());
             Ok(())
         }
         async fn deactivate(
@@ -794,7 +840,7 @@ mod tests {
             retires_at: DateTime<Utc>,
         ) -> Result<bool, DomainError> {
             let mut found = false;
-            for k in self.0.write().await.iter_mut() {
+            for k in self.signing.write().await.iter_mut() {
                 if k.tenant_id == tenant_id && &k.id == key_id && k.status == KeyStatus::Active {
                     k.status = KeyStatus::Retiring;
                     k.retires_at = Some(retires_at);
@@ -809,12 +855,76 @@ mod tests {
             key_id: &KeyId,
             status: KeyStatus,
         ) -> Result<(), DomainError> {
-            for k in self.0.write().await.iter_mut() {
+            for k in self.signing.write().await.iter_mut() {
                 if k.tenant_id == tenant_id && &k.id == key_id {
                     k.status = status;
                 }
             }
             Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            let now = Utc::now();
+            Ok(self
+                .encryption
+                .read()
+                .await
+                .iter()
+                .filter(|k| {
+                    k.tenant_id == tenant_id
+                        && (k.status == KeyStatus::Active
+                            || (k.status == KeyStatus::Retiring
+                                && k.retires_at.is_none_or(|t| t > now)))
+                })
+                .cloned()
+                .collect())
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(self
+                .encryption
+                .read()
+                .await
+                .iter()
+                .filter(|k| k.tenant_id == tenant_id && k.status == KeyStatus::Active)
+                .cloned()
+                .collect())
+        }
+        async fn get_active_encryption_key(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(self
+                .encryption
+                .read()
+                .await
+                .iter()
+                .find(|k| k.tenant_id == tenant_id && k.status == KeyStatus::Active)
+                .cloned())
+        }
+        async fn save_encryption_key(&self, key: &EncryptionKey) -> Result<(), DomainError> {
+            self.encryption.write().await.push(key.clone());
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            tenant_id: TenantId,
+            key_id: &KeyId,
+            retires_at: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut found = false;
+            for k in self.encryption.write().await.iter_mut() {
+                if k.tenant_id == tenant_id && &k.id == key_id && k.status == KeyStatus::Active {
+                    k.status = KeyStatus::Retiring;
+                    k.retires_at = Some(retires_at);
+                    found = true;
+                }
+            }
+            Ok(found)
         }
     }
 
@@ -876,6 +986,18 @@ mod tests {
             for u in self.users.write().await.iter_mut() {
                 if u.tenant_id == tenant_id && u.id == user_id {
                     u.password_hash = Some(password_hash.clone());
+                }
+            }
+            Ok(())
+        }
+        async fn mark_email_verified(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            for u in self.users.write().await.iter_mut() {
+                if u.tenant_id == tenant_id && u.id == user_id {
+                    u.email_verified = true;
                 }
             }
             Ok(())
@@ -1422,7 +1544,100 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct InMemoryEmailVerificationRepo(
+        RwLock<Vec<rciam_domain::models::user::EmailVerificationToken>>,
+    );
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::EmailVerificationRepository
+        for InMemoryEmailVerificationRepo
+    {
+        async fn save(
+            &self,
+            token: &rciam_domain::models::user::EmailVerificationToken,
+        ) -> Result<(), DomainError> {
+            self.0.write().await.push(token.clone());
+            Ok(())
+        }
+        async fn consume(
+            &self,
+            tenant_id: TenantId,
+            token_hash: &str,
+            now: DateTime<Utc>,
+        ) -> Result<Option<rciam_domain::models::user::EmailVerificationToken>, DomainError>
+        {
+            let mut guard = self.0.write().await;
+            if let Some(rec) = guard.iter_mut().find(|r| {
+                r.tenant_id == tenant_id
+                    && r.token_hash == token_hash
+                    && r.consumed_at.is_none()
+                    && r.expires_at > now
+            }) {
+                rec.consumed_at = Some(now);
+                return Ok(Some(rec.clone()));
+            }
+            Ok(None)
+        }
+        async fn invalidate_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            let now = Utc::now();
+            let mut guard = self.0.write().await;
+            for r in guard.iter_mut() {
+                if r.tenant_id == tenant_id && r.user_id == user_id && r.consumed_at.is_none() {
+                    r.consumed_at = Some(now);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingEmailSender {
+        verification_tokens: RwLock<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::mfa::EmailSender for CapturingEmailSender {
+        async fn send_otp(
+            &self,
+            _to: &EmailAddress,
+            _tenant_name: &str,
+            _code: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn send_verification_email(
+            &self,
+            to: &EmailAddress,
+            _tenant_name: &str,
+            verify_url: &str,
+            token: &str,
+        ) -> Result<(), DomainError> {
+            self.verification_tokens.write().await.push((
+                to.as_str().to_owned(),
+                verify_url.to_owned(),
+                token.to_owned(),
+            ));
+            Ok(())
+        }
+    }
+
     async fn setup_app() -> (Router, Tenant, Arc<CryptoProvider>, Arc<InMemoryClientRepo>) {
+        let (app, tenant, crypto, client_repo, _emails) = setup_app_with_email_capture().await;
+        (app, tenant, crypto, client_repo)
+    }
+
+    async fn setup_app_with_email_capture() -> (
+        Router,
+        Tenant,
+        Arc<CryptoProvider>,
+        Arc<InMemoryClientRepo>,
+        Arc<CapturingEmailSender>,
+    ) {
         let now = Utc::now();
         let tenant = Tenant {
             id: TenantId::new(),
@@ -1661,7 +1876,7 @@ mod tests {
         let admin = AdminService::new(
             tenant_repo.clone(),
             client_repo.clone(),
-            user_repo,
+            user_repo.clone(),
             key_repo,
             fed_repo,
             keys.clone(),
@@ -1671,6 +1886,14 @@ mod tests {
         )
         .with_tenant_service(tenants.clone())
         .with_resources(resource_repo.clone());
+        let email_sender = Arc::new(CapturingEmailSender::default());
+        let registration = RegistrationService::new(
+            user_repo,
+            Arc::new(InMemoryEmailVerificationRepo::default()),
+            crypto.clone(),
+            email_sender.clone(),
+            Arc::new(rciam_adapters_outbound::HttpCaptchaVerifier::new()),
+        );
         let dcr = DynamicClientRegistrationService::new(
             tenant_repo,
             client_repo.clone(),
@@ -1691,9 +1914,10 @@ mod tests {
             federation,
             admin,
             dcr,
+            registration,
             templates: TemplateEngine::new(None),
         });
-        (app, tenant, crypto, client_repo)
+        (app, tenant, crypto, client_repo, email_sender)
     }
 
     #[tokio::test]
@@ -5064,5 +5288,687 @@ tenants:
         .unwrap();
         let parsed_yaml: serde_yaml::Value = serde_yaml::from_str(&yaml_body).unwrap();
         assert_eq!(parsed_yaml["tenants"][0]["slug"], "acme");
+    }
+
+    #[tokio::test]
+    async fn user_self_registration_prompt_create_and_security_controls_work() {
+        let (app, tenant, _crypto, _clients, email_sender) = setup_app_with_email_capture().await;
+
+        let reg_disabled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/register")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_disabled.status(), StatusCode::FORBIDDEN);
+
+        let prompt_disabled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20profile%20email&prompt=create")
+                    .header(axum::http::header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt_disabled.status(), StatusCode::FORBIDDEN);
+
+        let basic = STANDARD.encode("dev-confidential:dev-secret");
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, format!("Basic {basic}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let admin_token = tok_json["access_token"].as_str().unwrap().to_owned();
+
+        let mut updated_settings = tenant.settings.clone();
+        updated_settings.self_registration.enabled = true;
+        updated_settings.self_registration.allowed_email_domains = vec!["acme.com".into()];
+        updated_settings.self_registration.allowed_ip_cidrs = vec!["203.0.113.0/24".into()];
+        updated_settings.self_registration.captcha.enabled = true;
+        updated_settings.self_registration.captcha.provider =
+            rciam_domain::models::tenant::CaptchaProvider::Builtin;
+        updated_settings
+            .self_registration
+            .bot_detection
+            .min_submit_secs = 0;
+        updated_settings.self_registration.rate_limit_max_requests = 10;
+        updated_settings.password_policy.min_length = 10;
+        updated_settings.password_policy.require_special = true;
+
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&updated_settings).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let disc: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prompts = disc["prompt_values_supported"].as_array().unwrap();
+        assert!(prompts.iter().any(|p| p == "create"));
+
+        let authz_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20profile%20email&prompt=create&state=xyz")
+                    .header(axum::http::header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authz_create.status(), StatusCode::SEE_OTHER);
+        let loc = authz_create
+            .headers()
+            .get(LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with("/t/dev/auth/register?return_to="));
+        assert!(!loc.contains("prompt%3Dcreate"));
+
+        let reg_page = app
+            .clone()
+            .oneshot(Request::builder().uri(loc).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reg_page.status(), StatusCode::OK);
+        let reg_html = String::from_utf8(
+            axum::body::to_bytes(reg_page.into_body(), 65_536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(reg_html.contains("updatePasswordFeedback()"));
+        assert!(reg_html.contains("PW_POLICY"));
+        assert!(reg_html.contains("Security Check: What is "));
+
+        let cap_tok_marker = "name=\"captcha_token\" value=\"";
+        let cap_tok_start = reg_html.find(cap_tok_marker).unwrap() + cap_tok_marker.len();
+        let cap_tok_end = reg_html[cap_tok_start..].find('"').unwrap() + cap_tok_start;
+        let captcha_token = reg_html[cap_tok_start..cap_tok_end].to_owned();
+
+        let q_marker = "Security Check: What is ";
+        let q_start = reg_html.find(q_marker).unwrap() + q_marker.len();
+        let q_end = reg_html[q_start..].find('?').unwrap() + q_start;
+        let parts: Vec<&str> = reg_html[q_start..q_end].split(" + ").collect();
+        let captcha_ans = (parts[0].trim().parse::<u32>().unwrap()
+            + parts[1].trim().parse::<u32>().unwrap())
+        .to_string();
+
+        let hp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "Str0ng!Password",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "website_url": "http://spam.bot",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hp_res.status(), StatusCode::FORBIDDEN);
+
+        let bad_ip_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "198.51.100.99")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "Str0ng!Password",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ip_res.status(), StatusCode::FORBIDDEN);
+
+        let bad_domain_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@gmail.com",
+                            "password": "Str0ng!Password",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_domain_res.status(), StatusCode::FORBIDDEN);
+
+        let weak_pw_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "weak",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(weak_pw_res.status(), StatusCode::BAD_REQUEST);
+
+        let ok_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "Str0ng!Password99",
+                            "password_confirm": "Str0ng!Password99",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "preferred_username": "janed",
+                            "locale": "en-US",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_reg.status(), StatusCode::ACCEPTED);
+        let ok_body = axum::body::to_bytes(ok_reg.into_body(), 16_384)
+            .await
+            .unwrap();
+
+        let dup_reg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "Str0ng!Password99",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_reg.status(), StatusCode::ACCEPTED);
+        let dup_body = axum::body::to_bytes(dup_reg.into_body(), 16_384)
+            .await
+            .unwrap();
+        assert_eq!(ok_body, dup_body);
+
+        let pre_verify_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"newuser@acme.com","password":"Str0ng!Password99"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_verify_login.status(), StatusCode::FORBIDDEN);
+
+        let verif_token = email_sender
+            .verification_tokens
+            .read()
+            .await
+            .last()
+            .unwrap()
+            .2
+            .clone();
+        let verify_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/auth/verify-email?token={verif_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_res.status(), StatusCode::OK);
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"newuser@acme.com","password":"Str0ng!Password99"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let sid_cookie = login_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let verifier = "reg_pkce_verifier_0123456789abcdef0123456789";
+        let challenge = {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use sha2::{Digest, Sha256};
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        };
+        let authz_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20profile%20email&code_challenge={challenge}&code_challenge_method=S256"
+                    ))
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authz_res.status(), StatusCode::SEE_OTHER);
+        let authz_loc = authz_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let code = url::Url::parse(authz_loc)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let token_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&client_id=dev-spa&code_verifier={verifier}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::OK);
+        let token_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(token_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let access_token = token_json["access_token"].as_str().unwrap();
+
+        let ui_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/userinfo")
+                    .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_res.status(), StatusCode::OK);
+        let ui_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ui_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ui_json["email"], "newuser@acme.com");
+        assert_eq!(ui_json["email_verified"], true);
+        assert_eq!(ui_json["given_name"], "Jane");
+        assert_eq!(ui_json["family_name"], "Doe");
+        assert_eq!(ui_json["name"], "Jane Doe");
+        assert_eq!(ui_json["preferred_username"], "janed");
+        assert_eq!(ui_json["locale"], "en-US");
+
+        for _ in 0..5 {
+            let _ = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/auth/register")
+                        .header("x-forwarded-for", "203.0.113.5")
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "email": "newuser@acme.com",
+                                "password": "Str0ng!Password99",
+                                "given_name": "Jane",
+                                "family_name": "Doe",
+                                "captcha_response": captcha_ans,
+                                "captcha_token": captcha_token,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let throttled = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/register")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newuser@acme.com",
+                            "password": "Str0ng!Password99",
+                            "given_name": "Jane",
+                            "family_name": "Doe",
+                            "captcha_response": captcha_ans,
+                            "captcha_token": captcha_token,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            throttled
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+    }
+
+    #[tokio::test]
+    async fn post_quantum_keys_jwks_token_issuance_and_verification_work() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let auth = format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret"));
+
+        // Obtain an initial admin token (signed with default EdDSA).
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, &auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let admin_tok: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let initial_token = admin_tok["access_token"].as_str().unwrap().to_owned();
+
+        // Rotate signing key to ML-DSA-65 and generate an ML-KEM-768 encryption key.
+        let rotate_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/keys/rotate")
+                    .header(AUTHORIZATION, format!("Bearer {initial_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"algorithm":"ML-DSA-65"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotate_res.status(), StatusCode::OK);
+        let rotate_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(rotate_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rotate_json["algorithm"], "ML-DSA-65");
+        assert_eq!(rotate_json["key_use"], "sig");
+
+        let enc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/keys/generate")
+                    .header(AUTHORIZATION, format!("Bearer {initial_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"algorithm":"ML-KEM-768"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enc_res.status(), StatusCode::CREATED);
+        let enc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(enc_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enc_json["algorithm"], "ML-KEM-768");
+        assert_eq!(enc_json["key_use"], "enc");
+
+        // Verify JWKS publishes both ML-DSA-65 (sig) and ML-KEM-768 (enc) AKP keys.
+        let jwks_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/jwks.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jwks_res.status(), StatusCode::OK);
+        let jwks_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(jwks_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let keys = jwks_json["keys"].as_array().unwrap();
+        assert!(keys.iter().any(|k| {
+            k["kty"] == "AKP"
+                && k["alg"] == "ML-DSA-65"
+                && k["use"] == "sig"
+                && k["pub"].is_string()
+        }));
+        assert!(keys.iter().any(|k| {
+            k["kty"] == "AKP"
+                && k["alg"] == "ML-KEM-768"
+                && k["use"] == "enc"
+                && k["pub"].is_string()
+        }));
+
+        // Issue a new token — it should now be signed with ML-DSA-65 and verify against JWKS.
+        let tok_res2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, &auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res2.status(), StatusCode::OK);
+        let pq_tok: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let pq_access = pq_tok["access_token"].as_str().unwrap();
+        let hdr = rciam_adapters_outbound::crypto::jwt::decode_header(pq_access).unwrap();
+        assert_eq!(hdr.alg, "ML-DSA-65");
+
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/keys")
+                    .header(AUTHORIZATION, format!("Bearer {pq_access}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+
+        // Discovery advertises post-quantum signing and encryption algorithms.
+        let disc_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::OK);
+        let disc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sig_algs = disc_json["id_token_signing_alg_values_supported"]
+            .as_array()
+            .unwrap();
+        assert!(sig_algs.iter().any(|a| a == "ML-DSA-65"));
+        let enc_algs = disc_json["id_token_encryption_alg_values_supported"]
+            .as_array()
+            .unwrap();
+        assert!(enc_algs.iter().any(|a| a == "ML-KEM-768"));
     }
 }

@@ -14,8 +14,8 @@ use rciam_domain::models::federation::{
 };
 use rciam_domain::models::resource::{ClientResourcePolicy, TenantResourcePolicy};
 use rciam_domain::models::tenant::{
-    CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, ScopeDefinition, Tenant,
-    TenantSettings, TokenExchangePolicy,
+    CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, PasswordPolicy, ScopeDefinition,
+    SelfRegistrationPolicy, Tenant, TenantSettings, TokenExchangePolicy,
 };
 use rciam_domain::models::user::User;
 use rciam_domain::values::ids::{ClientId, TenantId, UserId};
@@ -95,6 +95,14 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dcr: Option<DynamicClientRegistrationPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_registration: Option<SelfRegistrationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_policy: Option<PasswordPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_signing_algorithm: Option<rciam_domain::models::key::SigningAlgorithm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_encryption_algorithm: Option<rciam_domain::models::key::EncryptionAlgorithm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -112,6 +120,12 @@ impl BootstrapTenantSettings {
             key_grace_period_secs: self
                 .key_grace_period_secs
                 .unwrap_or(base.key_grace_period_secs),
+            default_signing_algorithm: self
+                .default_signing_algorithm
+                .unwrap_or(base.default_signing_algorithm),
+            default_encryption_algorithm: self
+                .default_encryption_algorithm
+                .or(base.default_encryption_algorithm),
             require_pkce_for_public_clients: self
                 .require_pkce_for_public_clients
                 .unwrap_or(base.require_pkce_for_public_clients),
@@ -130,6 +144,8 @@ impl BootstrapTenantSettings {
             token_exchange: self.token_exchange.unwrap_or(base.token_exchange),
             dpop: self.dpop.unwrap_or(base.dpop),
             dcr: self.dcr.unwrap_or(base.dcr),
+            self_registration: self.self_registration.unwrap_or(base.self_registration),
+            password_policy: self.password_policy.unwrap_or(base.password_policy),
             default_token_contract: base.default_token_contract,
             attributes: self.attributes.unwrap_or(base.attributes),
         }
@@ -143,6 +159,8 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             id_token_ttl_secs: Some(s.id_token_ttl_secs),
             refresh_token_ttl_secs: Some(s.refresh_token_ttl_secs),
             key_grace_period_secs: Some(s.key_grace_period_secs),
+            default_signing_algorithm: Some(s.default_signing_algorithm),
+            default_encryption_algorithm: s.default_encryption_algorithm,
             require_pkce_for_public_clients: Some(s.require_pkce_for_public_clients),
             include_groups_in_access_token: Some(s.include_groups_in_access_token),
             include_groups_in_id_token: Some(s.include_groups_in_id_token),
@@ -155,6 +173,8 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             token_exchange: Some(s.token_exchange),
             dpop: Some(s.dpop),
             dcr: Some(s.dcr),
+            self_registration: Some(s.self_registration),
+            password_policy: Some(s.password_policy),
             attributes: Some(s.attributes),
         }
     }
@@ -347,7 +367,14 @@ impl AdminService {
                 }
             };
 
-            self.key_manager.ensure_active_key(tenant.id).await?;
+            self.key_manager
+                .ensure_active_key_for_tenant(&tenant)
+                .await?;
+            if let Some(enc_alg) = tenant.settings.default_encryption_algorithm {
+                self.key_manager
+                    .ensure_active_encryption_key(tenant.id, enc_alg)
+                    .await?;
+            }
 
             let mut group_ids_by_name: HashMap<String, _> = self
                 .list_groups(tenant.id)

@@ -11,19 +11,37 @@ services:
     volumes:
       - rciam_pg_data:/var/lib/postgresql/data
 
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: rciam-valkey
+    command: ["valkey-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - rciam_valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   rciam:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: rciam-server
     depends_on:
-      - postgres
+      postgres:
+        condition: service_started
+      valkey:
+        condition: service_healthy
     restart: on-failure
     environment:
       RCIAM_SERVER__BIND_ADDR: "0.0.0.0:8080"
       RCIAM_DATABASE__URL: "postgres://postgres:postgres@postgres:5432/rciam"
       RCIAM_DATABASE__MAX_CONNECTIONS: "30"
       RCIAM_BOOTSTRAP__FILE: "/app/config/dev-bootstrap.yaml"
+      RCIAM_AUDIT__VALKEY__URL: "redis://valkey:6379"
       RUST_LOG: "info,rciam_server=info"
     ports:
       - "8080:8080"
@@ -47,3 +65,4 @@ services:
 
 volumes:
   rciam_pg_data:
+  rciam_valkey_data:

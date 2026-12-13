@@ -8,3 +8,16 @@ max_connections = 30
 [bootstrap]
 file = "config/dev-bootstrap.yaml"
 
+[audit]
+enabled = true
+transport = "valkey_streams" # "in_memory" | "valkey_streams"
+channel_capacity = 16384
+pii_hmac_secret = "dev-audit-hmac-secret-change-in-prod"
+built_in_consumer_enabled = true
+
+[audit.valkey]
+url = "redis://127.0.0.1:6379"
+stream_key = "rciam:audit:events"
+consumer_group = "rciam-audit-log"
+max_len = 1000000
+

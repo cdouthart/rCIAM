@@ -1,5 +1,6 @@
 //! Outbound infrastructure adapters: PostgreSQL, crypto, HTTP clients, and scripting.
 
+pub mod audit;
 pub mod captcha;
 pub mod cimd;
 pub mod crypto;
@@ -8,6 +9,9 @@ pub mod mfa;
 pub mod postgres;
 pub mod scripting;
 
+pub use audit::{
+    InMemoryAuditTransport, StructuredAuditLogConsumer, ValkeyStreamsConfig, ValkeyStreamsTransport,
+};
 pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
 pub use crypto::CryptoProvider;

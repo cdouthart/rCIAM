@@ -6,33 +6,41 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use rciam_application::{
-    AdminService, AuthService, DeviceAuthorizationService, DynamicClientRegistrationService,
-    FederationService, KeyManagerService, MfaService, RegistrationService, TenantService,
-    TokenService,
+    AdminService, AuthFlowEngine, AuthService, DeviceAuthorizationService,
+    DynamicClientRegistrationService, FederationService, KeyManagerService, MfaService,
+    RegistrationService, TenantService, TokenService,
 };
 
 use crate::dto::{
     DeviceAuthorizationResponseDto, DiscoveryResponse, HealthResponse, JwksResponse,
-    TokenResponseDto,
+    ParResponseDto, TokenResponseDto,
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
-    BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest, EffectiveScopesDto,
-    GroupSummaryDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcIdpSummaryDto,
-    SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
-    TestTokenContractResponse, TokenContractDto, UpsertClientRequest, UpsertGlobalScopeRequest,
-    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
-    UserSummaryDto,
+    AuthFlowDto, BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest,
+    EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto, IdpSummaryDto,
+    KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto,
+    OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
+    TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
+    UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
+    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
+};
+use crate::handlers::auth_flow::{
+    FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
+    StepSubmissionDto,
 };
 use crate::handlers::auth_ui::{LoginRequest, LoginResponse};
 use crate::handlers::oauth::{
     DeviceAuthFormRequest, DynamicClientRegistrationRequest, DynamicClientRegistrationResponse,
-    RevokeFormRequest, TokenFormRequest,
+    IntrospectFormRequest, IntrospectionResponseDto, ParFormRequest, RevokeFormRequest,
+    TokenFormRequest,
 };
 use crate::handlers::registration::{
     RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
 };
-use crate::handlers::{admin, auth_ui, discovery, federation, health, jwks, oauth, registration};
+use crate::handlers::{
+    admin, auth_flow, auth_ui, discovery, federation, health, jwks, oauth, registration,
+};
 use crate::templates::TemplateEngine;
 
 struct SecurityAddon;
@@ -64,18 +72,26 @@ impl Modify for SecurityAddon {
         jwks::jwks,
         auth_ui::login,
         auth_ui::logout,
+        auth_flow::start_flow,
+        auth_flow::get_flow_prompt,
+        auth_flow::submit_flow_step,
         registration::register_api,
         registration::verify_email_api,
         oauth::authorize,
+        oauth::par,
         oauth::device_authorization,
         oauth::token,
         oauth::revoke,
+        oauth::introspect,
         oauth::userinfo,
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
         admin::list_users,
         admin::create_user,
+        admin::list_sessions,
+        admin::revoke_session,
+        admin::extend_session,
         admin::set_user_groups,
         admin::set_user_tags,
         admin::list_groups,
@@ -86,6 +102,7 @@ impl Modify for SecurityAddon {
         admin::rotate_key,
         admin::list_idps,
         admin::upsert_idp,
+        admin::discover_oidc_idp,
         admin::get_hooks,
         admin::update_hooks,
         admin::list_tenants,
@@ -107,6 +124,11 @@ impl Modify for SecurityAddon {
         admin::list_resources,
         admin::upsert_resource,
         admin::delete_resource,
+        admin::list_auth_flows,
+        admin::create_auth_flow,
+        admin::get_auth_flow,
+        admin::update_auth_flow,
+        admin::delete_auth_flow,
     ),
     components(schemas(
         HealthResponse,
@@ -114,14 +136,25 @@ impl Modify for SecurityAddon {
         JwksResponse,
         DeviceAuthFormRequest,
         DeviceAuthorizationResponseDto,
+        ParFormRequest,
+        ParResponseDto,
         LoginRequest,
         LoginResponse,
+        StartFlowRequest,
+        FlowStepRequest,
+        StepSubmissionDto,
+        MfaEnrollmentActionDto,
+        FlowOutcomeResponse,
+        AuthFlowDto,
+        UpsertAuthFlowRequest,
         RegisterApiRequest,
         RegisterApiResponse,
         VerifyEmailApiRequest,
         VerifyEmailApiResponse,
         TokenFormRequest,
         RevokeFormRequest,
+        IntrospectFormRequest,
+        IntrospectionResponseDto,
         DynamicClientRegistrationRequest,
         DynamicClientRegistrationResponse,
         TokenResponseDto,
@@ -130,6 +163,8 @@ impl Modify for SecurityAddon {
         UpsertClientRequest,
         UserSummaryDto,
         CreateUserRequest,
+        SessionSummaryDto,
+        ExtendSessionRequest,
         SetUserGroupsRequest,
         SetUserTagsRequest,
         GroupSummaryDto,
@@ -137,6 +172,8 @@ impl Modify for SecurityAddon {
         KeyOperationRequestDto,
         KeySummaryDto,
         OidcIdpSummaryDto,
+        OidcDiscoverRequest,
+        OidcDiscoveryMetadataDto,
         IdpSummaryDto,
         UpsertIdpRequest,
         TenantSummaryDto,
@@ -165,6 +202,7 @@ where
     MfaService: FromRef<S>,
     DeviceAuthorizationService: FromRef<S>,
     FederationService: FromRef<S>,
+    AuthFlowEngine: FromRef<S>,
     AdminService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
     RegistrationService: FromRef<S>,
@@ -188,6 +226,7 @@ where
             post(registration::resend_verification_form),
         )
         .route("/oauth/token", post(oauth::token))
+        .route("/oauth/par", post(oauth::par))
         .route(
             "/t/{tenant_slug}/auth/login",
             get(auth_ui::login_page).post(auth_ui::login),
@@ -213,6 +252,7 @@ where
             post(registration::resend_verification_form),
         )
         .route("/t/{tenant_slug}/oauth/token", post(oauth::token))
+        .route("/t/{tenant_slug}/oauth/par", post(oauth::par))
         .layer(axum::middleware::from_fn_with_state(
             rate_limiter,
             crate::rate_limit::rate_limit_middleware,
@@ -232,7 +272,12 @@ where
         )
         .route("/.well-known/jwks.json", get(jwks::jwks))
         .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
-        .route("/auth/logout", post(auth_ui::logout))
+        .route("/auth/mfa/enroll", post(auth_ui::mfa_enroll_form))
+        .route("/auth/flow/custom", post(auth_ui::custom_step_form))
+        .route(
+            "/auth/logout",
+            get(auth_ui::logout_redirect).post(auth_ui::logout),
+        )
         .route("/auth/passkey/start", post(auth_ui::passkey_login_start))
         .route("/auth/passkey/finish", post(auth_ui::passkey_login_finish))
         .route(
@@ -261,6 +306,7 @@ where
             get(oauth::device_page).post(oauth::device_verify),
         )
         .route("/oauth/revoke", post(oauth::revoke))
+        .route("/oauth/introspect", post(oauth::introspect))
         .route("/oauth/userinfo", get(oauth::userinfo))
         .route("/oauth/register", post(oauth::register_client))
         .route(
@@ -272,12 +318,24 @@ where
             get(federation::oidc_callback),
         )
         .route(
+            "/federation/oidc/{idp_slug}/backchannel-logout",
+            post(federation::oidc_backchannel_logout),
+        )
+        .route(
+            "/federation/oidc/{idp_slug}/frontchannel-logout",
+            get(federation::oidc_frontchannel_logout),
+        )
+        .route(
             "/federation/saml/{idp_slug}/login",
             get(federation::saml_login),
         )
         .route(
             "/federation/saml/{idp_slug}/acs",
             post(federation::saml_acs),
+        )
+        .route(
+            "/federation/saml/{idp_slug}/slo",
+            get(federation::saml_slo_get).post(federation::saml_slo_post),
         )
         .route(
             "/federation/saml/{idp_slug}/metadata",
@@ -299,6 +357,15 @@ where
             "/admin/users/{user_id}/tags",
             axum::routing::put(admin::set_user_tags),
         )
+        .route("/admin/sessions", get(admin::list_sessions))
+        .route(
+            "/admin/sessions/{session_id}",
+            axum::routing::delete(admin::revoke_session),
+        )
+        .route(
+            "/admin/sessions/{session_id}/extend",
+            post(admin::extend_session),
+        )
         .route(
             "/admin/groups",
             get(admin::list_groups).post(admin::upsert_group),
@@ -311,6 +378,7 @@ where
         )
         .route("/admin/keys/rotate", post(admin::rotate_key))
         .route("/admin/idps", get(admin::list_idps).post(admin::upsert_idp))
+        .route("/admin/idps/oidc/discover", post(admin::discover_oidc_idp))
         .route(
             "/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
@@ -346,6 +414,16 @@ where
             axum::routing::put(admin::upsert_global_contract),
         )
         .route(
+            "/admin/auth-flows",
+            get(admin::list_auth_flows).post(admin::create_auth_flow),
+        )
+        .route(
+            "/admin/auth-flows/{slug}",
+            get(admin::get_auth_flow)
+                .put(admin::update_auth_flow)
+                .delete(admin::delete_auth_flow),
+        )
+        .route(
             "/t/{tenant_slug}/.well-known/openid-configuration",
             get(discovery::openid_configuration),
         )
@@ -358,7 +436,30 @@ where
             "/t/{tenant_slug}/auth/mfa/verify",
             post(auth_ui::mfa_verify_form),
         )
-        .route("/t/{tenant_slug}/auth/logout", post(auth_ui::logout))
+        .route(
+            "/t/{tenant_slug}/auth/mfa/enroll",
+            post(auth_ui::mfa_enroll_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/custom",
+            post(auth_ui::custom_step_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/start",
+            post(auth_flow::start_flow),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/{flow_session_id}",
+            get(auth_flow::get_flow_prompt),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/{flow_session_id}/step",
+            post(auth_flow::submit_flow_step),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/logout",
+            get(auth_ui::logout_redirect).post(auth_ui::logout),
+        )
         .route(
             "/t/{tenant_slug}/auth/passkey/start",
             post(auth_ui::passkey_login_start),
@@ -405,6 +506,7 @@ where
             get(oauth::device_page).post(oauth::device_verify),
         )
         .route("/t/{tenant_slug}/oauth/revoke", post(oauth::revoke))
+        .route("/t/{tenant_slug}/oauth/introspect", post(oauth::introspect))
         .route("/t/{tenant_slug}/oauth/userinfo", get(oauth::userinfo))
         .route(
             "/t/{tenant_slug}/oauth/register",
@@ -419,12 +521,24 @@ where
             get(federation::oidc_callback),
         )
         .route(
+            "/t/{tenant_slug}/federation/oidc/{idp_slug}/backchannel-logout",
+            post(federation::oidc_backchannel_logout),
+        )
+        .route(
+            "/t/{tenant_slug}/federation/oidc/{idp_slug}/frontchannel-logout",
+            get(federation::oidc_frontchannel_logout),
+        )
+        .route(
             "/t/{tenant_slug}/federation/saml/{idp_slug}/login",
             get(federation::saml_login),
         )
         .route(
             "/t/{tenant_slug}/federation/saml/{idp_slug}/acs",
             post(federation::saml_acs),
+        )
+        .route(
+            "/t/{tenant_slug}/federation/saml/{idp_slug}/slo",
+            get(federation::saml_slo_get).post(federation::saml_slo_post),
         )
         .route(
             "/t/{tenant_slug}/federation/saml/{idp_slug}/metadata",
@@ -446,6 +560,15 @@ where
             "/t/{tenant_slug}/admin/users/{user_id}/tags",
             axum::routing::put(admin::set_user_tags),
         )
+        .route("/t/{tenant_slug}/admin/sessions", get(admin::list_sessions))
+        .route(
+            "/t/{tenant_slug}/admin/sessions/{session_id}",
+            axum::routing::delete(admin::revoke_session),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/sessions/{session_id}/extend",
+            post(admin::extend_session),
+        )
         .route(
             "/t/{tenant_slug}/admin/groups",
             get(admin::list_groups).post(admin::upsert_group),
@@ -466,6 +589,10 @@ where
         .route(
             "/t/{tenant_slug}/admin/idps",
             get(admin::list_idps).post(admin::upsert_idp),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/idps/oidc/discover",
+            post(admin::discover_oidc_idp),
         )
         .route(
             "/t/{tenant_slug}/admin/hooks",
@@ -519,10 +646,23 @@ where
             "/t/{tenant_slug}/admin/config/export",
             get(admin::export_config),
         )
+        .route(
+            "/t/{tenant_slug}/admin/auth-flows",
+            get(admin::list_auth_flows).post(admin::create_auth_flow),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/auth-flows/{slug}",
+            get(admin::get_auth_flow)
+                .put(admin::update_auth_flow)
+                .delete(admin::delete_auth_flow),
+        )
         .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))
         .route("/openapi.yaml", get(openapi_yaml))
         .route("/rapidoc", get(rapidoc_ui))
         .with_state(state)
+        .layer(axum::middleware::from_fn(
+            crate::correlation::correlation_middleware,
+        ))
 }
 
 async fn openapi_yaml() -> impl axum::response::IntoResponse {
@@ -582,8 +722,8 @@ mod tests {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use chrono::{DateTime, Utc};
     use rciam_adapters_outbound::{
-        CryptoProvider, HttpOidcFederationClient, HttpRestHookClient, LoggingEmailSender,
-        QuickJsScriptEngine, Saml2SpClient, TotpAdapter, WebAuthnPasskeyProvider,
+        CryptoProvider, HttpOidcFederationClient, HttpRestHookClient, QuickJsScriptEngine,
+        Saml2SpClient, TotpAdapter, WebAuthnPasskeyProvider,
     };
     use rciam_application::{
         AuthorizationCodeGrantHandler, ClientCredentialsGrantHandler, DeviceCodeGrantHandler,
@@ -591,6 +731,7 @@ mod tests {
         Saml2BearerGrantHandler, TokenExchangeGrantHandler,
     };
     use rciam_domain::error::DomainError;
+    use rciam_domain::models::auth_flow::{AuthFlow, AuthFlowSession};
     use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind};
     use rciam_domain::models::federation::{
         AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider,
@@ -605,14 +746,15 @@ mod tests {
     use rciam_domain::models::session::Session;
     use rciam_domain::models::tenant::{Tenant, TenantSettings};
     use rciam_domain::models::token::{
-        AuthorizationCode, DeviceCodeRecord, DeviceCodeStatus, RefreshTokenRecord,
+        AuthorizationCode, DeviceCodeRecord, DeviceCodeStatus, PushedAuthorizationRequest,
+        RefreshTokenRecord,
     };
     use rciam_domain::models::user::{Group, User};
     use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
     use rciam_domain::ports::repositories::{
-        CacheInvalidator, CimdResolver, ClientRepository, FederationRepository, KeyRepository,
-        MfaRepository, PasskeyRepository, ResourceRepository, SessionRepository, TenantRepository,
-        TokenRepository, UserRepository,
+        AuthFlowRepository, AuthFlowSessionRepository, CacheInvalidator, CimdResolver,
+        ClientRepository, FederationRepository, KeyRepository, MfaRepository, PasskeyRepository,
+        ResourceRepository, SessionRepository, TenantRepository, TokenRepository, UserRepository,
     };
     use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
     use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -635,6 +777,7 @@ mod tests {
         mfa: MfaService,
         device: DeviceAuthorizationService,
         federation: FederationService,
+        auth_flow_engine: AuthFlowEngine,
         admin: AdminService,
         dcr: DynamicClientRegistrationService,
         registration: RegistrationService,
@@ -642,6 +785,131 @@ mod tests {
     }
 
     struct InMemoryTenantRepo(RwLock<Vec<Tenant>>);
+
+    #[derive(Default)]
+    struct InMemoryAuthFlowRepo(RwLock<Vec<AuthFlow>>);
+
+    #[async_trait::async_trait]
+    impl AuthFlowRepository for InMemoryAuthFlowRepo {
+        async fn create(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+            let mut guard = self.0.write().await;
+            if guard
+                .iter()
+                .any(|f| f.tenant_id == flow.tenant_id && f.slug == flow.slug)
+            {
+                return Err(DomainError::Validation(format!(
+                    "auth flow '{}' already exists",
+                    flow.slug
+                )));
+            }
+            guard.push(flow.clone());
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|f| f.tenant_id == tenant_id && f.id == id)
+                .cloned())
+        }
+        async fn find_by_slug(
+            &self,
+            tenant_id: TenantId,
+            slug: &str,
+        ) -> Result<Option<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|f| f.tenant_id == tenant_id && f.slug == slug)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .filter(|f| f.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn update(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+            let mut guard = self.0.write().await;
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|f| f.tenant_id == flow.tenant_id && f.id == flow.id)
+            {
+                *existing = flow.clone();
+                Ok(())
+            } else {
+                Err(DomainError::Validation("auth flow not found".into()))
+            }
+        }
+        async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
+            let mut guard = self.0.write().await;
+            let len_before = guard.len();
+            guard.retain(|f| !(f.tenant_id == tenant_id && f.id == id));
+            Ok(guard.len() < len_before)
+        }
+    }
+
+    #[derive(Default)]
+    struct InMemoryAuthFlowSessionRepo(RwLock<Vec<AuthFlowSession>>);
+
+    #[async_trait::async_trait]
+    impl AuthFlowSessionRepository for InMemoryAuthFlowSessionRepo {
+        async fn create(&self, session: &AuthFlowSession) -> Result<(), DomainError> {
+            self.0.write().await.push(session.clone());
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<AuthFlowSession>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id)
+                .cloned())
+        }
+        async fn update(&self, session: &AuthFlowSession) -> Result<(), DomainError> {
+            let mut guard = self.0.write().await;
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|s| s.tenant_id == session.tenant_id && s.id == session.id)
+            {
+                *existing = session.clone();
+                Ok(())
+            } else {
+                Err(DomainError::Validation(
+                    "auth flow session not found".into(),
+                ))
+            }
+        }
+        async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
+            let mut guard = self.0.write().await;
+            let len_before = guard.len();
+            guard.retain(|s| !(s.tenant_id == tenant_id && s.id == id));
+            Ok(guard.len() < len_before)
+        }
+        async fn cleanup_expired(&self, before: DateTime<Utc>) -> Result<u64, DomainError> {
+            let mut guard = self.0.write().await;
+            let len_before = guard.len();
+            guard.retain(|s| s.expires_at > before);
+            Ok((len_before - guard.len()) as u64)
+        }
+    }
 
     #[derive(Default)]
     struct InMemoryResourceRepo(RwLock<Vec<Resource>>);
@@ -1100,6 +1368,94 @@ mod tests {
                 })
                 .cloned())
         }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .get(&session_id)
+                .filter(|s| s.tenant_id == tenant_id)
+                .cloned())
+        }
+        async fn list_active_for_tenant(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<Session>, DomainError> {
+            let now = Utc::now();
+            let mut list: Vec<Session> = self
+                .0
+                .read()
+                .await
+                .values()
+                .filter(|s| {
+                    s.tenant_id == tenant_id && s.revoked_at.is_none() && s.expires_at > now
+                })
+                .cloned()
+                .collect();
+            list.sort_by_key(|a| std::cmp::Reverse(a.last_activity_at));
+            Ok(list)
+        }
+        async fn find_active_by_upstream(
+            &self,
+            tenant_id: TenantId,
+            idp_slug: &str,
+            upstream_sid: Option<&str>,
+            upstream_subject: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            let now = Utc::now();
+            Ok(self
+                .0
+                .read()
+                .await
+                .values()
+                .filter(|s| {
+                    s.tenant_id == tenant_id
+                        && s.revoked_at.is_none()
+                        && s.expires_at > now
+                        && s.upstream_idp_slug.as_deref() == Some(idp_slug)
+                        && (upstream_sid.is_some_and(|sid| s.upstream_sid.as_deref() == Some(sid))
+                            || (upstream_sid.is_none()
+                                && upstream_subject
+                                    .is_some_and(|sub| s.upstream_subject.as_deref() == Some(sub))))
+                })
+                .cloned()
+                .collect())
+        }
+        async fn touch_activity(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+            at: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            if let Some(s) = self.0.write().await.get_mut(&session_id)
+                && s.tenant_id == tenant_id
+                && s.revoked_at.is_none()
+            {
+                s.last_activity_at = at;
+            }
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+            new_expires_at: DateTime<Utc>,
+            activity_at: DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            if let Some(s) = self.0.write().await.get_mut(&session_id)
+                && s.tenant_id == tenant_id
+                && s.revoked_at.is_none()
+            {
+                s.expires_at = new_expires_at;
+                s.last_activity_at = activity_at;
+                return Ok(Some(s.clone()));
+            }
+            Ok(None)
+        }
         async fn revoke(
             &self,
             _tenant_id: TenantId,
@@ -1118,6 +1474,7 @@ mod tests {
         refresh_tokens: RwLock<Vec<RefreshTokenRecord>>,
         device_codes: RwLock<Vec<DeviceCodeRecord>>,
         dpop_jtis: RwLock<Vec<(TenantId, String, DateTime<Utc>)>>,
+        par_requests: RwLock<HashMap<String, PushedAuthorizationRequest>>,
     }
 
     #[async_trait::async_trait]
@@ -1201,6 +1558,28 @@ mod tests {
             }
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<(), DomainError> {
+            let now = Utc::now();
+            let mut guard = self.refresh_tokens.write().await;
+            let families: std::collections::HashSet<Uuid> = guard
+                .iter()
+                .filter(|t| t.tenant_id == tenant_id && t.session_id == Some(session_id))
+                .map(|t| t.family_id)
+                .collect();
+            for t in guard.iter_mut() {
+                if t.tenant_id == tenant_id
+                    && families.contains(&t.family_id)
+                    && t.revoked_at.is_none()
+                {
+                    t.revoked_at = Some(now);
+                }
+            }
+            Ok(())
+        }
         async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError> {
             self.device_codes.write().await.push(record.clone());
             Ok(())
@@ -1248,6 +1627,7 @@ mod tests {
             tenant_id: TenantId,
             user_code: &str,
             user_id: UserId,
+            session_id: Option<SessionId>,
             approved: bool,
         ) -> Result<bool, DomainError> {
             for d in self.device_codes.write().await.iter_mut() {
@@ -1261,6 +1641,7 @@ mod tests {
                         DeviceCodeStatus::Denied
                     };
                     d.user_id = Some(user_id);
+                    d.session_id = session_id;
                     return Ok(true);
                 }
             }
@@ -1283,6 +1664,46 @@ mod tests {
             }
             guard.push((tenant_id, jti.to_owned(), expires_at));
             Ok(true)
+        }
+        async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            self.par_requests
+                .write()
+                .await
+                .insert(par.request_uri_hash.clone(), par.clone());
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            tenant_id: TenantId,
+            request_uri_hash: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            let now = Utc::now();
+            Ok(self
+                .par_requests
+                .read()
+                .await
+                .get(request_uri_hash)
+                .filter(|p| {
+                    p.tenant_id == tenant_id && p.consumed_at.is_none() && p.expires_at > now
+                })
+                .cloned())
+        }
+        async fn consume_par(
+            &self,
+            tenant_id: TenantId,
+            request_uri_hash: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            let now = Utc::now();
+            let mut map = self.par_requests.write().await;
+            if let Some(par) = map.get_mut(request_uri_hash)
+                && par.tenant_id == tenant_id
+                && par.consumed_at.is_none()
+                && par.expires_at > now
+            {
+                par.consumed_at = Some(now);
+                return Ok(Some(par.clone()));
+            }
+            Ok(None)
         }
     }
 
@@ -1691,6 +2112,7 @@ mod tests {
             enabled: true,
             obo_policy: Default::default(),
             token_contract: None,
+            auth_flow_slug: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -1726,6 +2148,7 @@ mod tests {
             enabled: true,
             obo_policy: Default::default(),
             token_contract: None,
+            auth_flow_slug: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -1763,19 +2186,25 @@ mod tests {
             keys.clone(),
             crypto.clone(),
         )));
-        registry.register(Arc::new(AuthorizationCodeGrantHandler::new(
-            token_repo.clone(),
-            user_repo.clone(),
-            keys.clone(),
-            crypto.clone(),
-            hooks.clone(),
-        )));
-        registry.register(Arc::new(RefreshTokenGrantHandler::new(
-            token_repo.clone(),
-            user_repo.clone(),
-            keys.clone(),
-            crypto.clone(),
-        )));
+        registry.register(Arc::new(
+            AuthorizationCodeGrantHandler::new(
+                token_repo.clone(),
+                user_repo.clone(),
+                keys.clone(),
+                crypto.clone(),
+                hooks.clone(),
+            )
+            .with_sessions(session_repo.clone()),
+        ));
+        registry.register(Arc::new(
+            RefreshTokenGrantHandler::new(
+                token_repo.clone(),
+                user_repo.clone(),
+                keys.clone(),
+                crypto.clone(),
+            )
+            .with_sessions(session_repo.clone()),
+        ));
         registry.register(Arc::new(DeviceCodeGrantHandler::new(
             token_repo.clone(),
             user_repo.clone(),
@@ -1804,6 +2233,8 @@ mod tests {
             crypto.clone(),
             registry,
         )
+        .with_sessions(session_repo.clone())
+        .with_keys(keys.clone())
         .with_resources(resource_repo.clone());
         let consent_repo = Arc::new(InMemoryConsentRepo::default());
         let auth = AuthService::new(
@@ -1822,20 +2253,23 @@ mod tests {
         let device = DeviceAuthorizationService::new(
             client_repo.clone(),
             session_repo.clone(),
-            token_repo,
+            token_repo.clone(),
             crypto.clone(),
         )
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone());
         let mfa_repo = Arc::new(InMemoryMfaRepo::default());
+        let totp_adapter = Arc::new(TotpAdapter::new());
+        let passkey_provider = Arc::new(WebAuthnPasskeyProvider::new());
+        let email_sender = Arc::new(CapturingEmailSender::default());
         let mfa = MfaService::new(
             user_repo.clone(),
             session_repo.clone(),
             mfa_repo.clone(),
-            mfa_repo,
-            Arc::new(TotpAdapter::new()),
-            Arc::new(LoggingEmailSender::new()),
-            Arc::new(WebAuthnPasskeyProvider::new()),
+            mfa_repo.clone(),
+            totp_adapter.clone(),
+            email_sender.clone(),
+            passkey_provider.clone(),
             crypto.clone(),
             crypto.clone(),
         );
@@ -1851,6 +2285,7 @@ mod tests {
                 saml: Some(SamlIdpConfig {
                     entity_id: "https://idp.corp.example.com".into(),
                     sso_url: "https://idp.corp.example.com/sso".into(),
+                    slo_url: None,
                     idp_certificate_pem: String::new(),
                 }),
                 attribute_mapping: vec![AttributeMappingRule {
@@ -1864,12 +2299,32 @@ mod tests {
             .await
             .unwrap();
         let tenant_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
+        let auth_flow_repo = Arc::new(InMemoryAuthFlowRepo::default());
+        let auth_flow_session_repo = Arc::new(InMemoryAuthFlowSessionRepo::default());
+        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
         let federation = FederationService::new(
             fed_repo.clone(),
             user_repo.clone(),
-            session_repo,
-            Arc::new(HttpOidcFederationClient::new()),
+            session_repo.clone(),
+            oidc_fed_client.clone(),
             Arc::new(Saml2SpClient::new()),
+            hooks.clone(),
+        )
+        .with_tokens(token_repo.clone());
+        let auth_flow_engine = AuthFlowEngine::new(
+            auth_flow_repo.clone(),
+            auth_flow_session_repo,
+            client_repo.clone(),
+            user_repo.clone(),
+            session_repo.clone(),
+            federation.clone(),
+            mfa_repo.clone(),
+            mfa_repo,
+            totp_adapter,
+            email_sender.clone(),
+            passkey_provider,
+            crypto.clone(),
+            crypto.clone(),
             hooks,
         );
         let tenants = TenantService::new(tenant_repo.clone());
@@ -1885,8 +2340,10 @@ mod tests {
             Arc::new(NoopCacheInvalidator),
         )
         .with_tenant_service(tenants.clone())
-        .with_resources(resource_repo.clone());
-        let email_sender = Arc::new(CapturingEmailSender::default());
+        .with_resources(resource_repo.clone())
+        .with_session_repos(session_repo, token_repo)
+        .with_oidc_client(oidc_fed_client)
+        .with_auth_flows(auth_flow_repo);
         let registration = RegistrationService::new(
             user_repo,
             Arc::new(InMemoryEmailVerificationRepo::default()),
@@ -1912,6 +2369,7 @@ mod tests {
             mfa,
             device,
             federation,
+            auth_flow_engine,
             admin,
             dcr,
             registration,
@@ -2015,6 +2473,7 @@ mod tests {
             enabled: true,
             obo_policy: Default::default(),
             token_contract: None,
+            auth_flow_slug: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,
@@ -5814,7 +6273,9 @@ tenants:
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, &auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -5916,7 +6377,9 @@ tenants:
                     .uri("/t/dev/oauth/token")
                     .header(AUTHORIZATION, &auth)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("grant_type=client_credentials&scope=rciam:admin"))
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
                     .unwrap(),
             )
             .await
@@ -5970,5 +6433,1785 @@ tenants:
             .as_array()
             .unwrap();
         assert!(enc_algs.iter().any(|a| a == "ML-KEM-768"));
+    }
+
+    #[tokio::test]
+    async fn par_push_and_authorize_code_exchange_succeeds() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let sid_cookie = login_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let par_body = format!(
+            "client_id=dev-spa&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20profile&state=par-state&nonce=par-nonce&code_challenge={challenge}&code_challenge_method=S256"
+        );
+        let par_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/par")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(par_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(par_res.status(), StatusCode::CREATED);
+        let par_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(par_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let request_uri = par_json["request_uri"].as_str().unwrap().to_owned();
+        assert!(request_uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+        assert!(par_json["expires_in"].as_u64().unwrap() > 0);
+
+        let encoded_uri = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", "dev-spa")
+            .append_pair("request_uri", &request_uri)
+            .finish();
+        let auth_uri = format!("/t/dev/oauth/authorize?{encoded_uri}");
+        let auth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&auth_uri)
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::SEE_OTHER);
+        let location = auth_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let redirect_url = Url::parse(location).unwrap();
+        assert_eq!(
+            redirect_url
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .as_deref(),
+            Some("par-state")
+        );
+        let code = redirect_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let token_body = format!(
+            "grant_type=authorization_code&client_id=dev-spa&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&code_verifier={verifier}"
+        );
+        let token_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(token_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::OK);
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(token_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(tok_json["access_token"].is_string());
+        assert!(tok_json["id_token"].is_string());
+
+        // Replay of the same single-use request_uri must fail with 400 invalid_request.
+        let replay_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(&auth_uri)
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_res.status(), StatusCode::BAD_REQUEST);
+        let replay_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(replay_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay_json["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn par_preserves_request_uri_across_login_redirect() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let par_body = format!(
+            "client_id=dev-spa&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid&code_challenge={challenge}&code_challenge_method=S256"
+        );
+        let par_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/par")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(par_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(par_res.status(), StatusCode::CREATED);
+        let par_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(par_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let request_uri = par_json["request_uri"].as_str().unwrap().to_owned();
+
+        let encoded_uri = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", "dev-spa")
+            .append_pair("request_uri", &request_uri)
+            .finish();
+        let auth_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/oauth/authorize?{encoded_uri}"))
+                    .header(ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::SEE_OTHER);
+        let loc = auth_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(loc.starts_with("/t/dev/auth/login?return_to="));
+        let login_url = Url::parse(&format!("http://localhost{loc}")).unwrap();
+        let return_to = login_url
+            .query_pairs()
+            .find(|(k, _)| k == "return_to")
+            .unwrap()
+            .1;
+        assert!(return_to.contains("request_uri="));
+        assert!(return_to.contains(
+            &url::form_urlencoded::byte_serialize(request_uri.as_bytes()).collect::<String>()
+        ));
+    }
+
+    #[tokio::test]
+    async fn par_discovery_metadata_includes_endpoint() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            json["pushed_authorization_request_endpoint"],
+            "http://localhost:8080/t/dev/oauth/par"
+        );
+        assert_eq!(json["require_pushed_authorization_requests"], false);
+        assert_eq!(
+            json["introspection_endpoint"],
+            "http://localhost:8080/t/dev/oauth/introspect"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_introspection_extend_and_revoke_revokes_refresh_families() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. Login as alice -> get session cookie & session_id
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let cookie = login_res
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let login_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(login_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let session_id = login_json["session_id"].as_str().unwrap().to_owned();
+
+        // 2. Authorize with PKCE to get auth code linked to session
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(verifier.as_bytes());
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+        };
+        let auth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20profile%20offline_access&code_challenge={challenge}&code_challenge_method=S256"
+                    ))
+                    .header(axum::http::header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::SEE_OTHER);
+        let loc = auth_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let code = Url::parse(loc)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+
+        // 3. Exchange code for access_token & refresh_token
+        let tok_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", "dev-spa")
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", "http://localhost:3000/callback")
+            .append_pair("code_verifier", verifier)
+            .finish();
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(tok_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let access_token = tok_json["access_token"].as_str().unwrap().to_owned();
+        let refresh_token = tok_json["refresh_token"].as_str().unwrap().to_owned();
+
+        let basic_auth = format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret"));
+
+        // 4. Introspect access token -> active: true, sid matches session_id
+        let intro_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", &access_token)
+            .finish();
+        let intro_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/introspect")
+                    .header(axum::http::header::AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(intro_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(intro_res.status(), StatusCode::OK);
+        let intro_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(intro_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(intro_json["active"], true);
+        assert_eq!(intro_json["sid"], session_id);
+
+        // 5. Get admin token via client_credentials for dev-confidential
+        let admin_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(axum::http::header::AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam%3Aadmin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_tok_res.status(), StatusCode::OK);
+        let admin_tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(admin_tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let admin_bearer = format!(
+            "Bearer {}",
+            admin_tok_json["access_token"].as_str().unwrap()
+        );
+
+        // 6. List active sessions as tenant admin
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/sessions")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sessions_arr = list_json.as_array().unwrap();
+        assert_eq!(sessions_arr.len(), 1);
+        assert_eq!(sessions_arr[0]["id"], session_id);
+        assert_eq!(sessions_arr[0]["user_email"], "alice@example.com");
+        let orig_exp =
+            chrono::DateTime::parse_from_rfc3339(sessions_arr[0]["expires_at"].as_str().unwrap())
+                .unwrap();
+
+        // 7. Extend session by 3600s
+        let ext_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/dev/admin/sessions/{session_id}/extend"))
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"extend_by_secs":3600}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_res.status(), StatusCode::OK);
+        let ext_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ext_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let new_exp =
+            chrono::DateTime::parse_from_rfc3339(ext_json["expires_at"].as_str().unwrap()).unwrap();
+        assert!(new_exp > orig_exp);
+
+        // 8. Revoke session -> refresh token family must be revoked and introspection must return active: false
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/t/dev/admin/sessions/{session_id}"))
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        let refresh_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", "dev-spa")
+            .append_pair("refresh_token", &refresh_token)
+            .finish();
+        let refresh_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(refresh_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh_res.status(), StatusCode::BAD_REQUEST);
+
+        let intro2_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", &access_token)
+            .finish();
+        let intro2_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/introspect")
+                    .header(axum::http::header::AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(intro2_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(intro2_res.status(), StatusCode::OK);
+        let intro2_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(intro2_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(intro2_json["active"], false);
+    }
+
+    #[tokio::test]
+    async fn saml_slo_and_oidc_frontchannel_logout_revoke_upstream_sessions() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. SAML metadata advertises SingleLogoutService
+        let meta_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/federation/saml/corp-saml/metadata")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_res.status(), StatusCode::OK);
+        let meta_xml = String::from_utf8(
+            axum::body::to_bytes(meta_res.into_body(), 16_384)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(meta_xml.contains("SingleLogoutService"));
+        assert!(meta_xml.contains("/federation/saml/corp-saml/slo"));
+
+        // 2. SAML login -> creates session linked to corp-saml + SessionIndex
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/federation/saml/corp-saml/login?return_to=/t/dev/account/security")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let loc = login_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let relay_state = Url::parse(loc)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "RelayState")
+            .unwrap()
+            .1
+            .into_owned();
+        let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let resp_xml = format!(
+            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-slo@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /><saml:AuthnStatement SessionIndex="saml-sess-77" /></saml:Assertion></samlp:Response>"#
+        );
+        let saml_b64 = STANDARD.encode(resp_xml.as_bytes());
+        let acs_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLResponse", &saml_b64)
+            .append_pair("RelayState", &relay_state)
+            .finish();
+        let acs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/federation/saml/corp-saml/acs")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(acs_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acs_res.status(), StatusCode::SEE_OTHER);
+
+        // 3. Get admin token and confirm session is active
+        let basic_auth = format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret"));
+        let admin_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(axum::http::header::AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam%3Aadmin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let admin_tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(admin_tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let admin_bearer = format!(
+            "Bearer {}",
+            admin_tok_json["access_token"].as_str().unwrap()
+        );
+
+        let list1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/sessions")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let arr1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list1.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arr1.as_array().unwrap().len(), 1);
+
+        // 4. Incoming SAML LogoutRequest revokes the federated session
+        let logout_xml = r#"<samlp:LogoutRequest ID="_idp_slo_1"><saml:NameID>fed-slo@example.com</saml:NameID><samlp:SessionIndex>saml-sess-77</samlp:SessionIndex></samlp:LogoutRequest>"#;
+        let logout_b64 = STANDARD.encode(logout_xml.as_bytes());
+        let slo_qs = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLRequest", &logout_b64)
+            .finish();
+        let slo_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/federation/saml/corp-saml/slo?{slo_qs}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slo_res.status(), StatusCode::OK);
+
+        let list2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/sessions")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let arr2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list2.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(arr2.as_array().unwrap().is_empty());
+
+        // 5. Register OIDC IdP with front-channel logout enabled and verify endpoint
+        let upsert_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "slug":"okta-logout",
+                            "display_name":"Okta Logout",
+                            "protocol":"oidc",
+                            "oidc":{
+                                "issuer_url":"https://idp.example.com",
+                                "client_id":"rciam-rp",
+                                "authorization_endpoint":"https://idp.example.com/authorize",
+                                "token_endpoint":"https://idp.example.com/token",
+                                "jwks_uri":"https://idp.example.com/jwks",
+                                "end_session_endpoint":"https://idp.example.com/logout",
+                                "frontchannel_logout_supported":true,
+                                "backchannel_logout_supported":true
+                            },
+                            "enabled":true
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_res.status(), StatusCode::CREATED);
+
+        let fc_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/federation/oidc/okta-logout/frontchannel-logout?iss=https%3A%2F%2Fidp.example.com&sid=s1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fc_ok.status(), StatusCode::OK);
+
+        let fc_bad_iss = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/federation/oidc/okta-logout/frontchannel-logout?iss=https%3A%2F%2Fevil.example.com&sid=s1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fc_bad_iss.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_oidc_discovery_and_upsert_prefill_work() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // Spin up a mock upstream OIDC discovery server
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_issuer = format!("http://{addr}");
+        let iss_clone = upstream_issuer.clone();
+        let mock_app = axum::Router::new().route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let iss = iss_clone.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "issuer": iss,
+                        "authorization_endpoint": format!("{iss}/auth"),
+                        "token_endpoint": format!("{iss}/token"),
+                        "jwks_uri": format!("{iss}/jwks"),
+                        "end_session_endpoint": format!("{iss}/end_session"),
+                        "frontchannel_logout_supported": true,
+                        "backchannel_logout_supported": true,
+                        "scopes_supported": ["openid", "profile", "email"],
+                        "token_endpoint_auth_methods_supported": ["client_secret_post"]
+                    }))
+                }
+            }),
+        );
+        let mock_srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let basic_auth = format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret"));
+        let admin_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(axum::http::header::AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam%3Aadmin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let admin_tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(admin_tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let admin_bearer = format!(
+            "Bearer {}",
+            admin_tok_json["access_token"].as_str().unwrap()
+        );
+
+        // 1. Explicit discovery endpoint
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/oidc/discover")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "issuer_url": upstream_issuer }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::OK);
+        let disc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            disc_json["authorization_endpoint"],
+            format!("{upstream_issuer}/auth")
+        );
+        assert_eq!(
+            disc_json["end_session_endpoint"],
+            format!("{upstream_issuer}/end_session")
+        );
+        assert_eq!(disc_json["frontchannel_logout_supported"], true);
+        assert_eq!(disc_json["backchannel_logout_supported"], true);
+
+        // 2. Upsert OIDC IdP omitting endpoints -> auto-prefilled from discovery
+        let upsert_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "auto-oidc",
+                            "display_name": "Auto OIDC",
+                            "protocol": "oidc",
+                            "oidc": {
+                                "issuer_url": upstream_issuer,
+                                "client_id": "rp-1"
+                            },
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_res.status(), StatusCode::CREATED);
+
+        let list_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/idps")
+                    .header(axum::http::header::AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let idps: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let auto_idp = idps
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["slug"] == "auto-oidc")
+            .unwrap();
+        assert_eq!(
+            auto_idp["oidc"]["token_endpoint"],
+            format!("{upstream_issuer}/token")
+        );
+        assert_eq!(auto_idp["oidc"]["backchannel_logout_supported"], true);
+        mock_srv.abort();
+    }
+
+    async fn issue_client_credentials_token(
+        app: &Router,
+        client_id: &str,
+        client_secret: &str,
+        scope: &str,
+    ) -> String {
+        let basic = STANDARD.encode(format!("{client_id}:{client_secret}"));
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("scope", scope)
+            .finish();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, format!("Basic {basic}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        json["access_token"].as_str().unwrap().to_owned()
+    }
+
+    fn extract_cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        headers.get_all(SET_COOKIE).iter().find_map(|v| {
+            let s = v.to_str().ok()?;
+            let first = s.split(';').next()?.trim();
+            first.strip_prefix(&prefix).map(str::to_owned)
+        })
+    }
+
+    fn generate_totp_from_uri(otpauth_uri: &str) -> String {
+        let totp = totp_rs::TOTP::from_url(otpauth_uri).unwrap();
+        totp.generate_current().unwrap()
+    }
+
+    #[tokio::test]
+    async fn json_auth_flow_api_adapts_to_idps_and_completes_local_and_mfa() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. Start default flow when >= 1 IDP is registered -> offers Password, Passkey, IdentityProvider
+        let start_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/flow/start")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_res.status(), StatusCode::OK);
+        let start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_json["status"], "prompt");
+        let flow_sid = start_json["prompt"]["flow_session_id"].as_str().unwrap();
+        let kinds: Vec<&str> = start_json["prompt"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"password"));
+        assert!(kinds.contains(&"identity_provider"));
+
+        // 2. Inspect flow prompt via GET
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/auth/flow/{flow_sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        // 3. Submit password -> completes flow and sets rciam_sid
+        let step_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/dev/auth/flow/{flow_sid}/step"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "password",
+                            "email": "alice@example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(step_res.status(), StatusCode::OK);
+        assert!(extract_cookie_value(step_res.headers(), "rciam_sid").is_some());
+        let step_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(step_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(step_json["status"], "completed");
+        assert_eq!(step_json["amr"], serde_json::json!(["pwd"]));
+
+        // 4. Start flow on a tenant with 0 IDPs and local-mfa-required -> no IDP option, then inline MFA enrollment
+        let global_admin_token = issue_client_credentials_token(
+            &app,
+            "dev-confidential",
+            "dev-secret",
+            "rciam:admin:global",
+        )
+        .await;
+        let global_bearer = format!("Bearer {global_admin_token}");
+        let create_tenant_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, &global_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "no-idp",
+                            "display_name": "No IDP Tenant",
+                            "issuer": "http://localhost:8080/t/no-idp",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_tenant_res.status(), StatusCode::CREATED);
+
+        let create_user_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/no-idp/admin/users")
+                    .header(AUTHORIZATION, &global_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "bob@no-idp.example.com",
+                            "password": "password123",
+                            "email_verified": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_user_res.status(), StatusCode::CREATED);
+
+        let start_mfa_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/no-idp/auth/flow/start")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "acr_values": "urn:rciam:loa:2"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_mfa_res.status(), StatusCode::OK);
+        let mfa_start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_mfa_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mfa_flow_sid = mfa_start_json["prompt"]["flow_session_id"]
+            .as_str()
+            .unwrap();
+        let mfa_kinds: Vec<&str> = mfa_start_json["prompt"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert!(mfa_kinds.contains(&"password"));
+        assert!(!mfa_kinds.contains(&"identity_provider"));
+
+        let pw_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/no-idp/auth/flow/{mfa_flow_sid}/step"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "password",
+                            "email": "bob@no-idp.example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw_res.status(), StatusCode::OK);
+        let pw_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(pw_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pw_json["status"], "prompt");
+        let pw_next_kinds: Vec<&str> = pw_json["prompt"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert!(pw_next_kinds.contains(&"mfa_enrollment"));
+
+        let enroll_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/no-idp/auth/flow/{mfa_flow_sid}/step"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "mfa_enrollment",
+                            "action": "start_totp"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_start.status(), StatusCode::OK);
+        let enroll_start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(enroll_start.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let otpauth_uri = enroll_start_json["prompt"]["metadata"]["otpauth_uri"]
+            .as_str()
+            .unwrap();
+        let code = generate_totp_from_uri(otpauth_uri);
+
+        let enroll_confirm = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/no-idp/auth/flow/{mfa_flow_sid}/step"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "mfa_enrollment",
+                            "action": "confirm_totp",
+                            "code": code
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_confirm.status(), StatusCode::OK);
+        let confirm_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(enroll_confirm.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(confirm_json["status"], "completed");
+        assert_eq!(confirm_json["acr"], "urn:rciam:loa:2");
+        assert_eq!(confirm_json["amr"], serde_json::json!(["pwd", "otp"]));
+    }
+
+    #[tokio::test]
+    async fn html_login_flow_renders_dynamic_prompts_and_sets_session_cookie() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. GET /t/dev/auth/login -> sets rciam_flow_sid and shows local form + Corp SAML
+        let page_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?return_to=/t/dev/account/security")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_res.status(), StatusCode::OK);
+        let flow_sid = extract_cookie_value(page_res.headers(), "rciam_flow_sid").unwrap();
+        let html = String::from_utf8(
+            axum::body::to_bytes(page_res.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Corp SAML"));
+        assert!(html.contains(r#"id="password""#));
+
+        // 2. POST /t/dev/auth/login/form -> completes flow, sets rciam_sid, redirects
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("email", "alice@example.com")
+            .append_pair("password", "password123")
+            .append_pair("return_to", "/t/dev/account/security")
+            .finish();
+        let submit_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login/form")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::from(form_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submit_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            submit_res
+                .headers()
+                .get(LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/t/dev/account/security"
+        );
+        assert!(
+            extract_cookie_value(submit_res.headers(), "rciam_sid").is_some_and(|v| !v.is_empty())
+        );
+
+        // 3. Federated-only hides local password form
+        let fed_only_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?acr_values=urn:rciam:loa:fed")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fed_only_res.status(), StatusCode::OK);
+        let fed_html = String::from_utf8(
+            axum::body::to_bytes(fed_only_res.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(fed_html.contains("Corp SAML"));
+        assert!(!fed_html.contains(r#"id="password""#));
+    }
+
+    #[tokio::test]
+    async fn federation_callback_resumes_into_mfa_and_completes_flow() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. Create a custom flow: IdentityProvider -> MfaEnrollment(RequiredWithInlineEnrollment)
+        let create_flow_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/auth-flows")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "fed-then-mfa",
+                            "display_name": "Federated Then MFA",
+                            "acr_value": "urn:rciam:fed-mfa",
+                            "enabled": true,
+                            "root": {
+                                "type": "sub_flow",
+                                "id": "root",
+                                "name": "Federated Then MFA",
+                                "requirement": "required",
+                                "steps": [
+                                    {
+                                        "type": "authenticator",
+                                        "id": "idp-step",
+                                        "kind": "identity_provider",
+                                        "requirement": "required",
+                                        "config": {}
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "mfa-enroll",
+                                        "kind": "mfa_enrollment",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_flow_res.status(), StatusCode::CREATED);
+
+        // 2. Start HTML login with acr_values=urn:rciam:fed-mfa
+        let login_page_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?acr_values=urn:rciam:fed-mfa&return_to=/t/dev/account/security")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_page_res.status(), StatusCode::OK);
+        let flow_sid = extract_cookie_value(login_page_res.headers(), "rciam_flow_sid").unwrap();
+
+        // 3. Start SAML login carrying rciam_flow_sid
+        let saml_login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/federation/saml/corp-saml/login?return_to=/t/dev/account/security")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saml_login_res.status(), StatusCode::SEE_OTHER);
+        let idp_url = Url::parse(
+            saml_login_res
+                .headers()
+                .get(LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let relay_state = idp_url
+            .query_pairs()
+            .find(|(k, _)| k == "RelayState")
+            .unwrap()
+            .1
+            .into_owned();
+
+        // 4. SAML ACS callback -> resumes flow into MFA enrollment and redirects to /t/dev/auth/login
+        let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let resp_xml = format!(
+            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-mfa@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /></saml:Assertion></samlp:Response>"#
+        );
+        let saml_b64 = STANDARD.encode(resp_xml.as_bytes());
+        let acs_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLResponse", &saml_b64)
+            .append_pair("RelayState", &relay_state)
+            .finish();
+        let acs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/federation/saml/corp-saml/acs")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::from(acs_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acs_res.status(), StatusCode::SEE_OTHER);
+        let next_loc = acs_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        assert!(next_loc.starts_with("/t/dev/auth/login"));
+        assert!(extract_cookie_value(acs_res.headers(), "rciam_sid").is_none());
+
+        // 5. GET /t/dev/auth/login -> renders mfa_enroll.html with otpauth_uri
+        let enroll_page_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(next_loc)
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_page_res.status(), StatusCode::OK);
+        let enroll_html = String::from_utf8(
+            axum::body::to_bytes(enroll_page_res.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(enroll_html.contains("Set Up Two-Factor Authentication"));
+        let uri_start = enroll_html.find("otpauth:").unwrap();
+        let uri_end = enroll_html[uri_start..].find('<').unwrap() + uri_start;
+        let otpauth_uri = enroll_html[uri_start..uri_end]
+            .replace("&#x2f;", "/")
+            .replace("&amp;", "&");
+        let code = generate_totp_from_uri(&otpauth_uri);
+
+        // 6. POST /t/dev/auth/mfa/enroll -> completes flow, sets rciam_sid, redirects to return_to
+        let enroll_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("action", "confirm")
+            .append_pair("code", &code)
+            .append_pair("return_to", "/t/dev/account/security")
+            .finish();
+        let enroll_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/mfa/enroll")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::from(enroll_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            enroll_res
+                .headers()
+                .get(LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/t/dev/account/security"
+        );
+        assert!(
+            extract_cookie_value(enroll_res.headers(), "rciam_sid").is_some_and(|v| !v.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_auth_flow_crud_and_discovery_acr_values_work() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. List includes built-in flows
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/auth-flows")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let slugs: Vec<&str> = list_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["slug"].as_str().unwrap())
+            .collect();
+        assert!(slugs.contains(&"browser-default"));
+        assert!(slugs.contains(&"local-mfa-required"));
+        assert!(slugs.contains(&"federated-only"));
+
+        // 2. Create custom flow
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/auth-flows")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "custom-corp-flow",
+                            "display_name": "Custom Corp Flow",
+                            "acr_value": "urn:rciam:corp:1",
+                            "enabled": true,
+                            "root": {
+                                "type": "authenticator",
+                                "id": "pw",
+                                "kind": "password",
+                                "requirement": "required",
+                                "config": {}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+
+        // 3. Get custom flow
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/auth-flows/custom-corp-flow")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        // 4. Discovery includes custom flow acr_value
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::OK);
+        let disc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let acrs: Vec<&str> = disc_json["acr_values_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(acrs.contains(&"urn:rciam:corp:1"));
+
+        // 5. Update custom flow
+        let update_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/auth-flows/custom-corp-flow")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "display_name": "Custom Corp Flow v2",
+                            "acr_value": "urn:rciam:corp:2",
+                            "enabled": true,
+                            "root": {
+                                "type": "authenticator",
+                                "id": "pw",
+                                "kind": "password",
+                                "requirement": "required",
+                                "config": {}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_res.status(), StatusCode::OK);
+        let updated_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(update_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_json["display_name"], "Custom Corp Flow v2");
+
+        // 6. Delete custom flow
+        let del_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/auth-flows/custom-corp-flow")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn correlation_middleware_generates_and_propagates_request_id_on_router() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let generated_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(generated_res.status(), StatusCode::OK);
+        let generated_id = generated_res
+            .headers()
+            .get(crate::correlation::REQUEST_ID_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let parsed = Uuid::parse_str(generated_id).unwrap();
+        assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+
+        let propagated_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(crate::correlation::REQUEST_ID_HEADER, "router-corr-999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(propagated_res.status(), StatusCode::OK);
+        assert_eq!(
+            propagated_res
+                .headers()
+                .get(crate::correlation::REQUEST_ID_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "router-corr-999"
+        );
+    }
+
+    #[tokio::test]
+    async fn html_login_totp_required_with_inline_enrollment_renders_enroll_page() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // Create a flow with Password -> Totp(RequiredWithInlineEnrollment) (no explicit MfaEnrollment node).
+        let create_flow_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/auth-flows")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "pwd-then-totp-inline",
+                            "display_name": "Password Then TOTP Inline",
+                            "acr_value": "urn:rciam:pwd-totp-inline",
+                            "enabled": true,
+                            "root": {
+                                "type": "sub_flow",
+                                "id": "root",
+                                "name": "Root",
+                                "requirement": "required",
+                                "steps": [
+                                    {
+                                        "type": "authenticator",
+                                        "id": "password",
+                                        "kind": "password",
+                                        "requirement": "required",
+                                        "config": {}
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "totp",
+                                        "kind": "totp",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_flow_res.status(), StatusCode::CREATED);
+
+        // Start HTML login with this flow.
+        let login_page_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?acr_values=urn:rciam:pwd-totp-inline&return_to=/t/dev/account/security")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_page_res.status(), StatusCode::OK);
+        let flow_sid = extract_cookie_value(login_page_res.headers(), "rciam_flow_sid").unwrap();
+
+        // Submit primary password login.
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("email", "alice@example.com")
+            .append_pair("password", "password123")
+            .append_pair("node_id", "password")
+            .append_pair("return_to", "/t/dev/account/security")
+            .finish();
+        let post_login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login/form")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::from(form_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_login_res.status(), StatusCode::OK);
+        let enroll_html = String::from_utf8(
+            axum::body::to_bytes(post_login_res.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            enroll_html.contains("Set Up Two-Factor Authentication"),
+            "expected inline MFA enrollment page, got: {enroll_html}"
+        );
+        assert!(
+            enroll_html.contains("<svg ") && enroll_html.contains("aria-label=\"TOTP QR Code\""),
+            "expected inline QR code SVG on enrollment page"
+        );
+        assert!(
+            enroll_html.contains("Copy Key") && enroll_html.contains("Copy URI"),
+            "expected copy buttons for manual enrollment"
+        );
+        let uri_start = enroll_html.find("otpauth:").unwrap();
+        let uri_end = enroll_html[uri_start..].find('<').unwrap() + uri_start;
+        let otpauth_uri = enroll_html[uri_start..uri_end]
+            .replace("&#x2f;", "/")
+            .replace("&amp;", "&");
+        let code = generate_totp_from_uri(&otpauth_uri);
+
+        // Confirm inline enrollment via POST /t/dev/auth/mfa/enroll.
+        let enroll_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("flow_session_id", &flow_sid)
+            .append_pair("node_id", "totp")
+            .append_pair("action", "confirm")
+            .append_pair("code", &code)
+            .append_pair("return_to", "/t/dev/account/security")
+            .finish();
+        let enroll_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/mfa/enroll")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
+                    .body(Body::from(enroll_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_res.status(), StatusCode::SEE_OTHER);
+        assert!(extract_cookie_value(enroll_res.headers(), "rciam_sid").is_some());
     }
 }

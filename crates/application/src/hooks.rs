@@ -3,17 +3,20 @@ use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use rciam_domain::error::DomainError;
+use rciam_domain::models::audit::{AuditDetails, AuditEventDraft, AuditOutcome, TenantRef};
 use rciam_domain::models::auth_context::{
     AuthContext, ExternalApiAuth, HookStage, RequestMetadata, ResolvedExternalApi,
-    TenantHookContext, UserContext,
+    RestHookEndpoint, TenantHookContext, UserContext,
 };
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::scripting::{RestHookClient, ScriptEngine};
 use rciam_domain::values::ids::TenantId;
 use uuid::Uuid;
 
+use crate::audit::NoopAuditPublisher;
 use crate::keys::KeyManagerService;
 
 type ClientCredentialsCache = Arc<RwLock<HashMap<(TenantId, String), (String, i64)>>>;
@@ -27,6 +30,7 @@ pub struct HookPipeline {
     keys: Option<KeyManagerService>,
     signer: Option<Arc<dyn TokenSigner>>,
     client_credentials_cache: ClientCredentialsCache,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl HookPipeline {
@@ -38,7 +42,14 @@ impl HookPipeline {
             keys: None,
             signer: None,
             client_credentials_cache: Arc::new(RwLock::new(HashMap::new())),
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
@@ -106,19 +117,39 @@ impl HookPipeline {
         &self,
         tenant: &Tenant,
         stage: HookStage,
+        ctx: AuthContext,
+    ) -> Result<AuthContext, DomainError> {
+        let rest_hook = tenant.settings.hooks.rest_for(stage);
+        let js_script = tenant.settings.hooks.script_for(stage);
+        self.execute_hook_step(tenant, stage, rest_hook, js_script, ctx)
+            .await
+    }
+
+    /// Executes an inline script and/or REST endpoint hook for a flow step,
+    /// reusing `resolve_external_apis`, `RestHookClient`, and `ScriptEngine::run_hook`.
+    pub async fn run_inline_script(
+        &self,
+        tenant: &Tenant,
+        stage: HookStage,
+        script: Option<&str>,
+        rest_endpoint: Option<&RestHookEndpoint>,
+        ctx: AuthContext,
+    ) -> Result<AuthContext, DomainError> {
+        self.execute_hook_step(tenant, stage, rest_endpoint, script, ctx)
+            .await
+    }
+
+    async fn execute_hook_step(
+        &self,
+        tenant: &Tenant,
+        stage: HookStage,
+        rest_hook: Option<&RestHookEndpoint>,
+        js_script: Option<&str>,
         mut ctx: AuthContext,
     ) -> Result<AuthContext, DomainError> {
         ctx.stage = stage;
-        let rest_hook = tenant
-            .settings
-            .hooks
-            .rest_for(stage)
-            .filter(|ep| !ep.url.trim().is_empty());
-        let js_script = tenant
-            .settings
-            .hooks
-            .script_for(stage)
-            .filter(|s| !s.trim().is_empty());
+        let rest_hook = rest_hook.filter(|ep| !ep.url.trim().is_empty());
+        let js_script = js_script.filter(|s| !s.trim().is_empty());
 
         if rest_hook.is_none() && js_script.is_none() {
             return Ok(ctx);
@@ -127,11 +158,51 @@ impl HookPipeline {
         let apis = self.resolve_external_apis(tenant).await?;
 
         if let (Some(endpoint), Some(rest)) = (rest_hook, &self.rest_client) {
-            ctx = rest.run_rest_hook(stage, endpoint, ctx, &apis).await?;
+            ctx = match rest.run_rest_hook(stage, endpoint, ctx, &apis).await {
+                Ok(next) => next,
+                Err(err) => {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                        None,
+                        AuditDetails::HookRejected {
+                            hook_point: format!("{stage:?}"),
+                            reason_code: "rest_hook_rejected".into(),
+                        },
+                    ));
+                    return Err(err);
+                }
+            };
         }
 
         if let Some(script) = js_script {
-            ctx = self.engine.run_hook(stage, script, ctx, &apis).await?;
+            ctx = match self.engine.run_hook(stage, script, ctx, &apis).await {
+                Ok(next) => next,
+                Err(err) => {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                        None,
+                        AuditDetails::HookRejected {
+                            hook_point: format!("{stage:?}"),
+                            reason_code: "js_hook_rejected".into(),
+                        },
+                    ));
+                    return Err(err);
+                }
+            };
+        }
+
+        if ctx.denied_reason.is_some() {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                None,
+                AuditDetails::HookRejected {
+                    hook_point: format!("{stage:?}"),
+                    reason_code: "hook_denied".into(),
+                },
+            ));
         }
 
         Ok(ctx)

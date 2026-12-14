@@ -7,6 +7,7 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::error::DomainError;
+use crate::models::auth_flow::{AuthFlow, AuthFlowSession};
 use crate::models::client::Client;
 use crate::models::consent::UserConsent;
 use crate::models::federation::{FederationAuthState, IdentityProvider};
@@ -17,7 +18,9 @@ use crate::models::mfa::{
 use crate::models::resource::Resource;
 use crate::models::session::Session;
 use crate::models::tenant::{ScopeDefinition, Tenant};
-use crate::models::token::{AuthorizationCode, DeviceCodeRecord, RefreshTokenRecord};
+use crate::models::token::{
+    AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
+};
 use crate::models::token_contract::TokenContract;
 use crate::models::user::{EmailVerificationToken, Group, User};
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
@@ -173,6 +176,35 @@ pub trait SessionRepository: Send + Sync {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError>;
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Option<Session>, DomainError>;
+    async fn list_active_for_tenant(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<Session>, DomainError>;
+    async fn find_active_by_upstream(
+        &self,
+        tenant_id: TenantId,
+        idp_slug: &str,
+        upstream_sid: Option<&str>,
+        upstream_subject: Option<&str>,
+    ) -> Result<Vec<Session>, DomainError>;
+    async fn touch_activity(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+    async fn extend(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        new_expires_at: DateTime<Utc>,
+        activity_at: DateTime<Utc>,
+    ) -> Result<Option<Session>, DomainError>;
     async fn revoke(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError>;
 }
 
@@ -207,6 +239,11 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         token_hash: &str,
     ) -> Result<(), DomainError>;
+    async fn revoke_refresh_token_families_by_session(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<(), DomainError>;
 
     async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError>;
     async fn find_device_code_by_hash(
@@ -229,6 +266,7 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         user_code: &str,
         user_id: UserId,
+        session_id: Option<SessionId>,
         approved: bool,
     ) -> Result<bool, DomainError>;
     /// Records a DPoP proof `jti` for replay prevention; returns `false` if already seen.
@@ -238,6 +276,18 @@ pub trait TokenRepository: Send + Sync {
         jti: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
+
+    async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError>;
+    async fn find_active_par(
+        &self,
+        tenant_id: TenantId,
+        request_uri_hash: &str,
+    ) -> Result<Option<PushedAuthorizationRequest>, DomainError>;
+    async fn consume_par(
+        &self,
+        tenant_id: TenantId,
+        request_uri_hash: &str,
+    ) -> Result<Option<PushedAuthorizationRequest>, DomainError>;
 }
 
 /// Outbound persistence port for user scope consent decisions.
@@ -374,4 +424,37 @@ pub trait ResourceRepository: Send + Sync {
     async fn upsert(&self, resource: &Resource) -> Result<Resource, DomainError>;
 
     async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped authentication flow definitions.
+#[async_trait]
+pub trait AuthFlowRepository: Send + Sync {
+    async fn create(&self, flow: &AuthFlow) -> Result<(), DomainError>;
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<AuthFlow>, DomainError>;
+    async fn find_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<AuthFlow>, DomainError>;
+    async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<AuthFlow>, DomainError>;
+    async fn update(&self, flow: &AuthFlow) -> Result<(), DomainError>;
+    async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for in-progress authentication flow execution sessions.
+#[async_trait]
+pub trait AuthFlowSessionRepository: Send + Sync {
+    async fn create(&self, session: &AuthFlowSession) -> Result<(), DomainError>;
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<AuthFlowSession>, DomainError>;
+    async fn update(&self, session: &AuthFlowSession) -> Result<(), DomainError>;
+    async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
+    async fn cleanup_expired(&self, before: DateTime<Utc>) -> Result<u64, DomainError>;
 }

@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /app/target/release/rciam-server /usr/local/bin/rciam-server
 COPY config/default.toml /app/config/default.toml
-COPY config/dev-bootstrap.yaml /app/config/dev-bootstrap.yaml
+COPY config/admin-bootstrap.yaml /app/config/admin-bootstrap.yaml
 COPY migrations /app/migrations
 
 EXPOSE 8080

@@ -10,7 +10,7 @@ use rciam_domain::models::client::ClientKind;
 use rciam_domain::models::token::RefreshTokenRecord;
 use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::TokenSigner;
-use rciam_domain::ports::repositories::{TokenRepository, UserRepository};
+use rciam_domain::ports::repositories::{SessionRepository, TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
 use crate::contracts::TokenContractService;
@@ -26,6 +26,7 @@ use crate::keys::KeyManagerService;
 pub struct AuthorizationCodeGrantHandler {
     tokens: Arc<dyn TokenRepository>,
     users: Arc<dyn UserRepository>,
+    sessions: Option<Arc<dyn SessionRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hooks: HookPipeline,
@@ -44,11 +45,18 @@ impl AuthorizationCodeGrantHandler {
         Self {
             tokens,
             users,
+            sessions: None,
             keys,
             signer,
             hooks,
             contracts: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     #[must_use]
@@ -194,6 +202,11 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
         {
             obj.insert("groups".into(), serde_json::json!(hook_out.groups));
         }
+        if let Some(sid) = auth_code.session_id
+            && let Some(obj) = access_claims.as_object_mut()
+        {
+            obj.insert("sid".into(), serde_json::json!(sid.as_uuid().to_string()));
+        }
 
         let openid_scope = Scope::parse("openid")?;
         let mut maybe_id_claims = if auth_code.scope.contains(&openid_scope) {
@@ -225,6 +238,13 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             {
                 obj.insert("nonce".into(), serde_json::Value::String(nonce));
             }
+            crate::grants::populate_session_claims_in_id_token(
+                self.sessions.as_deref(),
+                ctx.tenant.id,
+                auth_code.session_id,
+                &mut id_claims,
+            )
+            .await?;
             Some(id_claims)
         } else {
             None
@@ -275,6 +295,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
                 tenant_id: ctx.tenant.id,
                 client_id: ctx.client.id,
                 user_id: user.id,
+                session_id: auth_code.session_id,
                 scope: auth_code.scope,
                 dpop_jkt: ctx.dpop_jkt.clone(),
                 resources: effective_resources,

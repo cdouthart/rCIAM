@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::values::ids::{ClientId, TenantId, UserId};
+use crate::values::ids::{ClientId, SessionId, TenantId, UserId};
 use crate::values::oauth::{PkceChallenge, ScopeSet};
 use crate::values::web::RedirectUri;
 
@@ -13,6 +13,7 @@ pub struct AuthorizationCode {
     pub tenant_id: TenantId,
     pub client_id: ClientId,
     pub user_id: UserId,
+    pub session_id: Option<SessionId>,
     pub redirect_uri: RedirectUri,
     pub scope: ScopeSet,
     pub code_challenge: Option<PkceChallenge>,
@@ -34,6 +35,7 @@ pub struct RefreshTokenRecord {
     pub tenant_id: TenantId,
     pub client_id: ClientId,
     pub user_id: UserId,
+    pub session_id: Option<SessionId>,
     pub scope: ScopeSet,
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
@@ -75,6 +77,7 @@ pub struct DeviceCodeRecord {
     pub resources: Vec<String>,
     pub status: DeviceCodeStatus,
     pub user_id: Option<UserId>,
+    pub session_id: Option<SessionId>,
     pub expires_at: DateTime<Utc>,
     pub last_polled_at: Option<DateTime<Utc>>,
     pub interval_secs: u64,
@@ -91,4 +94,24 @@ pub struct DpopProofClaims {
     pub iat: i64,
     pub ath: Option<String>,
     pub nonce: Option<String>,
+}
+
+/// Single-use RFC 9126 Pushed Authorization Request (PAR) record (stored hashed).
+#[derive(Debug, Clone)]
+pub struct PushedAuthorizationRequest {
+    pub request_uri_hash: String,
+    pub tenant_id: TenantId,
+    pub client_id: ClientId,
+    pub redirect_uri: RedirectUri,
+    pub scope: ScopeSet,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: Option<PkceChallenge>,
+    pub dpop_jkt: Option<String>,
+    pub resources: Vec<String>,
+    pub prompt: Option<String>,
+    pub extra_params: std::collections::BTreeMap<String, String>,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }

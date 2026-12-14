@@ -6,25 +6,26 @@ use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use rciam_application::{AdminService, BootstrapManifest};
+use rciam_application::{AdminService, AdminSessionInfo, BootstrapManifest};
 use rciam_domain::error::DomainError;
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
+use rciam_domain::models::auth_flow::{AuthFlow, FlowNode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
-    OidcIdpConfig, SamlIdpConfig,
+    OidcDiscoveryMetadata, OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::tenant::TenantSettings;
 use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
-use rciam_domain::values::ids::{ClientId, GroupId, KeyId, UserId};
+use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, UserId};
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
 
@@ -212,6 +213,7 @@ pub async fn upsert_client(
         enabled: body.enabled,
         obo_policy: body.obo_policy,
         token_contract,
+        auth_flow_slug: existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
         software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
         client_secret_expires_at: existing.as_ref().and_then(|c| c.client_secret_expires_at),
         created_at: existing.map_or(now, |c| c.created_at),
@@ -725,6 +727,9 @@ pub struct OidcIdpSummaryDto {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    pub end_session_endpoint: Option<String>,
+    pub frontchannel_logout_supported: bool,
+    pub backchannel_logout_supported: bool,
     pub scopes: String,
     pub has_client_secret: bool,
     pub has_private_key: bool,
@@ -800,6 +805,9 @@ pub async fn list_idps(
                     authorization_endpoint: o.authorization_endpoint,
                     token_endpoint: o.token_endpoint,
                     jwks_uri: o.jwks_uri,
+                    end_session_endpoint: o.end_session_endpoint,
+                    frontchannel_logout_supported: o.frontchannel_logout_supported,
+                    backchannel_logout_supported: o.backchannel_logout_supported,
                     scopes: o.scopes,
                     has_client_secret: o.client_secret.is_some(),
                     has_private_key: o.private_key_pem.is_some(),
@@ -984,6 +992,12 @@ pub async fn upsert_tenant(
 ) -> Result<(StatusCode, Json<TenantSummaryDto>), AppError> {
     let slug = TenantSlug::parse(body.slug)?;
     let issuer = IssuerUrl::parse(body.issuer)?;
+    if let Some(ref settings) = body.settings {
+        settings
+            .branding
+            .validate()
+            .map_err(DomainError::Validation)?;
+    }
     let t = admin
         .upsert_tenant(
             slug,
@@ -1059,6 +1073,10 @@ pub async fn update_tenant_settings(
         )
         .into());
     }
+    settings
+        .branding
+        .validate()
+        .map_err(DomainError::Validation)?;
     let updated = admin.update_tenant_settings(tenant, settings).await?;
     Ok(Json(updated))
 }
@@ -1806,4 +1824,414 @@ pub async fn delete_resource(
     } else {
         Err(DomainError::Validation("resource not found".into()).into())
     }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionSummaryDto {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub user_email: Option<String>,
+    pub user_display_name: Option<String>,
+    pub amr: Vec<String>,
+    pub acr: Option<String>,
+    pub upstream_idp_slug: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub idle_expires_at: Option<DateTime<Utc>>,
+}
+
+impl From<AdminSessionInfo> for SessionSummaryDto {
+    fn from(info: AdminSessionInfo) -> Self {
+        Self {
+            id: info.session.id.as_uuid(),
+            user_id: info.session.user_id.as_uuid(),
+            user_email: info.user_email,
+            user_display_name: info.user_display_name,
+            amr: info.session.amr,
+            acr: info.session.acr,
+            upstream_idp_slug: info.session.upstream_idp_slug,
+            created_at: info.session.created_at,
+            last_activity_at: info.session.last_activity_at,
+            expires_at: info.session.expires_at,
+            idle_expires_at: info.idle_expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ExtendSessionRequest {
+    pub extend_by_secs: u64,
+}
+
+/// Lists active sessions for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/sessions",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Active sessions", body = [SessionSummaryDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_sessions(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<SessionSummaryDto>>, AppError> {
+    let sessions = admin.list_active_sessions(&auth.tenant).await?;
+    Ok(Json(sessions.into_iter().map(Into::into).collect()))
+}
+
+/// Revokes an active user session and its refresh token families.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/sessions/{session_id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("session_id" = Uuid, Path, description = "Session ID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Session revoked"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn revoke_session(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<StatusCode, AppError> {
+    let raw_id = params
+        .get("session_id")
+        .ok_or_else(|| DomainError::Validation("missing session_id".into()))?;
+    let uuid = Uuid::parse_str(raw_id)
+        .map_err(|_| DomainError::Validation("invalid session_id".into()))?;
+    admin
+        .revoke_session(auth.tenant.id, SessionId::from_uuid(uuid))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Extends an active user session's expiration timestamp.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/sessions/{session_id}/extend",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("session_id" = Uuid, Path, description = "Session ID")
+    ),
+    request_body = ExtendSessionRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Session extended", body = SessionSummaryDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn extend_session(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+    Json(body): Json<ExtendSessionRequest>,
+) -> Result<Json<SessionSummaryDto>, AppError> {
+    let raw_id = params
+        .get("session_id")
+        .ok_or_else(|| DomainError::Validation("missing session_id".into()))?;
+    let uuid = Uuid::parse_str(raw_id)
+        .map_err(|_| DomainError::Validation("invalid session_id".into()))?;
+    let updated = admin
+        .extend_session(
+            &auth.tenant,
+            SessionId::from_uuid(uuid),
+            body.extend_by_secs,
+        )
+        .await?;
+    Ok(Json(updated.into()))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct OidcDiscoverRequest {
+    pub issuer_url: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OidcDiscoveryMetadataDto {
+    pub issuer: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub end_session_endpoint: Option<String>,
+    pub frontchannel_logout_supported: bool,
+    pub backchannel_logout_supported: bool,
+    pub scopes_supported: Vec<String>,
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+    #[schema(value_type = Option<String>)]
+    pub recommended_auth_method: Option<OidcClientAuthMethod>,
+}
+
+impl From<OidcDiscoveryMetadata> for OidcDiscoveryMetadataDto {
+    fn from(meta: OidcDiscoveryMetadata) -> Self {
+        Self {
+            issuer: meta.issuer,
+            authorization_endpoint: meta.authorization_endpoint,
+            token_endpoint: meta.token_endpoint,
+            jwks_uri: meta.jwks_uri,
+            end_session_endpoint: meta.end_session_endpoint,
+            frontchannel_logout_supported: meta.frontchannel_logout_supported,
+            backchannel_logout_supported: meta.backchannel_logout_supported,
+            scopes_supported: meta.scopes_supported,
+            token_endpoint_auth_methods_supported: meta.token_endpoint_auth_methods_supported,
+            recommended_auth_method: meta.recommended_auth_method,
+        }
+    }
+}
+
+/// Discovers upstream OIDC Identity Provider metadata from its issuer URL.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/idps/oidc/discover",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = OidcDiscoverRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Discovered OIDC metadata", body = OidcDiscoveryMetadataDto),
+        (status = 400, description = "Discovery failed", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn discover_oidc_idp(
+    _auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    Json(body): Json<OidcDiscoverRequest>,
+) -> Result<Json<OidcDiscoveryMetadataDto>, AppError> {
+    let meta = admin.discover_oidc_idp(&body.issuer_url).await?;
+    Ok(Json(meta.into()))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuthFlowDto {
+    pub id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub acr_value: Option<String>,
+    #[schema(value_type = Object)]
+    pub root: FlowNode,
+    pub is_builtin: bool,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<AuthFlow> for AuthFlowDto {
+    fn from(flow: AuthFlow) -> Self {
+        Self {
+            id: flow.id,
+            slug: flow.slug,
+            display_name: flow.display_name,
+            description: flow.description,
+            acr_value: flow.acr_value,
+            root: flow.root,
+            is_builtin: flow.is_builtin,
+            enabled: flow.enabled,
+            created_at: flow.created_at,
+            updated_at: flow.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertAuthFlowRequest {
+    #[serde(default)]
+    pub slug: Option<String>,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub acr_value: Option<String>,
+    #[schema(value_type = Object)]
+    pub root: FlowNode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Lists all authentication flows configured for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/auth-flows",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Configured authentication flows", body = [AuthFlowDto]),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_auth_flows(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<AuthFlowDto>>, AppError> {
+    let custom = admin.list_auth_flows(auth.tenant.id).await?;
+    let mut flows = rciam_application::list_builtin_flows(auth.tenant.id);
+    for c in custom {
+        if let Some(pos) = flows.iter().position(|f| f.slug == c.slug) {
+            flows[pos] = c;
+        } else {
+            flows.push(c);
+        }
+    }
+    Ok(Json(flows.into_iter().map(Into::into).collect()))
+}
+
+/// Creates a new custom authentication flow for the tenant.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/auth-flows",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpsertAuthFlowRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 201, description = "Authentication flow created", body = AuthFlowDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn create_auth_flow(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertAuthFlowRequest>,
+) -> Result<(StatusCode, Json<AuthFlowDto>), AppError> {
+    let slug = body
+        .slug
+        .ok_or_else(|| DomainError::Validation("auth flow slug is required".into()))?;
+    let now = Utc::now();
+    let flow = AuthFlow {
+        id: Uuid::new_v4(),
+        tenant_id: auth.tenant.id,
+        slug,
+        display_name: body.display_name,
+        description: body.description,
+        acr_value: body.acr_value,
+        root: body.root,
+        is_builtin: false,
+        enabled: body.enabled,
+        created_at: now,
+        updated_at: now,
+    };
+    admin.create_auth_flow(&flow).await?;
+    Ok((StatusCode::CREATED, Json(flow.into())))
+}
+
+/// Fetches a single authentication flow by slug.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/auth-flows/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Authentication flow slug")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Authentication flow", body = AuthFlowDto),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_auth_flow(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<Json<AuthFlowDto>, AppError> {
+    let slug = params
+        .get("slug")
+        .ok_or_else(|| DomainError::Validation("missing auth flow slug".into()))?;
+    let flow = match admin.get_auth_flow_by_slug(auth.tenant.id, slug).await? {
+        Some(f) => f,
+        None => rciam_application::builtin_flow(auth.tenant.id, slug)
+            .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?,
+    };
+    Ok(Json(flow.into()))
+}
+
+/// Updates an existing authentication flow by slug.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/auth-flows/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Authentication flow slug")
+    ),
+    request_body = UpsertAuthFlowRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Authentication flow updated", body = AuthFlowDto),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_auth_flow(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+    Json(body): Json<UpsertAuthFlowRequest>,
+) -> Result<Json<AuthFlowDto>, AppError> {
+    let slug = params
+        .get("slug")
+        .ok_or_else(|| DomainError::Validation("missing auth flow slug".into()))?;
+    let existing = admin
+        .get_auth_flow_by_slug(auth.tenant.id, slug)
+        .await?
+        .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
+    let flow = AuthFlow {
+        id: existing.id,
+        tenant_id: auth.tenant.id,
+        slug: body.slug.unwrap_or(existing.slug),
+        display_name: body.display_name,
+        description: body.description,
+        acr_value: body.acr_value,
+        root: body.root,
+        is_builtin: existing.is_builtin,
+        enabled: body.enabled,
+        created_at: existing.created_at,
+        updated_at: Utc::now(),
+    };
+    admin.update_auth_flow(&flow).await?;
+    Ok(Json(flow.into()))
+}
+
+/// Deletes a custom authentication flow by slug.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/auth-flows/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Authentication flow slug")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_auth_flow(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<StatusCode, AppError> {
+    let slug = params
+        .get("slug")
+        .ok_or_else(|| DomainError::Validation("missing auth flow slug".into()))?;
+    let existing = admin
+        .get_auth_flow_by_slug(auth.tenant.id, slug)
+        .await?
+        .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
+    admin.delete_auth_flow(auth.tenant.id, existing.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

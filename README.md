@@ -76,11 +76,20 @@ Token claim generation follows a two-stage pipeline so that local users, federat
    - **Native Fast-Path & Pre-Compiled CEL:** Each rule targets `access_token`, `id_token`, or `both`, with optional `required_scope` gating and `required` enforcement. `path` and `static` rules resolve directly without a scripting VM; `cel` rules are parsed and statically type-checked against `AuthContext` at save time, cached in memory (invalidated via `pg_notify`), and evaluated from the compiled AST. Reserved OAuth/OIDC claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `azp`, `cnf`, `act`) cannot be overridden.
    - **Admin UI & Dry-Run Testing:** The Admin Console (`Customization → Token Contracts`) includes an **Attribute Mapping Assistant** that discovers attributes from the local user store (`user.attributes.*`), federated IdPs (`attribute_mapping` & `upstream_claims.*`), tenant, client, and request metadata, plus a dry-run tester (`POST /admin/contracts/{slug}/test`).
 
+### Granular Audit Events & SIEM Integration
+
+All meaningful identity, authentication, MFA, session, token, client, federation, and administrative interactions emit strongly typed, PII-free audit events asynchronously (`AsyncAuditPublisher` over a bounded `mpsc` channel) without blocking request handlers:
+
+- **Correlation & Ordering:** `correlation_middleware` propagates `x-request-id`, W3C `traceparent` `trace_id`, `flow_id`, `session_id`, and `client_id` via `tokio::task_local!`, and events carry monotonic `sequence` numbers.
+- **Transport Abstraction:** `AuditTransportPublisher` and `AuditTransportConsumer` decouple event delivery from storage/brokers (`InMemoryAuditTransport` for tests, `ValkeyStreamsTransport` as the default durable provider).
+- **Built-in & External Consumers:** `StructuredAuditLogConsumer` logs ordered events to the `rciam::audit` tracing target, while external SIEM integrations can attach independent Valkey consumer groups. See [docs/audit-events.md](docs/audit-events.md) and [examples/audit-consumers/](examples/audit-consumers/) for details and runnable consumer examples.
+
 ## Technology
 
 - Rust 2024 edition (minimum Rust 1.88)
 - Tokio, Axum, Tower
 - PostgreSQL with SQLx migrations and connection pooling
+- Valkey Streams (`redis` client) for durable, ordered audit event streaming
 - Serde and Figment for serialization and layered configuration
 - `utoipa` for OpenAPI
 - `aws-lc-rs`, `jsonwebtoken`, and Argon2 for cryptographic and password-hashing operations

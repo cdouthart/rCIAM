@@ -1,10 +1,13 @@
 //! Application layer: use cases, discovery builders, and flow orchestration.
 
 pub mod admin;
+pub mod audit;
 pub mod auth_flow;
+pub mod auth_flow_engine;
 pub mod bootstrap;
 pub mod cache;
 pub mod cel;
+pub mod client_auth;
 pub mod contracts;
 pub mod dcr;
 pub mod discovery;
@@ -15,10 +18,19 @@ pub mod keys;
 pub mod mfa;
 pub mod registration;
 pub mod resources;
+pub mod session;
 pub mod tenant;
 
-pub use admin::AdminService;
-pub use auth_flow::{AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt};
+pub use admin::{AdminService, AdminSessionInfo};
+pub use auth_flow::{
+    AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt, PushAuthRequestInput,
+    PushAuthRequestOutcome,
+};
+pub use auth_flow_engine::{
+    AuthFlowEngine, BUILTIN_BROWSER_DEFAULT, BUILTIN_FEDERATED_ONLY, BUILTIN_LOCAL_MFA_REQUIRED,
+    FlowPrompt, FlowStepOutcome, IdpSummary, MfaEnrollmentSubmission, PromptOption, StartFlowInput,
+    StepSubmission, builtin_flow, list_builtin_flows,
+};
 pub use bootstrap::{
     BootstrapClient, BootstrapGroup, BootstrapIdp, BootstrapImportSummary, BootstrapManifest,
     BootstrapOidcIdpConfig, BootstrapTenant, BootstrapTenantSettings, BootstrapUser,
@@ -27,9 +39,10 @@ pub use cache::TtlCache;
 pub use contracts::{EvaluatedContractClaims, TokenContractService};
 pub use dcr::{DcrInput, DcrResult, DynamicClientRegistrationService};
 pub use discovery::{
-    DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_global_scopes,
+    DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_acr_values,
+    build_oidc_discovery_with_global_scopes,
 };
-pub use federation::FederationService;
+pub use federation::{FederationCallbackResult, FederationService};
 pub use grants::assertion::{JwtBearerGrantHandler, Saml2BearerGrantHandler};
 pub use grants::authorization_code::AuthorizationCodeGrantHandler;
 pub use grants::client_credentials::ClientCredentialsGrantHandler;
@@ -47,4 +60,5 @@ pub use registration::{
     RegisterOutcome, RegisterUserInput, RegistrationChallenge, RegistrationService,
 };
 pub use resources::{ResourcePolicyService, ValidatedResources};
+pub use session::{new_session, revoke_session_and_tokens, validate_and_touch_session};
 pub use tenant::TenantService;

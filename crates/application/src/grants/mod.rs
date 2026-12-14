@@ -14,22 +14,26 @@ use secrecy::SecretString;
 use serde::Serialize;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef,
+};
+use rciam_domain::models::client::{Client, ClientKind};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token_contract::ContractRef;
 use rciam_domain::models::user::User;
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
-    CimdResolver, ClientRepository, ResourceRepository, TokenRepository,
+    CimdResolver, ClientRepository, ResourceRepository, SessionRepository, TokenRepository,
 };
-use rciam_domain::values::ids::ClientId;
+use rciam_domain::values::ids::{ClientId, SessionId};
 use rciam_domain::values::oauth::{CodeVerifier, GrantType, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
-const JWT_BEARER_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-
+use crate::audit::NoopAuditPublisher;
 use crate::contracts::TokenContractService;
 use crate::hooks::HookPipeline;
+use crate::keys::KeyManagerService;
 use crate::resources::ResourcePolicyService;
 
 /// Normalized input to `/oauth/token` after inbound parsing.
@@ -126,6 +130,45 @@ impl GrantRegistry {
     }
 }
 
+/// Standard RFC 7662 OAuth 2.0 Token Introspection response.
+#[derive(Debug, Clone, Serialize)]
+pub struct IntrospectionResponse {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+}
+
+impl IntrospectionResponse {
+    #[must_use]
+    pub fn inactive() -> Self {
+        Self {
+            active: false,
+            scope: None,
+            client_id: None,
+            sub: None,
+            exp: None,
+            iat: None,
+            iss: None,
+            token_type: None,
+            sid: None,
+        }
+    }
+}
+
 /// Orchestrates client authentication, policy checks, and `GrantHandler` dispatch.
 #[derive(Clone)]
 pub struct TokenService {
@@ -136,6 +179,9 @@ pub struct TokenService {
     hasher: Arc<dyn SecretHasher>,
     registry: GrantRegistry,
     resource_policy: ResourcePolicyService,
+    sessions: Option<Arc<dyn SessionRepository>>,
+    keys: Option<KeyManagerService>,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl TokenService {
@@ -156,12 +202,33 @@ impl TokenService {
             hasher,
             registry,
             resource_policy: ResourcePolicyService::without_repo(),
+            sessions: None,
+            keys: None,
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
     pub fn with_resources(mut self, repo: Arc<dyn ResourceRepository>) -> Self {
         self.resource_policy = ResourcePolicyService::new(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_keys(mut self, keys: KeyManagerService) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -234,7 +301,12 @@ impl TokenService {
                 description: format!("unsupported grant_type '{}'", input.grant_type),
             })?;
 
-        handler
+        let grant_type_str = input.grant_type.to_string();
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        let client_id_for_audit = client.id.clone();
+        let dpop_bound = dpop_jkt.is_some();
+
+        let resp = handler
             .handle(TokenRequestContext {
                 tenant,
                 client,
@@ -255,7 +327,26 @@ impl TokenService {
                 assertion: input.assertion,
                 dpop_jkt,
             })
-            .await
+            .await?;
+
+        let scopes = resp
+            .scope
+            .as_deref()
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::client(&client_id_for_audit)),
+            AuditDetails::AccessTokenIssued {
+                client_id: client_id_for_audit,
+                user_id: None,
+                grant_type: grant_type_str,
+                scopes,
+                dpop_bound,
+            },
+        ));
+        Ok(resp)
     }
 
     /// Computes a deterministic time-bucketed `DPoP-Nonce` for `tenant`.
@@ -348,9 +439,189 @@ impl TokenService {
     /// Revokes a refresh token by raw token value (RFC 7009).
     pub async fn revoke_token(&self, tenant: &Tenant, raw_token: &str) -> Result<(), DomainError> {
         let token_hash = self.signer.sha256_hex(raw_token);
+        let existing = self
+            .tokens
+            .find_refresh_token_by_hash(tenant.id, &token_hash)
+            .await?;
         self.tokens
             .revoke_refresh_token_by_hash(tenant.id, &token_hash)
-            .await
+            .await?;
+        if let Some(record) = existing {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                Some(ActorRef::client(&record.client_id)),
+                AuditDetails::TokenRevoked {
+                    client_id: record.client_id,
+                    token_type_hint: Some("refresh_token".into()),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Introspects an access or refresh token (RFC 7662) and updates session activity.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn introspect_token(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+        client_secret: Option<&SecretString>,
+        client_assertion_type: Option<&str>,
+        client_assertion: Option<&str>,
+        raw_token: &str,
+        token_type_hint: Option<&str>,
+    ) -> Result<IntrospectionResponse, DomainError> {
+        let client = self
+            .clients
+            .find(tenant.id, client_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "unknown client".into(),
+            })?;
+        if !client.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client is disabled".into(),
+            });
+        }
+        let audiences = vec![
+            tenant.issuer.endpoint("/oauth/introspect"),
+            tenant.issuer.endpoint("/oauth/token"),
+            tenant.issuer.as_str().to_owned(),
+        ];
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        crate::client_auth::authenticate_client_with_audit(
+            &client,
+            client_secret,
+            client_assertion_type,
+            client_assertion,
+            &audiences,
+            self.hasher.as_ref(),
+            self.signer.as_ref(),
+            tenant_ref.clone(),
+            self.audit.as_ref(),
+        )
+        .await?;
+
+        let emit_introspect = |active: bool| {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref.clone(),
+                Some(ActorRef::client(&client.id)),
+                AuditDetails::TokenIntrospected {
+                    client_id: client.id.clone(),
+                    active,
+                },
+            ));
+        };
+
+        if token_type_hint != Some("access_token") {
+            let token_hash = self.signer.sha256_hex(raw_token);
+            if let Some(record) = self
+                .tokens
+                .find_refresh_token_by_hash(tenant.id, &token_hash)
+                .await?
+            {
+                let now = Utc::now();
+                if record.revoked_at.is_some()
+                    || record.used_at.is_some()
+                    || record.expires_at <= now
+                {
+                    emit_introspect(false);
+                    return Ok(IntrospectionResponse::inactive());
+                }
+                if let Some(sid) = record.session_id
+                    && let Some(sessions) = &self.sessions
+                    && crate::session::validate_and_touch_session(
+                        sessions.as_ref(),
+                        Some(self.tokens.as_ref()),
+                        tenant,
+                        sid,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    emit_introspect(false);
+                    return Ok(IntrospectionResponse::inactive());
+                }
+                emit_introspect(true);
+                return Ok(IntrospectionResponse {
+                    active: true,
+                    scope: Some(record.scope.to_space_delimited()),
+                    client_id: Some(record.client_id.as_str().to_owned()),
+                    sub: Some(record.user_id.as_uuid().to_string()),
+                    exp: Some(record.expires_at.timestamp()),
+                    iat: Some(record.created_at.timestamp()),
+                    iss: Some(tenant.issuer.as_str().to_owned()),
+                    token_type: Some("refresh_token".into()),
+                    sid: record.session_id.map(|s| s.as_uuid().to_string()),
+                });
+            }
+        }
+
+        if token_type_hint != Some("refresh_token")
+            && let Some(keys) = &self.keys
+        {
+            let jwks = keys.jwks_document(tenant.id).await?;
+            let effective =
+                maybe_decrypt_jwe_token(self.signer.as_ref(), keys, tenant.id, raw_token)
+                    .await
+                    .unwrap_or_else(|_| raw_token.to_owned());
+            if let Ok(claims) = self
+                .signer
+                .verify_bearer_jwt(&jwks.keys, &effective, tenant.issuer.as_str())
+                .await
+            {
+                let sid_str = claims
+                    .get("sid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                if let Some(ref sid_raw) = sid_str
+                    && let Ok(sid_uuid) = uuid::Uuid::parse_str(sid_raw)
+                    && let Some(sessions) = &self.sessions
+                    && crate::session::validate_and_touch_session(
+                        sessions.as_ref(),
+                        Some(self.tokens.as_ref()),
+                        tenant,
+                        SessionId::from_uuid(sid_uuid),
+                    )
+                    .await?
+                    .is_none()
+                {
+                    emit_introspect(false);
+                    return Ok(IntrospectionResponse::inactive());
+                }
+                emit_introspect(true);
+                return Ok(IntrospectionResponse {
+                    active: true,
+                    scope: claims
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    client_id: claims
+                        .get("client_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    sub: claims
+                        .get("sub")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    exp: claims.get("exp").and_then(serde_json::Value::as_i64),
+                    iat: claims.get("iat").and_then(serde_json::Value::as_i64),
+                    iss: claims
+                        .get("iss")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    token_type: Some("Bearer".into()),
+                    sid: sid_str,
+                });
+            }
+        }
+
+        emit_introspect(false);
+        Ok(IntrospectionResponse::inactive())
     }
 
     async fn authenticate_client(
@@ -359,68 +630,22 @@ impl TokenService {
         client: &Client,
         input: &TokenRequestInput,
     ) -> Result<(), DomainError> {
-        match client.auth_method {
-            ClientAuthMethod::None => {
-                if client.kind != ClientKind::Public {
-                    return Err(DomainError::OAuth {
-                        code: OAuthErrorCode::InvalidClient,
-                        description: "confidential client requires authentication".into(),
-                    });
-                }
-                Ok(())
-            }
-            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost => {
-                let provided = input
-                    .client_secret
-                    .as_ref()
-                    .ok_or_else(|| DomainError::OAuth {
-                        code: OAuthErrorCode::InvalidClient,
-                        description: "client_secret is required".into(),
-                    })?;
-                let stored_hash =
-                    client
-                        .secret_hash
-                        .as_ref()
-                        .ok_or_else(|| DomainError::OAuth {
-                            code: OAuthErrorCode::InvalidClient,
-                            description: "client has no configured secret".into(),
-                        })?;
-                if !self.hasher.verify_secret(provided, stored_hash).await? {
-                    return Err(DomainError::OAuth {
-                        code: OAuthErrorCode::InvalidClient,
-                        description: "invalid client credentials".into(),
-                    });
-                }
-                Ok(())
-            }
-            ClientAuthMethod::PrivateKeyJwt => {
-                if input.client_assertion_type.as_deref() != Some(JWT_BEARER_ASSERTION_TYPE) {
-                    return Err(DomainError::OAuth {
-                        code: OAuthErrorCode::InvalidClient,
-                        description: "invalid or missing client_assertion_type".into(),
-                    });
-                }
-                let assertion =
-                    input
-                        .client_assertion
-                        .as_deref()
-                        .ok_or_else(|| DomainError::OAuth {
-                            code: OAuthErrorCode::InvalidClient,
-                            description: "client_assertion is required".into(),
-                        })?;
-                let jwks = client.jwks.as_ref().ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidClient,
-                    description: "client has no registered JWKS for private_key_jwt".into(),
-                })?;
-                let audiences = vec![
-                    tenant.issuer.endpoint("/oauth/token"),
-                    tenant.issuer.as_str().to_owned(),
-                ];
-                self.signer
-                    .verify_private_key_jwt(jwks, assertion, &client.id, &audiences)
-                    .await
-            }
-        }
+        let audiences = vec![
+            tenant.issuer.endpoint("/oauth/token"),
+            tenant.issuer.as_str().to_owned(),
+        ];
+        crate::client_auth::authenticate_client_with_audit(
+            client,
+            input.client_secret.as_ref(),
+            input.client_assertion_type.as_deref(),
+            input.client_assertion.as_deref(),
+            &audiences,
+            self.hasher.as_ref(),
+            self.signer.as_ref(),
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            self.audit.as_ref(),
+        )
+        .await
     }
 }
 
@@ -564,6 +789,32 @@ pub async fn verify_dpop_resource_binding(
         });
     }
 
+    Ok(())
+}
+
+/// Populates `sid`, `amr`, and `acr` claims in an ID token JSON object from the session.
+pub async fn populate_session_claims_in_id_token(
+    sessions: Option<&dyn rciam_domain::ports::repositories::SessionRepository>,
+    tenant_id: rciam_domain::values::ids::TenantId,
+    session_id: Option<rciam_domain::values::ids::SessionId>,
+    id_claims: &mut serde_json::Value,
+) -> Result<(), DomainError> {
+    let Some(sid) = session_id else {
+        return Ok(());
+    };
+    if let Some(obj) = id_claims.as_object_mut() {
+        obj.insert("sid".into(), serde_json::json!(sid.as_uuid().to_string()));
+        if let Some(repo) = sessions
+            && let Some(session) = repo.find_by_id(tenant_id, sid).await?
+        {
+            if !session.amr.is_empty() {
+                obj.insert("amr".into(), serde_json::json!(session.amr));
+            }
+            if let Some(acr) = session.acr {
+                obj.insert("acr".into(), serde_json::Value::String(acr));
+            }
+        }
+    }
     Ok(())
 }
 

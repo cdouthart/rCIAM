@@ -3,15 +3,32 @@ mod state;
 mod workers;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use sqlx::postgres::PgPoolOptions;
+use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use rciam_adapters_inbound::build_router;
+use rciam_adapters_outbound::{
+    InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
+    ValkeyStreamsConfig, ValkeyStreamsTransport,
+};
+use rciam_application::audit::{
+    AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
+};
+use rciam_domain::ports::audit::{
+    AuditPublisher, AuditTransportConsumer, AuditTransportPublisher, PiiHasher,
+};
+use rciam_domain::ports::mfa::EmailSender;
+use secrecy::SecretString;
 
-use crate::config::{AppConfig, load_bootstrap_manifest};
+use crate::config::{
+    AppConfig, AuditTransportKind, EmailTransportKind, SmtpTlsModeConfig, load_bootstrap_manifest,
+};
 use crate::state::AppState;
+use crate::workers::AuditWorkerConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -29,8 +46,12 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!("../../migrations").run(&pool).await?;
     tracing::info!("database migrations applied");
 
-    workers::spawn_workers(pool.clone());
-    let state = AppState::new(pool);
+    let shutdown = CancellationToken::new();
+    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg).await?;
+
+    let worker_handles = workers::spawn_workers(pool.clone(), audit_workers, shutdown.clone());
+    let email_sender = build_email_sender(&cfg)?;
+    let state = AppState::new_with_audit_and_email(pool, audit_publisher, pii_hasher, email_sender);
 
     if let Some(bootstrap) = &cfg.bootstrap
         && bootstrap.enabled
@@ -46,8 +67,160 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(cfg.server.bind_addr).await?;
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
-    axum::serve(listener, app).await?;
+    let server_shutdown = shutdown.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            server_shutdown.cancel();
+        })
+        .await?;
+
+    shutdown.cancel();
+    for handle in worker_handles {
+        if let Err(err) = handle.await {
+            tracing::warn!(error = %err, "background worker task panicked");
+        }
+    }
     Ok(())
+}
+
+fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
+    match cfg.email.transport {
+        EmailTransportKind::Logging => {
+            tracing::info!("email transport: logging");
+            Ok(Arc::new(LoggingEmailSender::new()))
+        }
+        EmailTransportKind::Smtp => {
+            let tls = match cfg.email.smtp.tls {
+                SmtpTlsModeConfig::None => SmtpTlsMode::None,
+                SmtpTlsModeConfig::StartTls => SmtpTlsMode::StartTls,
+                SmtpTlsModeConfig::Tls => SmtpTlsMode::Tls,
+            };
+            tracing::info!(
+                host = %cfg.email.smtp.host,
+                port = cfg.email.smtp.port,
+                tls = ?cfg.email.smtp.tls,
+                from = %cfg.email.from_address,
+                "email transport: smtp"
+            );
+            let sender = SmtpEmailSender::new(SmtpEmailConfig {
+                host: cfg.email.smtp.host.clone(),
+                port: cfg.email.smtp.port,
+                username: cfg.email.smtp.username.clone(),
+                password: cfg.email.smtp.password.clone().map(SecretString::from),
+                from_address: cfg.email.from_address.clone(),
+                from_name: cfg.email.from_name.clone(),
+                tls,
+            })?;
+            Ok(Arc::new(sender))
+        }
+    }
+}
+
+async fn build_audit_pipeline(
+    cfg: &AppConfig,
+) -> anyhow::Result<(
+    Arc<dyn AuditPublisher>,
+    Arc<dyn PiiHasher>,
+    Option<AuditWorkerConfig>,
+)> {
+    if !cfg.audit.enabled {
+        tracing::info!("audit event pipeline disabled");
+        return Ok((
+            Arc::new(NoopAuditPublisher),
+            Arc::new(HmacPiiHasher::ephemeral()),
+            None,
+        ));
+    }
+
+    let pii_hasher: Arc<dyn PiiHasher> = if cfg.audit.pii_hmac_secret.is_empty() {
+        tracing::warn!(
+            "audit.pii_hmac_secret is empty; using ephemeral per-process HMAC key for PII hashing"
+        );
+        Arc::new(HmacPiiHasher::ephemeral())
+    } else {
+        Arc::new(HmacPiiHasher::new(cfg.audit.pii_hmac_secret.as_bytes()))
+    };
+
+    let (publisher, receiver) =
+        AsyncAuditPublisher::new(cfg.audit.channel_capacity, pii_hasher.clone());
+    let audit_publisher: Arc<dyn AuditPublisher> = Arc::new(publisher);
+
+    let (transport_pub, consumer_transport): (
+        Arc<dyn AuditTransportPublisher>,
+        Option<Arc<dyn AuditTransportConsumer>>,
+    ) = match cfg.audit.transport {
+        AuditTransportKind::InMemory => {
+            let transport = Arc::new(InMemoryAuditTransport::new(cfg.audit.channel_capacity));
+            let consumer = cfg
+                .audit
+                .built_in_consumer_enabled
+                .then(|| transport.clone() as Arc<dyn AuditTransportConsumer>);
+            (transport, consumer)
+        }
+        AuditTransportKind::ValkeyStreams => {
+            let valkey_cfg = ValkeyStreamsConfig {
+                stream_key: cfg.audit.valkey.stream_key.clone(),
+                max_len: cfg.audit.valkey.max_len,
+                ..ValkeyStreamsConfig::default()
+            };
+            let transport =
+                Arc::new(ValkeyStreamsTransport::connect(&cfg.audit.valkey.url, valkey_cfg).await?);
+            let consumer = cfg
+                .audit
+                .built_in_consumer_enabled
+                .then(|| transport.clone() as Arc<dyn AuditTransportConsumer>);
+            (transport, consumer)
+        }
+    };
+
+    tracing::info!(
+        transport = ?cfg.audit.transport,
+        channel_capacity = cfg.audit.channel_capacity,
+        built_in_consumer_enabled = cfg.audit.built_in_consumer_enabled,
+        "audit event pipeline configured"
+    );
+
+    let dispatcher = AuditDispatcher::new(receiver, transport_pub);
+    let audit_workers = AuditWorkerConfig {
+        dispatcher,
+        consumer_transport,
+        consumer_group: cfg.audit.valkey.consumer_group.clone(),
+        consumer_name: format!("rciam-server-{}", std::process::id()),
+    };
+
+    Ok((audit_publisher, pii_hasher, Some(audit_workers)))
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %err, "failed to listen for Ctrl+C");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown signal received");
 }
 
 async fn connect_with_retry(url: &str, max_connections: u32) -> anyhow::Result<sqlx::PgPool> {

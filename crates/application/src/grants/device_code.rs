@@ -6,9 +6,13 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef,
+};
 use rciam_domain::models::consent::{ConsentDecision, UserConsent};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::{DeviceCodeRecord, DeviceCodeStatus, RefreshTokenRecord};
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{
     ClientRepository, ConsentRepository, ResourceRepository, SessionRepository, TokenRepository,
@@ -17,6 +21,7 @@ use rciam_domain::ports::repositories::{
 use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
+use crate::audit::NoopAuditPublisher;
 use crate::contracts::TokenContractService;
 use crate::grants::{
     GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
@@ -54,6 +59,7 @@ pub struct DeviceAuthorizationService {
     consents: Option<Arc<dyn ConsentRepository>>,
     resources: Option<Arc<dyn ResourceRepository>>,
     signer: Arc<dyn TokenSigner>,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl DeviceAuthorizationService {
@@ -71,7 +77,14 @@ impl DeviceAuthorizationService {
             consents: None,
             resources: None,
             signer,
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
@@ -173,12 +186,22 @@ impl DeviceAuthorizationService {
             resources,
             status: DeviceCodeStatus::Pending,
             user_id: None,
+            session_id: None,
             expires_at: now + Duration::seconds(600),
             last_polled_at: None,
             interval_secs: interval,
             created_at: now,
         };
         self.tokens.save_device_code(&record).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::client(&record.client_id)),
+            AuditDetails::DeviceCodeIssued {
+                client_id: record.client_id.clone(),
+                scopes: record.scope.iter().map(ToString::to_string).collect(),
+            },
+        ));
 
         let verification_uri = tenant.issuer.endpoint("/oauth/device");
         let verification_uri_complete = format!("{verification_uri}?user_code={user_code}");
@@ -200,14 +223,17 @@ impl DeviceAuthorizationService {
         user_code: &str,
         approved: bool,
     ) -> Result<DeviceConsentOutcome, DomainError> {
-        let session = self
-            .sessions
-            .find_active(tenant.id, session_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "active session required to authorize device".into(),
-            })?;
+        let session = crate::session::validate_and_touch_session(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant,
+            session_id,
+        )
+        .await?
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "active session required to authorize device".into(),
+        })?;
 
         let normalized = user_code.trim().to_ascii_uppercase();
         let record = self
@@ -217,7 +243,13 @@ impl DeviceAuthorizationService {
 
         let updated = self
             .tokens
-            .authorize_device_code(tenant.id, &normalized, session.user_id, approved)
+            .authorize_device_code(
+                tenant.id,
+                &normalized,
+                session.user_id,
+                Some(session.id),
+                approved,
+            )
             .await?;
 
         if !updated {
@@ -259,6 +291,20 @@ impl DeviceAuthorizationService {
             }
             None => (ClientId::parse("unknown")?, ScopeSet::default()),
         };
+
+        self.audit.publish(AuditEventDraft::new(
+            if approved {
+                AuditOutcome::Success
+            } else {
+                AuditOutcome::Denied
+            },
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(session.user_id)),
+            AuditDetails::DeviceCodeAuthorized {
+                client_id: client_id.clone(),
+                user_id: session.user_id,
+            },
+        ));
 
         Ok(DeviceConsentOutcome {
             user_id: session.user_id,
@@ -427,6 +473,11 @@ impl GrantHandler for DeviceCodeGrantHandler {
             "tenant_slug": ctx.tenant.slug.as_str(),
             "scope": scope_str,
         });
+        if let Some(sid) = record.session_id
+            && let Some(obj) = access_claims.as_object_mut()
+        {
+            obj.insert("sid".into(), serde_json::json!(sid.as_uuid().to_string()));
+        }
         if ctx.tenant.settings.include_groups_in_access_token
             && let Some(obj) = access_claims.as_object_mut()
         {
@@ -462,6 +513,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
                     tenant_id: ctx.tenant.id,
                     client_id: ctx.client.id,
                     user_id: user.id,
+                    session_id: record.session_id,
                     scope: record.scope,
                     dpop_jkt: ctx.dpop_jkt,
                     resources: effective_resources,

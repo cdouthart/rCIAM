@@ -212,6 +212,31 @@ impl Default for DpopPolicy {
     }
 }
 
+const fn default_par_ttl_secs() -> u64 {
+    90
+}
+
+/// Per-tenant policy governing RFC 9126 Pushed Authorization Requests (PAR).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub require_pushed_authorization_requests: bool,
+    #[serde(default = "default_par_ttl_secs")]
+    pub request_uri_ttl_secs: u64,
+}
+
+impl Default for ParPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            require_pushed_authorization_requests: false,
+            request_uri_ttl_secs: default_par_ttl_secs(),
+        }
+    }
+}
+
 fn default_dcr_initial_scope() -> String {
     "rciam:dcr".into()
 }
@@ -565,6 +590,224 @@ const fn default_signing_algorithm() -> SigningAlgorithm {
     SigningAlgorithm::EdDSA
 }
 
+/// Default absolute maximum session TTL: 12 hours (43,200 seconds).
+pub const DEFAULT_SESSION_MAX_TTL_SECS: u64 = 43_200;
+
+const fn default_session_max_ttl_secs() -> u64 {
+    DEFAULT_SESSION_MAX_TTL_SECS
+}
+
+/// Per-tenant user session lifetime and inactivity policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPolicy {
+    /// Absolute maximum lifetime of a session in seconds (default: 43,200 = 12 hours).
+    #[serde(default = "default_session_max_ttl_secs")]
+    pub max_ttl_secs: u64,
+    /// Optional inactivity timeout in seconds. When set, sessions with no activity
+    /// (refresh, introspection, userinfo, authorize, account actions) within this window
+    /// are invalidated.
+    #[serde(default)]
+    pub inactivity_timeout_secs: Option<u64>,
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            max_ttl_secs: default_session_max_ttl_secs(),
+            inactivity_timeout_secs: None,
+        }
+    }
+}
+
+impl SessionPolicy {
+    /// Validates the session policy configuration.
+    pub fn validate_policy(&self) -> Result<(), String> {
+        if self.max_ttl_secs == 0 {
+            return Err("session_policy.max_ttl_secs must be greater than 0".into());
+        }
+        if let Some(inactivity) = self.inactivity_timeout_secs
+            && inactivity == 0
+        {
+            return Err("session_policy.inactivity_timeout_secs must be greater than 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// Visual theme preset for tenant-branded authentication pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Modern,
+    Minimal,
+    Corporate,
+}
+
+/// Color scheme mode for tenant-branded authentication pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// Page layout style for tenant-branded authentication pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLayout {
+    #[default]
+    Centered,
+    SplitScreen,
+}
+
+/// Border radius scale for UI components on tenant-branded pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderRadiusScale {
+    Sharp,
+    #[default]
+    Rounded,
+    Pill,
+}
+
+/// Font family category for tenant-branded authentication pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFamily {
+    #[default]
+    System,
+    Sans,
+    Serif,
+    Mono,
+}
+
+/// Per-tenant branding and theme configuration for hosted authentication UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TenantBranding {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub logo_url: Option<String>,
+    #[serde(default)]
+    pub logo_alt: Option<String>,
+    #[serde(default)]
+    pub favicon_url: Option<String>,
+    #[serde(default)]
+    pub tagline: Option<String>,
+    #[serde(default)]
+    pub support_url: Option<String>,
+    #[serde(default)]
+    pub privacy_url: Option<String>,
+    #[serde(default)]
+    pub terms_url: Option<String>,
+    #[serde(default)]
+    pub footer_text: Option<String>,
+    #[serde(default)]
+    pub preset: ThemePreset,
+    #[serde(default)]
+    pub color_mode: ColorMode,
+    #[serde(default)]
+    pub layout: AuthLayout,
+    #[serde(default)]
+    pub primary_color: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub surface_color: Option<String>,
+    #[serde(default)]
+    pub text_color: Option<String>,
+    #[serde(default)]
+    pub border_radius: BorderRadiusScale,
+    #[serde(default)]
+    pub font_family: FontFamily,
+}
+
+fn validate_branding_url(field: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("branding.{field} must not be empty or whitespace"));
+    }
+
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return Err(format!(
+                "branding.{field} must not be a protocol-relative URL"
+            ));
+        }
+        return Ok(());
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("branding.{field} must be a valid https:// URL, http://localhost URL, or relative / path"))?;
+
+    match parsed.scheme() {
+        "https" if parsed.has_host() => Ok(()),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => Ok(()),
+            Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => Ok(()),
+            _ => Err(format!(
+                "branding.{field} only allows http:// for localhost or 127.0.0.1"
+            )),
+        },
+        scheme => Err(format!(
+            "branding.{field} has disallowed URL scheme '{scheme}'"
+        )),
+    }
+}
+
+fn validate_hex_color(field: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    let Some(hex) = trimmed.strip_prefix('#') else {
+        return Err(format!(
+            "branding.{field} must be a valid CSS hex color (#RGB, #RRGGBB, or #RRGGBBAA)"
+        ));
+    };
+    if !matches!(hex.len(), 3 | 6 | 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "branding.{field} must be a valid CSS hex color (#RGB, #RRGGBB, or #RRGGBBAA)"
+        ));
+    }
+    Ok(())
+}
+
+impl TenantBranding {
+    /// Validates all URL and CSS hex color fields in the branding configuration.
+    pub fn validate(&self) -> Result<(), String> {
+        let url_fields = [
+            ("logo_url", self.logo_url.as_deref()),
+            ("favicon_url", self.favicon_url.as_deref()),
+            ("support_url", self.support_url.as_deref()),
+            ("privacy_url", self.privacy_url.as_deref()),
+            ("terms_url", self.terms_url.as_deref()),
+        ];
+        for (field, value) in url_fields {
+            if let Some(v) = value {
+                validate_branding_url(field, v)?;
+            }
+        }
+
+        let color_fields = [
+            ("primary_color", self.primary_color.as_deref()),
+            ("accent_color", self.accent_color.as_deref()),
+            ("background_color", self.background_color.as_deref()),
+            ("surface_color", self.surface_color.as_deref()),
+            ("text_color", self.text_color.as_deref()),
+        ];
+        for (field, value) in color_fields {
+            if let Some(v) = value {
+                validate_hex_color(field, v)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantSettings {
     pub access_token_ttl_secs: u64,
@@ -597,13 +840,21 @@ pub struct TenantSettings {
     #[serde(default)]
     pub dpop: DpopPolicy,
     #[serde(default)]
+    pub par: ParPolicy,
+    #[serde(default)]
     pub dcr: DynamicClientRegistrationPolicy,
     #[serde(default)]
     pub self_registration: SelfRegistrationPolicy,
     #[serde(default)]
     pub password_policy: PasswordPolicy,
     #[serde(default)]
+    pub session_policy: SessionPolicy,
+    #[serde(default)]
+    pub branding: TenantBranding,
+    #[serde(default)]
     pub default_token_contract: Option<ContractRef>,
+    #[serde(default)]
+    pub default_auth_flow_slug: Option<String>,
     #[serde(default)]
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
@@ -636,10 +887,14 @@ impl Default for TenantSettings {
             cimd: CimdPolicy::default(),
             token_exchange: TokenExchangePolicy::default(),
             dpop: DpopPolicy::default(),
+            par: ParPolicy::default(),
             dcr: DynamicClientRegistrationPolicy::default(),
             self_registration: SelfRegistrationPolicy::default(),
             password_policy: PasswordPolicy::default(),
+            session_policy: SessionPolicy::default(),
+            branding: TenantBranding::default(),
             default_token_contract: None,
+            default_auth_flow_slug: None,
             attributes: serde_json::Map::new(),
         }
     }
@@ -711,5 +966,102 @@ mod tests {
         assert!(ip_matches_cidr(v6, "2001:db8::/32").unwrap());
         assert!(!ip_matches_cidr(v6, "2001:db9::/32").unwrap());
         assert!(validate_cidr("not-a-cidr").is_err());
+    }
+
+    #[test]
+    fn session_policy_defaults_to_12_hours_and_validates() {
+        let policy = SessionPolicy::default();
+        assert_eq!(policy.max_ttl_secs, 43_200);
+        assert_eq!(policy.inactivity_timeout_secs, None);
+        assert!(policy.validate_policy().is_ok());
+
+        let zero_ttl = SessionPolicy {
+            max_ttl_secs: 0,
+            inactivity_timeout_secs: None,
+        };
+        assert!(zero_ttl.validate_policy().is_err());
+
+        let zero_idle = SessionPolicy {
+            max_ttl_secs: 3600,
+            inactivity_timeout_secs: Some(0),
+        };
+        assert!(zero_idle.validate_policy().is_err());
+    }
+
+    #[test]
+    fn tenant_branding_defaults_and_backward_compatible_deserialization() {
+        let branding = TenantBranding::default();
+        assert_eq!(branding.preset, ThemePreset::Modern);
+        assert_eq!(branding.color_mode, ColorMode::Auto);
+        assert_eq!(branding.layout, AuthLayout::Centered);
+        assert_eq!(branding.border_radius, BorderRadiusScale::Rounded);
+        assert_eq!(branding.font_family, FontFamily::System);
+        assert!(branding.validate().is_ok());
+
+        let json = serde_json::to_string(&branding).unwrap();
+        let roundtrip: TenantBranding = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, branding);
+
+        let partial: TenantBranding =
+            serde_json::from_str(r#"{"preset":"corporate","layout":"split_screen"}"#).unwrap();
+        assert_eq!(partial.preset, ThemePreset::Corporate);
+        assert_eq!(partial.layout, AuthLayout::SplitScreen);
+        assert_eq!(partial.color_mode, ColorMode::Auto);
+
+        // Omit `branding` completely from TenantSettings JSON
+        let mut settings_value = serde_json::to_value(TenantSettings::default()).unwrap();
+        settings_value.as_object_mut().unwrap().remove("branding");
+        let deserialized: TenantSettings = serde_json::from_value(settings_value).unwrap();
+        assert_eq!(deserialized.branding, TenantBranding::default());
+    }
+
+    #[test]
+    fn tenant_branding_validates_urls_and_hex_colors() {
+        let valid = TenantBranding {
+            logo_url: Some("https://cdn.example.com/logo.svg".into()),
+            favicon_url: Some("/assets/favicon.ico".into()),
+            support_url: Some("http://localhost:3000/support".into()),
+            privacy_url: Some("http://127.0.0.1:8080/privacy".into()),
+            terms_url: Some("https://example.com/terms".into()),
+            primary_color: Some("#0af".into()),
+            accent_color: Some("#1A2b3C".into()),
+            background_color: Some("#11223344".into()),
+            surface_color: Some("#ffffff".into()),
+            text_color: Some("#000".into()),
+            ..TenantBranding::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid_urls = [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "http://example.com/logo.png",
+            "http://localhost.evil.com/logo.png",
+            "//evil.com/logo.png",
+            "   ",
+            "",
+        ];
+        for bad_url in invalid_urls {
+            let b = TenantBranding {
+                logo_url: Some(bad_url.into()),
+                ..TenantBranding::default()
+            };
+            assert!(b.validate().is_err(), "expected error for url '{bad_url}'");
+        }
+
+        let invalid_colors = [
+            "red", "123456", "#12", "#1234", "#12345", "#1234567", "#GGGGGG", "",
+        ];
+        for bad_color in invalid_colors {
+            let b = TenantBranding {
+                primary_color: Some(bad_color.into()),
+                ..TenantBranding::default()
+            };
+            assert!(
+                b.validate().is_err(),
+                "expected error for color '{bad_color}'"
+            );
+        }
     }
 }

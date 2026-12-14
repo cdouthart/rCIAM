@@ -1,0 +1,2723 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, LoginMethod, MfaFactor, TenantRef,
+};
+use rciam_domain::models::auth_context::{AuthContext, HookStage};
+use rciam_domain::models::auth_flow::{
+    AuthFlow, AuthFlowSession, AuthenticatorConfig, AuthenticatorKind, FlowCondition, FlowNode,
+    MfaEnforcement, PromptField, ScriptStepConfig, StepRequirement,
+};
+use rciam_domain::models::federation::FederationProtocol;
+use rciam_domain::models::mfa::{MfaMethod, TotpEnrollment};
+use rciam_domain::models::session::Session;
+use rciam_domain::models::tenant::Tenant;
+use rciam_domain::models::token_contract::ClaimType;
+use rciam_domain::models::user::User;
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
+use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
+use rciam_domain::ports::repositories::{
+    AuthFlowRepository, AuthFlowSessionRepository, ClientRepository, MfaRepository,
+    PasskeyRepository, SessionRepository, UserRepository,
+};
+use rciam_domain::values::ids::{ClientId, TenantId, UserId};
+use rciam_domain::values::web::EmailAddress;
+
+use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
+use crate::cel::{compile_cel, eval_cel};
+use crate::federation::{FederationCallbackResult, FederationService};
+use crate::hooks::HookPipeline;
+
+pub const BUILTIN_BROWSER_DEFAULT: &str = "browser-default";
+pub const BUILTIN_LOCAL_MFA_REQUIRED: &str = "local-mfa-required";
+pub const BUILTIN_FEDERATED_ONLY: &str = "federated-only";
+
+/// Input to start a new authentication flow session.
+#[derive(Debug, Clone, Default)]
+pub struct StartFlowInput {
+    pub client_id: Option<ClientId>,
+    pub acr_values: Option<String>,
+    pub required_tags: BTreeMap<String, String>,
+    pub return_to: Option<String>,
+}
+
+/// Summary of an enabled Identity Provider offered in an `IdentityProvider` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdpSummary {
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: FederationProtocol,
+}
+
+/// A single eligible authenticator option presented at the current step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptOption {
+    pub node_id: String,
+    pub kind: AuthenticatorKind,
+    pub config: AuthenticatorConfig,
+    #[serde(default)]
+    pub available_idps: Vec<IdpSummary>,
+    #[serde(default)]
+    pub prompt_fields: Vec<PromptField>,
+    #[serde(default)]
+    pub mfa_methods: Vec<MfaMethod>,
+}
+
+/// Prompt payload returned to `api-ui` when user interaction is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowPrompt {
+    pub flow_session_id: Uuid,
+    pub flow_slug: String,
+    pub node_id: String,
+    pub options: Vec<PromptOption>,
+    #[serde(default)]
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Result of starting, inspecting, advancing, or resuming an authentication flow.
+#[derive(Debug, Clone)]
+pub enum FlowStepOutcome {
+    Prompt(FlowPrompt),
+    Redirect(String),
+    Completed(Session),
+}
+
+/// Action for an `MfaEnrollment` step submission.
+#[derive(Debug, Clone)]
+pub enum MfaEnrollmentSubmission {
+    StartTotp,
+    ConfirmTotp { code: String },
+}
+
+/// User submission for a single flow step.
+#[derive(Debug, Clone)]
+pub enum StepSubmission {
+    Identifier {
+        email: EmailAddress,
+    },
+    Password {
+        email: EmailAddress,
+        password: SecretString,
+    },
+    Passkey {
+        ceremony_id: Uuid,
+        rp_id: String,
+        rp_origin: String,
+        response: serde_json::Value,
+    },
+    IdentityProvider {
+        idp_slug: String,
+        return_to: Option<String>,
+    },
+    Totp {
+        code: String,
+    },
+    EmailOtp {
+        code: Option<String>,
+    },
+    MfaEnrollment(MfaEnrollmentSubmission),
+    CustomScript {
+        inputs: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+/// Orchestrates dynamic, graph-based authentication flows.
+#[derive(Clone)]
+pub struct AuthFlowEngine {
+    flows: Arc<dyn AuthFlowRepository>,
+    flow_sessions: Arc<dyn AuthFlowSessionRepository>,
+    clients: Arc<dyn ClientRepository>,
+    users: Arc<dyn UserRepository>,
+    sessions: Arc<dyn SessionRepository>,
+    federation: FederationService,
+    mfa_repo: Arc<dyn MfaRepository>,
+    passkey_repo: Arc<dyn PasskeyRepository>,
+    totp: Arc<dyn TotpProvider>,
+    email_sender: Arc<dyn EmailSender>,
+    passkeys: Arc<dyn PasskeyProvider>,
+    signer: Arc<dyn TokenSigner>,
+    hasher: Arc<dyn SecretHasher>,
+    hooks: HookPipeline,
+    audit: Arc<dyn AuditPublisher>,
+    pii_hasher: Arc<dyn PiiHasher>,
+}
+
+impl AuthFlowEngine {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        flows: Arc<dyn AuthFlowRepository>,
+        flow_sessions: Arc<dyn AuthFlowSessionRepository>,
+        clients: Arc<dyn ClientRepository>,
+        users: Arc<dyn UserRepository>,
+        sessions: Arc<dyn SessionRepository>,
+        federation: FederationService,
+        mfa_repo: Arc<dyn MfaRepository>,
+        passkey_repo: Arc<dyn PasskeyRepository>,
+        totp: Arc<dyn TotpProvider>,
+        email_sender: Arc<dyn EmailSender>,
+        passkeys: Arc<dyn PasskeyProvider>,
+        signer: Arc<dyn TokenSigner>,
+        hasher: Arc<dyn SecretHasher>,
+        hooks: HookPipeline,
+    ) -> Self {
+        Self {
+            flows,
+            flow_sessions,
+            clients,
+            users,
+            sessions,
+            federation,
+            mfa_repo,
+            passkey_repo,
+            totp,
+            email_sender,
+            passkeys,
+            signer,
+            hasher,
+            hooks,
+            audit: Arc::new(NoopAuditPublisher),
+            pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pii_hasher(mut self, pii_hasher: Arc<dyn PiiHasher>) -> Self {
+        self.pii_hasher = pii_hasher;
+        self
+    }
+
+    /// Resolves the `AuthFlow` to execute using priority:
+    /// `acr_values` -> `Client.auth_flow_slug` -> `TenantSettings.default_auth_flow_slug` -> `browser-default`.
+    pub async fn resolve_flow(
+        &self,
+        tenant: &Tenant,
+        client_id: Option<&ClientId>,
+        acr_values: Option<&str>,
+    ) -> Result<AuthFlow, DomainError> {
+        // 1. Check acr_values (space-delimited) against tenant flows then built-in flows.
+        if let Some(acr_raw) = acr_values {
+            let tenant_flows = self.flows.list_for_tenant(tenant.id).await?;
+            let builtins = list_builtin_flows(tenant.id);
+            for requested_acr in acr_raw.split_whitespace() {
+                if let Some(flow) = tenant_flows
+                    .iter()
+                    .find(|f| f.enabled && f.acr_value.as_deref() == Some(requested_acr))
+                {
+                    return Ok(flow.clone());
+                }
+                if let Some(flow) = builtins
+                    .iter()
+                    .find(|f| f.enabled && f.acr_value.as_deref() == Some(requested_acr))
+                {
+                    return Ok(flow.clone());
+                }
+            }
+        }
+
+        // 2. Check Client.auth_flow_slug.
+        if let Some(cid) = client_id
+            && let Some(client) = self.clients.find(tenant.id, cid).await?
+            && let Some(slug) = client.auth_flow_slug.as_deref()
+            && let Some(flow) = self.find_flow_by_slug(tenant.id, slug).await?
+        {
+            return Ok(flow);
+        }
+
+        // 3. Check TenantSettings.default_auth_flow_slug.
+        if let Some(slug) = tenant.settings.default_auth_flow_slug.as_deref()
+            && let Some(flow) = self.find_flow_by_slug(tenant.id, slug).await?
+        {
+            return Ok(flow);
+        }
+
+        // 4. Fallback to browser-default.
+        self.find_flow_by_slug(tenant.id, BUILTIN_BROWSER_DEFAULT)
+            .await?
+            .ok_or_else(|| DomainError::Internal("missing built-in browser-default flow".into()))
+    }
+
+    async fn find_flow_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<AuthFlow>, DomainError> {
+        if let Some(flow) = self.flows.find_by_slug(tenant_id, slug).await?
+            && flow.enabled
+        {
+            return Ok(Some(flow));
+        }
+        Ok(builtin_flow(tenant_id, slug))
+    }
+
+    async fn find_flow_by_id_or_slug(
+        &self,
+        tenant_id: TenantId,
+        flow_id: Uuid,
+        flow_slug: &str,
+    ) -> Result<AuthFlow, DomainError> {
+        if let Some(flow) = self.flows.find_by_id(tenant_id, flow_id).await? {
+            return Ok(flow);
+        }
+        if let Some(flow) = self.flows.find_by_slug(tenant_id, flow_slug).await? {
+            return Ok(flow);
+        }
+        builtin_flow(tenant_id, flow_slug)
+            .ok_or_else(|| DomainError::Validation(format!("auth flow '{flow_slug}' not found")))
+    }
+
+    /// Starts a new `AuthFlowSession` and returns the initial prompt (or immediate completion).
+    pub async fn start_flow(
+        &self,
+        tenant: &Tenant,
+        input: StartFlowInput,
+    ) -> Result<FlowStepOutcome, DomainError> {
+        let flow = self
+            .resolve_flow(
+                tenant,
+                input.client_id.as_ref(),
+                input.acr_values.as_deref(),
+            )
+            .await?;
+
+        let now = Utc::now();
+        let mut flow_session = AuthFlowSession {
+            id: Uuid::new_v4(),
+            tenant_id: tenant.id,
+            flow_id: flow.id,
+            flow_slug: flow.slug.clone(),
+            user_id: None,
+            current_node_id: None,
+            completed_nodes: Vec::new(),
+            amr: Vec::new(),
+            acr: flow.acr_value.clone(),
+            required_tags: input.required_tags,
+            client_id: input.client_id,
+            return_to: input.return_to,
+            federation_idp_slug: None,
+            federation_session_index: None,
+            federation_raw_id_token: None,
+            custom_data: serde_json::Map::new(),
+            access_token_claims: serde_json::Map::new(),
+            id_token_claims: serde_json::Map::new(),
+            expires_at: now + Duration::minutes(15),
+            created_at: now,
+        };
+
+        self.flow_sessions.create(&flow_session).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            None,
+            AuditDetails::AuthFlowStarted {
+                flow_id: flow_session.id,
+                flow_slug: flow_session.flow_slug.clone(),
+                client_id: flow_session.client_id.clone(),
+            },
+        ));
+        self.advance_or_finalize(tenant, &flow, &mut flow_session, serde_json::Map::new())
+            .await
+    }
+
+    /// Returns the current prompt for an active `AuthFlowSession`.
+    pub async fn get_prompt(
+        &self,
+        tenant: &Tenant,
+        flow_session_id: Uuid,
+    ) -> Result<FlowStepOutcome, DomainError> {
+        let mut flow_session = self.load_active_session(tenant.id, flow_session_id).await?;
+        let flow = self
+            .find_flow_by_id_or_slug(tenant.id, flow_session.flow_id, &flow_session.flow_slug)
+            .await?;
+        self.advance_or_finalize(tenant, &flow, &mut flow_session, serde_json::Map::new())
+            .await
+    }
+
+    /// Submits user input for a step in an active `AuthFlowSession`.
+    pub async fn submit_step(
+        &self,
+        tenant: &Tenant,
+        flow_session_id: Uuid,
+        node_id: Option<&str>,
+        submission: StepSubmission,
+    ) -> Result<FlowStepOutcome, DomainError> {
+        let mut flow_session = self.load_active_session(tenant.id, flow_session_id).await?;
+        let flow = self
+            .find_flow_by_id_or_slug(tenant.id, flow_session.flow_id, &flow_session.flow_slug)
+            .await?;
+
+        let frontier = self
+            .collect_frontier(tenant, &flow.root, &flow_session)
+            .await?;
+        let target = select_frontier_node(&frontier, node_id, &submission)?;
+        let target_id = target.id.clone();
+        let target_kind = format!("{:?}", target.kind);
+        let target_config = target.config.clone();
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+
+        let mut metadata = serde_json::Map::new();
+        let mut completed = true;
+
+        match submission {
+            StepSubmission::Identifier { email } => {
+                let user = self
+                    .users
+                    .find_by_email(tenant.id, &email)
+                    .await?
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    })?;
+                ensure_user_eligible(&user, &flow_session.required_tags)?;
+                flow_session.user_id = Some(user.id);
+            }
+            StepSubmission::Password { email, password } => {
+                let Some(user) = self.users.find_by_email(tenant.id, &email).await? else {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        None,
+                        AuditDetails::LoginFailure {
+                            user_id: None,
+                            principal_hash: Some(self.pii_hasher.hash_principal(email.as_str())),
+                            reason_code: "user_not_found".into(),
+                            method: LoginMethod::Password,
+                        },
+                    ));
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref,
+                        None,
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "user_not_found".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid email or password".into(),
+                    });
+                };
+                if let Err(err) = ensure_user_eligible(&user, &flow_session.required_tags) {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        tenant_ref,
+                        Some(ActorRef::user(user.id)),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "user_ineligible".into(),
+                        },
+                    ));
+                    return Err(err);
+                }
+                let Some(stored_hash) = user.password_hash.as_ref() else {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref,
+                        Some(ActorRef::user(user.id)),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "password_login_disabled".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "password login not enabled for user".into(),
+                    });
+                };
+                if !self.hasher.verify_secret(&password, stored_hash).await? {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        Some(ActorRef::user(user.id)),
+                        AuditDetails::LoginFailure {
+                            user_id: Some(user.id),
+                            principal_hash: None,
+                            reason_code: "invalid_credentials".into(),
+                            method: LoginMethod::Password,
+                        },
+                    ));
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref,
+                        Some(ActorRef::user(user.id)),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "invalid_credentials".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid email or password".into(),
+                    });
+                }
+                if !user.email_verified {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        tenant_ref,
+                        Some(ActorRef::user(user.id)),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "email_not_verified".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "email address must be verified before signing in".into(),
+                    });
+                }
+                flow_session.user_id = Some(user.id);
+                flow_session.record_amr("pwd");
+            }
+            StepSubmission::Passkey {
+                ceremony_id,
+                rp_id,
+                rp_origin,
+                response,
+            } => {
+                let ceremony = self
+                    .passkey_repo
+                    .consume_ceremony(tenant.id, ceremony_id, "auth")
+                    .await?
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "passkey ceremony expired or invalid".into(),
+                    })?;
+                let user_id = ceremony.user_id.ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "missing user in passkey ceremony".into(),
+                })?;
+                let user = self
+                    .users
+                    .find_by_id(tenant.id, user_id)
+                    .await?
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    })?;
+                ensure_user_eligible(&user, &flow_session.required_tags)?;
+                self.passkeys
+                    .finish_authentication(&rp_id, &rp_origin, response, ceremony.state_json)
+                    .await?;
+                flow_session.user_id = Some(user.id);
+                flow_session.record_amr("hwk");
+            }
+            StepSubmission::IdentityProvider {
+                idp_slug,
+                return_to,
+            } => {
+                if !target_config.idp_slugs.is_empty()
+                    && !target_config.idp_slugs.iter().any(|s| s == &idp_slug)
+                {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: format!(
+                            "identity provider '{idp_slug}' is not allowed in this step"
+                        ),
+                    });
+                }
+                flow_session.current_node_id = Some(target_id);
+                self.flow_sessions.update(&flow_session).await?;
+                let effective_return_to = return_to.or_else(|| flow_session.return_to.clone());
+                let redirect_url = self
+                    .federation
+                    .start_idp_login_for_flow(
+                        tenant,
+                        &idp_slug,
+                        effective_return_to,
+                        &flow_session.required_tags,
+                        Some(flow_session.id),
+                    )
+                    .await?;
+                return Ok(FlowStepOutcome::Redirect(redirect_url));
+            }
+            StepSubmission::Totp { code } => {
+                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "primary authentication required before TOTP".into(),
+                })?;
+                let totp = self
+                    .mfa_repo
+                    .find_totp_for_user(tenant.id, user_id)
+                    .await?
+                    .filter(|t| t.verified)
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "TOTP not enrolled".into(),
+                    })?;
+                if !self.totp.verify_code(&totp.secret_base32, &code).await? {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        Some(ActorRef::user(user_id)),
+                        AuditDetails::MfaChallengeFailure {
+                            user_id,
+                            factor: MfaFactor::Totp,
+                            reason_code: "invalid_code".into(),
+                        },
+                    ));
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref,
+                        Some(ActorRef::user(user_id)),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "invalid_totp_code".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid TOTP code".into(),
+                    });
+                }
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    tenant_ref.clone(),
+                    Some(ActorRef::user(user_id)),
+                    AuditDetails::MfaChallengeSuccess {
+                        user_id,
+                        factor: MfaFactor::Totp,
+                    },
+                ));
+                flow_session.record_amr("otp");
+            }
+            StepSubmission::EmailOtp { code } => {
+                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "primary authentication required before Email OTP".into(),
+                })?;
+                if let Some(code_val) = code {
+                    let code_hash = self.signer.sha256_hex(code_val.trim());
+                    let valid = self
+                        .mfa_repo
+                        .consume_email_otp(tenant.id, user_id, &code_hash)
+                        .await?
+                        .is_some();
+                    if !valid {
+                        self.audit.publish(AuditEventDraft::new(
+                            AuditOutcome::Failure,
+                            tenant_ref.clone(),
+                            Some(ActorRef::user(user_id)),
+                            AuditDetails::MfaChallengeFailure {
+                                user_id,
+                                factor: MfaFactor::EmailOtp,
+                                reason_code: "invalid_code".into(),
+                            },
+                        ));
+                        self.audit.publish(AuditEventDraft::new(
+                            AuditOutcome::Failure,
+                            tenant_ref,
+                            Some(ActorRef::user(user_id)),
+                            AuditDetails::AuthFlowStepFailed {
+                                flow_id: flow_session.id,
+                                step_id: target_id,
+                                reason_code: "invalid_email_otp".into(),
+                            },
+                        ));
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "invalid Email OTP code".into(),
+                        });
+                    }
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Success,
+                        tenant_ref.clone(),
+                        Some(ActorRef::user(user_id)),
+                        AuditDetails::MfaChallengeSuccess {
+                            user_id,
+                            factor: MfaFactor::EmailOtp,
+                        },
+                    ));
+                    flow_session.record_amr("otp");
+                } else {
+                    self.send_email_otp_for_user(tenant, user_id).await?;
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Success,
+                        tenant_ref.clone(),
+                        Some(ActorRef::user(user_id)),
+                        AuditDetails::MfaChallengeSent {
+                            user_id,
+                            factor: MfaFactor::EmailOtp,
+                        },
+                    ));
+                    metadata.insert("email_otp_sent".into(), serde_json::Value::Bool(true));
+                    completed = false;
+                }
+            }
+            StepSubmission::MfaEnrollment(action) => {
+                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "primary authentication required before MFA enrollment".into(),
+                })?;
+                match action {
+                    MfaEnrollmentSubmission::StartTotp => {
+                        let user = self
+                            .users
+                            .find_by_id(tenant.id, user_id)
+                            .await?
+                            .ok_or(DomainError::TenantNotFound)?;
+                        let (secret, uri) = self
+                            .totp
+                            .generate_secret(&tenant.display_name, user.email.as_str())
+                            .await?;
+                        let enrollment = TotpEnrollment {
+                            id: Uuid::new_v4(),
+                            tenant_id: tenant.id,
+                            user_id: user.id,
+                            secret_base32: secret,
+                            verified: false,
+                            created_at: Utc::now(),
+                        };
+                        self.mfa_repo.save_totp(&enrollment).await?;
+                        metadata.insert("otpauth_uri".into(), serde_json::Value::String(uri));
+                        completed = false;
+                    }
+                    MfaEnrollmentSubmission::ConfirmTotp { code } => {
+                        let enrollment = self
+                            .mfa_repo
+                            .find_totp_for_user(tenant.id, user_id)
+                            .await?
+                            .ok_or_else(|| {
+                                DomainError::Validation("no pending TOTP enrollment".into())
+                            })?;
+                        if !self
+                            .totp
+                            .verify_code(&enrollment.secret_base32, &code)
+                            .await?
+                        {
+                            return Err(DomainError::Validation(
+                                "invalid TOTP verification code".into(),
+                            ));
+                        }
+                        self.mfa_repo.mark_totp_verified(enrollment.id).await?;
+                        self.audit.publish(AuditEventDraft::new(
+                            AuditOutcome::Success,
+                            tenant_ref.clone(),
+                            Some(ActorRef::user(user_id)),
+                            AuditDetails::MfaEnrolled {
+                                user_id,
+                                factor: MfaFactor::Totp,
+                            },
+                        ));
+                        flow_session.record_amr("otp");
+                    }
+                }
+            }
+            StepSubmission::CustomScript { inputs } => {
+                for (k, v) in inputs {
+                    flow_session.custom_data.insert(k, v);
+                }
+                if let Some(script_cfg) = target_config.script_config.as_ref() {
+                    self.execute_script_step(tenant, &mut flow_session, script_cfg)
+                        .await?;
+                }
+            }
+        }
+
+        if completed {
+            flow_session.mark_completed(&target_id);
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref,
+                flow_session.user_id.map(ActorRef::user),
+                AuditDetails::AuthFlowStepCompleted {
+                    flow_id: flow_session.id,
+                    step_id: target_id,
+                    step_kind: target_kind,
+                },
+            ));
+        }
+
+        self.advance_or_finalize(tenant, &flow, &mut flow_session, metadata)
+            .await
+    }
+
+    /// Resumes an `AuthFlowSession` after an upstream OIDC or SAML callback completes.
+    pub async fn resume_from_federation(
+        &self,
+        tenant: &Tenant,
+        flow_session_id: Uuid,
+        callback: FederationCallbackResult,
+    ) -> Result<FlowStepOutcome, DomainError> {
+        let mut flow_session = self.load_active_session(tenant.id, flow_session_id).await?;
+        let flow = self
+            .find_flow_by_id_or_slug(tenant.id, flow_session.flow_id, &flow_session.flow_slug)
+            .await?;
+
+        flow_session.user_id = Some(callback.session.user_id);
+        for method in &callback.session.amr {
+            flow_session.record_amr(method);
+        }
+        flow_session.federation_idp_slug = Some(callback.idp_slug);
+        flow_session.federation_session_index = callback.session.upstream_sid.clone();
+        flow_session.federation_raw_id_token = callback.session.upstream_id_token.clone();
+        if let Some(sub) = callback.session.upstream_subject {
+            flow_session
+                .custom_data
+                .insert("upstream_subject".into(), serde_json::Value::String(sub));
+        }
+
+        if let Some(node_id) = flow_session.current_node_id.clone() {
+            flow_session.mark_completed(&node_id);
+        } else {
+            let frontier = self
+                .collect_frontier(tenant, &flow.root, &flow_session)
+                .await?;
+            if let Some(idp_node) = frontier
+                .iter()
+                .find(|n| n.kind == AuthenticatorKind::IdentityProvider)
+            {
+                flow_session.mark_completed(&idp_node.id);
+            }
+        }
+
+        self.advance_or_finalize(tenant, &flow, &mut flow_session, serde_json::Map::new())
+            .await
+    }
+
+    async fn load_active_session(
+        &self,
+        tenant_id: TenantId,
+        flow_session_id: Uuid,
+    ) -> Result<AuthFlowSession, DomainError> {
+        let session = self
+            .flow_sessions
+            .find_by_id(tenant_id, flow_session_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "authentication flow session not found".into(),
+            })?;
+        if session.expires_at <= Utc::now() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "authentication flow session expired".into(),
+            });
+        }
+        Ok(session)
+    }
+
+    async fn advance_or_finalize(
+        &self,
+        tenant: &Tenant,
+        flow: &AuthFlow,
+        flow_session: &mut AuthFlowSession,
+        metadata: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<FlowStepOutcome, DomainError> {
+        loop {
+            let frontier = self
+                .collect_frontier(tenant, &flow.root, flow_session)
+                .await?;
+            if frontier.is_empty() {
+                let session = self.finalize_session(tenant, flow_session).await?;
+                return Ok(FlowStepOutcome::Completed(session));
+            }
+
+            // Auto-execute non-interactive CustomScript nodes if they are the sole required step.
+            if frontier.len() == 1
+                && frontier[0].kind == AuthenticatorKind::CustomScript
+                && frontier[0]
+                    .config
+                    .script_config
+                    .as_ref()
+                    .is_some_and(|c| !c.interactive)
+            {
+                let node = &frontier[0];
+                if let Some(script_cfg) = node.config.script_config.as_ref() {
+                    self.execute_script_step(tenant, flow_session, script_cfg)
+                        .await?;
+                }
+                flow_session.mark_completed(&node.id);
+                continue;
+            }
+
+            let options = self
+                .build_prompt_options(tenant, flow_session, &frontier)
+                .await?;
+            let primary_node_id = options[0].node_id.clone();
+            flow_session.current_node_id = Some(primary_node_id.clone());
+            self.flow_sessions.update(flow_session).await?;
+
+            return Ok(FlowStepOutcome::Prompt(FlowPrompt {
+                flow_session_id: flow_session.id,
+                flow_slug: flow.slug.clone(),
+                node_id: primary_node_id,
+                options,
+                metadata,
+            }));
+        }
+    }
+
+    async fn finalize_session(
+        &self,
+        tenant: &Tenant,
+        flow_session: &AuthFlowSession,
+    ) -> Result<Session, DomainError> {
+        let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "authentication flow completed without an authenticated user".into(),
+        })?;
+        let mut session = crate::session::new_session(tenant, user_id, flow_session.amr.clone());
+        session.acr = flow_session.acr.clone();
+        session.upstream_idp_slug = flow_session.federation_idp_slug.clone();
+        session.upstream_sid = flow_session.federation_session_index.clone();
+        session.upstream_id_token = flow_session.federation_raw_id_token.clone();
+        session.upstream_subject = flow_session
+            .custom_data
+            .get("upstream_subject")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+
+        self.sessions.create(&session).await?;
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user_id)),
+            AuditDetails::AuthFlowCompleted {
+                flow_id: flow_session.id,
+                user_id,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user_id)),
+            AuditDetails::LoginSuccess {
+                user_id,
+                method: LoginMethod::Flow,
+                mfa_required: false,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user_id)),
+            AuditDetails::SessionCreated {
+                session_id: session.id,
+                user_id,
+                ttl_secs: tenant.settings.session_policy.max_ttl_secs,
+            },
+        ));
+        let _ = self.flow_sessions.delete(tenant.id, flow_session.id).await;
+        Ok(session)
+    }
+
+    async fn build_prompt_options(
+        &self,
+        tenant: &Tenant,
+        flow_session: &AuthFlowSession,
+        frontier: &[FrontierNode],
+    ) -> Result<Vec<PromptOption>, DomainError> {
+        let mut options = Vec::with_capacity(frontier.len());
+        let enabled_idps = if frontier
+            .iter()
+            .any(|n| n.kind == AuthenticatorKind::IdentityProvider)
+        {
+            self.federation
+                .list_enabled_idps_for_tags(tenant.id, &flow_session.required_tags)
+                .await?
+        } else {
+            Vec::new()
+        };
+
+        for node in frontier {
+            let available_idps = if node.kind == AuthenticatorKind::IdentityProvider {
+                enabled_idps
+                    .iter()
+                    .filter(|idp| {
+                        node.config.idp_slugs.is_empty()
+                            || node.config.idp_slugs.iter().any(|s| s == &idp.slug)
+                    })
+                    .map(|idp| IdpSummary {
+                        slug: idp.slug.clone(),
+                        display_name: idp.display_name.clone(),
+                        protocol: idp.protocol,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let prompt_fields = if node.kind == AuthenticatorKind::CustomScript {
+                node.config
+                    .script_config
+                    .as_ref()
+                    .map(|c| c.prompt_fields.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let mfa_methods = match node.kind {
+                AuthenticatorKind::Totp => vec![MfaMethod::Totp],
+                AuthenticatorKind::EmailOtp => vec![MfaMethod::EmailOtp],
+                AuthenticatorKind::MfaEnrollment => {
+                    if node.config.allowed_mfa_methods.is_empty() {
+                        vec![MfaMethod::Totp]
+                    } else {
+                        node.config.allowed_mfa_methods.clone()
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+            options.push(PromptOption {
+                node_id: node.id.clone(),
+                kind: node.kind,
+                config: node.config.clone(),
+                available_idps,
+                prompt_fields,
+                mfa_methods,
+            });
+        }
+        Ok(options)
+    }
+
+    async fn collect_frontier(
+        &self,
+        tenant: &Tenant,
+        node: &FlowNode,
+        flow_session: &AuthFlowSession,
+    ) -> Result<Vec<FrontierNode>, DomainError> {
+        if flow_session
+            .completed_nodes
+            .iter()
+            .any(|id| id == node.id())
+        {
+            return Ok(Vec::new());
+        }
+
+        if !self.is_node_active(tenant, node, flow_session).await? {
+            return Ok(Vec::new());
+        }
+
+        match node {
+            FlowNode::Authenticator {
+                id, kind, config, ..
+            } => {
+                if *kind == AuthenticatorKind::Totp
+                    && !self
+                        .user_has_totp_enrolled(tenant.id, flow_session.user_id)
+                        .await?
+                {
+                    if config.mfa_enforcement == MfaEnforcement::RequiredWithInlineEnrollment {
+                        return Ok(vec![FrontierNode {
+                            id: id.clone(),
+                            kind: AuthenticatorKind::MfaEnrollment,
+                            config: config.clone(),
+                        }]);
+                    }
+                    return Ok(Vec::new());
+                }
+                // If EmailOtp step is Optional or IfEnrolled and user is not enrolled, skip it.
+                if *kind == AuthenticatorKind::EmailOtp
+                    && matches!(
+                        config.mfa_enforcement,
+                        MfaEnforcement::Optional | MfaEnforcement::IfEnrolled
+                    )
+                    && !self
+                        .user_has_mfa_enrolled(tenant.id, flow_session.user_id)
+                        .await?
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![FrontierNode {
+                    id: id.clone(),
+                    kind: *kind,
+                    config: config.clone(),
+                }])
+            }
+            FlowNode::SubFlow { steps, .. } => {
+                // If any child in this SubFlow is already completed and all active children are
+                // Alternative/Conditional-alternative, the SubFlow itself is satisfied.
+                let has_required_child = steps
+                    .iter()
+                    .any(|s| s.requirement() == StepRequirement::Required);
+
+                if !has_required_child {
+                    let any_child_completed = steps
+                        .iter()
+                        .any(|s| flow_session.completed_nodes.iter().any(|c| c == s.id()));
+                    if any_child_completed {
+                        return Ok(Vec::new());
+                    }
+
+                    // Collect all active alternative/conditional options in this group.
+                    let mut group = Vec::new();
+                    for child in steps {
+                        let mut child_frontier =
+                            Box::pin(self.collect_frontier(tenant, child, flow_session)).await?;
+                        group.append(&mut child_frontier);
+                    }
+                    return Ok(group);
+                }
+
+                // Sequential execution of Required / Conditional children.
+                for child in steps {
+                    let child_frontier =
+                        Box::pin(self.collect_frontier(tenant, child, flow_session)).await?;
+                    if !child_frontier.is_empty() {
+                        return Ok(child_frontier);
+                    }
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    async fn is_node_active(
+        &self,
+        tenant: &Tenant,
+        node: &FlowNode,
+        flow_session: &AuthFlowSession,
+    ) -> Result<bool, DomainError> {
+        match node.requirement() {
+            StepRequirement::Disabled => Ok(false),
+            StepRequirement::Required | StepRequirement::Alternative => Ok(true),
+            StepRequirement::Conditional => match node.condition() {
+                Some(cond) => self.evaluate_condition(tenant, cond, flow_session).await,
+                None => Ok(false),
+            },
+        }
+    }
+
+    /// Evaluates a `FlowCondition` against the current `AuthFlowSession`.
+    pub async fn evaluate_condition(
+        &self,
+        tenant: &Tenant,
+        condition: &FlowCondition,
+        flow_session: &AuthFlowSession,
+    ) -> Result<bool, DomainError> {
+        match condition {
+            FlowCondition::HasRegisteredIdps => {
+                let idps = self
+                    .federation
+                    .list_enabled_idps_for_tags(tenant.id, &flow_session.required_tags)
+                    .await?;
+                Ok(!idps.is_empty())
+            }
+            FlowCondition::UserHasMfaEnrolled => {
+                self.user_has_mfa_enrolled(tenant.id, flow_session.user_id)
+                    .await
+            }
+            FlowCondition::AuthMethodIs { method } => {
+                Ok(flow_session.amr.iter().any(|m| m == method))
+            }
+            FlowCondition::TagMatches { key, value } => {
+                if let Some(uid) = flow_session.user_id
+                    && let Some(user) = self.users.find_by_id(tenant.id, uid).await?
+                    && let Some(vals) = user.tags.get(key)
+                {
+                    return Ok(match value {
+                        Some(expected) => vals.iter().any(|v| v == expected),
+                        None => !vals.is_empty(),
+                    });
+                }
+                let req = flow_session.required_tags.get(key);
+                Ok(match value {
+                    Some(expected) => req.map(String::as_str) == Some(expected.as_str()),
+                    None => req.is_some(),
+                })
+            }
+            FlowCondition::Cel { expression } => {
+                let user = if let Some(uid) = flow_session.user_id {
+                    self.users.find_by_id(tenant.id, uid).await?
+                } else {
+                    None
+                };
+                let ctx = build_flow_auth_context(
+                    tenant,
+                    flow_session,
+                    user.as_ref(),
+                    HookStage::PostAuth,
+                );
+                let compiled = compile_cel(expression, ClaimType::Bool)?;
+                let val = eval_cel(&compiled, &ctx)?;
+                Ok(val.as_bool().unwrap_or(false))
+            }
+            FlowCondition::And { conditions } => {
+                for cond in conditions {
+                    if !Box::pin(self.evaluate_condition(tenant, cond, flow_session)).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            FlowCondition::Or { conditions } => {
+                for cond in conditions {
+                    if Box::pin(self.evaluate_condition(tenant, cond, flow_session)).await? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            FlowCondition::Not { condition } => {
+                Ok(!Box::pin(self.evaluate_condition(tenant, condition, flow_session)).await?)
+            }
+        }
+    }
+
+    async fn user_has_totp_enrolled(
+        &self,
+        tenant_id: TenantId,
+        user_id: Option<UserId>,
+    ) -> Result<bool, DomainError> {
+        let Some(uid) = user_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .mfa_repo
+            .find_totp_for_user(tenant_id, uid)
+            .await?
+            .is_some_and(|totp| totp.verified))
+    }
+
+    async fn user_has_mfa_enrolled(
+        &self,
+        tenant_id: TenantId,
+        user_id: Option<UserId>,
+    ) -> Result<bool, DomainError> {
+        if self.user_has_totp_enrolled(tenant_id, user_id).await? {
+            return Ok(true);
+        }
+        let Some(uid) = user_id else {
+            return Ok(false);
+        };
+        let passkeys = self
+            .passkey_repo
+            .list_passkeys_for_user(tenant_id, uid)
+            .await?;
+        Ok(!passkeys.is_empty())
+    }
+
+    async fn send_email_otp_for_user(
+        &self,
+        tenant: &Tenant,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        let user = self
+            .users
+            .find_by_id(tenant.id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            })?;
+
+        let numeric = u32::from_le_bytes({
+            let bytes = Uuid::new_v4().into_bytes();
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        }) % 1_000_000;
+        let code = format!("{numeric:06}");
+        let code_hash = self.signer.sha256_hex(&code);
+        let now = Utc::now();
+
+        let challenge = rciam_domain::models::mfa::EmailOtpChallenge {
+            id: Uuid::new_v4(),
+            tenant_id: tenant.id,
+            user_id: user.id,
+            code_hash,
+            expires_at: now + Duration::minutes(10),
+            consumed_at: None,
+            created_at: now,
+        };
+        self.mfa_repo.save_email_otp(&challenge).await?;
+        self.email_sender
+            .send_otp(&user.email, &tenant.display_name, &code)
+            .await
+    }
+
+    async fn execute_script_step(
+        &self,
+        tenant: &Tenant,
+        flow_session: &mut AuthFlowSession,
+        script_cfg: &ScriptStepConfig,
+    ) -> Result<(), DomainError> {
+        let user = if let Some(uid) = flow_session.user_id {
+            self.users.find_by_id(tenant.id, uid).await?
+        } else {
+            None
+        };
+        let mut ctx =
+            build_flow_auth_context(tenant, flow_session, user.as_ref(), script_cfg.hook_stage);
+        if !flow_session.custom_data.is_empty() {
+            ctx.upstream_claims = Some(flow_session.custom_data.clone());
+        }
+
+        let result = self
+            .hooks
+            .run_inline_script(
+                tenant,
+                script_cfg.hook_stage,
+                script_cfg.script.as_deref(),
+                script_cfg.rest_endpoint.as_ref(),
+                ctx,
+            )
+            .await;
+
+        match result {
+            Ok(out) => {
+                if let Some(reason) = out.denied_reason {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: reason,
+                    });
+                }
+                for (k, v) in out.access_token_claims {
+                    flow_session.access_token_claims.insert(k, v);
+                }
+                for (k, v) in out.id_token_claims {
+                    flow_session.id_token_claims.insert(k, v);
+                }
+                Ok(())
+            }
+            Err(_) if script_cfg.fail_open => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FrontierNode {
+    id: String,
+    kind: AuthenticatorKind,
+    config: AuthenticatorConfig,
+}
+
+fn select_frontier_node<'a>(
+    frontier: &'a [FrontierNode],
+    node_id: Option<&str>,
+    submission: &StepSubmission,
+) -> Result<&'a FrontierNode, DomainError> {
+    if let Some(id) = node_id {
+        return frontier
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| DomainError::Validation(format!("flow step '{id}' is not active")));
+    }
+    let expected_kind = match submission {
+        StepSubmission::Identifier { .. } => AuthenticatorKind::Identifier,
+        StepSubmission::Password { .. } => AuthenticatorKind::Password,
+        StepSubmission::Passkey { .. } => AuthenticatorKind::Passkey,
+        StepSubmission::IdentityProvider { .. } => AuthenticatorKind::IdentityProvider,
+        StepSubmission::Totp { .. } => AuthenticatorKind::Totp,
+        StepSubmission::EmailOtp { .. } => AuthenticatorKind::EmailOtp,
+        StepSubmission::MfaEnrollment(_) => AuthenticatorKind::MfaEnrollment,
+        StepSubmission::CustomScript { .. } => AuthenticatorKind::CustomScript,
+    };
+    frontier
+        .iter()
+        .find(|n| n.kind == expected_kind)
+        .ok_or_else(|| {
+            DomainError::Validation(format!(
+                "no active step of kind {:?} in current flow prompt",
+                expected_kind
+            ))
+        })
+}
+
+fn ensure_user_eligible(
+    user: &User,
+    required_tags: &BTreeMap<String, String>,
+) -> Result<(), DomainError> {
+    if !user.enabled {
+        return Err(DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "user account is disabled".into(),
+        });
+    }
+    if !rciam_domain::models::tags_match_required(&user.tags, required_tags) {
+        return Err(DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "user does not match required authorization tags".into(),
+        });
+    }
+    Ok(())
+}
+
+fn build_flow_auth_context(
+    tenant: &Tenant,
+    flow_session: &AuthFlowSession,
+    user: Option<&User>,
+    stage: HookStage,
+) -> AuthContext {
+    let client_id_str = flow_session
+        .client_id
+        .as_ref()
+        .map(|c| c.as_str().to_owned())
+        .unwrap_or_default();
+    HookPipeline::build_context(
+        tenant,
+        stage,
+        &client_id_str,
+        Some("authorization_code"),
+        Vec::new(),
+        user,
+        Vec::new(),
+    )
+}
+
+/// Returns all built-in authentication flows for a tenant.
+#[must_use]
+pub fn list_builtin_flows(tenant_id: TenantId) -> Vec<AuthFlow> {
+    vec![
+        builtin_browser_default(tenant_id),
+        builtin_local_mfa_required(tenant_id),
+        builtin_federated_only(tenant_id),
+    ]
+}
+
+/// Looks up a built-in authentication flow by slug.
+#[must_use]
+pub fn builtin_flow(tenant_id: TenantId, slug: &str) -> Option<AuthFlow> {
+    match slug {
+        BUILTIN_BROWSER_DEFAULT => Some(builtin_browser_default(tenant_id)),
+        BUILTIN_LOCAL_MFA_REQUIRED => Some(builtin_local_mfa_required(tenant_id)),
+        BUILTIN_FEDERATED_ONLY => Some(builtin_federated_only(tenant_id)),
+        _ => None,
+    }
+}
+
+fn builtin_browser_default(tenant_id: TenantId) -> AuthFlow {
+    let epoch = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    AuthFlow {
+        id: Uuid::from_u128(1),
+        tenant_id,
+        slug: BUILTIN_BROWSER_DEFAULT.into(),
+        display_name: "Browser Default".into(),
+        description: Some("Password, Passkey, or Identity Provider with conditional MFA".into()),
+        acr_value: Some("urn:rciam:loa:1".into()),
+        root: FlowNode::SubFlow {
+            id: "root".into(),
+            name: "Browser Default".into(),
+            requirement: StepRequirement::Required,
+            condition: None,
+            steps: vec![
+                FlowNode::SubFlow {
+                    id: "primary".into(),
+                    name: "Primary Authentication".into(),
+                    requirement: StepRequirement::Required,
+                    condition: None,
+                    steps: vec![
+                        FlowNode::Authenticator {
+                            id: "password".into(),
+                            kind: AuthenticatorKind::Password,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                        FlowNode::Authenticator {
+                            id: "passkey".into(),
+                            kind: AuthenticatorKind::Passkey,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                        FlowNode::Authenticator {
+                            id: "idp".into(),
+                            kind: AuthenticatorKind::IdentityProvider,
+                            requirement: StepRequirement::Conditional,
+                            condition: Some(FlowCondition::HasRegisteredIdps),
+                            config: AuthenticatorConfig::default(),
+                        },
+                    ],
+                },
+                FlowNode::SubFlow {
+                    id: "mfa".into(),
+                    name: "Multi-Factor Authentication".into(),
+                    requirement: StepRequirement::Conditional,
+                    condition: Some(FlowCondition::UserHasMfaEnrolled),
+                    steps: vec![
+                        FlowNode::Authenticator {
+                            id: "totp".into(),
+                            kind: AuthenticatorKind::Totp,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig {
+                                mfa_enforcement: MfaEnforcement::IfEnrolled,
+                                ..AuthenticatorConfig::default()
+                            },
+                        },
+                        FlowNode::Authenticator {
+                            id: "email_otp".into(),
+                            kind: AuthenticatorKind::EmailOtp,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig {
+                                mfa_enforcement: MfaEnforcement::IfEnrolled,
+                                ..AuthenticatorConfig::default()
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+        is_builtin: true,
+        enabled: true,
+        created_at: epoch,
+        updated_at: epoch,
+    }
+}
+
+fn builtin_local_mfa_required(tenant_id: TenantId) -> AuthFlow {
+    let epoch = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    AuthFlow {
+        id: Uuid::from_u128(2),
+        tenant_id,
+        slug: BUILTIN_LOCAL_MFA_REQUIRED.into(),
+        display_name: "Local MFA Required".into(),
+        description: Some("Local authentication with mandatory MFA and inline enrollment".into()),
+        acr_value: Some("urn:rciam:loa:2".into()),
+        root: FlowNode::SubFlow {
+            id: "root".into(),
+            name: "Local MFA Required".into(),
+            requirement: StepRequirement::Required,
+            condition: None,
+            steps: vec![
+                FlowNode::SubFlow {
+                    id: "primary".into(),
+                    name: "Primary Authentication".into(),
+                    requirement: StepRequirement::Required,
+                    condition: None,
+                    steps: vec![
+                        FlowNode::Authenticator {
+                            id: "password".into(),
+                            kind: AuthenticatorKind::Password,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                        FlowNode::Authenticator {
+                            id: "passkey".into(),
+                            kind: AuthenticatorKind::Passkey,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                    ],
+                },
+                FlowNode::SubFlow {
+                    id: "mfa".into(),
+                    name: "Required MFA".into(),
+                    requirement: StepRequirement::Required,
+                    condition: None,
+                    steps: vec![
+                        FlowNode::Authenticator {
+                            id: "totp".into(),
+                            kind: AuthenticatorKind::Totp,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig {
+                                mfa_enforcement: MfaEnforcement::RequiredWithInlineEnrollment,
+                                ..AuthenticatorConfig::default()
+                            },
+                        },
+                        FlowNode::Authenticator {
+                            id: "email_otp".into(),
+                            kind: AuthenticatorKind::EmailOtp,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig {
+                                mfa_enforcement: MfaEnforcement::RequiredWithInlineEnrollment,
+                                ..AuthenticatorConfig::default()
+                            },
+                        },
+                        FlowNode::Authenticator {
+                            id: "mfa_enrollment".into(),
+                            kind: AuthenticatorKind::MfaEnrollment,
+                            requirement: StepRequirement::Conditional,
+                            condition: Some(FlowCondition::Not {
+                                condition: Box::new(FlowCondition::UserHasMfaEnrolled),
+                            }),
+                            config: AuthenticatorConfig {
+                                mfa_enforcement: MfaEnforcement::RequiredWithInlineEnrollment,
+                                ..AuthenticatorConfig::default()
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+        is_builtin: true,
+        enabled: true,
+        created_at: epoch,
+        updated_at: epoch,
+    }
+}
+
+fn builtin_federated_only(tenant_id: TenantId) -> AuthFlow {
+    let epoch = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    AuthFlow {
+        id: Uuid::from_u128(3),
+        tenant_id,
+        slug: BUILTIN_FEDERATED_ONLY.into(),
+        display_name: "Federated Only".into(),
+        description: Some("Upstream OIDC/SAML Identity Provider login only".into()),
+        acr_value: Some("urn:rciam:loa:fed".into()),
+        root: FlowNode::SubFlow {
+            id: "root".into(),
+            name: "Federated Only".into(),
+            requirement: StepRequirement::Required,
+            condition: None,
+            steps: vec![FlowNode::Authenticator {
+                id: "idp".into(),
+                kind: AuthenticatorKind::IdentityProvider,
+                requirement: StepRequirement::Required,
+                condition: None,
+                config: AuthenticatorConfig::default(),
+            }],
+        },
+        is_builtin: true,
+        enabled: true,
+        created_at: epoch,
+        updated_at: epoch,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use async_trait::async_trait;
+    use rciam_domain::models::auth_context::ResolvedExternalApi;
+    use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+    use rciam_domain::models::federation::{
+        FederatedIdentity, FederationAuthState, IdentityProvider, OidcIdpConfig,
+    };
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::mfa::{
+        EmailOtpChallenge, MfaPendingSession, PasskeyCredential, WebAuthnCeremonyState,
+    };
+    use rciam_domain::models::resource::ClientResourcePolicy;
+    use rciam_domain::models::tenant::TenantSettings;
+    use rciam_domain::models::token::DpopProofClaims;
+    use rciam_domain::models::user::Group;
+    use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
+    use rciam_domain::ports::repositories::FederationRepository;
+    use rciam_domain::ports::scripting::ScriptEngine;
+    use rciam_domain::values::ids::{GroupId, KeyId, SessionId};
+    use rciam_domain::values::oauth::{CodeVerifier, GrantType, PkceChallenge, Scope, ScopeSet};
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+    use secrecy::ExposeSecret;
+
+    use super::*;
+
+    #[allow(clippy::panic)]
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(fut);
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("mock future returned Pending"),
+        }
+    }
+
+    #[derive(Default)]
+    struct MemFlows(Mutex<Vec<AuthFlow>>);
+    #[async_trait]
+    impl AuthFlowRepository for MemFlows {
+        async fn create(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(flow.clone());
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|f| f.tenant_id == tenant_id && f.id == id)
+                .cloned())
+        }
+        async fn find_by_slug(
+            &self,
+            tenant_id: TenantId,
+            slug: &str,
+        ) -> Result<Option<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|f| f.tenant_id == tenant_id && f.slug == slug)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<AuthFlow>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn update(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|f| f.id == flow.id) {
+                guard[pos] = flow.clone();
+            }
+            Ok(())
+        }
+        async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|f| !(f.tenant_id == tenant_id && f.id == id));
+            Ok(guard.len() < before)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemFlowSessions(Mutex<Vec<AuthFlowSession>>);
+    #[async_trait]
+    impl AuthFlowSessionRepository for MemFlowSessions {
+        async fn create(&self, s: &AuthFlowSession) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(s.clone());
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<AuthFlowSession>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id)
+                .cloned())
+        }
+        async fn update(&self, s: &AuthFlowSession) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|x| x.id == s.id) {
+                guard[pos] = s.clone();
+            }
+            Ok(())
+        }
+        async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|s| !(s.tenant_id == tenant_id && s.id == id));
+            Ok(guard.len() < before)
+        }
+        async fn cleanup_expired(&self, before: chrono::DateTime<Utc>) -> Result<u64, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            let len_before = guard.len();
+            guard.retain(|s| s.expires_at > before);
+            Ok((len_before - guard.len()) as u64)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemClients(Mutex<Vec<Client>>);
+    #[async_trait]
+    impl ClientRepository for MemClients {
+        async fn find(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+        ) -> Result<Option<Client>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && &c.id == client_id)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(client.clone());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemUsers(Mutex<Vec<User>>);
+    #[async_trait]
+    impl UserRepository for MemUsers {
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: UserId,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.id == id)
+                .cloned())
+        }
+        async fn find_by_email(
+            &self,
+            tenant_id: TenantId,
+            email: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && &u.email == email)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, user: &User) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|u| u.id == user.id) {
+                guard[pos] = user.clone();
+            } else {
+                guard.push(user.clone());
+            }
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemSessions(Mutex<Vec<Session>>);
+    #[async_trait]
+    impl SessionRepository for MemSessions {
+        async fn create(&self, session: &Session) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(session.clone());
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id && s.revoked_at.is_none())
+                .cloned())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id)
+                .cloned())
+        }
+        async fn list_active_for_tenant(&self, _: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find_active_by_upstream(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn touch_activity(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(None)
+        }
+        async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemFederation(Mutex<Vec<IdentityProvider>>);
+    #[async_trait]
+    impl FederationRepository for MemFederation {
+        async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(idp.clone());
+            Ok(())
+        }
+        async fn find_idp_by_slug(
+            &self,
+            tenant_id: TenantId,
+            slug: &str,
+        ) -> Result<Option<IdentityProvider>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|i| i.tenant_id == tenant_id && i.slug == slug)
+                .cloned())
+        }
+        async fn list_idps(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<IdentityProvider>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|i| i.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn save_state(&self, _: &FederationAuthState) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_state(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<FederationAuthState>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemMfa(Mutex<Option<TotpEnrollment>>);
+    #[async_trait]
+    impl MfaRepository for MemMfa {
+        async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError> {
+            *self.0.lock().unwrap() = Some(enrollment.clone());
+            Ok(())
+        }
+        async fn find_totp_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Option<TotpEnrollment>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+                .cloned())
+        }
+        async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+            if let Some(t) = self.0.lock().unwrap().as_mut().filter(|t| t.id == id) {
+                t.verified = true;
+            }
+            Ok(())
+        }
+        async fn save_email_otp(&self, _: &EmailOtpChallenge) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_email_otp(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &str,
+        ) -> Result<Option<EmailOtpChallenge>, DomainError> {
+            Ok(None)
+        }
+        async fn save_pending_mfa(&self, _: &MfaPendingSession) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_pending_mfa(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<Option<MfaPendingSession>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubPasskeyRepo;
+    #[async_trait]
+    impl PasskeyRepository for StubPasskeyRepo {
+        async fn save_passkey(&self, _: &PasskeyCredential) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_passkeys_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<PasskeyCredential>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find_user_by_credential_id(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<UserId>, DomainError> {
+            Ok(None)
+        }
+        async fn save_ceremony(&self, _: &WebAuthnCeremonyState) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_ceremony(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<WebAuthnCeremonyState>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubTotp;
+    #[async_trait]
+    impl TotpProvider for StubTotp {
+        async fn generate_secret(
+            &self,
+            _: &str,
+            email: &str,
+        ) -> Result<(SecretString, String), DomainError> {
+            Ok((
+                SecretString::from("JBSWY3DPEHPK3PXP".to_owned()),
+                format!("otpauth://totp/{email}"),
+            ))
+        }
+        async fn verify_code(&self, _: &SecretString, code: &str) -> Result<bool, DomainError> {
+            Ok(code == "123456")
+        }
+    }
+
+    struct StubEmail;
+    #[async_trait]
+    impl EmailSender for StubEmail {
+        async fn send_otp(&self, _: &EmailAddress, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubPasskeys;
+    #[async_trait]
+    impl PasskeyProvider for StubPasskeys {
+        async fn start_registration(
+            &self,
+            _: &str,
+            _: &str,
+            _: UserId,
+            _: &str,
+            _: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((serde_json::json!({}), serde_json::json!({})))
+        }
+        async fn finish_registration(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+            _: serde_json::Value,
+        ) -> Result<(String, serde_json::Value), DomainError> {
+            Ok((String::new(), serde_json::json!({})))
+        }
+        async fn start_authentication(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((serde_json::json!({}), serde_json::json!({})))
+        }
+        async fn finish_authentication(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+            _: serde_json::Value,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubSigner;
+    #[async_trait]
+    impl TokenSigner for StubSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unimplemented!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unimplemented!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            Ok("jwt".into())
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            Ok("jwe".into())
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            Ok(vec![])
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unimplemented!()
+        }
+        fn sha256_base64url(&self, v: &str) -> String {
+            v.into()
+        }
+        fn sha256_hex(&self, v: &str) -> String {
+            v.into()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            true
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(SecretString::from(secret.expose_secret().to_owned()))
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(secret.expose_secret() == hash.expose_secret())
+        }
+    }
+
+    struct StubScriptEngine;
+    #[async_trait]
+    impl ScriptEngine for StubScriptEngine {
+        async fn run_hook(
+            &self,
+            _: HookStage,
+            script: &str,
+            mut ctx: AuthContext,
+            _: &[ResolvedExternalApi],
+        ) -> Result<AuthContext, DomainError> {
+            if script.contains("deny") {
+                ctx.denied_reason = Some("denied by script".into());
+            }
+            ctx.access_token_claims
+                .insert("script_ran".into(), serde_json::Value::Bool(true));
+            Ok(ctx)
+        }
+    }
+
+    struct StubOidcFed;
+    #[async_trait]
+    impl OidcFederationClient for StubOidcFed {
+        async fn exchange_code(
+            &self,
+            _: &OidcIdpConfig,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<FederatedIdentity, DomainError> {
+            unreachable!()
+        }
+    }
+
+    struct StubSamlFed;
+    #[async_trait]
+    impl SamlFederationClient for StubSamlFed {
+        fn build_authn_request_url(
+            &self,
+            _: &str,
+            _: &str,
+            _: &rciam_domain::models::federation::SamlIdpConfig,
+            _: &str,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn parse_saml_response(
+            &self,
+            _: &str,
+            _: &rciam_domain::models::federation::SamlIdpConfig,
+        ) -> Result<FederatedIdentity, DomainError> {
+            unreachable!()
+        }
+    }
+
+    fn make_tenant() -> Tenant {
+        let now = Utc::now();
+        Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn make_engine(
+        flows: Arc<MemFlows>,
+        clients: Arc<MemClients>,
+        users: Arc<MemUsers>,
+        sessions: Arc<MemSessions>,
+        mfa: Arc<MemMfa>,
+    ) -> AuthFlowEngine {
+        let fed_repo = Arc::new(MemFederation::default());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        let federation = FederationService::new(
+            fed_repo,
+            users.clone(),
+            sessions.clone(),
+            Arc::new(StubOidcFed),
+            Arc::new(StubSamlFed),
+            hooks.clone(),
+        );
+        AuthFlowEngine::new(
+            flows,
+            Arc::new(MemFlowSessions::default()),
+            clients,
+            users,
+            sessions,
+            federation,
+            mfa,
+            Arc::new(StubPasskeyRepo),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+            hooks,
+        )
+    }
+
+    #[test]
+    fn flow_resolution_respects_priority_order() {
+        let mut tenant = make_tenant();
+        tenant.settings.default_auth_flow_slug = Some(BUILTIN_FEDERATED_ONLY.into());
+        let now = Utc::now();
+        let client = Client {
+            id: ClientId::parse("app1").unwrap(),
+            tenant_id: tenant.id,
+            name: "App 1".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::from([GrantType::AuthorizationCode]),
+            allowed_scopes: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            auth_flow_slug: Some(BUILTIN_LOCAL_MFA_REQUIRED.into()),
+            token_contract: None,
+            software_id: None,
+            client_secret_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let engine = make_engine(
+            Arc::new(MemFlows::default()),
+            Arc::new(MemClients(Mutex::new(vec![client.clone()]))),
+            Arc::new(MemUsers::default()),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        // 1. acr_values overrides client & tenant
+        let f1 = block_on(engine.resolve_flow(&tenant, Some(&client.id), Some("urn:rciam:loa:1")))
+            .unwrap();
+        assert_eq!(f1.slug, BUILTIN_BROWSER_DEFAULT);
+
+        // 2. Client.auth_flow_slug overrides tenant
+        let f2 = block_on(engine.resolve_flow(&tenant, Some(&client.id), None)).unwrap();
+        assert_eq!(f2.slug, BUILTIN_LOCAL_MFA_REQUIRED);
+
+        // 3. TenantSettings.default_auth_flow_slug when no client
+        let f3 = block_on(engine.resolve_flow(&tenant, None, None)).unwrap();
+        assert_eq!(f3.slug, BUILTIN_FEDERATED_ONLY);
+
+        // 4. Fallback to browser-default
+        tenant.settings.default_auth_flow_slug = None;
+        let f4 = block_on(engine.resolve_flow(&tenant, None, None)).unwrap();
+        assert_eq!(f4.slug, BUILTIN_BROWSER_DEFAULT);
+    }
+
+    #[test]
+    fn browser_default_password_completes_when_no_mfa_enrolled() {
+        let tenant = make_tenant();
+        let now = Utc::now();
+        let user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("alice@acme.com").unwrap(),
+            email_verified: true,
+            display_name: Some("Alice".into()),
+            password_hash: Some("secret123".into()),
+            enabled: true,
+            attributes: Default::default(),
+            tags: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let engine = make_engine(
+            Arc::new(MemFlows::default()),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        let start = block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap();
+        let FlowStepOutcome::Prompt(prompt) = start else {
+            panic!("expected initial prompt");
+        };
+        assert_eq!(prompt.flow_slug, BUILTIN_BROWSER_DEFAULT);
+        assert!(
+            prompt
+                .options
+                .iter()
+                .any(|o| o.kind == AuthenticatorKind::Password)
+        );
+
+        let done = block_on(engine.submit_step(
+            &tenant,
+            prompt.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap();
+
+        let FlowStepOutcome::Completed(session) = done else {
+            panic!("expected completed session");
+        };
+        assert_eq!(session.user_id, user.id);
+        assert_eq!(session.amr, vec!["pwd"]);
+        assert_eq!(session.acr.as_deref(), Some("urn:rciam:loa:1"));
+    }
+
+    #[test]
+    fn local_mfa_required_prompts_inline_enrollment_and_completes() {
+        let mut tenant = make_tenant();
+        tenant.settings.default_auth_flow_slug = Some(BUILTIN_LOCAL_MFA_REQUIRED.into());
+        let now = Utc::now();
+        let user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("bob@acme.com").unwrap(),
+            email_verified: true,
+            display_name: None,
+            password_hash: Some("secret123".into()),
+            enabled: true,
+            attributes: Default::default(),
+            tags: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let engine = make_engine(
+            Arc::new(MemFlows::default()),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected primary prompt");
+        };
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected MFA enrollment prompt");
+        };
+        assert!(
+            p2.options
+                .iter()
+                .any(|o| o.kind == AuthenticatorKind::MfaEnrollment)
+        );
+
+        let FlowStepOutcome::Prompt(p3) = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("mfa_enrollment"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp),
+        ))
+        .unwrap() else {
+            panic!("expected otpauth_uri prompt");
+        };
+        assert!(p3.metadata.contains_key("otpauth_uri"));
+
+        let FlowStepOutcome::Completed(session) = block_on(engine.submit_step(
+            &tenant,
+            p3.flow_session_id,
+            Some("mfa_enrollment"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::ConfirmTotp {
+                code: "123456".into(),
+            }),
+        ))
+        .unwrap() else {
+            panic!("expected completed session after TOTP confirmation");
+        };
+        assert_eq!(session.amr, vec!["pwd", "otp"]);
+        assert_eq!(session.acr.as_deref(), Some("urn:rciam:loa:2"));
+    }
+
+    #[test]
+    fn condition_evaluator_handles_cel_and_combinators() {
+        let tenant = make_tenant();
+        let engine = make_engine(
+            Arc::new(MemFlows::default()),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers::default()),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+        let mut session = AuthFlowSession {
+            id: Uuid::new_v4(),
+            tenant_id: tenant.id,
+            flow_id: Uuid::new_v4(),
+            flow_slug: "custom".into(),
+            user_id: None,
+            current_node_id: None,
+            completed_nodes: vec![],
+            amr: vec!["pwd".into()],
+            acr: None,
+            required_tags: BTreeMap::from([("env".into(), "prod".into())]),
+            client_id: None,
+            return_to: None,
+            federation_idp_slug: None,
+            federation_session_index: None,
+            federation_raw_id_token: None,
+            custom_data: serde_json::Map::new(),
+            access_token_claims: serde_json::Map::new(),
+            id_token_claims: serde_json::Map::new(),
+            expires_at: Utc::now() + Duration::minutes(5),
+            created_at: Utc::now(),
+        };
+
+        let cond = FlowCondition::And {
+            conditions: vec![
+                FlowCondition::AuthMethodIs {
+                    method: "pwd".into(),
+                },
+                FlowCondition::TagMatches {
+                    key: "env".into(),
+                    value: Some("prod".into()),
+                },
+                FlowCondition::Cel {
+                    expression: "tenant.slug == 'acme'".into(),
+                },
+                FlowCondition::Not {
+                    condition: Box::new(FlowCondition::UserHasMfaEnrolled),
+                },
+            ],
+        };
+        assert!(block_on(engine.evaluate_condition(&tenant, &cond, &session)).unwrap());
+
+        session.amr.clear();
+        assert!(!block_on(engine.evaluate_condition(&tenant, &cond, &session)).unwrap());
+    }
+
+    #[test]
+    fn totp_required_with_inline_enrollment_prompts_mfa_enrollment_when_unenrolled() {
+        let mut tenant = make_tenant();
+        let now = Utc::now();
+        let custom_flow = AuthFlow {
+            id: Uuid::new_v4(),
+            tenant_id: tenant.id,
+            slug: "totp-inline".into(),
+            display_name: "TOTP Inline".into(),
+            description: None,
+            acr_value: Some("urn:rciam:totp-inline".into()),
+            root: FlowNode::SubFlow {
+                id: "root".into(),
+                name: "Root".into(),
+                requirement: StepRequirement::Required,
+                condition: None,
+                steps: vec![
+                    FlowNode::Authenticator {
+                        id: "password".into(),
+                        kind: AuthenticatorKind::Password,
+                        requirement: StepRequirement::Required,
+                        condition: None,
+                        config: AuthenticatorConfig::default(),
+                    },
+                    FlowNode::Authenticator {
+                        id: "totp".into(),
+                        kind: AuthenticatorKind::Totp,
+                        requirement: StepRequirement::Required,
+                        condition: None,
+                        config: AuthenticatorConfig {
+                            mfa_enforcement: MfaEnforcement::RequiredWithInlineEnrollment,
+                            ..AuthenticatorConfig::default()
+                        },
+                    },
+                ],
+            },
+            is_builtin: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        tenant.settings.default_auth_flow_slug = Some(custom_flow.slug.clone());
+
+        let user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("alice@acme.com").unwrap(),
+            email_verified: true,
+            display_name: None,
+            password_hash: Some("secret123".into()),
+            enabled: true,
+            attributes: Default::default(),
+            tags: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let engine = make_engine(
+            Arc::new(MemFlows(Mutex::new(vec![custom_flow]))),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected primary prompt");
+        };
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email.clone(),
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected MFA enrollment prompt");
+        };
+        assert_eq!(p2.options.len(), 1);
+        assert_eq!(p2.options[0].kind, AuthenticatorKind::MfaEnrollment);
+        assert_eq!(p2.options[0].node_id, "totp");
+
+        let FlowStepOutcome::Prompt(p3) = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("totp"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp),
+        ))
+        .unwrap() else {
+            panic!("expected otpauth_uri prompt");
+        };
+        assert!(p3.metadata.contains_key("otpauth_uri"));
+
+        let FlowStepOutcome::Completed(session) = block_on(engine.submit_step(
+            &tenant,
+            p3.flow_session_id,
+            Some("totp"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::ConfirmTotp {
+                code: "123456".into(),
+            }),
+        ))
+        .unwrap() else {
+            panic!("expected completed session after inline TOTP enrollment");
+        };
+        assert_eq!(session.amr, vec!["pwd", "otp"]);
+
+        // Subsequent login should prompt for TOTP verification (not enrollment).
+        let FlowStepOutcome::Prompt(p4) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected primary prompt on second login");
+        };
+        let FlowStepOutcome::Prompt(p5) = block_on(engine.submit_step(
+            &tenant,
+            p4.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected TOTP verification prompt on second login");
+        };
+        assert_eq!(p5.options.len(), 1);
+        assert_eq!(p5.options[0].kind, AuthenticatorKind::Totp);
+    }
+}

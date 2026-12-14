@@ -61,6 +61,7 @@ pub struct Client {
     pub enabled: bool,
     pub obo_policy: ClientOboPolicy,
     pub token_contract: Option<ContractRef>,
+    pub auth_flow_slug: Option<String>,
     pub software_id: Option<String>,
     pub client_secret_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

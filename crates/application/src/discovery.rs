@@ -11,9 +11,13 @@ pub struct DiscoveryDocument {
     pub userinfo_endpoint: String,
     pub jwks_uri: String,
     pub revocation_endpoint: String,
+    pub introspection_endpoint: String,
     pub device_authorization_endpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_authorization_request_endpoint: Option<String>,
+    pub require_pushed_authorization_requests: bool,
     pub response_types_supported: Vec<String>,
     pub grant_types_supported: Vec<String>,
     pub subject_types_supported: Vec<String>,
@@ -27,6 +31,8 @@ pub struct DiscoveryDocument {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dpop_signing_alg_values_supported: Vec<String>,
     pub prompt_values_supported: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acr_values_supported: Vec<String>,
 }
 
 /// Builds a tenant-scoped OIDC/OAuth discovery document from the tenant's issuer and settings,
@@ -51,12 +57,22 @@ pub fn build_oidc_discovery_with_global_scopes(
         userinfo_endpoint: iss.endpoint("/oauth/userinfo"),
         jwks_uri: iss.endpoint("/.well-known/jwks.json"),
         revocation_endpoint: iss.endpoint("/oauth/revoke"),
+        introspection_endpoint: iss.endpoint("/oauth/introspect"),
         device_authorization_endpoint: iss.endpoint("/oauth/device_authorization"),
         registration_endpoint: if tenant.settings.dcr.enabled {
             Some(iss.endpoint("/oauth/register"))
         } else {
             None
         },
+        pushed_authorization_request_endpoint: if tenant.settings.par.enabled {
+            Some(iss.endpoint("/oauth/par"))
+        } else {
+            None
+        },
+        require_pushed_authorization_requests: tenant
+            .settings
+            .par
+            .require_pushed_authorization_requests,
         response_types_supported: vec!["code".into()],
         grant_types_supported: tenant
             .settings
@@ -103,7 +119,26 @@ pub fn build_oidc_discovery_with_global_scopes(
         } else {
             vec!["login".into(), "consent".into()]
         },
+        acr_values_supported: vec![
+            "urn:rciam:loa:1".into(),
+            "urn:rciam:loa:2".into(),
+            "urn:rciam:loa:fed".into(),
+        ],
     }
+}
+
+/// Builds a tenant-scoped OIDC/OAuth discovery document with explicit `acr_values_supported`.
+#[must_use]
+pub fn build_oidc_discovery_with_acr_values(
+    tenant: &Tenant,
+    global_scopes: &[ScopeDefinition],
+    acr_values_supported: Vec<String>,
+) -> DiscoveryDocument {
+    let mut doc = build_oidc_discovery_with_global_scopes(tenant, global_scopes);
+    if !acr_values_supported.is_empty() {
+        doc.acr_values_supported = acr_values_supported;
+    }
+    doc
 }
 
 #[cfg(test)]
@@ -141,5 +176,10 @@ mod tests {
             "http://localhost:8080/t/dev/.well-known/jwks.json"
         );
         assert!(doc.client_id_metadata_document_supported);
+        assert_eq!(
+            doc.pushed_authorization_request_endpoint.as_deref(),
+            Some("http://localhost:8080/t/dev/oauth/par")
+        );
+        assert!(!doc.require_pushed_authorization_requests);
     }
 }

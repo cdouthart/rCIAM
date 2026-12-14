@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -6,13 +7,18 @@ use url::Url;
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, LoginMethod, LogoutScope,
+    SessionRevokedBy, TenantRef,
+};
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::client::{Client, ClientKind};
 use rciam_domain::models::consent::{ConsentDecision, UserConsent};
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
-use rciam_domain::models::token::AuthorizationCode;
+use rciam_domain::models::token::{AuthorizationCode, PushedAuthorizationRequest};
 use rciam_domain::models::user::populate_oidc_profile_claims;
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
@@ -22,6 +28,7 @@ use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, PkceChallenge, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, RedirectUri};
 
+use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
 use crate::resources::ResourcePolicyService;
@@ -37,6 +44,34 @@ pub struct AuthorizeInput {
     pub code_challenge: Option<PkceChallenge>,
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
+    pub request_uri: Option<String>,
+}
+
+/// Input for `POST /oauth/par` (RFC 9126).
+#[derive(Debug, Clone)]
+pub struct PushAuthRequestInput {
+    pub client_id: Option<ClientId>,
+    pub client_secret: Option<SecretString>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
+    pub response_type: Option<String>,
+    pub redirect_uri: Option<RedirectUri>,
+    pub scope: ScopeSet,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: Option<PkceChallenge>,
+    pub dpop_jkt: Option<String>,
+    pub resources: Vec<String>,
+    pub prompt: Option<String>,
+    pub request_uri_present: bool,
+    pub extra_params: BTreeMap<String, String>,
+}
+
+/// Outcome of `POST /oauth/par` (RFC 9126 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushAuthRequestOutcome {
+    pub request_uri: String,
+    pub expires_in: u64,
 }
 
 /// Result of `GET /oauth/authorize`: either an immediate redirect or a consent prompt.
@@ -58,6 +93,7 @@ pub struct ConsentPrompt {
     pub code_challenge: Option<PkceChallenge>,
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
+    pub request_uri: Option<String>,
 }
 
 /// Orchestrates local authentication, sessions, `/authorize`, and `/userinfo`.
@@ -74,6 +110,8 @@ pub struct AuthService {
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     hooks: HookPipeline,
+    audit: Arc<dyn AuditPublisher>,
+    pii_hasher: Arc<dyn PiiHasher>,
 }
 
 impl AuthService {
@@ -102,7 +140,21 @@ impl AuthService {
             signer,
             hasher,
             hooks,
+            audit: Arc::new(NoopAuditPublisher),
+            pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pii_hasher(mut self, pii_hasher: Arc<dyn PiiHasher>) -> Self {
+        self.pii_hasher = pii_hasher;
+        self
     }
 
     #[must_use]
@@ -127,35 +179,77 @@ impl AuthService {
     /// Authenticates a local user with email + password and creates a server-side session.
     pub async fn login(
         &self,
-        tenant_id: TenantId,
+        tenant: &Tenant,
         email: &EmailAddress,
         password: &SecretString,
     ) -> Result<Session, DomainError> {
-        let user = self
-            .users
-            .find_by_email(tenant_id, email)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        let Some(user) = self.users.find_by_email(tenant.id, email).await? else {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                None,
+                AuditDetails::LoginFailure {
+                    user_id: None,
+                    principal_hash: Some(self.pii_hasher.hash_principal(email.as_str())),
+                    reason_code: "user_not_found".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
+            return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid email or password".into(),
-            })?;
+            });
+        };
 
         if !user.enabled {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "account_disabled".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "user account is disabled".into(),
             });
         }
 
-        let stored_hash = user
-            .password_hash
-            .as_ref()
-            .ok_or_else(|| DomainError::OAuth {
+        let Some(stored_hash) = user.password_hash.as_ref() else {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "password_login_disabled".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
+            return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "password login not enabled for user".into(),
-            })?;
+            });
+        };
 
         if !self.hasher.verify_secret(password, stored_hash).await? {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "invalid_credentials".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid email or password".into(),
@@ -163,23 +257,45 @@ impl AuthService {
         }
 
         if !user.email_verified {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "email_not_verified".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "email address must be verified before signing in".into(),
             });
         }
 
-        let now = Utc::now();
-        let session = Session {
-            id: SessionId::new(),
-            tenant_id,
-            user_id: user.id,
-            amr: vec!["pwd".into()],
-            expires_at: now + Duration::hours(24),
-            revoked_at: None,
-            created_at: now,
-        };
+        let session = crate::session::new_session(tenant, user.id, vec!["pwd".into()]);
         self.sessions.create(&session).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::LoginSuccess {
+                user_id: user.id,
+                method: LoginMethod::Password,
+                mfa_required: false,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user.id)),
+            AuditDetails::SessionCreated {
+                session_id: session.id,
+                user_id: user.id,
+                ttl_secs: tenant.settings.session_policy.max_ttl_secs,
+            },
+        ));
         Ok(session)
     }
 
@@ -188,7 +304,237 @@ impl AuthService {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), DomainError> {
-        self.sessions.revoke(tenant_id, session_id).await
+        let existing = self.sessions.find_by_id(tenant_id, session_id).await?;
+        crate::session::revoke_session_and_tokens(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant_id,
+            session_id,
+        )
+        .await?;
+        if let Some(session) = existing {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::by_id(tenant_id),
+                Some(ActorRef::user(session.user_id)),
+                AuditDetails::LogoutSuccess {
+                    user_id: session.user_id,
+                    session_id: Some(session_id),
+                    scope: LogoutScope::Local,
+                },
+            ));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::by_id(tenant_id),
+                Some(ActorRef::user(session.user_id)),
+                AuditDetails::SessionRevoked {
+                    session_id,
+                    user_id: session.user_id,
+                    revoked_by: SessionRevokedBy::User,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates `/oauth/par` (RFC 9126) and persists a single-use PAR record.
+    pub async fn push_authorization_request(
+        &self,
+        tenant: &Tenant,
+        input: PushAuthRequestInput,
+    ) -> Result<PushAuthRequestOutcome, DomainError> {
+        if !tenant.settings.par.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "pushed authorization requests are disabled for this tenant".into(),
+            });
+        }
+        if input.request_uri_present {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "request_uri parameter is not allowed at the PAR endpoint".into(),
+            });
+        }
+
+        let client_id = input.client_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: "client_id is required".into(),
+        })?;
+        let client = self.resolve_client(tenant, &client_id).await?;
+        if !client.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client is disabled".into(),
+            });
+        }
+
+        let valid_audiences = vec![
+            tenant.issuer.endpoint("/oauth/par"),
+            tenant.issuer.endpoint("/oauth/token"),
+            tenant.issuer.as_str().to_owned(),
+        ];
+        crate::client_auth::authenticate_client_with_audit(
+            &client,
+            input.client_secret.as_ref(),
+            input.client_assertion_type.as_deref(),
+            input.client_assertion.as_deref(),
+            &valid_audiences,
+            self.hasher.as_ref(),
+            self.signer.as_ref(),
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            self.audit.as_ref(),
+        )
+        .await?;
+
+        if input.response_type.as_deref() != Some("code") {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "response_type must be 'code'".into(),
+            });
+        }
+
+        let redirect_uri = input.redirect_uri.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "redirect_uri is required".into(),
+        })?;
+
+        if !client
+            .allowed_grants
+            .contains(&GrantType::AuthorizationCode)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "client is not authorized for authorization_code".into(),
+            });
+        }
+        if !client.redirect_uris.contains(&redirect_uri) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "redirect_uri is not registered for client".into(),
+            });
+        }
+        if client.kind == ClientKind::Public
+            && tenant.settings.require_pkce_for_public_clients
+            && input.code_challenge.is_none()
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "PKCE code_challenge (S256) is required for public clients".into(),
+            });
+        }
+        if let Some(ref prompt) = input.prompt {
+            let tokens: Vec<&str> = prompt.split_whitespace().collect();
+            if tokens.contains(&"none") && tokens.len() > 1 {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "prompt=none cannot be combined with other prompt values".into(),
+                });
+            }
+        }
+        for scope in input.scope.iter() {
+            if !client.allowed_scopes.contains(scope) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidScope,
+                    description: format!("scope '{scope}' is not allowed for client"),
+                });
+            }
+        }
+        let validated_resources = self
+            .resource_policy()
+            .validate_request(
+                tenant,
+                &client,
+                Some(GrantType::AuthorizationCode),
+                Some(&input.scope),
+                &input.resources,
+            )
+            .await?
+            .identifiers;
+
+        let request_uri = format!(
+            "urn:ietf:params:oauth:request_uri:{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let request_uri_hash = self.signer.sha256_hex(&request_uri);
+        let expires_in = tenant.settings.par.request_uri_ttl_secs.max(1);
+        let now = Utc::now();
+        let expires_at = now + Duration::seconds(i64::try_from(expires_in).unwrap_or(60));
+        let par = PushedAuthorizationRequest {
+            request_uri_hash,
+            tenant_id: tenant.id,
+            client_id: client.id,
+            redirect_uri,
+            scope: input.scope,
+            state: input.state,
+            nonce: input.nonce,
+            code_challenge: input.code_challenge,
+            dpop_jkt: input.dpop_jkt,
+            resources: validated_resources,
+            prompt: input.prompt,
+            extra_params: input.extra_params,
+            expires_at,
+            consumed_at: None,
+            created_at: now,
+        };
+        self.tokens.save_par(&par).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::client(&par.client_id)),
+            AuditDetails::ParCreated {
+                client_id: par.client_id.clone(),
+                scopes: par.scope.iter().map(ToString::to_string).collect(),
+            },
+        ));
+
+        Ok(PushAuthRequestOutcome {
+            request_uri,
+            expires_in,
+        })
+    }
+
+    /// Looks up an active PAR record for `/oauth/authorize` without consuming it.
+    pub async fn resolve_par_for_authorize(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+        request_uri: &str,
+    ) -> Result<PushedAuthorizationRequest, DomainError> {
+        let hash = self.signer.sha256_hex(request_uri);
+        let par = self
+            .tokens
+            .find_active_par(tenant.id, &hash)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "invalid, expired, or already used request_uri".into(),
+            })?;
+        if par.client_id != *client_id {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "request_uri was not issued to this client".into(),
+            });
+        }
+        Ok(par)
+    }
+
+    async fn consume_par_if_present(
+        &self,
+        tenant: &Tenant,
+        request_uri: Option<&str>,
+    ) -> Result<(), DomainError> {
+        if let Some(req_uri) = request_uri {
+            let hash = self.signer.sha256_hex(req_uri);
+            self.tokens
+                .consume_par(tenant.id, &hash)
+                .await?
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "invalid, expired, or already used request_uri".into(),
+                })?;
+        }
+        Ok(())
     }
 
     /// Validates `/oauth/authorize` and either returns a consent prompt or issues
@@ -199,6 +545,13 @@ impl AuthService {
         session_id: SessionId,
         input: AuthorizeInput,
     ) -> Result<AuthorizeOutcome, DomainError> {
+        if input.request_uri.is_none() && tenant.settings.par.require_pushed_authorization_requests
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "pushed authorization request (request_uri) is required".into(),
+            });
+        }
         let scopes_vec: Vec<String> = input.scope.iter().map(|s| s.as_str().to_owned()).collect();
         let pre_ctx = HookPipeline::build_context(
             tenant,
@@ -213,14 +566,17 @@ impl AuthService {
             .run_if_configured(tenant, HookStage::PreAuth, pre_ctx)
             .await?;
 
-        let session = self
-            .sessions
-            .find_active(tenant.id, session_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "authentication required".into(),
-            })?;
+        let session = crate::session::validate_and_touch_session(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant,
+            session_id,
+        )
+        .await?
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "authentication required".into(),
+        })?;
 
         let user = self.users.find_by_id(tenant.id, session.user_id).await?;
         if let Some(ref u) = user
@@ -336,12 +692,16 @@ impl AuthService {
                     code_challenge: input.code_challenge,
                     dpop_jkt: input.dpop_jkt,
                     resources: validated_resources,
+                    request_uri: input.request_uri,
                 })));
             }
         }
 
+        self.consume_par_if_present(tenant, input.request_uri.as_deref())
+            .await?;
+
         let redirect_url = self
-            .issue_auth_code_redirect(tenant, session.user_id, &client, input)
+            .issue_auth_code_redirect(tenant, session.user_id, Some(session.id), &client, input)
             .await?;
         Ok(AuthorizeOutcome::Redirect(redirect_url))
     }
@@ -354,14 +714,17 @@ impl AuthService {
         input: AuthorizeInput,
         approved: bool,
     ) -> Result<(UserId, String), DomainError> {
-        let session = self
-            .sessions
-            .find_active(tenant.id, session_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "authentication required".into(),
-            })?;
+        let session = crate::session::validate_and_touch_session(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant,
+            session_id,
+        )
+        .await?
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "authentication required".into(),
+        })?;
 
         let client = self.resolve_client(tenant, &input.client_id).await?;
         if !client.enabled {
@@ -446,9 +809,12 @@ impl AuthService {
             repo.record(&consent).await?;
         }
 
+        self.consume_par_if_present(tenant, input.request_uri.as_deref())
+            .await?;
+
         if approved {
             let url = self
-                .issue_auth_code_redirect(tenant, session.user_id, &client, input)
+                .issue_auth_code_redirect(tenant, session.user_id, Some(session.id), &client, input)
                 .await?;
             return Ok((session.user_id, url));
         }
@@ -471,6 +837,7 @@ impl AuthService {
         &self,
         tenant: &Tenant,
         user_id: UserId,
+        session_id: Option<SessionId>,
         client: &Client,
         input: AuthorizeInput,
     ) -> Result<String, DomainError> {
@@ -483,6 +850,7 @@ impl AuthService {
             tenant_id: tenant.id,
             client_id: client.id.clone(),
             user_id,
+            session_id,
             redirect_uri: input.redirect_uri.clone(),
             scope: input.scope,
             code_challenge: input.code_challenge,
@@ -494,6 +862,18 @@ impl AuthService {
             created_at: now,
         };
         self.tokens.save_auth_code(&record).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(user_id)),
+            AuditDetails::AuthorizationCodeIssued {
+                client_id: record.client_id.clone(),
+                user_id,
+                scopes: record.scope.iter().map(ToString::to_string).collect(),
+                pkce_used: record.code_challenge.is_some(),
+                dpop_used: record.dpop_jkt.is_some(),
+            },
+        ));
 
         let mut redirect = Url::parse(input.redirect_uri.as_str()).map_err(|e| {
             DomainError::Internal(format!("validated redirect_uri failed to parse: {e}"))
@@ -569,6 +949,26 @@ impl AuthService {
                 description: "token sub is not a user".into(),
             })?;
 
+        if let Some(sid_str) = claims.get("sid").and_then(|v| v.as_str())
+            && let Ok(sid_uuid) = Uuid::parse_str(sid_str)
+        {
+            let sid = SessionId::from_uuid(sid_uuid);
+            if crate::session::validate_and_touch_session(
+                self.sessions.as_ref(),
+                Some(self.tokens.as_ref()),
+                tenant,
+                sid,
+            )
+            .await?
+            .is_none()
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "session expired or revoked".into(),
+                });
+            }
+        }
+
         let user = self
             .users
             .find_by_id(tenant.id, user_id)
@@ -612,5 +1012,777 @@ impl AuthService {
             code: OAuthErrorCode::InvalidClient,
             description: "unknown client".into(),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use async_trait::async_trait;
+    use rciam_domain::models::auth_context::{AuthContext, ResolvedExternalApi};
+    use rciam_domain::models::client::{ClientAuthMethod, ClientOboPolicy};
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::resource::ClientResourcePolicy;
+    use rciam_domain::models::tenant::{ParPolicy, TenantSettings};
+    use rciam_domain::models::token::{DeviceCodeRecord, DpopProofClaims, RefreshTokenRecord};
+    use rciam_domain::models::user::{Group, User};
+    use rciam_domain::ports::crypto::SecretHasher;
+    use rciam_domain::ports::repositories::KeyRepository;
+    use rciam_domain::ports::scripting::ScriptEngine;
+    use rciam_domain::values::ids::{GroupId, KeyId};
+    use rciam_domain::values::oauth::{CodeVerifier, Scope};
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+    use secrecy::ExposeSecret;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[allow(clippy::panic)]
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(fut);
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("mock future returned Pending"),
+        }
+    }
+
+    struct StubScriptEngine;
+    #[async_trait]
+    impl ScriptEngine for StubScriptEngine {
+        async fn run_hook(
+            &self,
+            _: HookStage,
+            _: &str,
+            ctx: AuthContext,
+            _: &[ResolvedExternalApi],
+        ) -> Result<AuthContext, DomainError> {
+            Ok(ctx)
+        }
+    }
+
+    struct StubUsers(Option<User>);
+    #[async_trait]
+    impl UserRepository for StubUsers {
+        async fn find_by_id(&self, _: TenantId, _: UserId) -> Result<Option<User>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn find_by_email(
+            &self,
+            _: TenantId,
+            _: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubSessions(Option<Session>);
+    #[async_trait]
+    impl SessionRepository for StubSessions {
+        async fn create(&self, _: &Session) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn find_by_id(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn list_active_for_tenant(&self, _: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(self.0.clone().into_iter().collect())
+        }
+        async fn find_active_by_upstream(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn touch_activity(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubClients(Vec<Client>);
+    #[async_trait]
+    impl ClientRepository for StubClients {
+        async fn find(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+        ) -> Result<Option<Client>, DomainError> {
+            Ok(self
+                .0
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && c.id == *client_id)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<Client>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn upsert(&self, _: &Client) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubCimd;
+    #[async_trait]
+    impl CimdResolver for StubCimd {
+        async fn resolve(&self, _: &Tenant, _: &ClientId) -> Result<Client, DomainError> {
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "unknown client".into(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct StubTokens {
+        pars: Mutex<HashMap<String, PushedAuthorizationRequest>>,
+        auth_codes: Mutex<Vec<AuthorizationCode>>,
+    }
+    #[async_trait]
+    impl TokenRepository for StubTokens {
+        async fn save_auth_code(&self, code: &AuthorizationCode) -> Result<(), DomainError> {
+            self.auth_codes.lock().unwrap().push(code.clone());
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn mark_refresh_token_used(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: UserId,
+            _: Option<SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            self.pars
+                .lock()
+                .unwrap()
+                .insert(par.request_uri_hash.clone(), par.clone());
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            tenant_id: TenantId,
+            request_uri_hash: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            let now = Utc::now();
+            let pars = self.pars.lock().unwrap();
+            Ok(pars
+                .get(request_uri_hash)
+                .filter(|p| {
+                    p.tenant_id == tenant_id && p.consumed_at.is_none() && p.expires_at > now
+                })
+                .cloned())
+        }
+        async fn consume_par(
+            &self,
+            tenant_id: TenantId,
+            request_uri_hash: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            let now = Utc::now();
+            let mut pars = self.pars.lock().unwrap();
+            let Some(par) = pars.get_mut(request_uri_hash) else {
+                return Ok(None);
+            };
+            if par.tenant_id != tenant_id || par.consumed_at.is_some() || par.expires_at <= now {
+                return Ok(None);
+            }
+            par.consumed_at = Some(now);
+            Ok(Some(par.clone()))
+        }
+    }
+
+    struct StubKeys;
+    #[async_trait]
+    impl KeyRepository for StubKeys {
+        async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct StubSigner;
+    #[async_trait]
+    impl TokenSigner for StubSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unimplemented!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unimplemented!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unimplemented!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unimplemented!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unimplemented!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unimplemented!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unimplemented!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unimplemented!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unimplemented!()
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            let digest = Sha256::digest(input.as_bytes());
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            String::new()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            true
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(secret.clone())
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(secret.expose_secret() == hash.expose_secret())
+        }
+    }
+
+    fn make_tenant(par: ParPolicy) -> Tenant {
+        let now = Utc::now();
+        Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings: TenantSettings {
+                par,
+                ..Default::default()
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn make_confidential_client(tenant_id: TenantId) -> Client {
+        let now = Utc::now();
+        Client {
+            id: ClientId::parse("conf-client").unwrap(),
+            tenant_id,
+            name: "Confidential Client".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: Some(SecretString::from("super-secret".to_owned())),
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![RedirectUri::parse("https://app.acme.com/cb").unwrap()],
+            allowed_grants: BTreeSet::from([GrantType::AuthorizationCode]),
+            allowed_scopes: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            obo_policy: ClientOboPolicy::default(),
+            resource_policy: ClientResourcePolicy::default(),
+            auth_flow_slug: None,
+            token_contract: None,
+            software_id: None,
+            client_secret_expires_at: None,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn make_service(
+        client: Client,
+        user: Option<User>,
+        session: Option<Session>,
+        tokens: Arc<StubTokens>,
+    ) -> AuthService {
+        let signer: Arc<dyn TokenSigner> = Arc::new(StubSigner);
+        let keys = KeyManagerService::new(Arc::new(StubKeys), signer.clone());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        AuthService::new(
+            Arc::new(StubUsers(user)),
+            Arc::new(StubSessions(session)),
+            Arc::new(StubClients(vec![client])),
+            Arc::new(StubCimd),
+            tokens,
+            keys,
+            signer,
+            Arc::new(StubHasher),
+            hooks,
+        )
+    }
+
+    fn base_par_input(client: &Client) -> PushAuthRequestInput {
+        PushAuthRequestInput {
+            client_id: Some(client.id.clone()),
+            client_secret: Some(SecretString::from("super-secret".to_owned())),
+            client_assertion_type: None,
+            client_assertion: None,
+            response_type: Some("code".into()),
+            redirect_uri: Some(client.redirect_uris[0].clone()),
+            scope: client.allowed_scopes.clone(),
+            state: Some("xyz".into()),
+            nonce: Some("n1".into()),
+            code_challenge: Some(
+                PkceChallenge::parse("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM").unwrap(),
+            ),
+            dpop_jkt: None,
+            resources: vec![],
+            prompt: None,
+            request_uri_present: false,
+            extra_params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn par_creation_and_single_use_consumption_succeeds() {
+        let tenant = make_tenant(ParPolicy::default());
+        let client = make_confidential_client(tenant.id);
+        let user_id = UserId::new();
+        let now = Utc::now();
+        let user = User {
+            id: user_id,
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("alice@acme.com").unwrap(),
+            email_verified: true,
+            display_name: None,
+            password_hash: None,
+            enabled: true,
+            attributes: Default::default(),
+            tags: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let session = Session {
+            id: SessionId::new(),
+            tenant_id: tenant.id,
+            user_id,
+            amr: vec!["pwd".into()],
+            acr: None,
+            upstream_idp_slug: None,
+            upstream_subject: None,
+            upstream_sid: None,
+            upstream_id_token: None,
+            expires_at: now + Duration::hours(1),
+            last_activity_at: now,
+            revoked_at: None,
+            created_at: now,
+        };
+        let tokens = Arc::new(StubTokens::default());
+        let svc = make_service(client.clone(), Some(user), Some(session.clone()), tokens);
+
+        let outcome =
+            block_on(svc.push_authorization_request(&tenant, base_par_input(&client))).unwrap();
+        assert!(
+            outcome
+                .request_uri
+                .starts_with("urn:ietf:params:oauth:request_uri:")
+        );
+        assert_eq!(outcome.expires_in, tenant.settings.par.request_uri_ttl_secs);
+
+        let resolved =
+            block_on(svc.resolve_par_for_authorize(&tenant, &client.id, &outcome.request_uri))
+                .unwrap();
+        assert_eq!(resolved.client_id, client.id);
+        assert_eq!(resolved.state.as_deref(), Some("xyz"));
+
+        let auth_input = AuthorizeInput {
+            client_id: client.id.clone(),
+            redirect_uri: resolved.redirect_uri.clone(),
+            scope: resolved.scope.clone(),
+            state: resolved.state.clone(),
+            nonce: resolved.nonce.clone(),
+            code_challenge: resolved.code_challenge.clone(),
+            dpop_jkt: resolved.dpop_jkt.clone(),
+            resources: resolved.resources.clone(),
+            request_uri: Some(outcome.request_uri.clone()),
+        };
+
+        let first = block_on(svc.authorize(&tenant, session.id, auth_input.clone())).unwrap();
+        assert!(matches!(first, AuthorizeOutcome::Redirect(_)));
+
+        // Reusing the same request_uri must fail with invalid_request.
+        let second = block_on(svc.authorize(&tenant, session.id, auth_input));
+        assert!(matches!(
+            second,
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn par_rejects_disabled_tenant_and_request_uri_in_body_and_bad_inputs() {
+        let mut tenant = make_tenant(ParPolicy {
+            enabled: false,
+            ..Default::default()
+        });
+        let client = make_confidential_client(tenant.id);
+        let tokens = Arc::new(StubTokens::default());
+        let svc = make_service(client.clone(), None, None, tokens);
+
+        let err =
+            block_on(svc.push_authorization_request(&tenant, base_par_input(&client))).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+
+        tenant.settings.par.enabled = true;
+
+        let mut with_req_uri = base_par_input(&client);
+        with_req_uri.request_uri_present = true;
+        let err = block_on(svc.push_authorization_request(&tenant, with_req_uri)).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+
+        let mut bad_secret = base_par_input(&client);
+        bad_secret.client_secret = Some(SecretString::from("wrong".to_owned()));
+        let err = block_on(svc.push_authorization_request(&tenant, bad_secret)).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                ..
+            }
+        ));
+
+        let mut bad_prompt = base_par_input(&client);
+        bad_prompt.prompt = Some("none login".into());
+        let err = block_on(svc.push_authorization_request(&tenant, bad_prompt)).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn authorize_requires_par_when_tenant_policy_enforces_it() {
+        let tenant = make_tenant(ParPolicy {
+            enabled: true,
+            require_pushed_authorization_requests: true,
+            request_uri_ttl_secs: 60,
+        });
+        let client = make_confidential_client(tenant.id);
+        let tokens = Arc::new(StubTokens::default());
+        let svc = make_service(client.clone(), None, None, tokens);
+
+        let input = AuthorizeInput {
+            client_id: client.id.clone(),
+            redirect_uri: client.redirect_uris[0].clone(),
+            scope: client.allowed_scopes.clone(),
+            state: None,
+            nonce: None,
+            code_challenge: None,
+            dpop_jkt: None,
+            resources: vec![],
+            request_uri: None,
+        };
+        let err = block_on(svc.authorize(&tenant, SessionId::new(), input)).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            }
+        ));
     }
 }

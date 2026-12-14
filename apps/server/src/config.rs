@@ -12,6 +12,10 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub bootstrap: Option<BootstrapSettings>,
+    #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
+    pub email: EmailConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +34,117 @@ pub struct BootstrapSettings {
     pub file: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditTransportKind {
+    InMemory,
+    #[default]
+    ValkeyStreams,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    pub enabled: bool,
+    pub transport: AuditTransportKind,
+    pub channel_capacity: usize,
+    pub pii_hmac_secret: String,
+    pub built_in_consumer_enabled: bool,
+    pub valkey: ValkeyAuditConfig,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transport: AuditTransportKind::ValkeyStreams,
+            channel_capacity: 16_384,
+            pii_hmac_secret: String::new(),
+            built_in_consumer_enabled: true,
+            valkey: ValkeyAuditConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ValkeyAuditConfig {
+    pub url: String,
+    pub stream_key: String,
+    pub consumer_group: String,
+    pub max_len: usize,
+}
+
+impl Default for ValkeyAuditConfig {
+    fn default() -> Self {
+        Self {
+            url: "redis://127.0.0.1:6379".to_owned(),
+            stream_key: "rciam:audit:events".to_owned(),
+            consumer_group: "rciam-audit-log".to_owned(),
+            max_len: 1_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailTransportKind {
+    #[default]
+    Logging,
+    Smtp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTlsModeConfig {
+    #[default]
+    None,
+    StartTls,
+    Tls,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EmailConfig {
+    pub transport: EmailTransportKind,
+    pub from_address: String,
+    pub from_name: String,
+    pub smtp: SmtpConfig,
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            transport: EmailTransportKind::Logging,
+            from_address: "noreply@rciam.local".to_owned(),
+            from_name: "rCIAM".to_owned(),
+            smtp: SmtpConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub tls: SmtpTlsModeConfig,
+}
+
+impl Default for SmtpConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 1025,
+            username: None,
+            password: None,
+            tls: SmtpTlsModeConfig::None,
+        }
+    }
 }
 
 const fn default_true() -> bool {
@@ -142,5 +257,67 @@ tenants:
             merged.cimd.allowed_domains,
             vec!["app.acme.example".to_owned()]
         );
+    }
+
+    #[test]
+    fn parses_app_config_with_default_audit_when_omitted() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert!(cfg.audit.enabled);
+        assert_eq!(cfg.audit.transport, AuditTransportKind::ValkeyStreams);
+        assert_eq!(cfg.audit.channel_capacity, 16_384);
+        assert!(cfg.audit.built_in_consumer_enabled);
+        assert_eq!(cfg.audit.valkey.url, "redis://127.0.0.1:6379");
+        assert_eq!(cfg.audit.valkey.stream_key, "rciam:audit:events");
+        assert_eq!(cfg.audit.valkey.consumer_group, "rciam-audit-log");
+        assert_eq!(cfg.audit.valkey.max_len, 1_000_000);
+    }
+
+    #[test]
+    fn parses_app_config_with_explicit_audit_and_in_memory_transport() {
+        let toml_str = r#"
+[server]
+bind_addr = "0.0.0.0:9090"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 30
+
+[audit]
+enabled = false
+transport = "in_memory"
+channel_capacity = 4096
+pii_hmac_secret = "test-secret"
+built_in_consumer_enabled = false
+
+[audit.valkey]
+url = "redis://valkey:6379"
+stream_key = "custom:audit"
+consumer_group = "custom-group"
+max_len = 50000
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert!(!cfg.audit.enabled);
+        assert_eq!(cfg.audit.transport, AuditTransportKind::InMemory);
+        assert_eq!(cfg.audit.channel_capacity, 4096);
+        assert_eq!(cfg.audit.pii_hmac_secret, "test-secret");
+        assert!(!cfg.audit.built_in_consumer_enabled);
+        assert_eq!(cfg.audit.valkey.url, "redis://valkey:6379");
+        assert_eq!(cfg.audit.valkey.stream_key, "custom:audit");
+        assert_eq!(cfg.audit.valkey.consumer_group, "custom-group");
+        assert_eq!(cfg.audit.valkey.max_len, 50_000);
     }
 }

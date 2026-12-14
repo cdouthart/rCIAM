@@ -12,10 +12,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use rciam_application::{AuthService, FederationService, LoginOutcome, MfaService};
+use rciam_application::audit::enrich_correlation;
+use rciam_application::{
+    AuthFlowEngine, AuthService, FlowPrompt, FlowStepOutcome, LoginOutcome,
+    MfaEnrollmentSubmission, MfaService, StartFlowInput, StepSubmission,
+};
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::auth_flow::AuthenticatorKind;
+use rciam_domain::models::federation::FederationProtocol;
 use rciam_domain::models::mfa::MfaMethod;
-use rciam_domain::values::ids::SessionId;
+use rciam_domain::models::tenant::Tenant;
+use rciam_domain::values::ids::{ClientId, SessionId};
 use rciam_domain::values::web::EmailAddress;
 
 use crate::error::AppError;
@@ -23,6 +30,7 @@ use crate::extractors::TenantContext;
 use crate::templates::TemplateEngine;
 
 pub const SESSION_COOKIE_NAME: &str = "rciam_sid";
+pub const FLOW_SESSION_COOKIE_NAME: &str = "rciam_flow_sid";
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct LoginRequest {
@@ -48,6 +56,8 @@ pub struct LoginResponse {
 #[derive(Debug, Deserialize)]
 pub struct LoginPageQuery {
     pub return_to: Option<String>,
+    pub client_id: Option<String>,
+    pub acr_values: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
 }
@@ -55,15 +65,38 @@ pub struct LoginPageQuery {
 #[derive(Debug, Deserialize)]
 pub struct LoginFormInput {
     pub email: String,
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub step_kind: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
     pub return_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MfaVerifyFormInput {
-    pub pending_id: Uuid,
+    #[serde(default)]
+    pub pending_id: Option<Uuid>,
+    #[serde(default)]
+    pub flow_session_id: Option<Uuid>,
+    #[serde(default)]
+    pub node_id: Option<String>,
     pub method: String,
     pub code: String,
+    pub return_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MfaEnrollFormInput {
+    #[serde(default)]
+    pub flow_session_id: Option<Uuid>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
     pub return_to: Option<String>,
 }
 
@@ -96,12 +129,38 @@ pub struct PasskeyLoginFinishInput {
     pub response: serde_json::Value,
 }
 
-fn build_session_cookie(sid: SessionId) -> Cookie<'static> {
+pub(crate) fn build_session_cookie(sid: SessionId) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE_NAME, sid.as_uuid().to_string()))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .build()
+}
+
+pub(crate) fn build_flow_session_cookie(flow_sid: Uuid) -> Cookie<'static> {
+    Cookie::build((FLOW_SESSION_COOKIE_NAME, flow_sid.to_string()))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build()
+}
+
+pub(crate) fn clear_flow_session_cookie() -> Cookie<'static> {
+    Cookie::build((FLOW_SESSION_COOKIE_NAME, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build()
+}
+
+pub(crate) fn extract_flow_session_id(jar: &CookieJar) -> Option<Uuid> {
+    let fid = jar
+        .get(FLOW_SESSION_COOKIE_NAME)
+        .and_then(|c| Uuid::parse_str(c.value()).ok());
+    if let Some(id) = fid {
+        enrich_correlation(|c| c.flow_id = Some(id));
+    }
+    fid
 }
 
 fn extract_session_id(jar: &CookieJar) -> Result<SessionId, AppError> {
@@ -116,7 +175,9 @@ fn extract_session_id(jar: &CookieJar) -> Result<SessionId, AppError> {
         code: OAuthErrorCode::AccessDenied,
         description: "invalid session cookie".into(),
     })?;
-    Ok(SessionId::from_uuid(uuid))
+    let sid = SessionId::from_uuid(uuid);
+    enrich_correlation(|c| c.session_id = Some(sid));
+    Ok(sid)
 }
 
 fn safe_return_to(raw: Option<&str>, fallback: String) -> String {
@@ -168,23 +229,173 @@ pub fn extract_required_tags(
     tags
 }
 
-/// Interactive HTML login screen (`GET /auth/login`).
-pub async fn login_page(
-    TenantContext(tenant): TenantContext,
-    State(templates): State<TemplateEngine>,
-    State(fed): State<FederationService>,
-    Query(q): Query<LoginPageQuery>,
-) -> Result<Html<String>, AppError> {
-    let required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
-    let idps = fed
-        .list_enabled_idps_for_tags(tenant.id, &required_tags)
-        .await?;
-    let idp_views: Vec<serde_json::Value> = idps
-        .into_iter()
+fn extract_return_to_param(return_to: Option<&str>, key: &str) -> Option<String> {
+    let raw = return_to?;
+    let (_, query) = raw.split_once('?')?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, v)| k == key && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
+}
+
+fn extract_totp_secret(otpauth_uri: &str) -> Option<String> {
+    let (_, query) = otpauth_uri.split_once('?')?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, v)| k == "secret" && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
+}
+
+fn render_prompt_html(
+    tenant: &Tenant,
+    templates: &TemplateEngine,
+    prompt: &FlowPrompt,
+    return_to: &str,
+    error: Option<&str>,
+) -> Result<String, AppError> {
+    let flow_sid_str = prompt.flow_session_id.to_string();
+    let return_to_encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("return_to", return_to)
+        .finish();
+
+    let has_primary = prompt.options.iter().any(|o| {
+        matches!(
+            o.kind,
+            AuthenticatorKind::Password
+                | AuthenticatorKind::Passkey
+                | AuthenticatorKind::IdentityProvider
+        )
+    });
+
+    if !has_primary
+        && let Some(enroll_opt) = prompt
+            .options
+            .iter()
+            .find(|o| o.kind == AuthenticatorKind::MfaEnrollment)
+    {
+        let otpauth_uri = prompt
+            .metadata
+            .get("otpauth_uri")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let totp_secret = otpauth_uri.as_deref().and_then(extract_totp_secret);
+        let qr_svg = otpauth_uri.as_deref().and_then(crate::qr::render_qr_svg);
+        let html = templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "mfa_enroll.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => &tenant.display_name,
+                flow_session_id => flow_sid_str,
+                node_id => enroll_opt.node_id,
+                otpauth_uri => otpauth_uri,
+                totp_secret => totp_secret,
+                qr_svg => qr_svg,
+                return_to => return_to,
+                error => error,
+            },
+        )?;
+        return Ok(html);
+    }
+
+    if !has_primary
+        && let Some(mfa_opt) = prompt.options.iter().find(|o| {
+            matches!(
+                o.kind,
+                AuthenticatorKind::Totp | AuthenticatorKind::EmailOtp
+            )
+        })
+    {
+        let default_method = match mfa_opt.kind {
+            AuthenticatorKind::EmailOtp => "email_otp",
+            _ => "totp",
+        };
+        let email_otp_sent = prompt
+            .metadata
+            .get("email_otp_sent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let html = templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "mfa.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => &tenant.display_name,
+                flow_session_id => flow_sid_str,
+                node_id => mfa_opt.node_id,
+                method => default_method,
+                email_otp_sent => email_otp_sent,
+                return_to => return_to,
+                error => error,
+            },
+        )?;
+        return Ok(html);
+    }
+
+    if !has_primary
+        && let Some(custom_opt) = prompt
+            .options
+            .iter()
+            .find(|o| o.kind == AuthenticatorKind::CustomScript)
+    {
+        let title = "Additional Verification";
+        let html = templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "custom_step.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => &tenant.display_name,
+                flow_session_id => flow_sid_str,
+                node_id => custom_opt.node_id,
+                title => title,
+                prompt_fields => &custom_opt.prompt_fields,
+                return_to => return_to,
+                error => error,
+            },
+        )?;
+        return Ok(html);
+    }
+
+    if !has_primary
+        && let Some(ident_opt) = prompt
+            .options
+            .iter()
+            .find(|o| o.kind == AuthenticatorKind::Identifier)
+    {
+        let html = templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "identifier.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => &tenant.display_name,
+                flow_session_id => flow_sid_str,
+                node_id => ident_opt.node_id,
+                return_to => return_to,
+                error => error,
+            },
+        )?;
+        return Ok(html);
+    }
+
+    let show_password = prompt
+        .options
+        .iter()
+        .any(|o| o.kind == AuthenticatorKind::Password);
+    let show_passkey = prompt
+        .options
+        .iter()
+        .any(|o| o.kind == AuthenticatorKind::Passkey);
+    let idp_views: Vec<serde_json::Value> = prompt
+        .options
+        .iter()
+        .filter(|o| o.kind == AuthenticatorKind::IdentityProvider)
+        .flat_map(|o| o.available_idps.iter())
         .map(|i| {
             let proto = match i.protocol {
-                rciam_domain::models::federation::FederationProtocol::Oidc => "oidc",
-                rciam_domain::models::federation::FederationProtocol::Saml2 => "saml",
+                FederationProtocol::Oidc => "oidc",
+                FederationProtocol::Saml2 => "saml",
             };
             serde_json::json!({
                 "slug": i.slug,
@@ -193,67 +404,244 @@ pub async fn login_page(
             })
         })
         .collect();
-    let return_to = q.return_to.unwrap_or_default();
-    let return_to_encoded = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("return_to", &return_to)
-        .finish();
-    let html = templates.render(
+
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "login.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
             tenant_name => &tenant.display_name,
+            flow_session_id => flow_sid_str,
+            node_id => &prompt.node_id,
             return_to => return_to,
             return_to_encoded => return_to_encoded,
+            show_password => show_password,
+            show_passkey => show_passkey,
             idps => idp_views,
             self_registration_enabled => tenant.settings.self_registration.enabled,
+            error => error,
         },
     )?;
-    Ok(Html(html))
+    Ok(html)
 }
 
-/// Interactive HTML form login (`POST /auth/login/form`).
+async fn handle_flow_ui_outcome(
+    tenant: &Tenant,
+    engine: &AuthFlowEngine,
+    templates: &TemplateEngine,
+    jar: CookieJar,
+    outcome: FlowStepOutcome,
+    return_to: &str,
+    status: StatusCode,
+) -> Result<Response, AppError> {
+    let mut current = outcome;
+    if let FlowStepOutcome::Prompt(ref prompt) = current
+        && !prompt.options.iter().any(|o| {
+            matches!(
+                o.kind,
+                AuthenticatorKind::Password
+                    | AuthenticatorKind::Passkey
+                    | AuthenticatorKind::IdentityProvider
+            )
+        })
+        && let Some(enroll_opt) = prompt
+            .options
+            .iter()
+            .find(|o| o.kind == AuthenticatorKind::MfaEnrollment)
+        && !prompt.metadata.contains_key("otpauth_uri")
+        && let Ok(next) = engine
+            .submit_step(
+                tenant,
+                prompt.flow_session_id,
+                Some(&enroll_opt.node_id),
+                StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp),
+            )
+            .await
+    {
+        current = next;
+    }
+
+    match current {
+        FlowStepOutcome::Completed(session) => {
+            let jar = jar
+                .add(build_session_cookie(session.id))
+                .remove(clear_flow_session_cookie());
+            Ok((jar, Redirect::to(return_to)).into_response())
+        }
+        FlowStepOutcome::Redirect(url) => Ok((jar, Redirect::to(&url)).into_response()),
+        FlowStepOutcome::Prompt(prompt) => {
+            let jar = jar.add(build_flow_session_cookie(prompt.flow_session_id));
+            let html = render_prompt_html(tenant, templates, &prompt, return_to, None)?;
+            Ok((status, jar, Html(html)).into_response())
+        }
+    }
+}
+
+/// Interactive HTML login screen (`GET /auth/login`), driven by `AuthFlowEngine`.
+pub async fn login_page(
+    TenantContext(tenant): TenantContext,
+    State(templates): State<TemplateEngine>,
+    State(engine): State<AuthFlowEngine>,
+    jar: CookieJar,
+    Query(q): Query<LoginPageQuery>,
+) -> Result<Response, AppError> {
+    let required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
+    let return_to = safe_return_to(
+        q.return_to.as_deref(),
+        format!("/t/{}/account/security", tenant.slug),
+    );
+
+    if let Some(flow_sid) = extract_flow_session_id(&jar)
+        && let Ok(outcome) = engine.get_prompt(&tenant, flow_sid).await
+    {
+        return handle_flow_ui_outcome(
+            &tenant,
+            &engine,
+            &templates,
+            jar,
+            outcome,
+            &return_to,
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    let client_id_raw = q
+        .client_id
+        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "client_id"));
+    let client_id = client_id_raw.map(ClientId::parse).transpose()?;
+    let acr_values = q
+        .acr_values
+        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "acr_values"));
+
+    let outcome = engine
+        .start_flow(
+            &tenant,
+            StartFlowInput {
+                client_id,
+                acr_values,
+                required_tags,
+                return_to: q.return_to,
+            },
+        )
+        .await?;
+
+    handle_flow_ui_outcome(
+        &tenant,
+        &engine,
+        &templates,
+        jar,
+        outcome,
+        &return_to,
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Interactive HTML form login (`POST /auth/login/form`), driven by `AuthFlowEngine`.
 pub async fn login_form(
     TenantContext(tenant): TenantContext,
-    State(mfa): State<MfaService>,
+    State(engine): State<AuthFlowEngine>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
     Form(form): Form<LoginFormInput>,
 ) -> Result<Response, AppError> {
     let email = EmailAddress::parse(form.email)?;
-    let password = SecretString::from(form.password);
     let required_tags = extract_required_tags(form.return_to.as_deref(), &BTreeMap::new());
     let return_to = safe_return_to(
         form.return_to.as_deref(),
         format!("/t/{}/account/security", tenant.slug),
     );
 
-    match mfa
-        .login_with_mfa_check_and_tags(&tenant, &email, &password, &required_tags)
+    let flow_sid = match extract_flow_session_id(&jar) {
+        Some(sid) => sid,
+        None => {
+            let client_id = extract_return_to_param(form.return_to.as_deref(), "client_id")
+                .map(ClientId::parse)
+                .transpose()?;
+            if let Some(ref cid) = client_id {
+                let cid = cid.clone();
+                enrich_correlation(|c| c.client_id = Some(cid));
+            }
+            let acr_values = extract_return_to_param(form.return_to.as_deref(), "acr_values");
+            match engine
+                .start_flow(
+                    &tenant,
+                    StartFlowInput {
+                        client_id,
+                        acr_values,
+                        required_tags,
+                        return_to: form.return_to.clone(),
+                    },
+                )
+                .await?
+            {
+                FlowStepOutcome::Prompt(p) => {
+                    enrich_correlation(|c| c.flow_id = Some(p.flow_session_id));
+                    p.flow_session_id
+                }
+                other => {
+                    return handle_flow_ui_outcome(
+                        &tenant,
+                        &engine,
+                        &templates,
+                        jar,
+                        other,
+                        &return_to,
+                        StatusCode::OK,
+                    )
+                    .await;
+                }
+            }
+        }
+    };
+
+    let submission = if form.step_kind.as_deref() == Some("identifier") || form.password.is_none() {
+        StepSubmission::Identifier { email }
+    } else {
+        StepSubmission::Password {
+            email,
+            password: SecretString::from(form.password.unwrap_or_default()),
+        }
+    };
+
+    match engine
+        .submit_step(&tenant, flow_sid, form.node_id.as_deref(), submission)
         .await
     {
-        Ok(LoginOutcome::Authenticated(session)) => Ok((
-            jar.add(build_session_cookie(session.id)),
-            Redirect::to(&return_to),
-        )
-            .into_response()),
-        Ok(LoginOutcome::MfaRequired(pending)) => {
-            let html = templates.render(
-                tenant.slug.as_str(),
-                "mfa.html",
-                context! {
-                    tenant_slug => tenant.slug.as_str(),
-                    tenant_name => &tenant.display_name,
-                    pending_id => pending.id.to_string(),
-                    method => "totp",
-                    return_to => return_to,
-                },
-            )?;
-            Ok(Html(html).into_response())
+        Ok(outcome) => {
+            handle_flow_ui_outcome(
+                &tenant,
+                &engine,
+                &templates,
+                jar,
+                outcome,
+                &return_to,
+                StatusCode::OK,
+            )
+            .await
         }
         Err(err) => {
-            let html = templates.render(
+            if let Ok(FlowStepOutcome::Prompt(prompt)) = engine.get_prompt(&tenant, flow_sid).await
+            {
+                let html = render_prompt_html(
+                    &tenant,
+                    &templates,
+                    &prompt,
+                    &return_to,
+                    Some(&err.to_string()),
+                )?;
+                return Ok((
+                    StatusCode::UNAUTHORIZED,
+                    jar.add(build_flow_session_cookie(flow_sid)),
+                    Html(html),
+                )
+                    .into_response());
+            }
+            let html = templates.render_with_branding(
                 tenant.slug.as_str(),
+                &tenant.settings.branding,
                 "login.html",
                 context! {
                     tenant_slug => tenant.slug.as_str(),
@@ -270,25 +658,154 @@ pub async fn login_form(
 /// Completes MFA challenge (`POST /auth/mfa/verify`).
 pub async fn mfa_verify_form(
     TenantContext(tenant): TenantContext,
+    State(engine): State<AuthFlowEngine>,
     State(mfa): State<MfaService>,
+    State(templates): State<TemplateEngine>,
     jar: CookieJar,
     Form(form): Form<MfaVerifyFormInput>,
-) -> Result<(CookieJar, Redirect), AppError> {
+) -> Result<Response, AppError> {
+    let return_to = safe_return_to(
+        form.return_to.as_deref(),
+        format!("/t/{}/account/security", tenant.slug),
+    );
+
+    if let Some(flow_sid) = form
+        .flow_session_id
+        .or_else(|| extract_flow_session_id(&jar))
+    {
+        let submission = match form.method.as_str() {
+            "email_otp" => StepSubmission::EmailOtp {
+                code: Some(form.code),
+            },
+            _ => StepSubmission::Totp { code: form.code },
+        };
+        let outcome = engine
+            .submit_step(&tenant, flow_sid, form.node_id.as_deref(), submission)
+            .await?;
+        return handle_flow_ui_outcome(
+            &tenant,
+            &engine,
+            &templates,
+            jar,
+            outcome,
+            &return_to,
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    let pending_id = form.pending_id.ok_or_else(|| {
+        DomainError::Validation("missing flow session or pending MFA challenge".into())
+    })?;
     let method = match form.method.as_str() {
         "email_otp" => MfaMethod::EmailOtp,
         _ => MfaMethod::Totp,
     };
     let session = mfa
-        .complete_mfa_challenge(tenant.id, form.pending_id, method, &form.code)
+        .complete_mfa_challenge(&tenant, pending_id, method, &form.code)
         .await?;
+    Ok((
+        jar.add(build_session_cookie(session.id)),
+        Redirect::to(&return_to),
+    )
+        .into_response())
+}
+
+/// Handles inline MFA enrollment during an authentication flow (`POST /auth/mfa/enroll`).
+pub async fn mfa_enroll_form(
+    TenantContext(tenant): TenantContext,
+    State(engine): State<AuthFlowEngine>,
+    State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    Form(form): Form<MfaEnrollFormInput>,
+) -> Result<Response, AppError> {
     let return_to = safe_return_to(
         form.return_to.as_deref(),
         format!("/t/{}/account/security", tenant.slug),
     );
-    Ok((
-        jar.add(build_session_cookie(session.id)),
-        Redirect::to(&return_to),
-    ))
+    let flow_sid = form
+        .flow_session_id
+        .or_else(|| extract_flow_session_id(&jar))
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "active authentication flow session required".into(),
+        })?;
+
+    let submission = match form.action.as_deref() {
+        Some("start") => StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp),
+        _ => {
+            let code = form.code.unwrap_or_default();
+            if code.trim().is_empty() {
+                StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp)
+            } else {
+                StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::ConfirmTotp { code })
+            }
+        }
+    };
+
+    let outcome = engine
+        .submit_step(&tenant, flow_sid, form.node_id.as_deref(), submission)
+        .await?;
+    handle_flow_ui_outcome(
+        &tenant,
+        &engine,
+        &templates,
+        jar,
+        outcome,
+        &return_to,
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Handles interactive `CustomScript` step submissions (`POST /auth/flow/custom`).
+pub async fn custom_step_form(
+    TenantContext(tenant): TenantContext,
+    State(engine): State<AuthFlowEngine>,
+    State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    Form(mut fields): Form<BTreeMap<String, String>>,
+) -> Result<Response, AppError> {
+    let flow_sid_from_form = fields
+        .remove("flow_session_id")
+        .and_then(|s| Uuid::parse_str(&s).ok());
+    let node_id = fields.remove("node_id");
+    let return_to_raw = fields.remove("return_to");
+    let return_to = safe_return_to(
+        return_to_raw.as_deref(),
+        format!("/t/{}/account/security", tenant.slug),
+    );
+
+    let flow_sid = flow_sid_from_form
+        .or_else(|| extract_flow_session_id(&jar))
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "active authentication flow session required".into(),
+        })?;
+
+    let inputs: serde_json::Map<String, serde_json::Value> = fields
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
+
+    let outcome = engine
+        .submit_step(
+            &tenant,
+            flow_sid,
+            node_id.as_deref(),
+            StepSubmission::CustomScript { inputs },
+        )
+        .await?;
+    handle_flow_ui_outcome(
+        &tenant,
+        &engine,
+        &templates,
+        jar,
+        outcome,
+        &return_to,
+        StatusCode::OK,
+    )
+    .await
 }
 
 /// JSON email/password login (`POST /auth/login`), MFA-aware.
@@ -338,6 +855,41 @@ pub async fn login(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LogoutQuery {
+    pub post_logout_redirect_uri: Option<String>,
+}
+
+/// Browser-based logout (`GET /auth/logout`) that revokes the local session and, when the
+/// session originated from an upstream IDP supporting RP-initiated logout / SAML SLO,
+/// redirects to the upstream IDP logout endpoint.
+pub async fn logout_redirect(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    State(fed): State<rciam_application::FederationService>,
+    jar: CookieJar,
+    Query(q): Query<LogoutQuery>,
+) -> Result<(CookieJar, Redirect), AppError> {
+    let mut upstream_url = None;
+    if let Ok(sid) = extract_session_id(&jar) {
+        upstream_url = fed
+            .build_rp_initiated_logout_url(&tenant, sid, q.post_logout_redirect_uri.as_deref())
+            .await?;
+        auth.logout(tenant.id, sid).await?;
+    }
+    let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+    let fallback = safe_return_to(
+        q.post_logout_redirect_uri.as_deref(),
+        format!("/t/{}/auth/login", tenant.slug),
+    );
+    let dest = upstream_url.unwrap_or(fallback);
+    Ok((jar.remove(removal), Redirect::to(&dest)))
+}
+
 /// Revokes the active session and clears the session cookie (`POST /auth/logout`).
 #[utoipa::path(
     post,
@@ -369,8 +921,9 @@ pub async fn password_page(
     jar: CookieJar,
 ) -> Result<Html<String>, AppError> {
     let _ = extract_session_id(&jar)?;
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "account_password.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -403,8 +956,9 @@ pub async fn password_change(
         Err(e) => (None, Some(e.to_string())),
     };
 
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "account_password.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -423,8 +977,9 @@ pub async fn security_page(
     jar: CookieJar,
 ) -> Result<Html<String>, AppError> {
     let _ = extract_session_id(&jar)?;
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "account_security.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -443,14 +998,17 @@ pub async fn totp_start(
 ) -> Result<Html<String>, AppError> {
     let sid = extract_session_id(&jar)?;
     let (secret, uri) = mfa.start_totp_enrollment(&tenant, sid).await?;
-    let html = templates.render(
+    let qr_svg = crate::qr::render_qr_svg(&uri);
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "account_security.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
             tenant_name => &tenant.display_name,
             otpauth_uri => uri,
             secret => secret.expose_secret(),
+            qr_svg => qr_svg,
         },
     )?;
     Ok(Html(html))
@@ -467,8 +1025,9 @@ pub async fn totp_confirm(
     let sid = extract_session_id(&jar)?;
     mfa.confirm_totp_enrollment(tenant.id, sid, &form.code)
         .await?;
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "account_security.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -557,7 +1116,7 @@ pub async fn passkey_login_finish(
 ) -> Result<(CookieJar, Json<LoginResponse>), AppError> {
     let (rp_id, origin) = rp_params(&tenant.issuer)?;
     let session = mfa
-        .finish_passkey_login(tenant.id, body.ceremony_id, &rp_id, &origin, body.response)
+        .finish_passkey_login(&tenant, body.ceremony_id, &rp_id, &origin, body.response)
         .await?;
     Ok((
         jar.add(build_session_cookie(session.id)),

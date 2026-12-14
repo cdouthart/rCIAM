@@ -34,6 +34,7 @@ struct ClientRow {
     enabled: bool,
     obo_policy: serde_json::Value,
     token_contract: Option<String>,
+    auth_flow_slug: Option<String>,
     software_id: Option<String>,
     client_secret_expires_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -85,6 +86,7 @@ impl TryFrom<ClientRow> for Client {
             enabled: row.enabled,
             obo_policy,
             token_contract,
+            auth_flow_slug: row.auth_flow_slug,
             software_id: row.software_id,
             client_secret_expires_at: row.client_secret_expires_at,
             created_at: row.created_at,
@@ -114,7 +116,7 @@ impl ClientRepository for PostgresClientRepository {
     ) -> Result<Option<Client>, DomainError> {
         let row: Option<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -129,7 +131,7 @@ impl ClientRepository for PostgresClientRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
         let rows: Vec<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -167,8 +169,8 @@ impl ClientRepository for PostgresClientRepository {
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, software_id, client_secret_expires_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                name = EXCLUDED.name, \
                kind = EXCLUDED.kind, \
@@ -185,6 +187,7 @@ impl ClientRepository for PostgresClientRepository {
                enabled = EXCLUDED.enabled, \
                obo_policy = EXCLUDED.obo_policy, \
                token_contract = EXCLUDED.token_contract, \
+               auth_flow_slug = EXCLUDED.auth_flow_slug, \
                software_id = EXCLUDED.software_id, \
                client_secret_expires_at = EXCLUDED.client_secret_expires_at, \
                updated_at = EXCLUDED.updated_at",
@@ -206,6 +209,7 @@ impl ClientRepository for PostgresClientRepository {
         .bind(client.enabled)
         .bind(obo_policy)
         .bind(token_contract)
+        .bind(&client.auth_flow_slug)
         .bind(&client.software_id)
         .bind(client.client_secret_expires_at)
         .bind(client.created_at)

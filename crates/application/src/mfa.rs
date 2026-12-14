@@ -5,12 +5,16 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, LoginMethod, MfaFactor, TenantRef,
+};
 use rciam_domain::models::mfa::{
     EmailOtpChallenge, MfaMethod, MfaPendingSession, PasskeyCredential, TotpEnrollment,
     WebAuthnCeremonyState,
 };
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
 use rciam_domain::ports::repositories::{
@@ -18,6 +22,8 @@ use rciam_domain::ports::repositories::{
 };
 use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
+
+use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 
 /// Result of primary credential verification.
 #[derive(Debug, Clone)]
@@ -38,6 +44,8 @@ pub struct MfaService {
     passkeys: Arc<dyn PasskeyProvider>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
+    audit: Arc<dyn AuditPublisher>,
+    pii_hasher: Arc<dyn PiiHasher>,
 }
 
 impl MfaService {
@@ -64,7 +72,21 @@ impl MfaService {
             passkeys,
             signer,
             hasher,
+            audit: Arc::new(NoopAuditPublisher),
+            pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pii_hasher(mut self, pii_hasher: Arc<dyn PiiHasher>) -> Self {
+        self.pii_hasher = pii_hasher;
+        self
     }
 
     /// Verifies email/password and either issues a session or an `MfaPendingSession` if TOTP is enrolled.
@@ -91,16 +113,37 @@ impl MfaService {
         password: &SecretString,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<LoginOutcome, DomainError> {
-        let user = self
-            .users
-            .find_by_email(tenant.id, email)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        let Some(user) = self.users.find_by_email(tenant.id, email).await? else {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                None,
+                AuditDetails::LoginFailure {
+                    user_id: None,
+                    principal_hash: Some(self.pii_hasher.hash_principal(email.as_str())),
+                    reason_code: "user_not_found".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
+            return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid email or password".into(),
-            })?;
+            });
+        };
 
         if !user.enabled {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "account_disabled".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "user account is disabled".into(),
@@ -108,21 +151,53 @@ impl MfaService {
         }
 
         if !rciam_domain::models::tags_match_required(&user.tags, required_tags) {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "missing_required_tags".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "user does not match required authorization tags".into(),
             });
         }
 
-        let stored_hash = user
-            .password_hash
-            .as_ref()
-            .ok_or_else(|| DomainError::OAuth {
+        let Some(stored_hash) = user.password_hash.as_ref() else {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "password_login_disabled".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
+            return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "password login not enabled for user".into(),
-            })?;
+            });
+        };
 
         if !self.hasher.verify_secret(password, stored_hash).await? {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "invalid_credentials".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid email or password".into(),
@@ -130,6 +205,17 @@ impl MfaService {
         }
 
         if !user.email_verified {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user.id),
+                    principal_hash: None,
+                    reason_code: "email_not_verified".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "email address must be verified before signing in".into(),
@@ -149,19 +235,41 @@ impl MfaService {
                 created_at: now,
             };
             self.mfa_repo.save_pending_mfa(&pending).await?;
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref,
+                Some(ActorRef::user(user.id)),
+                AuditDetails::LoginSuccess {
+                    user_id: user.id,
+                    method: LoginMethod::Password,
+                    mfa_required: true,
+                },
+            ));
             return Ok(LoginOutcome::MfaRequired(pending));
         }
 
-        let session = Session {
-            id: SessionId::new(),
-            tenant_id: tenant.id,
-            user_id: user.id,
-            amr: vec!["pwd".into()],
-            expires_at: now + Duration::hours(24),
-            revoked_at: None,
-            created_at: now,
-        };
+        let session = crate::session::new_session(tenant, user.id, vec!["pwd".into()]);
         self.sessions.create(&session).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::LoginSuccess {
+                user_id: user.id,
+                method: LoginMethod::Password,
+                mfa_required: false,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user.id)),
+            AuditDetails::SessionCreated {
+                session_id: session.id,
+                user_id: user.id,
+                ttl_secs: tenant.settings.session_policy.max_ttl_secs,
+            },
+        ));
         Ok(LoginOutcome::Authenticated(session))
     }
 
@@ -208,7 +316,14 @@ impl MfaService {
         let new_hash = self.hasher.hash_secret(new_password).await?;
         self.users
             .update_password(tenant_id, user.id, new_hash)
-            .await
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::UserPasswordChanged { user_id: user.id },
+        ));
+        Ok(())
     }
 
     /// Starts TOTP enrollment for the active session's user.
@@ -281,7 +396,17 @@ impl MfaService {
             ));
         }
 
-        self.mfa_repo.mark_totp_verified(enrollment.id).await
+        self.mfa_repo.mark_totp_verified(enrollment.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::user(session.user_id)),
+            AuditDetails::MfaEnrolled {
+                user_id: session.user_id,
+                factor: MfaFactor::Totp,
+            },
+        ));
+        Ok(())
     }
 
     /// Generates and sends a 6-digit Email OTP challenge.
@@ -319,17 +444,28 @@ impl MfaService {
         self.mfa_repo.save_email_otp(&challenge).await?;
         self.email_sender
             .send_otp(&user.email, &tenant.display_name, &code)
-            .await
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::MfaChallengeSent {
+                user_id: user.id,
+                factor: MfaFactor::EmailOtp,
+            },
+        ));
+        Ok(())
     }
 
     /// Verifies a pending MFA challenge (TOTP or Email OTP) and creates an authenticated session.
     pub async fn complete_mfa_challenge(
         &self,
-        tenant_id: TenantId,
+        tenant: &Tenant,
         pending_id: Uuid,
         method: MfaMethod,
         code: &str,
     ) -> Result<Session, DomainError> {
+        let tenant_id = tenant.id;
         let pending = self
             .mfa_repo
             .consume_pending_mfa(tenant_id, pending_id)
@@ -361,24 +497,51 @@ impl MfaService {
             }
         };
 
+        let factor = match method {
+            MfaMethod::Totp => MfaFactor::Totp,
+            MfaMethod::EmailOtp => MfaFactor::EmailOtp,
+        };
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+
         if !valid {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(pending.user_id)),
+                AuditDetails::MfaChallengeFailure {
+                    user_id: pending.user_id,
+                    factor,
+                    reason_code: "invalid_code".into(),
+                },
+            ));
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid MFA code".into(),
             });
         }
 
-        let now = Utc::now();
-        let session = Session {
-            id: SessionId::new(),
-            tenant_id,
-            user_id: pending.user_id,
-            amr: vec!["pwd".into(), "otp".into()],
-            expires_at: now + Duration::hours(24),
-            revoked_at: None,
-            created_at: now,
-        };
+        let session =
+            crate::session::new_session(tenant, pending.user_id, vec!["pwd".into(), "otp".into()]);
         self.sessions.create(&session).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(pending.user_id)),
+            AuditDetails::MfaChallengeSuccess {
+                user_id: pending.user_id,
+                factor,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(pending.user_id)),
+            AuditDetails::SessionCreated {
+                session_id: session.id,
+                user_id: pending.user_id,
+                ttl_secs: tenant.settings.session_policy.max_ttl_secs,
+            },
+        ));
         Ok(session)
     }
 
@@ -482,7 +645,17 @@ impl MfaService {
                 passkey_json,
                 created_at: Utc::now(),
             })
-            .await
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::user(session.user_id)),
+            AuditDetails::MfaEnrolled {
+                user_id: session.user_id,
+                factor: MfaFactor::Passkey,
+            },
+        ));
+        Ok(())
     }
 
     /// Starts passwordless WebAuthn passkey authentication for a user by email.
@@ -531,6 +704,15 @@ impl MfaService {
                 created_at: now,
             })
             .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::MfaChallengeSent {
+                user_id: user.id,
+                factor: MfaFactor::Passkey,
+            },
+        ));
 
         Ok((ceremony_id, challenge))
     }
@@ -538,12 +720,13 @@ impl MfaService {
     /// Completes WebAuthn passkey login and issues a session (`amr: ["hwk"]`).
     pub async fn finish_passkey_login(
         &self,
-        tenant_id: TenantId,
+        tenant: &Tenant,
         ceremony_id: Uuid,
         rp_id: &str,
         rp_origin: &str,
         response: serde_json::Value,
     ) -> Result<Session, DomainError> {
+        let tenant_id = tenant.id;
         let ceremony = self
             .passkey_repo
             .consume_ceremony(tenant_id, ceremony_id, "auth")
@@ -558,21 +741,67 @@ impl MfaService {
             description: "missing user in passkey ceremony".into(),
         })?;
 
-        self.passkeys
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        if let Err(err) = self
+            .passkeys
             .finish_authentication(rp_id, rp_origin, response, ceremony.state_json)
-            .await?;
+            .await
+        {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref.clone(),
+                Some(ActorRef::user(user_id)),
+                AuditDetails::MfaChallengeFailure {
+                    user_id,
+                    factor: MfaFactor::Passkey,
+                    reason_code: "invalid_assertion".into(),
+                },
+            ));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                Some(ActorRef::user(user_id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user_id),
+                    principal_hash: None,
+                    reason_code: "passkey_failed".into(),
+                    method: LoginMethod::Passkey,
+                },
+            ));
+            return Err(err);
+        }
 
-        let now = Utc::now();
-        let session = Session {
-            id: SessionId::new(),
-            tenant_id,
-            user_id,
-            amr: vec!["hwk".into()],
-            expires_at: now + Duration::hours(24),
-            revoked_at: None,
-            created_at: now,
-        };
+        let session = crate::session::new_session(tenant, user_id, vec!["hwk".into()]);
         self.sessions.create(&session).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user_id)),
+            AuditDetails::MfaChallengeSuccess {
+                user_id,
+                factor: MfaFactor::Passkey,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            Some(ActorRef::user(user_id)),
+            AuditDetails::LoginSuccess {
+                user_id,
+                method: LoginMethod::Passkey,
+                mfa_required: false,
+            },
+        ));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user_id)),
+            AuditDetails::SessionCreated {
+                session_id: session.id,
+                user_id,
+                ttl_secs: tenant.settings.session_policy.max_ttl_secs,
+            },
+        ));
         Ok(session)
     }
 }

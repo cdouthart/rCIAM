@@ -16,7 +16,10 @@ pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
 pub use crypto::CryptoProvider;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
-pub use mfa::{LoggingEmailSender, TotpAdapter, WebAuthnPasskeyProvider};
+pub use mfa::{
+    LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, TotpAdapter,
+    WebAuthnPasskeyProvider,
+};
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
     PostgresCacheInvalidator, claim_next_job, cleanup_expired_records, mark_job_done,

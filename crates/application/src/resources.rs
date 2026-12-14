@@ -273,6 +273,7 @@ mod tests {
             dpop_bound_access_tokens: false,
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
+            auth_flow_slug: None,
             token_contract: None,
             software_id: None,
             client_secret_expires_at: None,

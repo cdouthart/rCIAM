@@ -5,6 +5,9 @@ use url::Url;
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef, UserCreationSource,
+};
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederatedIdentity, FederationAuthState, FederationProtocol,
@@ -13,13 +16,27 @@ use rciam_domain::models::federation::{
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
-use rciam_domain::ports::repositories::{FederationRepository, SessionRepository, UserRepository};
-use rciam_domain::values::ids::{SessionId, UserId};
+use rciam_domain::ports::repositories::{
+    FederationRepository, SessionRepository, TokenRepository, UserRepository,
+};
+use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
 
+use crate::audit::NoopAuditPublisher;
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
+
+/// Outcome returned by `finish_oidc_login_with_flow` and `finish_saml_login_with_flow`.
+#[derive(Debug, Clone)]
+pub struct FederationCallbackResult {
+    pub session: Session,
+    pub return_to: Option<String>,
+    pub flow_session_id: Option<Uuid>,
+    pub idp_slug: String,
+    pub protocol: FederationProtocol,
+}
 
 /// Orchestrates upstream OIDC Relying Party and SAML 2.0 Service Provider login flows.
 #[derive(Clone)]
@@ -31,6 +48,8 @@ pub struct FederationService {
     saml_client: Arc<dyn SamlFederationClient>,
     hooks: HookPipeline,
     key_manager: Option<KeyManagerService>,
+    tokens: Option<Arc<dyn TokenRepository>>,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl FederationService {
@@ -51,12 +70,26 @@ impl FederationService {
             saml_client,
             hooks,
             key_manager: None,
+            tokens: None,
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
     pub fn with_key_manager(mut self, key_manager: KeyManagerService) -> Self {
         self.key_manager = Some(key_manager);
+        self
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
+        self.tokens = Some(tokens);
         self
     }
 
@@ -96,6 +129,18 @@ impl FederationService {
         return_to: Option<String>,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<String, DomainError> {
+        self.start_oidc_login_for_flow(tenant, idp_slug, return_to, required_tags, None)
+            .await
+    }
+
+    pub async fn start_oidc_login_for_flow(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        return_to: Option<String>,
+        required_tags: &std::collections::BTreeMap<String, String>,
+        flow_session_id: Option<Uuid>,
+    ) -> Result<String, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
             .await?;
@@ -123,10 +168,20 @@ impl FederationService {
                 nonce: Some(nonce.clone()),
                 code_verifier: None,
                 return_to,
+                flow_session_id,
                 expires_at: now + Duration::minutes(10),
                 created_at: now,
             })
             .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            None,
+            AuditDetails::FederationInitiated {
+                idp_id: idp.id,
+                protocol: "oidc".into(),
+            },
+        ));
 
         let callback = tenant
             .issuer
@@ -151,6 +206,19 @@ impl FederationService {
         state: &str,
         code: &str,
     ) -> Result<(Session, Option<String>), DomainError> {
+        let res = self
+            .finish_oidc_login_with_flow(tenant, idp_slug, state, code)
+            .await?;
+        Ok((res.session, res.return_to))
+    }
+
+    pub async fn finish_oidc_login_with_flow(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        state: &str,
+        code: &str,
+    ) -> Result<FederationCallbackResult, DomainError> {
         let auth_state = self
             .repo
             .consume_state(tenant.id, state)
@@ -178,7 +246,7 @@ impl FederationService {
             Vec::new()
         };
 
-        let ident = self
+        let ident = match self
             .oidc_client
             .exchange_code_with_keys(
                 &cfg,
@@ -187,12 +255,35 @@ impl FederationService {
                 auth_state.code_verifier.as_deref(),
                 &decrypt_keys,
             )
-            .await?;
+            .await
+        {
+            Ok(ident) => ident,
+            Err(err) => {
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Failure,
+                    TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                    None,
+                    AuditDetails::FederationFailure {
+                        idp_id: idp.id,
+                        protocol: "oidc".into(),
+                        reason_code: "code_exchange_failed".into(),
+                    },
+                ));
+                return Err(err);
+            }
+        };
 
+        let persist_session = auth_state.flow_session_id.is_none();
         let session = self
-            .jit_provision_and_login(tenant, &idp, ident, "oidc")
+            .jit_provision_and_login(tenant, &idp, ident, "oidc", persist_session)
             .await?;
-        Ok((session, auth_state.return_to))
+        Ok(FederationCallbackResult {
+            session,
+            return_to: auth_state.return_to,
+            flow_session_id: auth_state.flow_session_id,
+            idp_slug: idp.slug,
+            protocol: FederationProtocol::Oidc,
+        })
     }
 
     pub async fn start_saml_login(
@@ -216,6 +307,18 @@ impl FederationService {
         idp_slug: &str,
         return_to: Option<String>,
         required_tags: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String, DomainError> {
+        self.start_saml_login_for_flow(tenant, idp_slug, return_to, required_tags, None)
+            .await
+    }
+
+    pub async fn start_saml_login_for_flow(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        return_to: Option<String>,
+        required_tags: &std::collections::BTreeMap<String, String>,
+        flow_session_id: Option<Uuid>,
     ) -> Result<String, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
@@ -243,10 +346,20 @@ impl FederationService {
                 nonce: None,
                 code_verifier: None,
                 return_to,
+                flow_session_id,
                 expires_at: now + Duration::minutes(10),
                 created_at: now,
             })
             .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            None,
+            AuditDetails::FederationInitiated {
+                idp_id: idp.id,
+                protocol: "saml2".into(),
+            },
+        ));
 
         let acs_url = tenant
             .issuer
@@ -266,6 +379,19 @@ impl FederationService {
         relay_state: &str,
         saml_response_b64: &str,
     ) -> Result<(Session, Option<String>), DomainError> {
+        let res = self
+            .finish_saml_login_with_flow(tenant, idp_slug, relay_state, saml_response_b64)
+            .await?;
+        Ok((res.session, res.return_to))
+    }
+
+    pub async fn finish_saml_login_with_flow(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        relay_state: &str,
+        saml_response_b64: &str,
+    ) -> Result<FederationCallbackResult, DomainError> {
         let auth_state = self
             .repo
             .consume_state(tenant.id, relay_state)
@@ -284,15 +410,82 @@ impl FederationService {
             .clone()
             .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
-        let ident = self
+        let ident = match self
             .saml_client
             .parse_saml_response(saml_response_b64, &cfg)
-            .await?;
+            .await
+        {
+            Ok(ident) => ident,
+            Err(err) => {
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Failure,
+                    TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                    None,
+                    AuditDetails::FederationFailure {
+                        idp_id: idp.id,
+                        protocol: "saml2".into(),
+                        reason_code: "saml_parse_failed".into(),
+                    },
+                ));
+                return Err(err);
+            }
+        };
 
+        let persist_session = auth_state.flow_session_id.is_none();
         let session = self
-            .jit_provision_and_login(tenant, &idp, ident, "saml")
+            .jit_provision_and_login(tenant, &idp, ident, "saml", persist_session)
             .await?;
-        Ok((session, auth_state.return_to))
+        Ok(FederationCallbackResult {
+            session,
+            return_to: auth_state.return_to,
+            flow_session_id: auth_state.flow_session_id,
+            idp_slug: idp.slug,
+            protocol: FederationProtocol::Saml2,
+        })
+    }
+
+    /// Starts an upstream OIDC or SAML login for an in-progress `AuthFlowSession`.
+    pub async fn start_idp_login_for_flow(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        return_to: Option<String>,
+        required_tags: &std::collections::BTreeMap<String, String>,
+        flow_session_id: Option<Uuid>,
+    ) -> Result<String, DomainError> {
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, idp_slug)
+            .await?
+            .ok_or(DomainError::TenantNotFound)?;
+        if !idp.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "identity provider is disabled".into(),
+            });
+        }
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                self.start_oidc_login_for_flow(
+                    tenant,
+                    idp_slug,
+                    return_to,
+                    required_tags,
+                    flow_session_id,
+                )
+                .await
+            }
+            FederationProtocol::Saml2 => {
+                self.start_saml_login_for_flow(
+                    tenant,
+                    idp_slug,
+                    return_to,
+                    required_tags,
+                    flow_session_id,
+                )
+                .await
+            }
+        }
     }
 
     #[must_use]
@@ -301,14 +494,273 @@ impl FederationService {
         let acs = tenant
             .issuer
             .endpoint(&format!("/federation/saml/{idp_slug}/acs"));
+        let slo = tenant
+            .issuer
+            .endpoint(&format!("/federation/saml/{idp_slug}/slo"));
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{entity_id}">
   <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="{slo}"/>
+    <md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{slo}"/>
     <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{acs}" index="1" isDefault="true"/>
   </md:SPSSODescriptor>
 </md:EntityDescriptor>"#
         )
+    }
+
+    async fn revoke_upstream_sessions(
+        &self,
+        tenant_id: TenantId,
+        idp_slug: &str,
+        upstream_sid: Option<&str>,
+        upstream_subject: Option<&str>,
+    ) -> Result<usize, DomainError> {
+        let matched = self
+            .sessions
+            .find_active_by_upstream(tenant_id, idp_slug, upstream_sid, upstream_subject)
+            .await?;
+        let count = matched.len();
+        for s in matched {
+            crate::session::revoke_session_and_tokens(
+                self.sessions.as_ref(),
+                self.tokens.as_deref(),
+                tenant_id,
+                s.id,
+            )
+            .await?;
+        }
+        Ok(count)
+    }
+
+    /// Handles OIDC Back-Channel Logout 1.0 (`POST /federation/oidc/{idp_slug}/backchannel-logout`).
+    pub async fn handle_oidc_backchannel_logout(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        logout_token: &str,
+    ) -> Result<usize, DomainError> {
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
+            .await?;
+        let cfg = idp
+            .oidc
+            .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
+        if !cfg.backchannel_logout_supported {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "back-channel logout is not enabled for this identity provider".into(),
+            });
+        }
+        let claims = self
+            .oidc_client
+            .verify_logout_token(&cfg, logout_token)
+            .await?;
+        let revoked = self
+            .revoke_upstream_sessions(
+                tenant.id,
+                idp_slug,
+                claims.sid.as_deref(),
+                claims.sub.as_deref(),
+            )
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            None,
+            AuditDetails::FederationLogoutReceived {
+                idp_id: idp.id,
+                session_id: None,
+            },
+        ));
+        Ok(revoked)
+    }
+
+    /// Handles OIDC Front-Channel Logout 1.0 (`GET /federation/oidc/{idp_slug}/frontchannel-logout`).
+    pub async fn handle_oidc_frontchannel_logout(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        iss: Option<&str>,
+        sid: Option<&str>,
+        cookie_session_id: Option<SessionId>,
+    ) -> Result<usize, DomainError> {
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
+            .await?;
+        let cfg = idp
+            .oidc
+            .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
+        if !cfg.frontchannel_logout_supported {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "front-channel logout is not enabled for this identity provider"
+                    .into(),
+            });
+        }
+        if let Some(iss_val) = iss
+            && iss_val != cfg.issuer_url
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "front-channel logout iss mismatch".into(),
+            });
+        }
+        let mut count = 0;
+        if sid.is_some() {
+            count += self
+                .revoke_upstream_sessions(tenant.id, idp_slug, sid, None)
+                .await?;
+        }
+        if let Some(cookie_sid) = cookie_session_id {
+            crate::session::revoke_session_and_tokens(
+                self.sessions.as_ref(),
+                self.tokens.as_deref(),
+                tenant.id,
+                cookie_sid,
+            )
+            .await?;
+            count += 1;
+        }
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            None,
+            AuditDetails::FederationLogoutReceived {
+                idp_id: idp.id,
+                session_id: cookie_session_id,
+            },
+        ));
+        Ok(count)
+    }
+
+    /// Handles SAML 2.0 Single Logout (`GET`/`POST /federation/saml/{idp_slug}/slo`).
+    pub async fn handle_saml_slo(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        saml_request: Option<&str>,
+        saml_response: Option<&str>,
+        relay_state: Option<&str>,
+        cookie_session_id: Option<SessionId>,
+    ) -> Result<Option<String>, DomainError> {
+        let idp = self
+            .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
+            .await?;
+        let cfg = idp
+            .saml
+            .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
+
+        if let Some(cookie_sid) = cookie_session_id {
+            crate::session::revoke_session_and_tokens(
+                self.sessions.as_ref(),
+                self.tokens.as_deref(),
+                tenant.id,
+                cookie_sid,
+            )
+            .await?;
+        }
+
+        if let Some(req_b64) = saml_request {
+            let data = self.saml_client.parse_saml_logout_request(req_b64)?;
+            self.revoke_upstream_sessions(
+                tenant.id,
+                idp_slug,
+                data.session_index.as_deref(),
+                Some(&data.name_id),
+            )
+            .await?;
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                None,
+                AuditDetails::FederationLogoutReceived {
+                    idp_id: idp.id,
+                    session_id: cookie_session_id,
+                },
+            ));
+            if let Some(slo_url) = cfg.slo_url.as_deref().filter(|s| !s.is_empty()) {
+                let redirect = self.saml_client.build_logout_response_url(
+                    tenant.issuer.as_str(),
+                    slo_url,
+                    data.request_id.as_deref(),
+                    relay_state,
+                )?;
+                return Ok(Some(redirect));
+            }
+            return Ok(None);
+        }
+
+        if saml_response.is_some() {
+            return Ok(None);
+        }
+
+        Err(DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "missing SAMLRequest or SAMLResponse".into(),
+        })
+    }
+
+    /// Builds an upstream IDP logout redirect URL for an RP-initiated logout, if supported by the
+    /// session's originating IDP.
+    pub async fn build_rp_initiated_logout_url(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        post_logout_redirect_uri: Option<&str>,
+    ) -> Result<Option<String>, DomainError> {
+        let Some(session) = self.sessions.find_by_id(tenant.id, session_id).await? else {
+            return Ok(None);
+        };
+        let Some(idp_slug) = session.upstream_idp_slug.as_deref() else {
+            return Ok(None);
+        };
+        let Some(idp) = self.repo.find_idp_by_slug(tenant.id, idp_slug).await? else {
+            return Ok(None);
+        };
+        if !idp.enabled {
+            return Ok(None);
+        }
+
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                if let Some(cfg) = idp.oidc
+                    && let Some(endpoint) = cfg.end_session_endpoint.filter(|s| !s.is_empty())
+                {
+                    let mut url = Url::parse(&endpoint).map_err(|e| {
+                        DomainError::Validation(format!("invalid end_session_endpoint: {e}"))
+                    })?;
+                    {
+                        let mut pairs = url.query_pairs_mut();
+                        pairs.append_pair("client_id", &cfg.client_id);
+                        if let Some(id_tok) = session.upstream_id_token.as_deref() {
+                            pairs.append_pair("id_token_hint", id_tok);
+                        }
+                        if let Some(post_uri) = post_logout_redirect_uri {
+                            pairs.append_pair("post_logout_redirect_uri", post_uri);
+                        }
+                    }
+                    return Ok(Some(url.into()));
+                }
+            }
+            FederationProtocol::Saml2 => {
+                if let Some(cfg) = idp.saml
+                    && let Some(slo_url) = cfg.slo_url.filter(|s| !s.is_empty())
+                    && let Some(name_id) = session.upstream_subject.as_deref()
+                {
+                    let url = self.saml_client.build_logout_request_url(
+                        tenant.issuer.as_str(),
+                        &slo_url,
+                        name_id,
+                        session.upstream_sid.as_deref(),
+                        post_logout_redirect_uri,
+                    )?;
+                    return Ok(Some(url));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     async fn load_enabled_idp(
@@ -337,6 +789,7 @@ impl FederationService {
         idp: &IdentityProvider,
         ident: FederatedIdentity,
         amr_protocol: &str,
+        persist_session: bool,
     ) -> Result<Session, DomainError> {
         let email = match ident.email {
             Some(e) => e,
@@ -350,6 +803,7 @@ impl FederationService {
         };
 
         let existing = self.users.find_by_email(tenant.id, &email).await?;
+        let jit_provisioned = existing.is_none();
         let now = Utc::now();
         let mut attributes = existing
             .as_ref()
@@ -389,17 +843,40 @@ impl FederationService {
             .await?;
 
         self.users.upsert(&user).await?;
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        if jit_provisioned {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref.clone(),
+                Some(ActorRef::user(user.id)),
+                AuditDetails::UserCreated {
+                    user_id: user.id,
+                    source: UserCreationSource::Jit,
+                    email_verified: user.email_verified,
+                },
+            ));
+        }
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user.id)),
+            AuditDetails::FederationSuccess {
+                idp_id: idp.id,
+                protocol: amr_protocol.to_owned(),
+                user_id: user.id,
+                jit_provisioned,
+            },
+        ));
 
-        let session = Session {
-            id: SessionId::new(),
-            tenant_id: tenant.id,
-            user_id: user.id,
-            amr: vec!["fed".into(), amr_protocol.into()],
-            expires_at: now + Duration::hours(24),
-            revoked_at: None,
-            created_at: now,
-        };
-        self.sessions.create(&session).await?;
+        let mut session =
+            crate::session::new_session(tenant, user.id, vec!["fed".into(), amr_protocol.into()]);
+        session.upstream_idp_slug = Some(idp.slug.clone());
+        session.upstream_subject = Some(ident.subject);
+        session.upstream_sid = ident.session_index;
+        session.upstream_id_token = ident.raw_id_token;
+        if persist_session {
+            self.sessions.create(&session).await?;
+        }
         Ok(session)
     }
 }

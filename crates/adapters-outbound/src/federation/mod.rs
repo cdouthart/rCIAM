@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::federation::{
-    FederatedIdentity, OidcClientAuthMethod, OidcIdpConfig, SamlIdpConfig,
+    FederatedIdentity, OidcClientAuthMethod, OidcDiscoveryMetadata, OidcIdpConfig,
+    OidcLogoutClaims, SamlIdpConfig, SamlLogoutData,
 };
 use rciam_domain::models::key::EncryptionKey;
 use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
@@ -221,14 +222,237 @@ impl OidcFederationClient for HttpOidcFederationClient {
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
+        let session_index = claims
+            .get("sid")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
 
         Ok(FederatedIdentity {
             subject,
             email,
             email_verified,
             display_name,
+            session_index,
+            raw_id_token: Some(id_token),
             raw_claims: claims,
         })
+    }
+
+    async fn verify_logout_token(
+        &self,
+        cfg: &OidcIdpConfig,
+        logout_token: &str,
+    ) -> Result<OidcLogoutClaims, DomainError> {
+        let jwks_res = self
+            .http
+            .get(&cfg.jwks_uri)
+            .send()
+            .await
+            .map_err(|e| DomainError::Internal(format!("upstream JWKS fetch error: {e}")))?;
+        let jwk_set: serde_json::Value = jwks_res
+            .json()
+            .await
+            .map_err(|e| DomainError::Internal(format!("invalid upstream JWKS JSON: {e}")))?;
+        let jwks_keys = jwk_set
+            .get("keys")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| DomainError::Internal("upstream JWKS missing keys array".into()))?;
+
+        let header = decode_header(logout_token).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: format!("invalid logout_token header: {e}"),
+        })?;
+        let jwk = find_jwk_in_list(jwks_keys, header.kid.as_deref()).ok_or_else(|| {
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "upstream JWK not found for logout_token".into(),
+            }
+        })?;
+        let decoding_key = ParsedDecodingKey::from_jwk(jwk)
+            .map_err(|e| DomainError::Internal(format!("unsupported upstream JWK: {e}")))?;
+
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![cfg.issuer_url.clone()];
+        validation.expected_audiences = vec![cfg.client_id.clone()];
+        validation.required_spec_claims = vec!["iss".into(), "aud".into(), "iat".into()];
+
+        let claims_val = decode_jws(logout_token, &decoding_key, &validation).map_err(|e| {
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: format!("logout_token verification failed: {e}"),
+            }
+        })?;
+        let claims = claims_val.as_object().ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "logout_token claims must be a JSON object".into(),
+        })?;
+
+        if claims.contains_key("nonce") {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token must not contain nonce claim".into(),
+            });
+        }
+        let has_bcl_event = claims
+            .get("events")
+            .and_then(|v| v.as_object())
+            .is_some_and(|ev| {
+                ev.contains_key("http://schemas.openid.net/event/backchannel-logout")
+            });
+        if !has_bcl_event {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing backchannel-logout event".into(),
+            });
+        }
+
+        let sub = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let sid = claims
+            .get("sid")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        if sub.is_none() && sid.is_none() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token must contain sub or sid".into(),
+            });
+        }
+
+        Ok(OidcLogoutClaims {
+            sub,
+            sid,
+            jti: claims
+                .get("jti")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        })
+    }
+
+    async fn discover_metadata(
+        &self,
+        issuer_url: &str,
+    ) -> Result<OidcDiscoveryMetadata, DomainError> {
+        let trimmed = issuer_url.trim().trim_end_matches('/');
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| DomainError::Validation(format!("invalid issuer_url: {e}")))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(DomainError::Validation(
+                "issuer_url must use http or https".into(),
+            ));
+        }
+
+        let mut candidates = vec![format!("{trimmed}/.well-known/openid-configuration")];
+        let path = parsed.path().trim_end_matches('/');
+        if path.is_empty() {
+            candidates.push(format!("{trimmed}/.well-known/oauth-authorization-server"));
+        } else if let Some(host) = parsed.host_str() {
+            let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            candidates.push(format!(
+                "{}://{}{}/.well-known/oauth-authorization-server{}",
+                parsed.scheme(),
+                host,
+                port_part,
+                path
+            ));
+            candidates.push(format!("{trimmed}/.well-known/oauth-authorization-server"));
+        }
+
+        let mut last_err = String::from("no metadata endpoint responded");
+        for url in candidates {
+            let resp = match self.http.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("GET {url} failed: {e}");
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                last_err = format!("GET {url} returned HTTP {}", resp.status());
+                continue;
+            }
+            let doc: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("invalid JSON from {url}: {e}");
+                    continue;
+                }
+            };
+            let Some(obj) = doc.as_object() else {
+                last_err = format!("metadata from {url} is not a JSON object");
+                continue;
+            };
+
+            let scopes_supported: Vec<String> = obj
+                .get("scopes_supported")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let auth_methods: Vec<String> = obj
+                .get("token_endpoint_auth_methods_supported")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let recommended_auth_method = if auth_methods.iter().any(|m| m == "client_secret_post")
+            {
+                Some(OidcClientAuthMethod::ClientSecretPost)
+            } else if auth_methods.iter().any(|m| m == "client_secret_basic") {
+                Some(OidcClientAuthMethod::ClientSecretBasic)
+            } else if auth_methods.iter().any(|m| m == "private_key_jwt") {
+                Some(OidcClientAuthMethod::PrivateKeyJwt)
+            } else {
+                None
+            };
+
+            return Ok(OidcDiscoveryMetadata {
+                issuer: obj
+                    .get("issuer")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                authorization_endpoint: obj
+                    .get("authorization_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                token_endpoint: obj
+                    .get("token_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                jwks_uri: obj
+                    .get("jwks_uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                end_session_endpoint: obj
+                    .get("end_session_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                frontchannel_logout_supported: obj
+                    .get("frontchannel_logout_supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                backchannel_logout_supported: obj
+                    .get("backchannel_logout_supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                scopes_supported,
+                token_endpoint_auth_methods_supported: auth_methods,
+                recommended_auth_method,
+            });
+        }
+
+        Err(DomainError::Validation(format!(
+            "failed to retrieve OIDC/OAuth metadata for '{issuer_url}': {last_err}"
+        )))
     }
 }
 
@@ -321,13 +545,106 @@ impl SamlFederationClient for Saml2SpClient {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
 
+        let session_index = extract_xml_attr(&xml, "SessionIndex").map(str::to_owned);
         let email_verified = email.is_some();
         Ok(FederatedIdentity {
             subject,
             email,
             email_verified,
             display_name,
+            session_index,
+            raw_id_token: None,
             raw_claims,
+        })
+    }
+
+    fn build_logout_request_url(
+        &self,
+        sp_entity_id: &str,
+        slo_url: &str,
+        name_id: &str,
+        session_index: Option<&str>,
+        relay_state: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let id = format!("_rciam_slo_{}", Uuid::new_v4().simple());
+        let instant = Utc::now().to_rfc3339();
+        let session_index_xml = session_index
+            .map(|si| format!("<samlp:SessionIndex>{si}</samlp:SessionIndex>"))
+            .unwrap_or_default();
+        let xml = format!(
+            r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="{instant}" Destination="{slo_url}"><saml:Issuer>{sp_entity_id}</saml:Issuer><saml:NameID>{name_id}</saml:NameID>{session_index_xml}</samlp:LogoutRequest>"#
+        );
+        let encoded = STANDARD.encode(xml.as_bytes());
+        let mut url = Url::parse(slo_url)
+            .map_err(|e| DomainError::Validation(format!("invalid SAML slo_url: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("SAMLRequest", &encoded);
+            if let Some(rs) = relay_state {
+                pairs.append_pair("RelayState", rs);
+            }
+        }
+        Ok(url.into())
+    }
+
+    fn build_logout_response_url(
+        &self,
+        sp_entity_id: &str,
+        slo_url: &str,
+        in_response_to: Option<&str>,
+        relay_state: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let id = format!("_rciam_slo_resp_{}", Uuid::new_v4().simple());
+        let instant = Utc::now().to_rfc3339();
+        let in_resp_attr = in_response_to
+            .map(|r| format!(r#" InResponseTo="{r}""#))
+            .unwrap_or_default();
+        let xml = format!(
+            r#"<samlp:LogoutResponse xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="{instant}" Destination="{slo_url}"{in_resp_attr}><saml:Issuer>{sp_entity_id}</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status></samlp:LogoutResponse>"#
+        );
+        let encoded = STANDARD.encode(xml.as_bytes());
+        let mut url = Url::parse(slo_url)
+            .map_err(|e| DomainError::Validation(format!("invalid SAML slo_url: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("SAMLResponse", &encoded);
+            if let Some(rs) = relay_state {
+                pairs.append_pair("RelayState", rs);
+            }
+        }
+        Ok(url.into())
+    }
+
+    fn parse_saml_logout_request(
+        &self,
+        saml_request_b64: &str,
+    ) -> Result<SamlLogoutData, DomainError> {
+        let bytes = STANDARD
+            .decode(saml_request_b64.trim())
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "invalid base64 SAMLRequest".into(),
+            })?;
+        let xml = String::from_utf8(bytes).map_err(|_| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "SAMLRequest is not valid UTF-8".into(),
+        })?;
+        if !xml.contains("LogoutRequest") {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "SAMLRequest is not a LogoutRequest".into(),
+            });
+        }
+        let name_id = extract_xml_tag_text(&xml, "NameID").ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "SAML LogoutRequest missing NameID".into(),
+        })?;
+        let session_index = extract_xml_tag_text(&xml, "SessionIndex");
+        let request_id = extract_xml_attr(&xml, "ID").map(str::to_owned);
+        Ok(SamlLogoutData {
+            name_id,
+            session_index,
+            request_id,
         })
     }
 }
@@ -416,6 +733,7 @@ mod tests {
         let idp = SamlIdpConfig {
             entity_id: "https://idp.example.com".into(),
             sso_url: "https://idp.example.com/sso".into(),
+            slo_url: None,
             idp_certificate_pem: String::new(),
         };
 
@@ -485,7 +803,11 @@ mod tests {
         });
         let signed_id_token = crypto.sign_jwt(&idp_sig_key, &id_claims).await.unwrap();
         let encrypted_id_token = crypto
-            .encrypt_jwe(&sp_enc_key.public_jwk, signed_id_token.as_bytes(), Some("JWT"))
+            .encrypt_jwe(
+                &sp_enc_key.public_jwk,
+                signed_id_token.as_bytes(),
+                Some("JWT"),
+            )
             .await
             .unwrap();
 
@@ -523,6 +845,9 @@ mod tests {
             authorization_endpoint: format!("{issuer}/authorize"),
             token_endpoint: format!("{issuer}/token"),
             jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: false,
             scopes: "openid email profile".into(),
         };
 
@@ -541,5 +866,112 @@ mod tests {
         assert!(ident.email_verified);
         assert_eq!(ident.display_name.as_deref(), Some("PQ Federated User"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn saml2_sp_builds_and_parses_logout_request_and_response() {
+        let sp = Saml2SpClient::new();
+        let req_url = sp
+            .build_logout_request_url(
+                "http://localhost:8080/t/dev",
+                "https://idp.example.com/slo",
+                "alice@example.com",
+                Some("sess-42"),
+                Some("/logged-out"),
+            )
+            .unwrap();
+        let parsed_url = Url::parse(&req_url).unwrap();
+        let saml_req = parsed_url
+            .query_pairs()
+            .find(|(k, _)| k == "SAMLRequest")
+            .unwrap()
+            .1;
+        let data = sp.parse_saml_logout_request(&saml_req).unwrap();
+        assert_eq!(data.name_id, "alice@example.com");
+        assert_eq!(data.session_index.as_deref(), Some("sess-42"));
+        assert!(data.request_id.is_some());
+
+        let resp_url = sp
+            .build_logout_response_url(
+                "http://localhost:8080/t/dev",
+                "https://idp.example.com/slo",
+                data.request_id.as_deref(),
+                Some("/logged-out"),
+            )
+            .unwrap();
+        assert!(resp_url.contains("SAMLResponse="));
+        assert!(resp_url.contains("RelayState=%2Flogged-out"));
+    }
+
+    #[tokio::test]
+    async fn oidc_discover_metadata_supports_oidc_and_oauth_as_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}/oauth-only");
+
+        let iss_clone = issuer.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /.well-known/oauth-authorization-server/oauth-only ") {
+                    let body = serde_json::json!({
+                        "issuer": iss_clone,
+                        "authorization_endpoint": format!("{iss_clone}/authorize"),
+                        "token_endpoint": format!("{iss_clone}/token"),
+                        "jwks_uri": format!("{iss_clone}/jwks"),
+                        "end_session_endpoint": format!("{iss_clone}/logout"),
+                        "frontchannel_logout_supported": true,
+                        "backchannel_logout_supported": true,
+                        "scopes_supported": ["openid", "profile", "email"],
+                        "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let client = HttpOidcFederationClient::new();
+        let meta = client.discover_metadata(&issuer).await.unwrap();
+        assert_eq!(meta.issuer.as_deref(), Some(issuer.as_str()));
+        assert_eq!(
+            meta.authorization_endpoint.as_deref(),
+            Some(format!("{issuer}/authorize").as_str())
+        );
+        assert_eq!(
+            meta.token_endpoint.as_deref(),
+            Some(format!("{issuer}/token").as_str())
+        );
+        assert_eq!(
+            meta.jwks_uri.as_deref(),
+            Some(format!("{issuer}/jwks").as_str())
+        );
+        assert_eq!(
+            meta.end_session_endpoint.as_deref(),
+            Some(format!("{issuer}/logout").as_str())
+        );
+        assert!(meta.frontchannel_logout_supported);
+        assert!(meta.backchannel_logout_supported);
+        assert_eq!(
+            meta.recommended_auth_method,
+            Some(OidcClientAuthMethod::ClientSecretBasic)
+        );
+        server.abort();
     }
 }

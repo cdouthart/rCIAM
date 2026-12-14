@@ -1,0 +1,431 @@
+use chrono::{Duration, Utc};
+
+use rciam_domain::error::DomainError;
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, SessionRevokedBy, TenantRef,
+};
+use rciam_domain::models::session::Session;
+use rciam_domain::models::tenant::Tenant;
+use rciam_domain::ports::audit::AuditPublisher;
+use rciam_domain::ports::repositories::{SessionRepository, TokenRepository};
+use rciam_domain::values::ids::{SessionId, TenantId, UserId};
+
+use crate::audit::NoopAuditPublisher;
+
+/// Constructs a new `Session` bounded by the tenant's `session_policy.max_ttl_secs`.
+#[must_use]
+pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Session {
+    let now = Utc::now();
+    let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    Session {
+        id: SessionId::new(),
+        tenant_id: tenant.id,
+        user_id,
+        amr,
+        acr: None,
+        upstream_idp_slug: None,
+        upstream_subject: None,
+        upstream_sid: None,
+        upstream_id_token: None,
+        expires_at: now + Duration::seconds(max_ttl),
+        last_activity_at: now,
+        revoked_at: None,
+        created_at: now,
+    }
+}
+
+/// Validates a session against `tenant.settings.session_policy` (absolute `expires_at`
+/// and optional `inactivity_timeout_secs`).
+///
+/// - If active, updates `last_activity_at` to `now` and returns `Some(session)`.
+/// - If expired or revoked, revokes the session (if not already revoked) and revokes
+///   all related refresh token families, returning `None`.
+pub async fn validate_and_touch_session(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant: &Tenant,
+    session_id: SessionId,
+) -> Result<Option<Session>, DomainError> {
+    validate_and_touch_session_with_audit(sessions, tokens, tenant, session_id, &NoopAuditPublisher)
+        .await
+}
+
+/// Validates a session against `tenant.settings.session_policy`, emitting `Session.Revoked`
+/// if expired or revoked.
+pub async fn validate_and_touch_session_with_audit(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant: &Tenant,
+    session_id: SessionId,
+    audit: &dyn AuditPublisher,
+) -> Result<Option<Session>, DomainError> {
+    let Some(mut session) = sessions.find_by_id(tenant.id, session_id).await? else {
+        return Ok(None);
+    };
+
+    let now = Utc::now();
+    if session.is_active_at(now, &tenant.settings.session_policy) {
+        sessions.touch_activity(tenant.id, session_id, now).await?;
+        session.last_activity_at = now;
+        return Ok(Some(session));
+    }
+
+    if session.revoked_at.is_none() {
+        sessions.revoke(tenant.id, session_id).await?;
+        audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(session.user_id)),
+            AuditDetails::SessionRevoked {
+                session_id,
+                user_id: session.user_id,
+                revoked_by: SessionRevokedBy::Security,
+            },
+        ));
+    }
+    if let Some(token_repo) = tokens {
+        token_repo
+            .revoke_refresh_token_families_by_session(tenant.id, session_id)
+            .await?;
+    }
+    Ok(None)
+}
+
+/// Revokes a session and all refresh token families linked to it.
+pub async fn revoke_session_and_tokens(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant_id: TenantId,
+    session_id: SessionId,
+) -> Result<(), DomainError> {
+    revoke_session_and_tokens_with_audit(
+        sessions,
+        tokens,
+        tenant_id,
+        session_id,
+        SessionRevokedBy::User,
+        &NoopAuditPublisher,
+    )
+    .await
+}
+
+/// Revokes a session and all refresh token families linked to it, emitting `Session.Revoked`.
+pub async fn revoke_session_and_tokens_with_audit(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant_id: TenantId,
+    session_id: SessionId,
+    revoked_by: SessionRevokedBy,
+    audit: &dyn AuditPublisher,
+) -> Result<(), DomainError> {
+    let existing = sessions.find_by_id(tenant_id, session_id).await?;
+    sessions.revoke(tenant_id, session_id).await?;
+    if let Some(token_repo) = tokens {
+        token_repo
+            .revoke_refresh_token_families_by_session(tenant_id, session_id)
+            .await?;
+    }
+    if let Some(session) = existing {
+        audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::user(session.user_id)),
+            AuditDetails::SessionRevoked {
+                session_id,
+                user_id: session.user_id,
+                revoked_by,
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use chrono::Duration;
+    use rciam_domain::models::tenant::{SessionPolicy, Tenant, TenantSettings};
+    use rciam_domain::models::token::{
+        AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
+    };
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemSessions(Mutex<Option<Session>>);
+
+    #[async_trait]
+    impl SessionRepository for MemSessions {
+        async fn create(&self, session: &Session) -> Result<(), DomainError> {
+            *self.0.lock().unwrap() = Some(session.clone());
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.0.lock().unwrap().clone().filter(|s| {
+                s.tenant_id == tenant_id && s.id == session_id && s.revoked_at.is_none()
+            }))
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|s| s.tenant_id == tenant_id && s.id == session_id))
+        }
+        async fn list_active_for_tenant(&self, _: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(self.0.lock().unwrap().clone().into_iter().collect())
+        }
+        async fn find_active_by_upstream(
+            &self,
+            tenant_id: TenantId,
+            idp_slug: &str,
+            upstream_sid: Option<&str>,
+            upstream_subject: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|s| {
+                    s.tenant_id == tenant_id
+                        && s.revoked_at.is_none()
+                        && s.upstream_idp_slug.as_deref() == Some(idp_slug)
+                        && (upstream_sid.is_some_and(|sid| s.upstream_sid.as_deref() == Some(sid))
+                            || (upstream_sid.is_none()
+                                && upstream_subject
+                                    .is_some_and(|sub| s.upstream_subject.as_deref() == Some(sub))))
+                })
+                .into_iter()
+                .collect())
+        }
+        async fn touch_activity(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            at: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            if let Some(s) = self.0.lock().unwrap().as_mut() {
+                s.last_activity_at = at;
+            }
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            new_expires_at: chrono::DateTime<Utc>,
+            activity_at: chrono::DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(s) = guard.as_mut() {
+                s.expires_at = new_expires_at;
+                s.last_activity_at = activity_at;
+            }
+            Ok(guard.clone())
+        }
+        async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+            if let Some(s) = self.0.lock().unwrap().as_mut() {
+                s.revoked_at = Some(Utc::now());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingTokens {
+        revoked_sessions: Mutex<Vec<SessionId>>,
+    }
+
+    #[async_trait]
+    impl TokenRepository for RecordingTokens {
+        async fn save_auth_code(&self, _: &AuthorizationCode) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn mark_refresh_token_used(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            session_id: SessionId,
+        ) -> Result<(), DomainError> {
+            self.revoked_sessions.lock().unwrap().push(session_id);
+            Ok(())
+        }
+        async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: UserId,
+            _: Option<SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn save_par(&self, _: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    fn test_tenant(policy: SessionPolicy) -> Tenant {
+        let now = Utc::now();
+        Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings: TenantSettings {
+                session_policy: policy,
+                ..TenantSettings::default()
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+        let mut fut = Box::pin(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match Pin::as_mut(&mut fut).poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn inactivity_timeout_invalidates_session_and_revokes_refresh_families() {
+        let tenant = test_tenant(SessionPolicy {
+            max_ttl_secs: 43_200,
+            inactivity_timeout_secs: Some(60),
+        });
+        let mut session = new_session(&tenant, UserId::new(), vec!["pwd".into()]);
+        session.last_activity_at = Utc::now() - Duration::seconds(120);
+        let sid = session.id;
+
+        let sessions = Arc::new(MemSessions(Mutex::new(Some(session))));
+        let tokens = Arc::new(RecordingTokens::default());
+
+        let result = block_on(validate_and_touch_session(
+            sessions.as_ref(),
+            Some(tokens.as_ref()),
+            &tenant,
+            sid,
+        ))
+        .unwrap();
+
+        assert!(result.is_none());
+        assert!(
+            sessions
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        assert_eq!(*tokens.revoked_sessions.lock().unwrap(), vec![sid]);
+    }
+}

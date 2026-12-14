@@ -1,11 +1,34 @@
 use axum::Json;
 use axum::extract::State;
 
-use rciam_application::{AdminService, build_oidc_discovery_with_global_scopes};
-use rciam_domain::models::tenant::default_global_scopes;
+use rciam_application::{AdminService, build_oidc_discovery_with_acr_values, list_builtin_flows};
+use rciam_domain::models::tenant::{Tenant, default_global_scopes};
 
 use crate::dto::DiscoveryResponse;
 use crate::extractors::TenantContext;
+
+async fn build_discovery(tenant: &Tenant, admin: &AdminService) -> DiscoveryResponse {
+    let global_scopes = admin
+        .list_global_scopes()
+        .await
+        .unwrap_or_else(|_| default_global_scopes());
+    let mut acr_values: Vec<String> = list_builtin_flows(tenant.id)
+        .into_iter()
+        .filter(|f| f.enabled)
+        .filter_map(|f| f.acr_value)
+        .collect();
+    if let Ok(custom_flows) = admin.list_auth_flows(tenant.id).await {
+        for flow in custom_flows {
+            if flow.enabled
+                && let Some(acr) = flow.acr_value
+                && !acr_values.contains(&acr)
+            {
+                acr_values.push(acr);
+            }
+        }
+    }
+    build_oidc_discovery_with_acr_values(tenant, &global_scopes, acr_values).into()
+}
 
 /// OIDC Discovery 1.0 (`/.well-known/openid-configuration`).
 #[utoipa::path(
@@ -24,11 +47,7 @@ pub async fn openid_configuration(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
 ) -> Json<DiscoveryResponse> {
-    let global_scopes = admin
-        .list_global_scopes()
-        .await
-        .unwrap_or_else(|_| default_global_scopes());
-    Json(build_oidc_discovery_with_global_scopes(&tenant, &global_scopes).into())
+    Json(build_discovery(&tenant, &admin).await)
 }
 
 /// RFC 8414 OAuth 2.0 Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
@@ -48,9 +67,5 @@ pub async fn oauth_authorization_server(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
 ) -> Json<DiscoveryResponse> {
-    let global_scopes = admin
-        .list_global_scopes()
-        .await
-        .unwrap_or_else(|_| default_global_scopes());
-    Json(build_oidc_discovery_with_global_scopes(&tenant, &global_scopes).into())
+    Json(build_discovery(&tenant, &admin).await)
 }

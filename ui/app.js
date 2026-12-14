@@ -9,15 +9,23 @@ const ALL_GRANTS = [
 ];
 
 const state = {
-  tenant: "dev",
+  consoleMode: "global",
+  routeTenant: null,
+  scopes: [],
+  tenant: null,
   tenants: [],
   clients: [],
   resources: [],
   users: [],
+  sessions: [],
   groups: [],
   editingUserGroupsId: null,
   keys: [],
   idps: [],
+  authFlows: [],
+  editingAuthFlowSlug: null,
+  flowBuilderStages: [],
+  flowBuilderRawMode: false,
   contracts: [],
   globalContracts: [],
   editingContractGlobal: false,
@@ -26,6 +34,7 @@ const state = {
   testingContractSlug: null,
   testingContractGlobal: false,
   settings: null,
+  brandingPreviewSimMode: "light",
   hooks: {
     pre_auth: "",
     post_auth: "",
@@ -36,11 +45,59 @@ const state = {
   },
   editingApiName: null,
   activeHookStage: "pre_auth",
+  reauthTenant: null,
 };
 
+let toastTimer = null;
+
+class ApiError extends Error {
+  constructor(message, { status = 0, code = null, reauthRequired = false, tenant = null } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.reauthRequired = reauthRequired;
+    this.tenant = tenant;
+    this.displayed = false;
+  }
+}
+
+function detectConsoleContext() {
+  const m = window.location.pathname.match(/^\/t\/([^/]+)\/console\/?$/);
+  const titleEl = document.getElementById("loginGateTitle");
+  const subEl = document.getElementById("loginGateSubtitle");
+  const btnEl = document.getElementById("loginGateBtn");
+  if (m) {
+    state.consoleMode = "tenant";
+    state.routeTenant = decodeURIComponent(m[1]);
+    state.tenant = state.routeTenant;
+    if (titleEl) titleEl.textContent = `Tenant Admin Console — ${state.routeTenant}`;
+    if (subEl) subEl.textContent = `Sign in as an administrator for tenant "${state.routeTenant}" via OIDC PKCE.`;
+    if (btnEl) btnEl.textContent = `Sign in to ${state.routeTenant}`;
+  } else {
+    state.consoleMode = "global";
+    state.routeTenant = null;
+    if (titleEl) titleEl.textContent = "Global Admin Console";
+    if (subEl) subEl.textContent = "Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 + HttpOnly session).";
+    if (btnEl) btnEl.textContent = "Sign in as Global Admin";
+  }
+}
+
 function startBffLogin() {
-  const slug = document.getElementById("loginTenant").value.trim() || "dev";
-  window.location.href = `/bff/login?tenant=${encodeURIComponent(slug)}`;
+  if (state.consoleMode === "tenant" && state.routeTenant) {
+    window.location.href = `/bff/login?mode=tenant&tenant=${encodeURIComponent(state.routeTenant)}`;
+  } else {
+    window.location.href = "/bff/login?mode=global";
+  }
+}
+
+function reauthenticateBff() {
+  if (state.consoleMode === "tenant") {
+    const slug = state.reauthTenant || state.routeTenant || state.tenant || state.tenants[0]?.slug || "";
+    window.location.href = `/bff/login?mode=tenant&tenant=${encodeURIComponent(slug)}`;
+  } else {
+    window.location.href = "/bff/login?mode=global";
+  }
 }
 
 async function bffLogout() {
@@ -57,22 +114,127 @@ function esc(value) {
     .replace(/'/g, "&#39;");
 }
 
-function toast(msg) {
+function toast(msg, isError = false) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
+  el.classList.toggle("toast-error", Boolean(isError));
   el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 3200);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), isError ? 6000 : 3200);
 }
 
-async function api(path, options = {}) {
-  const res = await fetch(`/bff/api${path}`, {
-    ...options,
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+function showErrorBanner({ title = "Error", message = "", reauthRequired = false, tenant = null, showRetry = false }) {
+  const banner = document.getElementById("errorBanner");
+  if (!banner) return;
+  state.reauthTenant = reauthRequired ? (tenant || state.tenant || state.tenants[0]?.slug || null) : null;
+  document.getElementById("errorBannerTitle").textContent = title;
+  document.getElementById("errorBannerMsg").textContent = message;
+  document.getElementById("errorBannerReauthBtn").style.display = reauthRequired ? "inline-block" : "none";
+  document.getElementById("errorBannerRetryBtn").style.display = showRetry ? "inline-block" : "none";
+  banner.style.display = "flex";
+}
+
+function dismissErrorBanner() {
+  const banner = document.getElementById("errorBanner");
+  if (banner) banner.style.display = "none";
+}
+
+async function retryRefreshAll() {
+  dismissErrorBanner();
+  try {
+    await refreshAll();
+  } catch (err) {
+    showError(err, { showRetry: true });
+  }
+}
+
+function showError(err, { showRetry = false } = {}) {
+  const msg = err?.message || String(err || "An unexpected error occurred.");
+  if (err instanceof ApiError && err.reauthRequired) {
+    const alreadyShown = document.getElementById("errorBanner")?.style.display === "flex"
+      && document.getElementById("errorBannerReauthBtn")?.style.display !== "none";
+    showErrorBanner({
+      title: "Session Expired — Re-authentication Required",
+      message: msg,
+      reauthRequired: true,
+      tenant: err.tenant || state.tenant,
+      showRetry: false,
+    });
+    if (!alreadyShown && !err.displayed) {
+      toast(msg, true);
+    }
+    err.displayed = true;
+    return;
+  }
+  if (!err?.displayed) {
+    toast(msg, true);
+    if (err && typeof err === "object") err.displayed = true;
+  }
+  if (showRetry) {
+    showErrorBanner({
+      title: "Failed to Load Data",
+      message: msg,
+      reauthRequired: false,
+      showRetry: true,
+    });
+  }
+}
+
+async function parseApiError(res) {
+  const txt = await res.text();
+  let json = null;
+  try {
+    json = txt ? JSON.parse(txt) : null;
+  } catch {
+    json = null;
+  }
+  const code = json?.error || null;
+  const message = json?.error_description || json?.message || json?.error || txt || `HTTP ${res.status}`;
+  const isExpiredForbidden =
+    res.status === 403 &&
+    code === "access_denied" &&
+    String(message).toLowerCase().includes("expired");
+  const reauthRequired =
+    res.status === 401 || json?.reauth_required === true || isExpiredForbidden;
+  return new ApiError(message, {
+    status: res.status,
+    code,
+    reauthRequired,
+    tenant: json?.tenant || state.tenant,
   });
+}
+
+window.addEventListener("unhandledrejection", (event) => {
+  if (event.reason) {
+    showError(event.reason);
+    event.preventDefault();
+  }
+});
+
+async function api(path, options = {}) {
+  let res;
+  const activeTenant = state.tenant || state.tenants[0]?.slug;
+  const apiUrl = path.startsWith("/t/")
+    ? `/bff/api${path}`
+    : activeTenant
+      ? `/bff/api/t/${encodeURIComponent(activeTenant)}/admin${path}`
+      : `/bff/api${path}`;
+  try {
+    res = await fetch(apiUrl, {
+      ...options,
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    });
+  } catch (networkErr) {
+    throw new ApiError(`Network error reaching BFF: ${networkErr.message || networkErr}`, { status: 0 });
+  }
   if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(txt || `HTTP ${res.status}`);
+    const err = await parseApiError(res);
+    if (err.reauthRequired) {
+      showError(err);
+    }
+    throw err;
   }
   return res.status === 204 || res.status === 201 ? null : res.json();
 }
@@ -147,6 +309,7 @@ function openClientModal(existing = null) {
   (resPol.rules || []).forEach((rule) => addClientResourceRuleRow(rule));
   updateClientResourcePolicyVisibility();
   populateClientContractDropdown(existing?.token_contract || "");
+  populateClientAuthFlowDropdown(existing?.auth_flow_slug || "");
   document.getElementById("cEnabled").checked = existing ? existing.enabled : true;
   document.getElementById("cConsentRequired").checked = existing ? (existing.consent_required ?? true) : true;
   document.getElementById("cDpopBound").checked = existing ? (existing.dpop_bound_access_tokens ?? false) : false;
@@ -209,11 +372,15 @@ function openIdpModal(existing = null) {
   document.getElementById("iOidcAuthUrl").value = oidc?.authorization_endpoint || "";
   document.getElementById("iOidcTokenUrl").value = oidc?.token_endpoint || "";
   document.getElementById("iOidcJwksUrl").value = oidc?.jwks_uri || "";
+  document.getElementById("iOidcEndSessionUrl").value = oidc?.end_session_endpoint || "";
+  document.getElementById("iOidcFrontLogout").checked = Boolean(oidc?.frontchannel_logout_supported);
+  document.getElementById("iOidcBackLogout").checked = Boolean(oidc?.backchannel_logout_supported);
   document.getElementById("iOidcScopes").value = oidc?.scopes || "openid profile email";
 
   const saml = existing?.saml;
   document.getElementById("iSamlEntity").value = saml?.entity_id || "";
   document.getElementById("iSamlSso").value = saml?.sso_url || "";
+  document.getElementById("iSamlSlo").value = saml?.slo_url || "";
   document.getElementById("iSamlCert").value = saml?.idp_certificate_pem || "";
 
   toggleIdpFields();
@@ -224,6 +391,36 @@ function openIdpModal(existing = null) {
 function editIdp(slug) {
   const found = state.idps.find((i) => i.slug === slug);
   if (found) openIdpModal(found);
+}
+
+async function discoverOidcMetadata() {
+  const issuer_url = document.getElementById("iOidcIssuer").value.trim();
+  if (!issuer_url) {
+    toast("Enter an Issuer URL first.", true);
+    return;
+  }
+  const meta = await api("/idps/oidc/discover", {
+    method: "POST",
+    body: JSON.stringify({ issuer_url }),
+  });
+  if (meta.issuer) document.getElementById("iOidcIssuer").value = meta.issuer;
+  if (meta.authorization_endpoint) document.getElementById("iOidcAuthUrl").value = meta.authorization_endpoint;
+  if (meta.token_endpoint) document.getElementById("iOidcTokenUrl").value = meta.token_endpoint;
+  if (meta.jwks_uri) document.getElementById("iOidcJwksUrl").value = meta.jwks_uri;
+  document.getElementById("iOidcEndSessionUrl").value = meta.end_session_endpoint || "";
+  document.getElementById("iOidcFrontLogout").checked = Boolean(meta.frontchannel_logout_supported);
+  document.getElementById("iOidcBackLogout").checked = Boolean(meta.backchannel_logout_supported);
+  if (meta.recommended_auth_method) {
+    document.getElementById("iOidcAuthMethod").value = meta.recommended_auth_method;
+    toggleOidcAuthFields();
+  }
+  if (Array.isArray(meta.scopes_supported) && meta.scopes_supported.length) {
+    const preferred = ["openid", "profile", "email"].filter((s) => meta.scopes_supported.includes(s));
+    if (preferred.length) {
+      document.getElementById("iOidcScopes").value = preferred.join(" ");
+    }
+  }
+  toast("OIDC / OAuth metadata prefilled.");
 }
 
 function toggleIdpFields() {
@@ -250,27 +447,59 @@ function getCheckedGrants(containerId) {
   return Array.from(document.querySelectorAll(`#${containerId} input:checked`)).map((i) => i.value);
 }
 
+async function switchActiveTenant(slug) {
+  if (state.consoleMode !== "global" || !slug) return;
+  state.tenant = slug;
+  document.getElementById("activeTenantBadge").textContent = slug;
+  document.getElementById("discoveryLink").href = `/t/${slug}/.well-known/openid-configuration`;
+  await refreshAll();
+}
+
+function renderTenantSwitcher() {
+  const sel = document.getElementById("tenantSwitcher");
+  const badge = document.getElementById("activeTenantBadge");
+  if (!sel || !badge) return;
+  if (state.consoleMode === "global" && state.tenants.length) {
+    sel.innerHTML = state.tenants
+      .map((t) => `<option value="${esc(t.slug)}">${esc(t.display_name)} (${esc(t.slug)})</option>`)
+      .join("");
+    sel.value = state.tenant;
+    sel.style.display = "inline-block";
+    badge.style.display = "none";
+  } else {
+    sel.style.display = "none";
+    badge.style.display = "inline-block";
+    badge.textContent = state.tenant;
+  }
+}
+
 async function refreshAll() {
-  const [tenants, clients, resources, users, groups, keys, idps, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
-    api("/tenants"),
+  const isGlobal = state.consoleMode === "global";
+  const [tenants, clients, resources, users, sessions, groups, keys, idps, authFlows, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
+    isGlobal ? api("/tenants") : Promise.resolve([]),
     api("/clients"),
     api("/resources").catch(() => []),
     api("/users"),
+    api("/sessions").catch(() => []),
     api("/groups"),
     api("/keys"),
     api("/idps"),
+    api("/auth-flows").catch(() => []),
     api("/tenant/settings"),
-    api("/scopes/global"),
+    isGlobal ? api("/scopes/global") : Promise.resolve([]),
     api("/contracts").catch(() => []),
-    api("/global-contracts").catch(() => []),
+    isGlobal ? api("/global-contracts").catch(() => []) : Promise.resolve([]),
   ]);
   state.tenants = tenants;
+  renderTenantSwitcher();
   state.clients = clients;
   state.resources = resources || [];
   state.users = users;
+  state.sessions = sessions || [];
   state.groups = groups;
   state.keys = keys;
   state.idps = idps;
+  state.authFlows = authFlows || [];
   state.contracts = contracts || [];
   state.globalContracts = globalContracts || [];
   state.settings = tenantInfo.settings;
@@ -289,9 +518,11 @@ async function refreshAll() {
   renderClients();
   renderResources();
   renderUsers();
+  renderSessions();
   renderGroups();
   renderKeys();
   renderIdps();
+  renderAuthFlows();
   renderPolicy();
   renderContracts();
   renderExternalApis();
@@ -311,6 +542,7 @@ function renderDashboard() {
     <div><strong>JWKS:</strong> <code>/t/${t}/.well-known/jwks.json</code></div>
     <div><strong>Token:</strong> <code>/t/${t}/oauth/token</code></div>
     <div><strong>Authorize:</strong> <code>/t/${t}/oauth/authorize</code></div>
+    <div><strong>PAR:</strong> <code>/t/${t}/oauth/par</code></div>
   `;
 }
 
@@ -319,6 +551,7 @@ function renderTenants() {
     const s = t.settings || {};
     const caps = [];
     if (s.dpop?.enabled) caps.push('<span class="badge badge-blue">DPoP</span>');
+    if (s.par?.enabled) caps.push('<span class="badge badge-blue">PAR</span>');
     if (s.dcr?.enabled) caps.push('<span class="badge badge-green">DCR</span>');
     if (s.cimd?.enabled) caps.push('<span class="badge badge-amber">CIMD</span>');
     if ((s.allowed_grants || []).includes("urn:ietf:params:oauth:grant-type:token-exchange")) {
@@ -508,6 +741,73 @@ async function submitUserGroups() {
   await refreshAll();
 }
 
+function formatSessionTs(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleString();
+}
+
+async function loadSessions() {
+  state.sessions = await api("/sessions").catch(() => []);
+  renderSessions();
+}
+
+function renderSessions() {
+  const summaryEl = document.getElementById("sessionPolicySummary");
+  if (summaryEl && state.settings) {
+    const sp = state.settings.session_policy || {};
+    const maxTtl = sp.max_ttl_secs ?? 43200;
+    const idle = sp.inactivity_timeout_secs ? `${sp.inactivity_timeout_secs}s` : "Disabled";
+    summaryEl.innerHTML = `Max TTL: <strong>${maxTtl}s</strong> (${(maxTtl / 3600).toFixed(1)}h) &nbsp;|&nbsp; Inactivity Timeout: <strong>${idle}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${state.sessions.length}</strong>`;
+  }
+  const tbody = document.getElementById("sessionsTable");
+  if (!tbody) return;
+  const q = (document.getElementById("sessionSearch")?.value || "").toLowerCase();
+  const rows = (state.sessions || []).filter((s) =>
+    !q
+    || (s.user_email || "").toLowerCase().includes(q)
+    || (s.user_display_name || "").toLowerCase().includes(q)
+    || s.id.toLowerCase().includes(q)
+  );
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);text-align:center;">No active sessions</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.map((s) => `
+    <tr>
+      <td>
+        <div><strong>${esc(s.user_email || s.user_id)}</strong></div>
+        ${s.user_display_name ? `<div style="font-size:0.8rem;color:var(--muted);">${esc(s.user_display_name)}</div>` : ""}
+      </td>
+      <td><code title="${esc(s.id)}">${esc(s.id.slice(0, 8))}…</code></td>
+      <td>${(s.amr || []).map((a) => `<span class="badge">${esc(a)}</span>`).join(" ") || "—"}</td>
+      <td>${formatSessionTs(s.last_activity_at)}</td>
+      <td>${formatSessionTs(s.expires_at)}</td>
+      <td>${s.idle_expires_at ? formatSessionTs(s.idle_expires_at) : `<span style="color:var(--muted);">None</span>`}</td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-secondary btn-sm" onclick="extendSession('${esc(s.id)}')">Extend</button>
+        <button class="btn btn-danger btn-sm" onclick="revokeSession('${esc(s.id)}')">Revoke</button>
+      </td>
+    </tr>
+  `).join("");
+}
+
+async function extendSession(sessionId) {
+  const secs = Number(document.getElementById("sessionExtendSecs")?.value) || 3600;
+  await api(`/sessions/${encodeURIComponent(sessionId)}/extend`, {
+    method: "POST",
+    body: JSON.stringify({ extend_by_secs: secs }),
+  });
+  toast(`Session extended by ${secs}s.`);
+  await loadSessions();
+}
+
+async function revokeSession(sessionId) {
+  await api(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  toast("Session revoked and linked refresh tokens invalidated.");
+  await loadSessions();
+}
+
 function renderKeys() {
   document.getElementById("keysTable").innerHTML = state.keys.map((k) => `
     <tr>
@@ -566,6 +866,9 @@ function renderPolicy() {
   document.getElementById("polIdTtl").value = state.settings.id_token_ttl_secs;
   document.getElementById("polRefreshTtl").value = state.settings.refresh_token_ttl_secs;
   document.getElementById("polKeyGrace").value = state.settings.key_grace_period_secs ?? 86400;
+  const sp = state.settings.session_policy || {};
+  document.getElementById("polSessionMaxTtl").value = sp.max_ttl_secs ?? 43200;
+  document.getElementById("polSessionInactivity").value = sp.inactivity_timeout_secs ?? "";
   document.getElementById("polRequirePkce").checked = state.settings.require_pkce_for_public_clients;
   document.getElementById("polGroupsAccess").checked = state.settings.include_groups_in_access_token ?? true;
   document.getElementById("polGroupsId").checked = state.settings.include_groups_in_id_token ?? true;
@@ -602,6 +905,11 @@ function renderPolicy() {
   document.getElementById("polDpopRequireNonce").checked = dpop.require_nonce ?? false;
   document.getElementById("polDpopMaxAge").value = dpop.proof_max_age_secs ?? 60;
   document.getElementById("polDpopAlgs").value = (dpop.allowed_algs || ["ES256", "ES384", "EdDSA", "RS256"]).join(" ");
+
+  const par = state.settings.par || {};
+  document.getElementById("polParEnabled").checked = par.enabled ?? true;
+  document.getElementById("polParRequire").checked = par.require_pushed_authorization_requests ?? false;
+  document.getElementById("polParTtl").value = par.request_uri_ttl_secs ?? 90;
   const resPolicy = state.settings.resource_policy || {};
   document.getElementById("polResRequireRegistered").checked = resPolicy.require_registered_resources ?? true;
   document.getElementById("polResDefaultAccess").value = resPolicy.default_client_access || "deny_by_default";
@@ -658,6 +966,7 @@ function renderPolicy() {
 
   document.getElementById("polTenantAttrs").value = JSON.stringify(state.settings.attributes || {}, null, 2);
 
+  renderBranding(state.settings.branding || {});
   renderScopes();
 }
 
@@ -1199,15 +1508,16 @@ async function submitConfigImport() {
     : format === "json"
       ? "application/json"
       : (payload.trimStart().startsWith("{") ? "application/json" : "application/yaml");
-  const res = await fetch(`/bff/api/config/import?${params.toString()}`, {
+  const res = await fetch(`/bff/api/t/${encodeURIComponent(state.tenant)}/admin/config/import?${params.toString()}`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": contentType },
     body: payload,
   });
   if (!res.ok) {
-    const txt = await res.text();
-    return toast(txt || `Import failed (HTTP ${res.status})`, true);
+    const err = await parseApiError(res);
+    showError(err);
+    return;
   }
   const summary = await res.json();
   closeModal("configImportModal");
@@ -1218,13 +1528,14 @@ async function submitConfigImport() {
 async function exportConfig(format, tenantSlug = null) {
   const params = new URLSearchParams({ format });
   if (tenantSlug) params.set("tenant", tenantSlug);
-  const res = await fetch(`/bff/api/config/export?${params.toString()}`, {
+  const res = await fetch(`/bff/api/t/${encodeURIComponent(state.tenant)}/admin/config/export?${params.toString()}`, {
     method: "GET",
     credentials: "same-origin",
   });
   if (!res.ok) {
-    const txt = await res.text();
-    return toast(txt || `Export failed (HTTP ${res.status})`, true);
+    const err = await parseApiError(res);
+    showError(err);
+    return;
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -1542,6 +1853,7 @@ async function submitClient() {
       allowed_scopes: document.getElementById("cScopes").value.trim(),
       resource_policy: collectClientResourcePolicy(),
       token_contract: document.getElementById("cTokenContract").value || null,
+      auth_flow_slug: document.getElementById("cAuthFlowSlug").value || null,
       consent_required: document.getElementById("cConsentRequired").checked,
       dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
       enabled: document.getElementById("cEnabled").checked,
@@ -1596,11 +1908,15 @@ async function submitIdp() {
       authorization_endpoint: document.getElementById("iOidcAuthUrl").value.trim(),
       token_endpoint: document.getElementById("iOidcTokenUrl").value.trim(),
       jwks_uri: document.getElementById("iOidcJwksUrl").value.trim(),
+      end_session_endpoint: document.getElementById("iOidcEndSessionUrl").value.trim() || null,
+      frontchannel_logout_supported: document.getElementById("iOidcFrontLogout").checked,
+      backchannel_logout_supported: document.getElementById("iOidcBackLogout").checked,
       scopes: document.getElementById("iOidcScopes").value.trim() || "openid profile email",
     } : null,
     saml: protocol === "saml2" ? {
       entity_id: document.getElementById("iSamlEntity").value.trim(),
       sso_url: document.getElementById("iSamlSso").value.trim(),
+      slo_url: document.getElementById("iSamlSlo").value.trim() || null,
       idp_certificate_pem: document.getElementById("iSamlCert").value.trim(),
     } : null,
   };
@@ -1636,11 +1952,21 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       return toast("DCR Trusted Software Statement JWKS must be valid JSON.", true);
     }
   }
+  const branding = validateAndReadBranding();
+  if (!branding) {
+    return false;
+  }
+  const rawInactivity = document.getElementById("polSessionInactivity").value.trim();
   const updated = {
+    ...(state.settings || {}),
     access_token_ttl_secs: Number(document.getElementById("polAccessTtl").value),
     id_token_ttl_secs: Number(document.getElementById("polIdTtl").value),
     refresh_token_ttl_secs: Number(document.getElementById("polRefreshTtl").value),
     key_grace_period_secs: Number(document.getElementById("polKeyGrace").value),
+    session_policy: {
+      max_ttl_secs: Number(document.getElementById("polSessionMaxTtl").value) || 43200,
+      inactivity_timeout_secs: rawInactivity ? Number(rawInactivity) : null,
+    },
     require_pkce_for_public_clients: document.getElementById("polRequirePkce").checked,
     include_groups_in_access_token: document.getElementById("polGroupsAccess").checked,
     include_groups_in_id_token: document.getElementById("polGroupsId").checked,
@@ -1684,6 +2010,11 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       require_nonce: document.getElementById("polDpopRequireNonce").checked,
       proof_max_age_secs: Number(document.getElementById("polDpopMaxAge").value) || 60,
       allowed_algs: document.getElementById("polDpopAlgs").value.split(/\s+/).filter(Boolean),
+    },
+    par: {
+      enabled: document.getElementById("polParEnabled").checked,
+      require_pushed_authorization_requests: document.getElementById("polParRequire").checked,
+      request_uri_ttl_secs: Number(document.getElementById("polParTtl").value) || 90,
     },
     dcr: {
       ...(state.settings.dcr || {}),
@@ -1737,10 +2068,467 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       disallow_email_substring: document.getElementById("polPwNoEmail").checked,
       forbidden_passwords: document.getElementById("polPwForbidden").value.split(",").map((s) => s.trim()).filter(Boolean),
     },
+    branding,
   };
   await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });
   toast(successMessage);
   await refreshAll();
+  return true;
+}
+
+const BRANDING_PRESET_DEFAULTS = {
+  modern: {
+    light: { primary: "#f97316", accent: "#3b82f6", background: "#f8fafc", surface: "#ffffff", text: "#0f172a", muted: "#64748b", border: "#e2e8f0" },
+    dark: { primary: "#f97316", accent: "#60a5fa", background: "#0b1120", surface: "#111827", text: "#f1f5f9", muted: "#94a3b8", border: "#263248" },
+  },
+  minimal: {
+    light: { primary: "#18181b", accent: "#52525b", background: "#ffffff", surface: "#fafafa", text: "#18181b", muted: "#71717a", border: "#e4e4e7" },
+    dark: { primary: "#f4f4f5", accent: "#a1a1aa", background: "#09090b", surface: "#18181b", text: "#fafafa", muted: "#a1a1aa", border: "#27272a" },
+  },
+  corporate: {
+    light: { primary: "#1d4ed8", accent: "#0284c7", background: "#f1f5f9", surface: "#ffffff", text: "#0f172a", muted: "#475569", border: "#cbd5e1" },
+    dark: { primary: "#3b82f6", accent: "#38bdf8", background: "#0f172a", surface: "#1e293b", text: "#f8fafc", muted: "#94a3b8", border: "#334155" },
+  },
+};
+
+const BRANDING_COLOR_TOKENS = [
+  { key: "primary_color", suffix: "PrimaryColor", label: "Primary Color", defaultKey: "primary" },
+  { key: "accent_color", suffix: "AccentColor", label: "Accent Color", defaultKey: "accent" },
+  { key: "background_color", suffix: "BackgroundColor", label: "Background Color", defaultKey: "background" },
+  { key: "surface_color", suffix: "SurfaceColor", label: "Surface Color", defaultKey: "surface" },
+  { key: "text_color", suffix: "TextColor", label: "Text Color", defaultKey: "text" },
+];
+
+const BRANDING_URL_FIELDS = [
+  { id: "brandLogoUrl", key: "logo_url", label: "Logo URL" },
+  { id: "brandFaviconUrl", key: "favicon_url", label: "Favicon URL" },
+  { id: "brandSupportUrl", key: "support_url", label: "Support URL" },
+  { id: "brandPrivacyUrl", key: "privacy_url", label: "Privacy Policy URL" },
+  { id: "brandTermsUrl", key: "terms_url", label: "Terms of Service URL" },
+];
+
+function getEffectiveBrandingPreviewMode(colorMode) {
+  if (colorMode === "light" || colorMode === "dark") return colorMode;
+  return state.brandingPreviewSimMode || "light";
+}
+
+function getBrandingPresetPalette(preset, colorMode) {
+  const presetEntry = BRANDING_PRESET_DEFAULTS[preset] || BRANDING_PRESET_DEFAULTS.modern;
+  const effMode = getEffectiveBrandingPreviewMode(colorMode);
+  return presetEntry[effMode] || presetEntry.light;
+}
+
+function isValidBrandingUrl(value) {
+  if (!value) return true;
+  if (value.startsWith("/")) return true;
+  if (value.startsWith("https://")) return true;
+  if (value.startsWith("http://localhost") || value.startsWith("http://127.0.0.1")) return true;
+  return false;
+}
+
+function isValidHexColor(value) {
+  if (!value) return true;
+  return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
+}
+
+function hexToPickerValue(hex, fallback = "#000000") {
+  if (!isValidHexColor(hex) || !hex) return fallback;
+  if (hex.length === 4) {
+    return `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`.toLowerCase();
+  }
+  return hex.slice(0, 7).toLowerCase();
+}
+
+function showBrandingError(message) {
+  const el = document.getElementById("brandingValidationError");
+  if (!el) return;
+  if (!message) {
+    el.textContent = "";
+    el.style.display = "none";
+  } else {
+    el.textContent = message;
+    el.style.display = "block";
+  }
+}
+
+function renderBranding(branding = {}) {
+  showBrandingError("");
+  document.getElementById("brandDisplayName").value = branding.display_name || "";
+  document.getElementById("brandTagline").value = branding.tagline || "";
+  document.getElementById("brandLogoUrl").value = branding.logo_url || "";
+  document.getElementById("brandLogoAlt").value = branding.logo_alt || "";
+  document.getElementById("brandFaviconUrl").value = branding.favicon_url || "";
+  document.getElementById("brandSupportUrl").value = branding.support_url || "";
+  document.getElementById("brandPrivacyUrl").value = branding.privacy_url || "";
+  document.getElementById("brandTermsUrl").value = branding.terms_url || "";
+  document.getElementById("brandFooterText").value = branding.footer_text || "";
+
+  document.getElementById("brandPreset").value = branding.preset || "modern";
+  document.getElementById("brandColorMode").value = branding.color_mode || "auto";
+  document.getElementById("brandLayout").value = branding.layout || "centered";
+  document.getElementById("brandBorderRadius").value = branding.border_radius || "rounded";
+  document.getElementById("brandFontFamily").value = branding.font_family || "system";
+
+  for (const field of BRANDING_URL_FIELDS) {
+    document.getElementById(field.id)?.classList.remove("input-invalid");
+  }
+
+  const palette = getBrandingPresetPalette(
+    document.getElementById("brandPreset").value,
+    document.getElementById("brandColorMode").value
+  );
+  for (const token of BRANDING_COLOR_TOKENS) {
+    const val = branding[token.key] || "";
+    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
+    const pickerEl = document.getElementById(`brand${token.suffix}Picker`);
+    if (hexEl) {
+      hexEl.value = val;
+      hexEl.placeholder = `Default (${palette[token.defaultKey]})`;
+      hexEl.classList.remove("input-invalid");
+    }
+    if (pickerEl) {
+      pickerEl.value = hexToPickerValue(val, palette[token.defaultKey]);
+    }
+  }
+
+  updateBrandingPreview();
+}
+
+function syncColorFromPicker(suffix) {
+  const pickerEl = document.getElementById(`brand${suffix}Picker`);
+  const hexEl = document.getElementById(`brand${suffix}Hex`);
+  if (!pickerEl || !hexEl) return;
+  hexEl.value = pickerEl.value;
+  hexEl.classList.remove("input-invalid");
+  showBrandingError("");
+  updateBrandingPreview();
+}
+
+function syncColorFromHex(suffix) {
+  const pickerEl = document.getElementById(`brand${suffix}Picker`);
+  const hexEl = document.getElementById(`brand${suffix}Hex`);
+  if (!pickerEl || !hexEl) return;
+  const raw = hexEl.value.trim();
+  if (!raw) {
+    hexEl.classList.remove("input-invalid");
+    const token = BRANDING_COLOR_TOKENS.find((t) => t.suffix === suffix);
+    const palette = getBrandingPresetPalette(
+      document.getElementById("brandPreset").value,
+      document.getElementById("brandColorMode").value
+    );
+    if (token) pickerEl.value = palette[token.defaultKey];
+    showBrandingError("");
+    updateBrandingPreview();
+    return;
+  }
+  if (isValidHexColor(raw)) {
+    hexEl.classList.remove("input-invalid");
+    pickerEl.value = hexToPickerValue(raw, pickerEl.value);
+    showBrandingError("");
+    updateBrandingPreview();
+  } else {
+    hexEl.classList.add("input-invalid");
+  }
+}
+
+function resetBrandColor(suffix) {
+  const hexEl = document.getElementById(`brand${suffix}Hex`);
+  if (!hexEl) return;
+  hexEl.value = "";
+  syncColorFromHex(suffix);
+}
+
+function clearAllBrandColors() {
+  for (const token of BRANDING_COLOR_TOKENS) {
+    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
+    if (hexEl) hexEl.value = "";
+  }
+  onBrandingThemeOptionChange();
+}
+
+function onBrandingThemeOptionChange() {
+  const preset = document.getElementById("brandPreset").value;
+  const colorMode = document.getElementById("brandColorMode").value;
+  const palette = getBrandingPresetPalette(preset, colorMode);
+  for (const token of BRANDING_COLOR_TOKENS) {
+    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
+    const pickerEl = document.getElementById(`brand${token.suffix}Picker`);
+    if (hexEl) {
+      hexEl.placeholder = `Default (${palette[token.defaultKey]})`;
+      if (!hexEl.value.trim() && pickerEl) {
+        pickerEl.value = palette[token.defaultKey];
+      }
+    }
+  }
+  updateBrandingPreview();
+}
+
+function setBrandingPreviewSimMode(mode) {
+  state.brandingPreviewSimMode = mode === "dark" ? "dark" : "light";
+  onBrandingThemeOptionChange();
+}
+
+function resetBrandingToDefaults() {
+  renderBranding({
+    preset: "modern",
+    color_mode: "auto",
+    layout: "centered",
+    border_radius: "rounded",
+    font_family: "system",
+  });
+}
+
+function validateAndReadBranding() {
+  showBrandingError("");
+  const errors = [];
+
+  for (const field of BRANDING_URL_FIELDS) {
+    const el = document.getElementById(field.id);
+    if (!el) continue;
+    const val = el.value.trim();
+    if (!isValidBrandingUrl(val)) {
+      el.classList.add("input-invalid");
+      errors.push(`${field.label} must start with https://, http://localhost, http://127.0.0.1, or /`);
+    } else {
+      el.classList.remove("input-invalid");
+    }
+  }
+
+  const colors = {};
+  for (const token of BRANDING_COLOR_TOKENS) {
+    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
+    const val = (hexEl?.value || "").trim();
+    if (!isValidHexColor(val)) {
+      hexEl?.classList.add("input-invalid");
+      errors.push(`${token.label} must be a valid CSS hex color (#RGB, #RRGGBB, or #RRGGBBAA).`);
+    } else {
+      hexEl?.classList.remove("input-invalid");
+      colors[token.key] = val || null;
+    }
+  }
+
+  if (errors.length > 0) {
+    const msg = errors[0];
+    showBrandingError(msg);
+    toast(msg, true);
+    return null;
+  }
+
+  const opt = (id) => {
+    const v = (document.getElementById(id)?.value || "").trim();
+    return v || null;
+  };
+
+  return {
+    display_name: opt("brandDisplayName"),
+    logo_url: opt("brandLogoUrl"),
+    logo_alt: opt("brandLogoAlt"),
+    favicon_url: opt("brandFaviconUrl"),
+    tagline: opt("brandTagline"),
+    support_url: opt("brandSupportUrl"),
+    privacy_url: opt("brandPrivacyUrl"),
+    terms_url: opt("brandTermsUrl"),
+    footer_text: opt("brandFooterText"),
+    preset: document.getElementById("brandPreset")?.value || "modern",
+    color_mode: document.getElementById("brandColorMode")?.value || "auto",
+    layout: document.getElementById("brandLayout")?.value || "centered",
+    border_radius: document.getElementById("brandBorderRadius")?.value || "rounded",
+    font_family: document.getElementById("brandFontFamily")?.value || "system",
+    ...colors,
+  };
+}
+
+async function saveBrandingSettings() {
+  showBrandingError("");
+  try {
+    const saved = await saveTenantPolicy("Branding & theme settings updated.");
+    if (saved) {
+      showBrandingError("");
+    }
+  } catch (err) {
+    const msg = err?.message || "Failed to save branding & theme settings.";
+    showBrandingError(msg);
+    showError(err);
+  }
+}
+
+function updateBrandingPreview() {
+  const stage = document.getElementById("brandingPreviewStage");
+  const metaEl = document.getElementById("brandingPreviewMeta");
+  const modeToggle = document.getElementById("brandingPreviewModeToggle");
+  if (!stage) return;
+
+  const preset = document.getElementById("brandPreset")?.value || "modern";
+  const colorMode = document.getElementById("brandColorMode")?.value || "auto";
+  const layout = document.getElementById("brandLayout")?.value || "centered";
+  const radius = document.getElementById("brandBorderRadius")?.value || "rounded";
+  const font = document.getElementById("brandFontFamily")?.value || "system";
+
+  const effMode = getEffectiveBrandingPreviewMode(colorMode);
+  const palette = getBrandingPresetPalette(preset, colorMode);
+
+  if (modeToggle) {
+    modeToggle.style.display = colorMode === "auto" ? "inline-flex" : "none";
+    modeToggle.querySelectorAll(".preview-mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === effMode);
+    });
+  }
+  if (metaEl) {
+    metaEl.textContent = `${preset} · ${colorMode}${colorMode === "auto" ? ` (${effMode})` : ""} · ${layout.replace("_", " ")}`;
+  }
+
+  const pickColor = (suffix, fallback) => {
+    const raw = (document.getElementById(`brand${suffix}Hex`)?.value || "").trim();
+    return raw && isValidHexColor(raw) ? raw : fallback;
+  };
+
+  const primary = pickColor("PrimaryColor", palette.primary);
+  const accent = pickColor("AccentColor", palette.accent);
+  const bg = pickColor("BackgroundColor", palette.background);
+  const surface = pickColor("SurfaceColor", palette.surface);
+  const text = pickColor("TextColor", palette.text);
+
+  const radiusMap = {
+    sharp: { card: "3px", btn: "3px" },
+    rounded: { card: "12px", btn: "8px" },
+    pill: { card: "20px", btn: "999px" },
+  };
+  const r = radiusMap[radius] || radiusMap.rounded;
+
+  const fontMap = {
+    system: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+    sans: '"Inter", "Helvetica Neue", Arial, sans-serif',
+    serif: 'Georgia, "Times New Roman", Times, serif',
+    mono: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  };
+
+  const shadow = preset === "minimal"
+    ? "none"
+    : preset === "corporate"
+      ? "0 4px 14px rgba(15, 23, 42, 0.08)"
+      : "0 12px 28px -6px rgba(15, 23, 42, 0.14)";
+
+  stage.style.setProperty("--prev-primary", primary);
+  stage.style.setProperty("--prev-accent", accent);
+  stage.style.setProperty("--prev-bg", bg);
+  stage.style.setProperty("--prev-surface", surface);
+  stage.style.setProperty("--prev-text", text);
+  stage.style.setProperty("--prev-muted", palette.muted);
+  stage.style.setProperty("--prev-border", palette.border);
+  stage.style.setProperty("--prev-radius", r.card);
+  stage.style.setProperty("--prev-btn-radius", r.btn);
+  stage.style.setProperty("--prev-font", fontMap[font] || fontMap.system);
+  stage.style.setProperty("--prev-shadow", shadow);
+
+  const tenantObj = (state.tenants || []).find((t) => t.slug === state.tenant);
+  const displayName = (document.getElementById("brandDisplayName")?.value || "").trim()
+    || tenantObj?.display_name
+    || state.tenant
+    || "rCIAM";
+  const tagline = (document.getElementById("brandTagline")?.value || "").trim()
+    || "Sign in to continue to your account";
+  const logoUrl = (document.getElementById("brandLogoUrl")?.value || "").trim();
+  const logoAlt = (document.getElementById("brandLogoAlt")?.value || "").trim() || `${displayName} logo`;
+  const footerText = (document.getElementById("brandFooterText")?.value || "").trim();
+  const supportUrl = (document.getElementById("brandSupportUrl")?.value || "").trim();
+  const privacyUrl = (document.getElementById("brandPrivacyUrl")?.value || "").trim();
+  const termsUrl = (document.getElementById("brandTermsUrl")?.value || "").trim();
+
+  const monogram = esc(displayName.charAt(0).toUpperCase() || "R");
+  const safeLogoUrl = logoUrl && isValidBrandingUrl(logoUrl) ? logoUrl : "";
+  const brandVisual = safeLogoUrl
+    ? `<img class="prev-logo-img" src="${esc(safeLogoUrl)}" alt="${esc(logoAlt)}" onerror="this.style.display='none';this.nextElementSibling.style.display='grid';" /><div class="prev-monogram" style="display:none;">${monogram}</div>`
+    : `<div class="prev-monogram">${monogram}</div>`;
+
+  const brandHeaderHtml = `
+    <div class="prev-brand-head">
+      ${brandVisual}
+      <div class="prev-display-name">${esc(displayName)}</div>
+      <div class="prev-tagline">${esc(tagline)}</div>
+    </div>
+  `;
+
+  const footerLinks = [
+    supportUrl && isValidBrandingUrl(supportUrl) ? `<a class="prev-link" href="${esc(supportUrl)}" target="_blank" rel="noopener">Support</a>` : "",
+    privacyUrl && isValidBrandingUrl(privacyUrl) ? `<a class="prev-link" href="${esc(privacyUrl)}" target="_blank" rel="noopener">Privacy</a>` : "",
+    termsUrl && isValidBrandingUrl(termsUrl) ? `<a class="prev-link" href="${esc(termsUrl)}" target="_blank" rel="noopener">Terms</a>` : "",
+  ].filter(Boolean);
+
+  const footerHtml = (footerText || footerLinks.length > 0)
+    ? `
+      <div class="prev-footer">
+        ${footerText ? `<div>${esc(footerText)}</div>` : ""}
+        ${footerLinks.length > 0 ? `<div class="prev-footer-links">${footerLinks.join("")}</div>` : ""}
+      </div>
+    `
+    : "";
+
+  const formHtml = `
+    <div class="prev-form-group">
+      <label class="prev-label">Email address</label>
+      <input class="prev-input" type="email" value="alex@example.com" aria-label="Preview email" />
+    </div>
+    <div class="prev-form-group">
+      <label class="prev-label">Password</label>
+      <div class="prev-input-wrap">
+        <input id="prevSamplePassword" class="prev-input" type="password" value="••••••••••••" aria-label="Preview password" style="padding-right:3rem;" />
+        <button type="button" class="prev-eye-btn" onclick="togglePreviewPassword(this)">Show</button>
+      </div>
+    </div>
+    <button type="button" class="prev-btn-primary" onclick="triggerPreviewSignIn()">Sign In</button>
+    <div class="prev-link-row">
+      <a class="prev-link" href="#preview-passkey" onclick="event.preventDefault();triggerPreviewSignIn('Passkey prompt simulated')">Use a passkey</a>
+      <a class="prev-link" href="#preview-forgot" onclick="event.preventDefault();">Forgot password?</a>
+    </div>
+    <div id="prevActionFeedback" class="prev-feedback"></div>
+  `;
+
+  if (layout === "split_screen") {
+    stage.innerHTML = `
+      <div class="prev-shell prev-layout-split">
+        <div class="prev-split-aside">
+          ${brandHeaderHtml}
+          <div style="font-size:0.72rem;opacity:0.8;">Protected by rCIAM Identity</div>
+        </div>
+        <div class="prev-split-main">
+          <div class="prev-card">
+            <div style="font-weight:700;font-size:0.95rem;margin-bottom:0.75rem;">Sign in</div>
+            ${formHtml}
+          </div>
+          ${footerHtml}
+        </div>
+      </div>
+    `;
+  } else {
+    stage.innerHTML = `
+      <div class="prev-shell prev-layout-centered">
+        <div class="prev-card">
+          ${brandHeaderHtml}
+          ${formHtml}
+        </div>
+        ${footerHtml}
+      </div>
+    `;
+  }
+}
+
+function togglePreviewPassword(btn) {
+  const input = document.getElementById("prevSamplePassword");
+  if (!input) return;
+  const isPw = input.type === "password";
+  input.type = isPw ? "text" : "password";
+  btn.textContent = isPw ? "Hide" : "Show";
+}
+
+function triggerPreviewSignIn(customMsg = "Sign-in preview submitted") {
+  const el = document.getElementById("prevActionFeedback");
+  if (!el) return;
+  el.textContent = customMsg;
+  el.style.display = "block";
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => {
+    el.style.display = "none";
+  }, 2000);
 }
 
 async function saveHooks() {
@@ -2355,17 +3143,745 @@ function collectClientResourcePolicy() {
   return { mode, rules };
 }
 
+// ---------------------------------------------------------------------------
+// Authentication Flows & Visual Stage-by-Stage Builder
+// ---------------------------------------------------------------------------
+
+const AUTHENTICATOR_LABELS = {
+  password: "Password",
+  passkey: "Passkey (WebAuthn)",
+  identity_provider: "External IDP",
+  totp: "TOTP MFA",
+  email_otp: "Email OTP",
+  mfa_enrollment: "Inline MFA Enrollment",
+  identifier: "Identifier (Email First)",
+  custom_script: "Custom JS / REST Step",
+};
+
+const REQUIREMENT_LABELS = {
+  required: "Required",
+  alternative: "Alternative (OR)",
+  conditional: "Conditional",
+  disabled: "Disabled",
+};
+
+const MFA_ENFORCEMENT_LABELS = {
+  optional: "Optional",
+  if_enrolled: "If Enrolled",
+  required_with_inline_enrollment: "Required (Inline Enrollment)",
+};
+
+function populateClientAuthFlowDropdown(selectedSlug = "") {
+  const sel = document.getElementById("cAuthFlowSlug");
+  if (!sel) return;
+  const opts = ['<option value="">Inherit Tenant Default</option>'];
+  (state.authFlows || []).forEach((f) => {
+    const tag = f.is_builtin ? "Built-in" : "Custom";
+    opts.push(`<option value="${esc(f.slug)}">${esc(f.display_name)} (${esc(f.slug)} — ${tag})</option>`);
+  });
+  sel.innerHTML = opts.join("");
+  sel.value = selectedSlug || "";
+}
+
+function describeCondition(cond) {
+  if (!cond) return "Always";
+  switch (cond.type) {
+    case "has_registered_idps":
+      return "tenant has ≥ 1 enabled IDP (0 IDPs → skipped)";
+    case "user_has_mfa_enrolled":
+      return "user already has MFA enrolled";
+    case "auth_method_is":
+      return `auth method is "${cond.method || ""}"`;
+    case "tag_matches":
+      return cond.value
+        ? `tag "${cond.key || ""}" = "${cond.value}"`
+        : `tag "${cond.key || ""}" is present`;
+    case "cel":
+      return `CEL: ${cond.expression || ""}`;
+    case "not":
+      return `NOT (${describeCondition(cond.condition)})`;
+    case "and":
+      return (cond.conditions || []).map(describeCondition).join(" AND ");
+    case "or":
+      return (cond.conditions || []).map(describeCondition).join(" OR ");
+    default:
+      return cond.type || "Conditional";
+  }
+}
+
+function rootToStages(root) {
+  if (!root) return [];
+  if (root.type === "authenticator") {
+    return [{
+      id: "stage-1",
+      name: "Stage 1",
+      steps: [structuredClone(root)],
+    }];
+  }
+  const children = root.steps || [];
+  const hasSubFlows = children.some((c) => c.type === "sub_flow");
+  if (hasSubFlows) {
+    return children.map((c, idx) => {
+      if (c.type === "sub_flow") {
+        return {
+          id: c.id || `stage-${idx + 1}`,
+          name: c.name || `Stage ${idx + 1}`,
+          steps: (c.steps || []).map((s) => structuredClone(s)),
+        };
+      }
+      return {
+        id: `stage-${idx + 1}`,
+        name: `Stage ${idx + 1}`,
+        steps: [structuredClone(c)],
+      };
+    });
+  }
+  return [{
+    id: root.id || "stage-1",
+    name: root.name || "Stage 1",
+    steps: children.map((s) => structuredClone(s)),
+  }];
+}
+
+function stagesToRoot(stages, flowName) {
+  return {
+    type: "sub_flow",
+    id: "root",
+    name: flowName || "Custom Flow",
+    requirement: "required",
+    steps: stages.map((st, idx) => ({
+      type: "sub_flow",
+      id: st.id || `stage-${idx + 1}`,
+      name: st.name || `Stage ${idx + 1}`,
+      requirement: "required",
+      steps: st.steps || [],
+    })),
+  };
+}
+
+function summarizeFlowStages(stages) {
+  if (!stages.length) return "No stages configured yet. Add a stage to define the login journey.";
+  const parts = stages.map((st, idx) => {
+    const active = (st.steps || []).filter((s) => s.requirement !== "disabled");
+    if (!active.length) return `Stage ${idx + 1} (${st.name}): no active steps`;
+    const stepDescs = active.map((s) => {
+      const label = AUTHENTICATOR_LABELS[s.kind] || s.kind;
+      const req = s.requirement || "required";
+      let detail = label;
+      if (s.kind === "identity_provider" && s.config?.idp_slugs?.length) {
+        detail += ` [${s.config.idp_slugs.join(", ")}]`;
+      }
+      if (["totp", "email_otp", "mfa_enrollment"].includes(s.kind) && s.config?.mfa_enforcement) {
+        detail += ` (${MFA_ENFORCEMENT_LABELS[s.config.mfa_enforcement] || s.config.mfa_enforcement})`;
+      }
+      if (req === "conditional") {
+        return `${detail} if ${describeCondition(s.condition)}`;
+      }
+      if (req === "alternative") {
+        return `${detail} (OR)`;
+      }
+      return detail;
+    });
+    return `Stage ${idx + 1} (${st.name}): ${stepDescs.join(" / ")}`;
+  });
+  return parts.join(" → ");
+}
+
+function renderAuthFlows() {
+  const sel = document.getElementById("tenantDefaultFlowSelect");
+  if (sel) {
+    const currentDefault = state.settings?.default_auth_flow_slug || "";
+    const opts = ['<option value="">browser-default (Built-in Default)</option>'];
+    (state.authFlows || []).forEach((f) => {
+      const tag = f.is_builtin ? "Built-in" : "Custom";
+      opts.push(`<option value="${esc(f.slug)}">${esc(f.display_name)} (${esc(f.slug)} — ${tag})</option>`);
+    });
+    sel.innerHTML = opts.join("");
+    sel.value = currentDefault;
+  }
+
+  const listEl = document.getElementById("authFlowsList");
+  if (!listEl) return;
+  if (!state.authFlows || !state.authFlows.length) {
+    listEl.innerHTML = '<div class="card" style="color:var(--muted);">No authentication flows found.</div>';
+    return;
+  }
+
+  listEl.innerHTML = state.authFlows.map((f) => {
+    const stages = rootToStages(f.root);
+    const summary = summarizeFlowStages(stages);
+    const typeBadge = f.is_builtin
+      ? '<span class="badge badge-blue">Built-in</span>'
+      : '<span class="badge badge-amber">Custom</span>';
+    const statusBadge = f.enabled
+      ? '<span class="badge badge-green">Enabled</span>'
+      : '<span class="badge badge-slate">Disabled</span>';
+    const acrHtml = f.acr_value ? ` · ACR: <code>${esc(f.acr_value)}</code>` : "";
+    const actions = f.is_builtin
+      ? `<button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone &amp; Customize</button>`
+      : `<button class="btn btn-secondary btn-sm" onclick="editAuthFlow('${esc(f.slug)}')">Edit</button>
+         <button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone</button>
+         <button class="btn btn-secondary btn-sm" onclick="deleteAuthFlow('${esc(f.slug)}')">Delete</button>`;
+
+    return `
+      <div class="flow-card">
+        <div>
+          <div class="flow-card-head">
+            <div>
+              <div class="flow-card-title">${esc(f.display_name)}</div>
+              <div class="flow-card-meta"><code>${esc(f.slug)}</code>${acrHtml}</div>
+            </div>
+            <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">${typeBadge}${statusBadge}</div>
+          </div>
+          <div class="flow-card-summary" style="margin-top:0.75rem;">${esc(summary)}</div>
+        </div>
+        <div class="flow-card-actions">${actions}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function saveTenantDefaultAuthFlow() {
+  if (!state.settings) return;
+  const slug = document.getElementById("tenantDefaultFlowSelect").value || null;
+  const updated = { ...state.settings, default_auth_flow_slug: slug };
+  await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });
+  toast("Tenant default authentication flow updated.");
+  await refreshAll();
+}
+
+function makeDefaultStep(kind = "password") {
+  return {
+    type: "authenticator",
+    id: `${kind}-${Math.random().toString(36).slice(2, 6)}`,
+    kind,
+    requirement: "required",
+    condition: null,
+    config: {
+      idp_slugs: [],
+      mfa_enforcement: "if_enrolled",
+      allowed_mfa_methods: [],
+      script_config: null,
+    },
+  };
+}
+
+function openAuthFlowModal(existing = null, cloneMode = false) {
+  state.editingAuthFlowSlug = existing && !cloneMode ? existing.slug : null;
+  state.flowBuilderRawMode = false;
+  document.getElementById("afRawToggleBtn").textContent = "Show Raw JSON";
+  document.getElementById("afVisualBuilder").style.display = "block";
+  document.getElementById("afRawJsonSection").style.display = "none";
+
+  document.getElementById("authFlowModalTitle").textContent = existing && !cloneMode
+    ? `Edit Flow: ${existing.slug}`
+    : cloneMode && existing
+      ? `Clone Flow: ${existing.slug}`
+      : "New Authentication Flow";
+
+  const slugEl = document.getElementById("afSlug");
+  slugEl.value = existing ? (cloneMode ? `${existing.slug}-custom` : existing.slug) : "";
+  slugEl.disabled = Boolean(existing && !cloneMode);
+
+  document.getElementById("afDisplayName").value = existing
+    ? (cloneMode ? `${existing.display_name} (Custom)` : existing.display_name)
+    : "";
+  document.getElementById("afAcrValue").value = existing?.acr_value || "";
+  document.getElementById("afEnabled").checked = existing ? existing.enabled : true;
+
+  state.flowBuilderStages = existing
+    ? rootToStages(existing.root)
+    : [{
+      id: "primary",
+      name: "Primary Authentication",
+      steps: [makeDefaultStep("password")],
+    }];
+
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+  openModal("authFlowModal");
+}
+
+function editAuthFlow(slug) {
+  const found = state.authFlows.find((f) => f.slug === slug);
+  if (found) openAuthFlowModal(found, false);
+}
+
+function cloneAuthFlow(slug) {
+  const found = state.authFlows.find((f) => f.slug === slug);
+  if (found) openAuthFlowModal(found, true);
+}
+
+async function deleteAuthFlow(slug) {
+  if (!confirm(`Delete authentication flow "${slug}"?`)) return;
+  await api(`/auth-flows/${encodeURIComponent(slug)}`, { method: "DELETE" });
+  toast("Authentication flow deleted.");
+  await refreshAll();
+}
+
+function updateFlowLiveSummary() {
+  const el = document.getElementById("afLiveSummary");
+  if (!el) return;
+  const summary = summarizeFlowStages(state.flowBuilderStages);
+  el.innerHTML = `<strong>Plain-English Summary:</strong> ${esc(summary)}`;
+}
+
+function addAuthFlowStage() {
+  const idx = state.flowBuilderStages.length + 1;
+  state.flowBuilderStages.push({
+    id: `stage-${idx}`,
+    name: `Stage ${idx}`,
+    steps: [makeDefaultStep("totp")],
+  });
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function moveAuthFlowStage(idx, dir) {
+  const target = idx + dir;
+  if (target < 0 || target >= state.flowBuilderStages.length) return;
+  const [item] = state.flowBuilderStages.splice(idx, 1);
+  state.flowBuilderStages.splice(target, 0, item);
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function removeAuthFlowStage(idx) {
+  state.flowBuilderStages.splice(idx, 1);
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function updateStageName(stageIdx, val) {
+  state.flowBuilderStages[stageIdx].name = val;
+  updateFlowLiveSummary();
+}
+
+function addAuthFlowStep(stageIdx) {
+  state.flowBuilderStages[stageIdx].steps.push(makeDefaultStep("password"));
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function moveAuthFlowStep(stageIdx, stepIdx, dir) {
+  const steps = state.flowBuilderStages[stageIdx].steps;
+  const target = stepIdx + dir;
+  if (target < 0 || target >= steps.length) return;
+  const [item] = steps.splice(stepIdx, 1);
+  steps.splice(target, 0, item);
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function removeAuthFlowStep(stageIdx, stepIdx) {
+  state.flowBuilderStages[stageIdx].steps.splice(stepIdx, 1);
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function updateStepKind(stageIdx, stepIdx, kind) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  step.kind = kind;
+  if (!step.config) step.config = {};
+  if (kind === "custom_script" && !step.config.script_config) {
+    step.config.script_config = {
+      script: "",
+      rest_endpoint: null,
+      hook_stage: "post_auth",
+      interactive: false,
+      prompt_fields: [],
+      fail_open: false,
+    };
+  }
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function updateStepRequirement(stageIdx, stepIdx, req) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  step.requirement = req;
+  if (req === "conditional" && !step.condition) {
+    step.condition = { type: "has_registered_idps" };
+  } else if (req !== "conditional") {
+    step.condition = null;
+  }
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function updateStepConditionType(stageIdx, stepIdx, condType) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  switch (condType) {
+    case "has_registered_idps":
+      step.condition = { type: "has_registered_idps" };
+      break;
+    case "user_has_mfa_enrolled":
+      step.condition = { type: "user_has_mfa_enrolled" };
+      break;
+    case "auth_method_is":
+      step.condition = { type: "auth_method_is", method: "pwd" };
+      break;
+    case "tag_matches":
+      step.condition = { type: "tag_matches", key: "", value: null };
+      break;
+    case "cel":
+      step.condition = { type: "cel", expression: "true" };
+      break;
+  }
+  renderFlowBuilderStages();
+  updateFlowLiveSummary();
+}
+
+function updateStepConditionField(stageIdx, stepIdx, field, val) {
+  const cond = state.flowBuilderStages[stageIdx].steps[stepIdx].condition;
+  if (!cond) return;
+  cond[field] = field === "value" && val === "" ? null : val;
+  updateFlowLiveSummary();
+}
+
+function updateStepIdpSlugs(stageIdx, stepIdx, raw) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  step.config = step.config || {};
+  step.config.idp_slugs = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  updateFlowLiveSummary();
+}
+
+function updateStepMfaEnforcement(stageIdx, stepIdx, val) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  step.config = step.config || {};
+  step.config.mfa_enforcement = val;
+  updateFlowLiveSummary();
+}
+
+function ensureScriptConfig(step) {
+  step.config = step.config || {};
+  if (!step.config.script_config) {
+    step.config.script_config = {
+      script: "",
+      rest_endpoint: null,
+      hook_stage: "post_auth",
+      interactive: false,
+      prompt_fields: [],
+      fail_open: false,
+    };
+  }
+  return step.config.script_config;
+}
+
+function updateScriptField(stageIdx, stepIdx, field, val) {
+  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
+  if (field === "rest_url") {
+    cfg.rest_endpoint = val.trim()
+      ? { url: val.trim(), timeout_ms: 3000, headers: {}, fail_open: Boolean(cfg.fail_open) }
+      : null;
+  } else {
+    cfg[field] = val;
+    if (field === "fail_open" && cfg.rest_endpoint) {
+      cfg.rest_endpoint.fail_open = Boolean(val);
+    }
+  }
+  if (field === "interactive") {
+    renderFlowBuilderStages();
+  }
+  updateFlowLiveSummary();
+}
+
+function addPromptField(stageIdx, stepIdx) {
+  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
+  cfg.prompt_fields = cfg.prompt_fields || [];
+  cfg.prompt_fields.push({ name: "field_1", label: "Custom Field", field_type: "text", required: true });
+  renderFlowBuilderStages();
+}
+
+function updatePromptField(stageIdx, stepIdx, fIdx, field, val) {
+  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
+  if (cfg.prompt_fields?.[fIdx]) {
+    cfg.prompt_fields[fIdx][field] = val;
+  }
+}
+
+function removePromptField(stageIdx, stepIdx, fIdx) {
+  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
+  cfg.prompt_fields.splice(fIdx, 1);
+  renderFlowBuilderStages();
+}
+
+function renderConditionHtml(stageIdx, stepIdx, cond) {
+  const t = cond?.type || "has_registered_idps";
+  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "tag_matches", "cel"].includes(t);
+  let extra = "";
+  if (t === "auth_method_is") {
+    extra = `<label>Auth Method (e.g. pwd, hwk, fed)</label>
+      <input type="text" value="${esc(cond?.method || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'method',this.value)" />`;
+  } else if (t === "tag_matches") {
+    extra = `<div class="row-2" style="margin-top:0.4rem;">
+      <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'key',this.value)" /></div>
+      <div><label style="margin-top:0;">Expected Value (optional)</label><input type="text" value="${esc(cond?.value || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'value',this.value)" /></div>
+    </div>`;
+  } else if (t === "cel") {
+    extra = `<label>CEL Expression</label>
+      <input type="text" style="font-family:monospace;" value="${esc(cond?.expression || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'expression',this.value)" />`;
+  } else if (!isKnown) {
+    extra = `<div style="font-size:0.8rem;color:var(--muted);margin-top:0.35rem;">Complex condition (${esc(describeCondition(cond))}) — edit in Raw JSON if needed.</div>`;
+  }
+
+  return `
+    <div class="flow-step-subbox">
+      <label style="margin-top:0;">Run This Step Only When</label>
+      <select onchange="updateStepConditionType(${stageIdx},${stepIdx},this.value)">
+        <option value="has_registered_idps" ${t === "has_registered_idps" ? "selected" : ""}>Tenant has ≥ 1 enabled Identity Provider</option>
+        <option value="user_has_mfa_enrolled" ${t === "user_has_mfa_enrolled" ? "selected" : ""}>User already has MFA enrolled</option>
+        <option value="auth_method_is" ${t === "auth_method_is" ? "selected" : ""}>Primary auth method matches</option>
+        <option value="tag_matches" ${t === "tag_matches" ? "selected" : ""}>Required tag matches</option>
+        <option value="cel" ${t === "cel" ? "selected" : ""}>Custom CEL expression</option>
+      </select>
+      ${extra}
+    </div>
+  `;
+}
+
+function renderStepOptionsHtml(stageIdx, stepIdx, step) {
+  if (step.kind === "identity_provider") {
+    const slugs = (step.config?.idp_slugs || []).join(", ");
+    return `
+      <div class="flow-step-subbox">
+        <label style="margin-top:0;">Allowed IDP Slugs (comma-separated, leave empty for all enabled IDPs)</label>
+        <input type="text" value="${esc(slugs)}" placeholder="e.g. corp-saml, google-oidc" oninput="updateStepIdpSlugs(${stageIdx},${stepIdx},this.value)" />
+      </div>
+    `;
+  }
+  if (["totp", "email_otp", "mfa_enrollment"].includes(step.kind)) {
+    const enf = step.config?.mfa_enforcement || "if_enrolled";
+    return `
+      <div class="flow-step-subbox">
+        <label style="margin-top:0;">MFA Enforcement Policy</label>
+        <select onchange="updateStepMfaEnforcement(${stageIdx},${stepIdx},this.value)">
+          <option value="optional" ${enf === "optional" ? "selected" : ""}>Optional</option>
+          <option value="if_enrolled" ${enf === "if_enrolled" ? "selected" : ""}>If Enrolled</option>
+          <option value="required_with_inline_enrollment" ${enf === "required_with_inline_enrollment" ? "selected" : ""}>Required (with Inline Enrollment)</option>
+        </select>
+      </div>
+    `;
+  }
+  if (step.kind === "custom_script") {
+    const cfg = step.config?.script_config || {};
+    const fields = cfg.prompt_fields || [];
+    const fieldsHtml = cfg.interactive ? `
+      <div style="margin-top:0.6rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <label style="margin:0;">Prompt Fields</label>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="addPromptField(${stageIdx},${stepIdx})">+ Add Field</button>
+        </div>
+        ${fields.map((pf, fIdx) => `
+          <div class="flow-prompt-field-row">
+            <input type="text" placeholder="name" value="${esc(pf.name || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'name',this.value)" />
+            <input type="text" placeholder="Label" value="${esc(pf.label || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'label',this.value)" />
+            <select onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'field_type',this.value)">
+              <option value="text" ${pf.field_type === "text" ? "selected" : ""}>text</option>
+              <option value="password" ${pf.field_type === "password" ? "selected" : ""}>password</option>
+              <option value="email" ${pf.field_type === "email" ? "selected" : ""}>email</option>
+              <option value="number" ${pf.field_type === "number" ? "selected" : ""}>number</option>
+            </select>
+            <label class="checkbox-item"><input type="checkbox" ${pf.required !== false ? "checked" : ""} onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'required',this.checked)" /> Req</label>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="removePromptField(${stageIdx},${stepIdx},${fIdx})">✕</button>
+          </div>
+        `).join("")}
+      </div>
+    ` : "";
+
+    return `
+      <div class="flow-step-subbox">
+        <label style="margin-top:0;">JavaScript Script (optional)</label>
+        <textarea rows="3" style="font-family:monospace;font-size:0.8rem;" oninput="updateScriptField(${stageIdx},${stepIdx},'script',this.value)">${esc(cfg.script || "")}</textarea>
+        <label>REST Endpoint URL (optional)</label>
+        <input type="text" placeholder="https://example.com/auth-step" value="${esc(cfg.rest_endpoint?.url || "")}" oninput="updateScriptField(${stageIdx},${stepIdx},'rest_url',this.value)" />
+        <div style="display:flex;gap:1.25rem;margin-top:0.65rem;flex-wrap:wrap;">
+          <label class="checkbox-item"><input type="checkbox" ${cfg.interactive ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'interactive',this.checked)" /> Interactive Form Step</label>
+          <label class="checkbox-item"><input type="checkbox" ${cfg.fail_open ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'fail_open',this.checked)" /> Fail Open on Error</label>
+        </div>
+        ${fieldsHtml}
+      </div>
+    `;
+  }
+  return "";
+}
+
+function renderFlowBuilderStages() {
+  const container = document.getElementById("afStagesContainer");
+  if (!container) return;
+  container.innerHTML = state.flowBuilderStages.map((stage, sIdx) => {
+    const stepsHtml = (stage.steps || []).map((step, stIdx) => {
+      const authOpts = Object.entries(AUTHENTICATOR_LABELS).map(([k, lbl]) =>
+        `<option value="${k}" ${step.kind === k ? "selected" : ""}>${lbl}</option>`
+      ).join("");
+      const reqOpts = Object.entries(REQUIREMENT_LABELS).map(([k, lbl]) =>
+        `<option value="${k}" ${step.requirement === k ? "selected" : ""}>${lbl}</option>`
+      ).join("");
+      const condHtml = step.requirement === "conditional" ? renderConditionHtml(sIdx, stIdx, step.condition) : "";
+      const optsHtml = renderStepOptionsHtml(sIdx, stIdx, step);
+      return `
+        <div class="flow-step-card">
+          <div class="flow-step-row">
+            <div>
+              <label style="margin-top:0;">Authenticator</label>
+              <select onchange="updateStepKind(${sIdx},${stIdx},this.value)">${authOpts}</select>
+            </div>
+            <div>
+              <label style="margin-top:0;">Requirement</label>
+              <select onchange="updateStepRequirement(${sIdx},${stIdx},this.value)">${reqOpts}</select>
+            </div>
+            <div style="display:flex;gap:0.3rem;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},-1)" title="Move Up">↑</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},1)" title="Move Down">↓</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStep(${sIdx},${stIdx})" title="Remove Step">✕</button>
+            </div>
+          </div>
+          ${condHtml}
+          ${optsHtml}
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="flow-stage-card">
+        <div class="flow-stage-header">
+          <div style="display:flex;align-items:center;gap:0.6rem;flex:1;">
+            <span class="flow-stage-num">Stage ${sIdx + 1}</span>
+            <input type="text" style="margin-top:0;max-width:280px;" value="${esc(stage.name)}" oninput="updateStageName(${sIdx},this.value)" />
+          </div>
+          <div style="display:flex;gap:0.35rem;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},-1)" title="Move Stage Up">↑</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},1)" title="Move Stage Down">↓</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStage(${sIdx})" title="Remove Stage">✕</button>
+          </div>
+        </div>
+        ${stepsHtml}
+        <button type="button" class="btn btn-secondary btn-sm" onclick="addAuthFlowStep(${sIdx})">+ Add Step</button>
+      </div>
+    `;
+  }).join("");
+}
+
+function toggleAuthFlowRawJson() {
+  const btn = document.getElementById("afRawToggleBtn");
+  const visual = document.getElementById("afVisualBuilder");
+  const rawSec = document.getElementById("afRawJsonSection");
+  const rawEl = document.getElementById("afRawJson");
+  if (!state.flowBuilderRawMode) {
+    const root = stagesToRoot(state.flowBuilderStages, document.getElementById("afDisplayName").value.trim());
+    rawEl.value = JSON.stringify(root, null, 2);
+    state.flowBuilderRawMode = true;
+    btn.textContent = "Show Visual Builder";
+    visual.style.display = "none";
+    rawSec.style.display = "block";
+  } else {
+    try {
+      const parsed = JSON.parse(rawEl.value);
+      state.flowBuilderStages = rootToStages(parsed);
+      renderFlowBuilderStages();
+      updateFlowLiveSummary();
+    } catch {
+      return toast("Invalid FlowNode JSON.", true);
+    }
+    state.flowBuilderRawMode = false;
+    btn.textContent = "Show Raw JSON";
+    visual.style.display = "block";
+    rawSec.style.display = "none";
+  }
+}
+
+async function submitAuthFlow() {
+  const slug = document.getElementById("afSlug").value.trim();
+  const displayName = document.getElementById("afDisplayName").value.trim();
+  const acrValue = document.getElementById("afAcrValue").value.trim() || null;
+  const enabled = document.getElementById("afEnabled").checked;
+  if (!slug || !displayName) {
+    return toast("Slug and Display Name are required.", true);
+  }
+  let root;
+  if (state.flowBuilderRawMode) {
+    try {
+      root = JSON.parse(document.getElementById("afRawJson").value);
+    } catch {
+      return toast("Invalid FlowNode JSON.", true);
+    }
+  } else {
+    root = stagesToRoot(state.flowBuilderStages, displayName);
+  }
+
+  if (state.editingAuthFlowSlug) {
+    await api(`/auth-flows/${encodeURIComponent(state.editingAuthFlowSlug)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        display_name: displayName,
+        acr_value: acrValue,
+        enabled,
+        root,
+      }),
+    });
+    toast("Authentication flow updated.");
+  } else {
+    await api("/auth-flows", {
+      method: "POST",
+      body: JSON.stringify({
+        slug,
+        display_name: displayName,
+        acr_value: acrValue,
+        enabled,
+        root,
+      }),
+    });
+    toast("Authentication flow created.");
+  }
+  closeModal("authFlowModal");
+  await refreshAll();
+}
+
 async function init() {
-  const res = await fetch("/bff/me", { credentials: "same-origin" });
-  if (!res.ok) return;
+  detectConsoleContext();
+  const loginErrorEl = document.getElementById("loginError");
+  let res;
+  try {
+    res = await fetch("/bff/me", { credentials: "same-origin" });
+  } catch (networkErr) {
+    if (loginErrorEl) {
+      loginErrorEl.textContent = `Unable to reach BFF: ${networkErr.message || networkErr}`;
+      loginErrorEl.style.display = "block";
+    }
+    return;
+  }
+  if (!res.ok) {
+    if (res.status !== 401 && loginErrorEl) {
+      const err = await parseApiError(res);
+      loginErrorEl.textContent = err.message;
+      loginErrorEl.style.display = "block";
+    }
+    return;
+  }
   const info = await res.json();
   if (!info.authenticated) return;
-  state.tenant = info.tenant;
-  document.getElementById("activeTenantBadge").textContent = info.tenant;
-  document.getElementById("discoveryLink").href = `/t/${info.tenant}/.well-known/openid-configuration`;
+  if (state.consoleMode === "tenant" && (info.mode !== "tenant" || info.tenant !== state.routeTenant)) {
+    if (loginErrorEl) {
+      loginErrorEl.textContent = `Signed in as ${info.mode || "global"} (${info.tenant}); please sign in to tenant "${state.routeTenant}".`;
+      loginErrorEl.style.display = "block";
+    }
+    return;
+  }
+  state.consoleMode = info.mode || state.consoleMode;
+  state.scopes = info.scopes || [];
+  state.tenant = info.tenant || state.tenant;
+  document.querySelectorAll('[data-global-only="true"]').forEach((el) => {
+    el.style.display = state.consoleMode === "global" ? "" : "none";
+  });
+  document.getElementById("activeTenantBadge").textContent = state.tenant;
+  document.getElementById("discoveryLink").href = `/t/${state.tenant}/.well-known/openid-configuration`;
   document.getElementById("loginGate").style.display = "none";
   document.getElementById("appShell").style.display = "flex";
-  await refreshAll();
+  try {
+    await refreshAll();
+  } catch (err) {
+    showError(err, { showRetry: !(err instanceof ApiError && err.reauthRequired) });
+  }
 }
 
 init();

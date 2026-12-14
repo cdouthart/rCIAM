@@ -1,5 +1,9 @@
+pub mod smtp;
+
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
+
+pub use smtp::{SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode};
 use totp_rs::{Algorithm, Secret, TOTP};
 use url::Url;
 use webauthn_rs::prelude::{

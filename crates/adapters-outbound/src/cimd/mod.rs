@@ -379,6 +379,7 @@ impl HttpCimdResolver {
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
             token_contract: None,
+            auth_flow_slug: None,
             software_id: None,
             client_secret_expires_at: None,
             created_at: now,

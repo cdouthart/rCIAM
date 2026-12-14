@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -9,18 +10,37 @@ use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use rciam_application::audit::HmacPiiHasher;
+use rciam_domain::models::audit::{
+    ActorRef, ActorType, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef,
+};
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
 use crate::error::ErrorResponseBody;
 
 const DEFAULT_MAX_KEYS: usize = 10_000;
 
 /// Lightweight in-memory fixed-window rate limiter.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RateLimiter {
     buckets: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
     max_requests: u32,
     window: Duration,
     max_keys: usize,
+    audit: Option<Arc<dyn AuditPublisher>>,
+    pii_hasher: Option<Arc<dyn PiiHasher>>,
+}
+
+impl fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RateLimiter")
+            .field("max_requests", &self.max_requests)
+            .field("window", &self.window)
+            .field("max_keys", &self.max_keys)
+            .field("has_audit", &self.audit.is_some())
+            .field("has_pii_hasher", &self.pii_hasher.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RateLimiter {
@@ -38,7 +58,22 @@ impl RateLimiter {
             max_requests,
             window,
             max_keys: max_keys.max(1),
+            audit: None,
+            pii_hasher: None,
         }
+    }
+
+    /// Attaches an [`AuditPublisher`] and [`PiiHasher`] so blocked requests emit
+    /// `RateLimit.Exceeded` audit events with an HMAC-hashed client IP.
+    #[must_use]
+    pub fn with_audit(
+        mut self,
+        audit: Arc<dyn AuditPublisher>,
+        pii_hasher: Arc<dyn PiiHasher>,
+    ) -> Self {
+        self.audit = Some(audit);
+        self.pii_hasher = Some(pii_hasher);
+        self
     }
 
     /// Checks and increments the counter for `key`.
@@ -87,9 +122,8 @@ impl RateLimiter {
     }
 }
 
-fn extract_rate_limit_key(req: &Request) -> String {
-    let client_ip = req
-        .headers()
+fn extract_client_ip(req: &Request) -> String {
+    req.headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
@@ -101,10 +135,14 @@ fn extract_rate_limit_key(req: &Request) -> String {
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ci| ci.0.ip().to_string())
         })
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| "unknown".to_owned())
+}
 
-    let path_prefix = req.uri().path();
-    format!("{client_ip}:{path_prefix}")
+fn extract_tenant_slug_from_path(path: &str) -> Option<String> {
+    path.strip_prefix("/t/")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Axum middleware enforcing fixed-window rate limits per client IP and path prefix.
@@ -113,10 +151,38 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let key = extract_rate_limit_key(&req);
+    let client_ip = extract_client_ip(&req);
+    let path_prefix = req.uri().path().to_owned();
+    let key = format!("{client_ip}:{path_prefix}");
+
     match limiter.check(&key) {
         Ok(()) => next.run(req).await,
         Err(retry_after) => {
+            let audit = limiter
+                .audit
+                .as_ref()
+                .or_else(|| req.extensions().get::<Arc<dyn AuditPublisher>>());
+            if let Some(audit) = audit {
+                let principal_hash = limiter
+                    .pii_hasher
+                    .as_ref()
+                    .or_else(|| req.extensions().get::<Arc<dyn PiiHasher>>())
+                    .map_or_else(
+                        || HmacPiiHasher::ephemeral().hash_principal(&client_ip),
+                        |hasher| hasher.hash_principal(&client_ip),
+                    );
+                let tenant = TenantRef::new(None, extract_tenant_slug_from_path(&path_prefix));
+                audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Denied,
+                    tenant,
+                    Some(ActorRef::new(ActorType::System, principal_hash.clone())),
+                    AuditDetails::RateLimitExceeded {
+                        route_group: path_prefix,
+                        principal_hash,
+                    },
+                ));
+            }
+
             let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
             let retry_header = secs.max(1).to_string();
             (
@@ -269,5 +335,60 @@ mod tests {
         }
         let len = limiter.buckets.read().unwrap().len();
         assert_eq!(len, 10_000);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_emits_audit_event_with_hashed_ip_when_configured() {
+        use rciam_application::audit::AsyncAuditPublisher;
+
+        let hasher: Arc<dyn PiiHasher> = Arc::new(HmacPiiHasher::new(b"test-rate-limit-key"));
+        let (publisher, mut rx) = AsyncAuditPublisher::new(16, hasher.clone());
+        let publisher: Arc<dyn AuditPublisher> = Arc::new(publisher);
+
+        let limiter = RateLimiter::new(1, Duration::from_secs(30)).with_audit(publisher, hasher);
+        let app = Router::new()
+            .route("/t/acme/oauth/token", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                limiter,
+                rate_limit_middleware,
+            ));
+
+        let req1 = Request::builder()
+            .uri("/t/acme/oauth/token")
+            .header("x-forwarded-for", "198.51.100.77")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req1).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(rx.try_recv().is_err());
+
+        let req2 = Request::builder()
+            .uri("/t/acme/oauth/token")
+            .header("x-forwarded-for", "198.51.100.77")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req2).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        let event = rx.recv().await.unwrap();
+        assert_eq!(
+            event.event_type,
+            rciam_domain::models::audit::AuditEventType::RateLimitExceeded
+        );
+        assert_eq!(event.outcome, AuditOutcome::Denied);
+        assert_eq!(event.tenant.tenant_slug.as_deref(), Some("acme"));
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("198.51.100.77"));
+        assert!(matches!(
+            &event.details,
+            AuditDetails::RateLimitExceeded {
+                route_group,
+                principal_hash,
+            } if route_group == "/t/acme/oauth/token" && principal_hash.starts_with("hmac-sha256:")
+        ));
     }
 }

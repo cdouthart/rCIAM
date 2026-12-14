@@ -74,6 +74,13 @@ impl From<DeviceAuthorizationResponse> for DeviceAuthorizationResponseDto {
     }
 }
 
+/// RFC 9126 Pushed Authorization Request response DTO.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ParResponseDto {
+    pub request_uri: String,
+    pub expires_in: u64,
+}
+
 /// OpenAPI schema mirror for OIDC / OAuth 2.0 Discovery metadata.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DiscoveryResponse {
@@ -83,9 +90,13 @@ pub struct DiscoveryResponse {
     pub userinfo_endpoint: String,
     pub jwks_uri: String,
     pub revocation_endpoint: String,
+    pub introspection_endpoint: String,
     pub device_authorization_endpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_authorization_request_endpoint: Option<String>,
+    pub require_pushed_authorization_requests: bool,
     pub response_types_supported: Vec<String>,
     pub grant_types_supported: Vec<String>,
     pub subject_types_supported: Vec<String>,
@@ -99,6 +110,8 @@ pub struct DiscoveryResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dpop_signing_alg_values_supported: Vec<String>,
     pub prompt_values_supported: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acr_values_supported: Vec<String>,
 }
 
 impl From<DiscoveryDocument> for DiscoveryResponse {
@@ -110,8 +123,11 @@ impl From<DiscoveryDocument> for DiscoveryResponse {
             userinfo_endpoint: doc.userinfo_endpoint,
             jwks_uri: doc.jwks_uri,
             revocation_endpoint: doc.revocation_endpoint,
+            introspection_endpoint: doc.introspection_endpoint,
             device_authorization_endpoint: doc.device_authorization_endpoint,
             registration_endpoint: doc.registration_endpoint,
+            pushed_authorization_request_endpoint: doc.pushed_authorization_request_endpoint,
+            require_pushed_authorization_requests: doc.require_pushed_authorization_requests,
             response_types_supported: doc.response_types_supported,
             grant_types_supported: doc.grant_types_supported,
             subject_types_supported: doc.subject_types_supported,
@@ -124,6 +140,7 @@ impl From<DiscoveryDocument> for DiscoveryResponse {
             client_id_metadata_document_supported: doc.client_id_metadata_document_supported,
             dpop_signing_alg_values_supported: doc.dpop_signing_alg_values_supported,
             prompt_values_supported: doc.prompt_values_supported,
+            acr_values_supported: doc.acr_values_supported,
         }
     }
 }

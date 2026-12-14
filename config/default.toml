@@ -21,3 +21,13 @@ stream_key = "rciam:audit:events"
 consumer_group = "rciam-audit-log"
 max_len = 1000000
 
+[email]
+transport = "logging" # "logging" | "smtp"
+from_address = "noreply@rciam.local"
+from_name = "rCIAM"
+
+[email.smtp]
+host = "127.0.0.1"
+port = 1025
+tls = "none" # "none" | "start_tls" | "tls"
+

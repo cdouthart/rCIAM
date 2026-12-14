@@ -30,4 +30,5 @@ rciam-adapters-outbound = { path = "../adapters-outbound" }
 async-trait.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+totp-rs.workspace = true
 tower.workspace = true

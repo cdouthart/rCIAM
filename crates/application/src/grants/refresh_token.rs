@@ -8,7 +8,7 @@ use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::token::RefreshTokenRecord;
 use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::TokenSigner;
-use rciam_domain::ports::repositories::{TokenRepository, UserRepository};
+use rciam_domain::ports::repositories::{SessionRepository, TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
 use crate::contracts::TokenContractService;
@@ -23,6 +23,7 @@ use crate::keys::KeyManagerService;
 pub struct RefreshTokenGrantHandler {
     tokens: Arc<dyn TokenRepository>,
     users: Arc<dyn UserRepository>,
+    sessions: Option<Arc<dyn SessionRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
@@ -39,10 +40,17 @@ impl RefreshTokenGrantHandler {
         Self {
             tokens,
             users,
+            sessions: None,
             keys,
             signer,
             contracts: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     #[must_use]
@@ -112,6 +120,23 @@ impl GrantHandler for RefreshTokenGrantHandler {
             });
         }
 
+        if let Some(sid) = record.session_id
+            && let Some(sessions) = &self.sessions
+            && crate::session::validate_and_touch_session(
+                sessions.as_ref(),
+                Some(self.tokens.as_ref()),
+                &ctx.tenant,
+                sid,
+            )
+            .await?
+            .is_none()
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "session is expired or revoked".into(),
+            });
+        }
+
         self.tokens.mark_refresh_token_used(record.id, now).await?;
 
         let user = self
@@ -161,6 +186,11 @@ impl GrantHandler for RefreshTokenGrantHandler {
         {
             obj.insert("groups".into(), serde_json::json!(group_names));
         }
+        if let Some(sid) = record.session_id
+            && let Some(obj) = access_claims.as_object_mut()
+        {
+            obj.insert("sid".into(), serde_json::json!(sid.as_uuid().to_string()));
+        }
 
         let openid_scope = Scope::parse("openid")?;
         let mut maybe_id_claims = if record.scope.contains(&openid_scope) {
@@ -187,6 +217,13 @@ impl GrantHandler for RefreshTokenGrantHandler {
             {
                 obj.insert("groups".into(), serde_json::json!(group_names));
             }
+            crate::grants::populate_session_claims_in_id_token(
+                self.sessions.as_deref(),
+                ctx.tenant.id,
+                record.session_id,
+                &mut id_claims,
+            )
+            .await?;
             Some(id_claims)
         } else {
             None
@@ -233,6 +270,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             tenant_id: ctx.tenant.id,
             client_id: ctx.client.id,
             user_id: user.id,
+            session_id: record.session_id,
             scope: record.scope,
             dpop_jkt: record.dpop_jkt.or(ctx.dpop_jkt),
             resources: effective_resources,

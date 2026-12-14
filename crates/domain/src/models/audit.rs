@@ -1,0 +1,1324 @@
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
+
+/// High-level functional category for an audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCategory {
+    Identity,
+    Authentication,
+    Session,
+    Token,
+    Client,
+    Federation,
+    Mfa,
+    Admin,
+    Security,
+}
+
+impl AuditCategory {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Authentication => "authentication",
+            Self::Session => "session",
+            Self::Token => "token",
+            Self::Client => "client",
+            Self::Federation => "federation",
+            Self::Mfa => "mfa",
+            Self::Admin => "admin",
+            Self::Security => "security",
+        }
+    }
+}
+
+impl fmt::Display for AuditCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of the audited interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Success,
+    Failure,
+    Denied,
+}
+
+impl AuditOutcome {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+impl fmt::Display for AuditOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classification of the actor that initiated an audited interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorType {
+    User,
+    Client,
+    Admin,
+    System,
+}
+
+impl ActorType {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Client => "client",
+            Self::Admin => "admin",
+            Self::System => "system",
+        }
+    }
+}
+
+impl fmt::Display for ActorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Opaque reference to the actor performing an interaction (never plain-text PII).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorRef {
+    pub actor_type: ActorType,
+    /// Opaque identifier (e.g. UUID, client_id) or HMAC-SHA256 hash.
+    pub actor_id: String,
+}
+
+impl ActorRef {
+    #[must_use]
+    pub fn new(actor_type: ActorType, actor_id: impl Into<String>) -> Self {
+        Self {
+            actor_type,
+            actor_id: actor_id.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn user(user_id: UserId) -> Self {
+        Self::new(ActorType::User, user_id.to_string())
+    }
+
+    #[must_use]
+    pub fn client(client_id: &ClientId) -> Self {
+        Self::new(ActorType::Client, client_id.as_str())
+    }
+
+    #[must_use]
+    pub fn admin(admin_id: impl Into<String>) -> Self {
+        Self::new(ActorType::Admin, admin_id)
+    }
+
+    #[must_use]
+    pub fn system(component: impl Into<String>) -> Self {
+        Self::new(ActorType::System, component)
+    }
+}
+
+/// Tenant context associated with an audit event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantRef {
+    pub tenant_id: Option<TenantId>,
+    pub tenant_slug: Option<String>,
+}
+
+impl TenantRef {
+    #[must_use]
+    pub fn by_id(tenant_id: TenantId) -> Self {
+        Self {
+            tenant_id: Some(tenant_id),
+            tenant_slug: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new(tenant_id: Option<TenantId>, tenant_slug: Option<String>) -> Self {
+        Self {
+            tenant_id,
+            tenant_slug,
+        }
+    }
+
+    #[must_use]
+    pub fn system() -> Self {
+        Self::default()
+    }
+}
+
+/// Distributed tracing and request correlation identifiers propagated across layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrelationContext {
+    pub request_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub flow_id: Option<Uuid>,
+    pub session_id: Option<SessionId>,
+    pub client_id: Option<ClientId>,
+}
+
+impl CorrelationContext {
+    /// Merges missing fields from `fallback` into `self` without overwriting populated fields.
+    #[must_use]
+    pub fn merge_with(self, fallback: &Self) -> Self {
+        Self {
+            request_id: self.request_id.or_else(|| fallback.request_id.clone()),
+            trace_id: self.trace_id.or_else(|| fallback.trace_id.clone()),
+            flow_id: self.flow_id.or(fallback.flow_id),
+            session_id: self.session_id.or(fallback.session_id),
+            client_id: self.client_id.or_else(|| fallback.client_id.clone()),
+        }
+    }
+}
+
+/// Granular dot-delimited audit event type taxonomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuditEventType {
+    // Identity
+    #[serde(rename = "User.Created")]
+    UserCreated,
+    #[serde(rename = "User.Updated")]
+    UserUpdated,
+    #[serde(rename = "User.Deleted")]
+    UserDeleted,
+    #[serde(rename = "User.EmailVerified")]
+    UserEmailVerified,
+    #[serde(rename = "User.EmailVerificationResent")]
+    UserEmailVerificationResent,
+    #[serde(rename = "User.PasswordChanged")]
+    UserPasswordChanged,
+    #[serde(rename = "User.GroupsUpdated")]
+    UserGroupsUpdated,
+    #[serde(rename = "Group.Created")]
+    GroupCreated,
+    #[serde(rename = "Group.Updated")]
+    GroupUpdated,
+    #[serde(rename = "Group.Deleted")]
+    GroupDeleted,
+
+    // Authentication
+    #[serde(rename = "Login.Success")]
+    LoginSuccess,
+    #[serde(rename = "Login.Failure")]
+    LoginFailure,
+    #[serde(rename = "Logout.Success")]
+    LogoutSuccess,
+    #[serde(rename = "AuthFlow.Started")]
+    AuthFlowStarted,
+    #[serde(rename = "AuthFlow.StepCompleted")]
+    AuthFlowStepCompleted,
+    #[serde(rename = "AuthFlow.StepFailed")]
+    AuthFlowStepFailed,
+    #[serde(rename = "AuthFlow.Completed")]
+    AuthFlowCompleted,
+
+    // MFA
+    #[serde(rename = "Mfa.Enrolled")]
+    MfaEnrolled,
+    #[serde(rename = "Mfa.ChallengeSent")]
+    MfaChallengeSent,
+    #[serde(rename = "Mfa.ChallengeSuccess")]
+    MfaChallengeSuccess,
+    #[serde(rename = "Mfa.ChallengeFailure")]
+    MfaChallengeFailure,
+
+    // Session
+    #[serde(rename = "Session.Created")]
+    SessionCreated,
+    #[serde(rename = "Session.Extended")]
+    SessionExtended,
+    #[serde(rename = "Session.Revoked")]
+    SessionRevoked,
+
+    // Token & OAuth
+    #[serde(rename = "AuthorizationCode.Issued")]
+    AuthorizationCodeIssued,
+    #[serde(rename = "Par.Created")]
+    ParCreated,
+    #[serde(rename = "DeviceCode.Issued")]
+    DeviceCodeIssued,
+    #[serde(rename = "DeviceCode.Authorized")]
+    DeviceCodeAuthorized,
+    #[serde(rename = "AccessToken.Issued")]
+    AccessTokenIssued,
+    #[serde(rename = "AccessToken.Refresh")]
+    AccessTokenRefresh,
+    #[serde(rename = "IdToken.Issued")]
+    IdTokenIssued,
+    #[serde(rename = "Token.Revoked")]
+    TokenRevoked,
+    #[serde(rename = "Token.Introspected")]
+    TokenIntrospected,
+    #[serde(rename = "Token.ReplayDetected")]
+    TokenReplayDetected,
+
+    // Client
+    #[serde(rename = "ClientAuth.Success")]
+    ClientAuthSuccess,
+    #[serde(rename = "ClientAuth.Failure")]
+    ClientAuthFailure,
+    #[serde(rename = "Client.Created")]
+    ClientCreated,
+    #[serde(rename = "Client.Updated")]
+    ClientUpdated,
+
+    // Federation
+    #[serde(rename = "Federation.Initiated")]
+    FederationInitiated,
+    #[serde(rename = "Federation.Success")]
+    FederationSuccess,
+    #[serde(rename = "Federation.Failure")]
+    FederationFailure,
+    #[serde(rename = "Federation.LogoutReceived")]
+    FederationLogoutReceived,
+
+    // Admin
+    #[serde(rename = "Tenant.Created")]
+    TenantCreated,
+    #[serde(rename = "Tenant.Updated")]
+    TenantUpdated,
+    #[serde(rename = "Key.Generated")]
+    KeyGenerated,
+    #[serde(rename = "Key.Rotated")]
+    KeyRotated,
+    #[serde(rename = "Key.Deactivated")]
+    KeyDeactivated,
+    #[serde(rename = "Idp.Created")]
+    IdpCreated,
+    #[serde(rename = "Idp.Updated")]
+    IdpUpdated,
+    #[serde(rename = "AuthFlowConfig.Created")]
+    AuthFlowConfigCreated,
+    #[serde(rename = "AuthFlowConfig.Updated")]
+    AuthFlowConfigUpdated,
+    #[serde(rename = "AuthFlowConfig.Deleted")]
+    AuthFlowConfigDeleted,
+    #[serde(rename = "TokenContract.Upserted")]
+    TokenContractUpserted,
+    #[serde(rename = "TokenContract.Deleted")]
+    TokenContractDeleted,
+    #[serde(rename = "Hooks.Updated")]
+    HooksUpdated,
+    #[serde(rename = "GlobalScope.Upserted")]
+    GlobalScopeUpserted,
+    #[serde(rename = "GlobalScope.Deleted")]
+    GlobalScopeDeleted,
+    #[serde(rename = "Config.Imported")]
+    ConfigImported,
+
+    // Security
+    #[serde(rename = "Hook.Rejected")]
+    HookRejected,
+    #[serde(rename = "RateLimit.Exceeded")]
+    RateLimitExceeded,
+}
+
+impl AuditEventType {
+    /// Returns the dot-delimited wire string for this event type.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::UserCreated => "User.Created",
+            Self::UserUpdated => "User.Updated",
+            Self::UserDeleted => "User.Deleted",
+            Self::UserEmailVerified => "User.EmailVerified",
+            Self::UserEmailVerificationResent => "User.EmailVerificationResent",
+            Self::UserPasswordChanged => "User.PasswordChanged",
+            Self::UserGroupsUpdated => "User.GroupsUpdated",
+            Self::GroupCreated => "Group.Created",
+            Self::GroupUpdated => "Group.Updated",
+            Self::GroupDeleted => "Group.Deleted",
+            Self::LoginSuccess => "Login.Success",
+            Self::LoginFailure => "Login.Failure",
+            Self::LogoutSuccess => "Logout.Success",
+            Self::AuthFlowStarted => "AuthFlow.Started",
+            Self::AuthFlowStepCompleted => "AuthFlow.StepCompleted",
+            Self::AuthFlowStepFailed => "AuthFlow.StepFailed",
+            Self::AuthFlowCompleted => "AuthFlow.Completed",
+            Self::MfaEnrolled => "Mfa.Enrolled",
+            Self::MfaChallengeSent => "Mfa.ChallengeSent",
+            Self::MfaChallengeSuccess => "Mfa.ChallengeSuccess",
+            Self::MfaChallengeFailure => "Mfa.ChallengeFailure",
+            Self::SessionCreated => "Session.Created",
+            Self::SessionExtended => "Session.Extended",
+            Self::SessionRevoked => "Session.Revoked",
+            Self::AuthorizationCodeIssued => "AuthorizationCode.Issued",
+            Self::ParCreated => "Par.Created",
+            Self::DeviceCodeIssued => "DeviceCode.Issued",
+            Self::DeviceCodeAuthorized => "DeviceCode.Authorized",
+            Self::AccessTokenIssued => "AccessToken.Issued",
+            Self::AccessTokenRefresh => "AccessToken.Refresh",
+            Self::IdTokenIssued => "IdToken.Issued",
+            Self::TokenRevoked => "Token.Revoked",
+            Self::TokenIntrospected => "Token.Introspected",
+            Self::TokenReplayDetected => "Token.ReplayDetected",
+            Self::ClientAuthSuccess => "ClientAuth.Success",
+            Self::ClientAuthFailure => "ClientAuth.Failure",
+            Self::ClientCreated => "Client.Created",
+            Self::ClientUpdated => "Client.Updated",
+            Self::FederationInitiated => "Federation.Initiated",
+            Self::FederationSuccess => "Federation.Success",
+            Self::FederationFailure => "Federation.Failure",
+            Self::FederationLogoutReceived => "Federation.LogoutReceived",
+            Self::TenantCreated => "Tenant.Created",
+            Self::TenantUpdated => "Tenant.Updated",
+            Self::KeyGenerated => "Key.Generated",
+            Self::KeyRotated => "Key.Rotated",
+            Self::KeyDeactivated => "Key.Deactivated",
+            Self::IdpCreated => "Idp.Created",
+            Self::IdpUpdated => "Idp.Updated",
+            Self::AuthFlowConfigCreated => "AuthFlowConfig.Created",
+            Self::AuthFlowConfigUpdated => "AuthFlowConfig.Updated",
+            Self::AuthFlowConfigDeleted => "AuthFlowConfig.Deleted",
+            Self::TokenContractUpserted => "TokenContract.Upserted",
+            Self::TokenContractDeleted => "TokenContract.Deleted",
+            Self::HooksUpdated => "Hooks.Updated",
+            Self::GlobalScopeUpserted => "GlobalScope.Upserted",
+            Self::GlobalScopeDeleted => "GlobalScope.Deleted",
+            Self::ConfigImported => "Config.Imported",
+            Self::HookRejected => "Hook.Rejected",
+            Self::RateLimitExceeded => "RateLimit.Exceeded",
+        }
+    }
+
+    /// Returns the canonical `AuditCategory` for this event type.
+    #[must_use]
+    pub const fn category(&self) -> AuditCategory {
+        match self {
+            Self::UserCreated
+            | Self::UserUpdated
+            | Self::UserDeleted
+            | Self::UserEmailVerified
+            | Self::UserEmailVerificationResent
+            | Self::UserPasswordChanged
+            | Self::UserGroupsUpdated
+            | Self::GroupCreated
+            | Self::GroupUpdated
+            | Self::GroupDeleted => AuditCategory::Identity,
+
+            Self::LoginSuccess
+            | Self::LoginFailure
+            | Self::LogoutSuccess
+            | Self::AuthFlowStarted
+            | Self::AuthFlowStepCompleted
+            | Self::AuthFlowStepFailed
+            | Self::AuthFlowCompleted => AuditCategory::Authentication,
+
+            Self::MfaEnrolled
+            | Self::MfaChallengeSent
+            | Self::MfaChallengeSuccess
+            | Self::MfaChallengeFailure => AuditCategory::Mfa,
+
+            Self::SessionCreated | Self::SessionExtended | Self::SessionRevoked => {
+                AuditCategory::Session
+            }
+
+            Self::AuthorizationCodeIssued
+            | Self::ParCreated
+            | Self::DeviceCodeIssued
+            | Self::DeviceCodeAuthorized
+            | Self::AccessTokenIssued
+            | Self::AccessTokenRefresh
+            | Self::IdTokenIssued
+            | Self::TokenRevoked
+            | Self::TokenIntrospected
+            | Self::TokenReplayDetected => AuditCategory::Token,
+
+            Self::ClientAuthSuccess
+            | Self::ClientAuthFailure
+            | Self::ClientCreated
+            | Self::ClientUpdated => AuditCategory::Client,
+
+            Self::FederationInitiated
+            | Self::FederationSuccess
+            | Self::FederationFailure
+            | Self::FederationLogoutReceived => AuditCategory::Federation,
+
+            Self::TenantCreated
+            | Self::TenantUpdated
+            | Self::KeyGenerated
+            | Self::KeyRotated
+            | Self::KeyDeactivated
+            | Self::IdpCreated
+            | Self::IdpUpdated
+            | Self::AuthFlowConfigCreated
+            | Self::AuthFlowConfigUpdated
+            | Self::AuthFlowConfigDeleted
+            | Self::TokenContractUpserted
+            | Self::TokenContractDeleted
+            | Self::HooksUpdated
+            | Self::GlobalScopeUpserted
+            | Self::GlobalScopeDeleted
+            | Self::ConfigImported => AuditCategory::Admin,
+
+            Self::HookRejected | Self::RateLimitExceeded => AuditCategory::Security,
+        }
+    }
+}
+
+impl fmt::Display for AuditEventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Source that triggered user creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserCreationSource {
+    Admin,
+    Registration,
+    Jit,
+    Bootstrap,
+}
+
+/// Authentication mechanism used in a login attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginMethod {
+    Password,
+    Passkey,
+    Federated,
+    Flow,
+}
+
+/// Scope of a logout operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogoutScope {
+    Local,
+    FederatedSlo,
+}
+
+/// MFA factor type for audit events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MfaFactor {
+    Totp,
+    Passkey,
+    EmailOtp,
+}
+
+/// Initiator of a session revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRevokedBy {
+    Admin,
+    User,
+    Security,
+}
+
+/// Source that triggered OAuth client creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientCreationSource {
+    Admin,
+    Dcr,
+    Cimd,
+}
+
+/// Strongly typed, PII-free structured details for each audit event type.
+///
+/// Plain-text emails, names, IP addresses, passwords, secrets, and raw tokens
+/// must never be stored in any variant. Unknown principals and IPs are represented
+/// via HMAC-SHA256 `principal_hash` values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum AuditDetails {
+    // Identity
+    UserCreated {
+        user_id: UserId,
+        source: UserCreationSource,
+        email_verified: bool,
+    },
+    UserUpdated {
+        user_id: UserId,
+        changed_fields: Vec<String>,
+    },
+    UserDeleted {
+        user_id: UserId,
+    },
+    UserEmailVerified {
+        user_id: UserId,
+    },
+    UserEmailVerificationResent {
+        user_id: UserId,
+    },
+    UserPasswordChanged {
+        user_id: UserId,
+    },
+    UserGroupsUpdated {
+        user_id: UserId,
+        group_ids: Vec<GroupId>,
+    },
+    GroupCreated {
+        group_id: GroupId,
+        group_name: String,
+    },
+    GroupUpdated {
+        group_id: GroupId,
+        group_name: String,
+    },
+    GroupDeleted {
+        group_id: GroupId,
+    },
+
+    // Authentication
+    LoginSuccess {
+        user_id: UserId,
+        method: LoginMethod,
+        mfa_required: bool,
+    },
+    LoginFailure {
+        user_id: Option<UserId>,
+        principal_hash: Option<String>,
+        reason_code: String,
+        method: LoginMethod,
+    },
+    LogoutSuccess {
+        user_id: UserId,
+        session_id: Option<SessionId>,
+        scope: LogoutScope,
+    },
+    AuthFlowStarted {
+        flow_id: Uuid,
+        flow_slug: String,
+        client_id: Option<ClientId>,
+    },
+    AuthFlowStepCompleted {
+        flow_id: Uuid,
+        step_id: String,
+        step_kind: String,
+    },
+    AuthFlowStepFailed {
+        flow_id: Uuid,
+        step_id: String,
+        reason_code: String,
+    },
+    AuthFlowCompleted {
+        flow_id: Uuid,
+        user_id: UserId,
+    },
+
+    // MFA
+    MfaEnrolled {
+        user_id: UserId,
+        factor: MfaFactor,
+    },
+    MfaChallengeSent {
+        user_id: UserId,
+        factor: MfaFactor,
+    },
+    MfaChallengeSuccess {
+        user_id: UserId,
+        factor: MfaFactor,
+    },
+    MfaChallengeFailure {
+        user_id: UserId,
+        factor: MfaFactor,
+        reason_code: String,
+    },
+
+    // Session
+    SessionCreated {
+        session_id: SessionId,
+        user_id: UserId,
+        ttl_secs: u64,
+    },
+    SessionExtended {
+        session_id: SessionId,
+        user_id: UserId,
+        new_expires_at: DateTime<Utc>,
+    },
+    SessionRevoked {
+        session_id: SessionId,
+        user_id: UserId,
+        revoked_by: SessionRevokedBy,
+    },
+
+    // Token & OAuth
+    AuthorizationCodeIssued {
+        client_id: ClientId,
+        user_id: UserId,
+        scopes: Vec<String>,
+        pkce_used: bool,
+        dpop_used: bool,
+    },
+    ParCreated {
+        client_id: ClientId,
+        scopes: Vec<String>,
+    },
+    DeviceCodeIssued {
+        client_id: ClientId,
+        scopes: Vec<String>,
+    },
+    DeviceCodeAuthorized {
+        client_id: ClientId,
+        user_id: UserId,
+    },
+    AccessTokenIssued {
+        client_id: ClientId,
+        user_id: Option<UserId>,
+        grant_type: String,
+        scopes: Vec<String>,
+        dpop_bound: bool,
+    },
+    AccessTokenRefresh {
+        client_id: ClientId,
+        user_id: UserId,
+        scopes: Vec<String>,
+        rotated: bool,
+    },
+    IdTokenIssued {
+        client_id: ClientId,
+        user_id: UserId,
+        encrypted: bool,
+    },
+    TokenRevoked {
+        client_id: ClientId,
+        token_type_hint: Option<String>,
+    },
+    TokenIntrospected {
+        client_id: ClientId,
+        active: bool,
+    },
+    TokenReplayDetected {
+        client_id: ClientId,
+        user_id: UserId,
+        token_family_id: Uuid,
+    },
+
+    // Client
+    ClientAuthSuccess {
+        client_id: ClientId,
+        auth_method: String,
+    },
+    ClientAuthFailure {
+        client_id: Option<ClientId>,
+        auth_method: String,
+        reason_code: String,
+    },
+    ClientCreated {
+        client_id: ClientId,
+        kind: String,
+        source: ClientCreationSource,
+    },
+    ClientUpdated {
+        client_id: ClientId,
+    },
+
+    // Federation
+    FederationInitiated {
+        idp_id: Uuid,
+        protocol: String,
+    },
+    FederationSuccess {
+        idp_id: Uuid,
+        protocol: String,
+        user_id: UserId,
+        jit_provisioned: bool,
+    },
+    FederationFailure {
+        idp_id: Uuid,
+        protocol: String,
+        reason_code: String,
+    },
+    FederationLogoutReceived {
+        idp_id: Uuid,
+        session_id: Option<SessionId>,
+    },
+
+    // Admin
+    TenantCreated {
+        tenant_id: TenantId,
+        tenant_slug: String,
+    },
+    TenantUpdated {
+        tenant_id: TenantId,
+        tenant_slug: String,
+    },
+    KeyGenerated {
+        key_id: KeyId,
+        key_use: String,
+        algorithm: String,
+    },
+    KeyRotated {
+        key_id: KeyId,
+        key_use: String,
+        algorithm: String,
+    },
+    KeyDeactivated {
+        key_id: KeyId,
+        key_use: String,
+        algorithm: String,
+    },
+    IdpCreated {
+        idp_id: Uuid,
+        protocol: String,
+    },
+    IdpUpdated {
+        idp_id: Uuid,
+        protocol: String,
+    },
+    AuthFlowConfigCreated {
+        flow_slug: String,
+    },
+    AuthFlowConfigUpdated {
+        flow_slug: String,
+    },
+    AuthFlowConfigDeleted {
+        flow_slug: String,
+    },
+    TokenContractUpserted {
+        contract_id: String,
+    },
+    TokenContractDeleted {
+        contract_id: String,
+    },
+    HooksUpdated {
+        tenant_id: TenantId,
+    },
+    GlobalScopeUpserted {
+        scope_name: String,
+    },
+    GlobalScopeDeleted {
+        scope_name: String,
+    },
+    ConfigImported {
+        tenants: usize,
+        users: usize,
+        clients: usize,
+    },
+
+    // Security
+    HookRejected {
+        hook_point: String,
+        reason_code: String,
+    },
+    RateLimitExceeded {
+        route_group: String,
+        principal_hash: String,
+    },
+}
+
+impl AuditDetails {
+    /// Returns the `AuditEventType` corresponding to this detail variant.
+    #[must_use]
+    pub const fn event_type(&self) -> AuditEventType {
+        match self {
+            Self::UserCreated { .. } => AuditEventType::UserCreated,
+            Self::UserUpdated { .. } => AuditEventType::UserUpdated,
+            Self::UserDeleted { .. } => AuditEventType::UserDeleted,
+            Self::UserEmailVerified { .. } => AuditEventType::UserEmailVerified,
+            Self::UserEmailVerificationResent { .. } => AuditEventType::UserEmailVerificationResent,
+            Self::UserPasswordChanged { .. } => AuditEventType::UserPasswordChanged,
+            Self::UserGroupsUpdated { .. } => AuditEventType::UserGroupsUpdated,
+            Self::GroupCreated { .. } => AuditEventType::GroupCreated,
+            Self::GroupUpdated { .. } => AuditEventType::GroupUpdated,
+            Self::GroupDeleted { .. } => AuditEventType::GroupDeleted,
+            Self::LoginSuccess { .. } => AuditEventType::LoginSuccess,
+            Self::LoginFailure { .. } => AuditEventType::LoginFailure,
+            Self::LogoutSuccess { .. } => AuditEventType::LogoutSuccess,
+            Self::AuthFlowStarted { .. } => AuditEventType::AuthFlowStarted,
+            Self::AuthFlowStepCompleted { .. } => AuditEventType::AuthFlowStepCompleted,
+            Self::AuthFlowStepFailed { .. } => AuditEventType::AuthFlowStepFailed,
+            Self::AuthFlowCompleted { .. } => AuditEventType::AuthFlowCompleted,
+            Self::MfaEnrolled { .. } => AuditEventType::MfaEnrolled,
+            Self::MfaChallengeSent { .. } => AuditEventType::MfaChallengeSent,
+            Self::MfaChallengeSuccess { .. } => AuditEventType::MfaChallengeSuccess,
+            Self::MfaChallengeFailure { .. } => AuditEventType::MfaChallengeFailure,
+            Self::SessionCreated { .. } => AuditEventType::SessionCreated,
+            Self::SessionExtended { .. } => AuditEventType::SessionExtended,
+            Self::SessionRevoked { .. } => AuditEventType::SessionRevoked,
+            Self::AuthorizationCodeIssued { .. } => AuditEventType::AuthorizationCodeIssued,
+            Self::ParCreated { .. } => AuditEventType::ParCreated,
+            Self::DeviceCodeIssued { .. } => AuditEventType::DeviceCodeIssued,
+            Self::DeviceCodeAuthorized { .. } => AuditEventType::DeviceCodeAuthorized,
+            Self::AccessTokenIssued { .. } => AuditEventType::AccessTokenIssued,
+            Self::AccessTokenRefresh { .. } => AuditEventType::AccessTokenRefresh,
+            Self::IdTokenIssued { .. } => AuditEventType::IdTokenIssued,
+            Self::TokenRevoked { .. } => AuditEventType::TokenRevoked,
+            Self::TokenIntrospected { .. } => AuditEventType::TokenIntrospected,
+            Self::TokenReplayDetected { .. } => AuditEventType::TokenReplayDetected,
+            Self::ClientAuthSuccess { .. } => AuditEventType::ClientAuthSuccess,
+            Self::ClientAuthFailure { .. } => AuditEventType::ClientAuthFailure,
+            Self::ClientCreated { .. } => AuditEventType::ClientCreated,
+            Self::ClientUpdated { .. } => AuditEventType::ClientUpdated,
+            Self::FederationInitiated { .. } => AuditEventType::FederationInitiated,
+            Self::FederationSuccess { .. } => AuditEventType::FederationSuccess,
+            Self::FederationFailure { .. } => AuditEventType::FederationFailure,
+            Self::FederationLogoutReceived { .. } => AuditEventType::FederationLogoutReceived,
+            Self::TenantCreated { .. } => AuditEventType::TenantCreated,
+            Self::TenantUpdated { .. } => AuditEventType::TenantUpdated,
+            Self::KeyGenerated { .. } => AuditEventType::KeyGenerated,
+            Self::KeyRotated { .. } => AuditEventType::KeyRotated,
+            Self::KeyDeactivated { .. } => AuditEventType::KeyDeactivated,
+            Self::IdpCreated { .. } => AuditEventType::IdpCreated,
+            Self::IdpUpdated { .. } => AuditEventType::IdpUpdated,
+            Self::AuthFlowConfigCreated { .. } => AuditEventType::AuthFlowConfigCreated,
+            Self::AuthFlowConfigUpdated { .. } => AuditEventType::AuthFlowConfigUpdated,
+            Self::AuthFlowConfigDeleted { .. } => AuditEventType::AuthFlowConfigDeleted,
+            Self::TokenContractUpserted { .. } => AuditEventType::TokenContractUpserted,
+            Self::TokenContractDeleted { .. } => AuditEventType::TokenContractDeleted,
+            Self::HooksUpdated { .. } => AuditEventType::HooksUpdated,
+            Self::GlobalScopeUpserted { .. } => AuditEventType::GlobalScopeUpserted,
+            Self::GlobalScopeDeleted { .. } => AuditEventType::GlobalScopeDeleted,
+            Self::ConfigImported { .. } => AuditEventType::ConfigImported,
+            Self::HookRejected { .. } => AuditEventType::HookRejected,
+            Self::RateLimitExceeded { .. } => AuditEventType::RateLimitExceeded,
+        }
+    }
+}
+
+/// Unstamped audit event draft submitted by application services to `AuditPublisher`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEventDraft {
+    pub event_type: AuditEventType,
+    pub category: AuditCategory,
+    pub outcome: AuditOutcome,
+    pub tenant: TenantRef,
+    pub actor: Option<ActorRef>,
+    pub correlation: Option<CorrelationContext>,
+    pub details: AuditDetails,
+}
+
+impl AuditEventDraft {
+    /// Creates a draft deriving `event_type` and `category` from `details`.
+    #[must_use]
+    pub fn new(
+        outcome: AuditOutcome,
+        tenant: TenantRef,
+        actor: Option<ActorRef>,
+        details: AuditDetails,
+    ) -> Self {
+        let event_type = details.event_type();
+        let category = event_type.category();
+        Self {
+            event_type,
+            category,
+            outcome,
+            tenant,
+            actor,
+            correlation: None,
+            details,
+        }
+    }
+
+    /// Attaches or overrides correlation context on this draft.
+    #[must_use]
+    pub fn with_correlation(mut self, correlation: CorrelationContext) -> Self {
+        self.correlation = Some(correlation);
+        self
+    }
+}
+
+/// Complete, stamped, immutable audit event envelope ready for transport and SIEM ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub event_id: Uuid,
+    pub sequence: u64,
+    pub timestamp: DateTime<Utc>,
+    pub event_type: AuditEventType,
+    pub category: AuditCategory,
+    pub outcome: AuditOutcome,
+    pub tenant: TenantRef,
+    pub actor: Option<ActorRef>,
+    pub correlation: CorrelationContext,
+    pub details: AuditDetails,
+}
+
+impl AuditEvent {
+    /// Stamps an `AuditEventDraft` with envelope metadata and merged correlation context.
+    #[must_use]
+    pub fn from_draft(
+        draft: AuditEventDraft,
+        event_id: Uuid,
+        sequence: u64,
+        timestamp: DateTime<Utc>,
+        fallback_correlation: &CorrelationContext,
+    ) -> Self {
+        let correlation = match draft.correlation {
+            Some(explicit) => explicit.merge_with(fallback_correlation),
+            None => fallback_correlation.clone(),
+        };
+        Self {
+            event_id,
+            sequence,
+            timestamp,
+            event_type: draft.event_type,
+            category: draft.category,
+            outcome: draft.outcome,
+            tenant: draft.tenant,
+            actor: draft.actor,
+            correlation,
+            details: draft.details,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn sample_correlation() -> CorrelationContext {
+        CorrelationContext {
+            request_id: Some("req-123".into()),
+            trace_id: Some("trace-abc".into()),
+            flow_id: Some(Uuid::nil()),
+            session_id: Some(SessionId::from_uuid(Uuid::nil())),
+            client_id: Some(ClientId::parse("spa-app").unwrap()),
+        }
+    }
+
+    #[test]
+    fn all_event_types_roundtrip_json_and_map_to_category() {
+        let tenant = TenantRef::new(Some(TenantId::from_uuid(Uuid::nil())), Some("acme".into()));
+        let user_id = UserId::from_uuid(Uuid::nil());
+        let group_id = GroupId::from_uuid(Uuid::nil());
+        let session_id = SessionId::from_uuid(Uuid::nil());
+        let client_id = ClientId::parse("web-client").unwrap();
+        let key_id = KeyId::parse("key-2026-01").unwrap();
+        let tenant_id = TenantId::from_uuid(Uuid::nil());
+        let flow_id = Uuid::nil();
+        let idp_id = Uuid::nil();
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let all_details = vec![
+            AuditDetails::UserCreated {
+                user_id,
+                source: UserCreationSource::Registration,
+                email_verified: false,
+            },
+            AuditDetails::UserUpdated {
+                user_id,
+                changed_fields: vec!["tags".into()],
+            },
+            AuditDetails::UserDeleted { user_id },
+            AuditDetails::UserEmailVerified { user_id },
+            AuditDetails::UserEmailVerificationResent { user_id },
+            AuditDetails::UserPasswordChanged { user_id },
+            AuditDetails::UserGroupsUpdated {
+                user_id,
+                group_ids: vec![group_id],
+            },
+            AuditDetails::GroupCreated {
+                group_id,
+                group_name: "admins".into(),
+            },
+            AuditDetails::GroupUpdated {
+                group_id,
+                group_name: "admins".into(),
+            },
+            AuditDetails::GroupDeleted { group_id },
+            AuditDetails::LoginSuccess {
+                user_id,
+                method: LoginMethod::Password,
+                mfa_required: true,
+            },
+            AuditDetails::LoginFailure {
+                user_id: None,
+                principal_hash: Some("hmac-sha256:deadbeef".into()),
+                reason_code: "invalid_credentials".into(),
+                method: LoginMethod::Password,
+            },
+            AuditDetails::LogoutSuccess {
+                user_id,
+                session_id: Some(session_id),
+                scope: LogoutScope::Local,
+            },
+            AuditDetails::AuthFlowStarted {
+                flow_id,
+                flow_slug: "default".into(),
+                client_id: Some(client_id.clone()),
+            },
+            AuditDetails::AuthFlowStepCompleted {
+                flow_id,
+                step_id: "password".into(),
+                step_kind: "password".into(),
+            },
+            AuditDetails::AuthFlowStepFailed {
+                flow_id,
+                step_id: "password".into(),
+                reason_code: "bad_password".into(),
+            },
+            AuditDetails::AuthFlowCompleted { flow_id, user_id },
+            AuditDetails::MfaEnrolled {
+                user_id,
+                factor: MfaFactor::Totp,
+            },
+            AuditDetails::MfaChallengeSent {
+                user_id,
+                factor: MfaFactor::EmailOtp,
+            },
+            AuditDetails::MfaChallengeSuccess {
+                user_id,
+                factor: MfaFactor::Passkey,
+            },
+            AuditDetails::MfaChallengeFailure {
+                user_id,
+                factor: MfaFactor::Totp,
+                reason_code: "invalid_code".into(),
+            },
+            AuditDetails::SessionCreated {
+                session_id,
+                user_id,
+                ttl_secs: 3600,
+            },
+            AuditDetails::SessionExtended {
+                session_id,
+                user_id,
+                new_expires_at: now,
+            },
+            AuditDetails::SessionRevoked {
+                session_id,
+                user_id,
+                revoked_by: SessionRevokedBy::Admin,
+            },
+            AuditDetails::AuthorizationCodeIssued {
+                client_id: client_id.clone(),
+                user_id,
+                scopes: vec!["openid".into()],
+                pkce_used: true,
+                dpop_used: false,
+            },
+            AuditDetails::ParCreated {
+                client_id: client_id.clone(),
+                scopes: vec!["openid".into()],
+            },
+            AuditDetails::DeviceCodeIssued {
+                client_id: client_id.clone(),
+                scopes: vec!["openid".into()],
+            },
+            AuditDetails::DeviceCodeAuthorized {
+                client_id: client_id.clone(),
+                user_id,
+            },
+            AuditDetails::AccessTokenIssued {
+                client_id: client_id.clone(),
+                user_id: Some(user_id),
+                grant_type: "authorization_code".into(),
+                scopes: vec!["openid".into()],
+                dpop_bound: true,
+            },
+            AuditDetails::AccessTokenRefresh {
+                client_id: client_id.clone(),
+                user_id,
+                scopes: vec!["openid".into()],
+                rotated: true,
+            },
+            AuditDetails::IdTokenIssued {
+                client_id: client_id.clone(),
+                user_id,
+                encrypted: false,
+            },
+            AuditDetails::TokenRevoked {
+                client_id: client_id.clone(),
+                token_type_hint: Some("refresh_token".into()),
+            },
+            AuditDetails::TokenIntrospected {
+                client_id: client_id.clone(),
+                active: true,
+            },
+            AuditDetails::TokenReplayDetected {
+                client_id: client_id.clone(),
+                user_id,
+                token_family_id: Uuid::nil(),
+            },
+            AuditDetails::ClientAuthSuccess {
+                client_id: client_id.clone(),
+                auth_method: "private_key_jwt".into(),
+            },
+            AuditDetails::ClientAuthFailure {
+                client_id: Some(client_id.clone()),
+                auth_method: "client_secret_basic".into(),
+                reason_code: "invalid_secret".into(),
+            },
+            AuditDetails::ClientCreated {
+                client_id: client_id.clone(),
+                kind: "confidential".into(),
+                source: ClientCreationSource::Admin,
+            },
+            AuditDetails::ClientUpdated {
+                client_id: client_id.clone(),
+            },
+            AuditDetails::FederationInitiated {
+                idp_id,
+                protocol: "oidc".into(),
+            },
+            AuditDetails::FederationSuccess {
+                idp_id,
+                protocol: "oidc".into(),
+                user_id,
+                jit_provisioned: true,
+            },
+            AuditDetails::FederationFailure {
+                idp_id,
+                protocol: "saml2".into(),
+                reason_code: "invalid_signature".into(),
+            },
+            AuditDetails::FederationLogoutReceived {
+                idp_id,
+                session_id: Some(session_id),
+            },
+            AuditDetails::TenantCreated {
+                tenant_id,
+                tenant_slug: "acme".into(),
+            },
+            AuditDetails::TenantUpdated {
+                tenant_id,
+                tenant_slug: "acme".into(),
+            },
+            AuditDetails::KeyGenerated {
+                key_id: key_id.clone(),
+                key_use: "sig".into(),
+                algorithm: "EdDSA".into(),
+            },
+            AuditDetails::KeyRotated {
+                key_id: key_id.clone(),
+                key_use: "sig".into(),
+                algorithm: "EdDSA".into(),
+            },
+            AuditDetails::KeyDeactivated {
+                key_id,
+                key_use: "sig".into(),
+                algorithm: "EdDSA".into(),
+            },
+            AuditDetails::IdpCreated {
+                idp_id,
+                protocol: "oidc".into(),
+            },
+            AuditDetails::IdpUpdated {
+                idp_id,
+                protocol: "oidc".into(),
+            },
+            AuditDetails::AuthFlowConfigCreated {
+                flow_slug: "default".into(),
+            },
+            AuditDetails::AuthFlowConfigUpdated {
+                flow_slug: "default".into(),
+            },
+            AuditDetails::AuthFlowConfigDeleted {
+                flow_slug: "default".into(),
+            },
+            AuditDetails::TokenContractUpserted {
+                contract_id: "tenant:default".into(),
+            },
+            AuditDetails::TokenContractDeleted {
+                contract_id: "tenant:default".into(),
+            },
+            AuditDetails::HooksUpdated { tenant_id },
+            AuditDetails::GlobalScopeUpserted {
+                scope_name: "profile".into(),
+            },
+            AuditDetails::GlobalScopeDeleted {
+                scope_name: "profile".into(),
+            },
+            AuditDetails::ConfigImported {
+                tenants: 1,
+                users: 2,
+                clients: 3,
+            },
+            AuditDetails::HookRejected {
+                hook_point: "pre_token".into(),
+                reason_code: "policy_denied".into(),
+            },
+            AuditDetails::RateLimitExceeded {
+                route_group: "oauth_token".into(),
+                principal_hash: "hmac-sha256:cafebabe".into(),
+            },
+        ];
+
+        assert_eq!(all_details.len(), 60);
+
+        for (idx, details) in all_details.into_iter().enumerate() {
+            let draft = AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant.clone(),
+                Some(ActorRef::user(user_id)),
+                details,
+            );
+            let event = AuditEvent::from_draft(
+                draft,
+                Uuid::now_v7(),
+                (idx + 1) as u64,
+                now,
+                &sample_correlation(),
+            );
+            let json = serde_json::to_string(&event).unwrap();
+            let decoded: AuditEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(event, decoded);
+            assert!(json.contains(event.event_type.as_str()));
+            assert_eq!(decoded.category, decoded.event_type.category());
+        }
+    }
+
+    #[test]
+    fn login_failure_serialization_contains_no_plaintext_pii_fields() {
+        let draft = AuditEventDraft::new(
+            AuditOutcome::Failure,
+            TenantRef::system(),
+            None,
+            AuditDetails::LoginFailure {
+                user_id: None,
+                principal_hash: Some("hmac-sha256:9f86d081884c7d659a2feaa0c55ad015".into()),
+                reason_code: "user_not_found".into(),
+                method: LoginMethod::Password,
+            },
+        );
+        let event = AuditEvent::from_draft(
+            draft,
+            Uuid::now_v7(),
+            42,
+            DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            &sample_correlation(),
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["event_type"], "Login.Failure");
+        assert_eq!(value["category"], "authentication");
+        assert_eq!(value["outcome"], "failure");
+        assert_eq!(value["sequence"], 42);
+        assert_eq!(value["correlation"]["request_id"], "req-123");
+        let data_obj = value["details"]["data"].as_object().unwrap();
+        assert!(!data_obj.contains_key("email"));
+        assert!(!data_obj.contains_key("password"));
+        assert!(!data_obj.contains_key("ip"));
+        assert!(!data_obj.contains_key("ip_address"));
+        assert!(data_obj.contains_key("principal_hash"));
+    }
+
+    #[test]
+    fn correlation_merge_preserves_explicit_fields_and_fills_missing() {
+        let fallback = sample_correlation();
+        let explicit = CorrelationContext {
+            request_id: None,
+            trace_id: Some("override-trace".into()),
+            flow_id: None,
+            session_id: None,
+            client_id: None,
+        };
+        let merged = explicit.merge_with(&fallback);
+        assert_eq!(merged.request_id.as_deref(), Some("req-123"));
+        assert_eq!(merged.trace_id.as_deref(), Some("override-trace"));
+        assert_eq!(merged.flow_id, Some(Uuid::nil()));
+    }
+}

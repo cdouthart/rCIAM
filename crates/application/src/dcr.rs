@@ -6,6 +6,9 @@ use secrecy::SecretString;
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, ClientCreationSource, TenantRef,
+};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
 use rciam_domain::models::resource::{
     ClientResourceAccessMode, ClientResourcePolicy, ClientResourceRule,
@@ -15,6 +18,7 @@ use rciam_domain::models::security::PrincipalClaims;
 use rciam_domain::models::tenant::{
     DynamicClientRegistrationPolicy, Tenant, default_global_scopes,
 };
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CacheInvalidator, ClientRepository, ResourceRepository, TenantRepository,
@@ -23,6 +27,7 @@ use rciam_domain::values::ids::ClientId;
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
 use rciam_domain::values::web::{RedirectUri, TenantSlug};
 
+use crate::audit::NoopAuditPublisher;
 use crate::keys::KeyManagerService;
 
 /// Input metadata for an RFC 7591 Dynamic Client Registration request.
@@ -73,6 +78,7 @@ pub struct DynamicClientRegistrationService {
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     invalidator: Arc<dyn CacheInvalidator>,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl DynamicClientRegistrationService {
@@ -93,7 +99,14 @@ impl DynamicClientRegistrationService {
             signer,
             hasher,
             invalidator,
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
@@ -403,6 +416,7 @@ impl DynamicClientRegistrationService {
             dpop_bound_access_tokens: dpop_bound,
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
+            auth_flow_slug: None,
             token_contract: None,
             software_id: input.software_id.clone(),
             client_secret_expires_at,
@@ -412,6 +426,19 @@ impl DynamicClientRegistrationService {
 
         self.clients.upsert(&client).await?;
         self.invalidator.notify("clients", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::client(&client.id)),
+            AuditDetails::ClientCreated {
+                client_id: client.id.clone(),
+                kind: match client.kind {
+                    ClientKind::Public => "public".into(),
+                    ClientKind::Confidential => "confidential".into(),
+                },
+                source: ClientCreationSource::Dcr,
+            },
+        ));
 
         Ok(DcrResult {
             client_id: client_id_str,

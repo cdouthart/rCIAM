@@ -1,4 +1,6 @@
+pub mod audit;
 pub mod auth_context;
+pub mod auth_flow;
 pub mod client;
 pub mod consent;
 pub mod federation;

@@ -193,8 +193,9 @@ fn render_register_html(
         .append_pair("return_to", return_to)
         .finish();
     let cap = &tenant.settings.self_registration.captcha;
-    Ok(templates.render(
+    Ok(templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "register.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -388,8 +389,9 @@ pub async fn verify_email_page(
         (StatusCode::OK, None, None, true)
     };
 
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "verify_email.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -443,8 +445,9 @@ pub async fn resend_verification_form(
     let return_to_encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("return_to", return_to)
         .finish();
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "verify_email.html",
         context! {
             tenant_slug => tenant.slug.as_str(),

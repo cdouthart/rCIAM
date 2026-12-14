@@ -99,6 +99,8 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_policy: Option<PasswordPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_policy: Option<rciam_domain::models::tenant::SessionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_signing_algorithm: Option<rciam_domain::models::key::SigningAlgorithm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_encryption_algorithm: Option<rciam_domain::models::key::EncryptionAlgorithm>,
@@ -144,9 +146,13 @@ impl BootstrapTenantSettings {
             token_exchange: self.token_exchange.unwrap_or(base.token_exchange),
             dpop: self.dpop.unwrap_or(base.dpop),
             dcr: self.dcr.unwrap_or(base.dcr),
+            par: base.par,
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
+            session_policy: self.session_policy.unwrap_or(base.session_policy),
             default_token_contract: base.default_token_contract,
+            default_auth_flow_slug: base.default_auth_flow_slug,
+            branding: base.branding,
             attributes: self.attributes.unwrap_or(base.attributes),
         }
     }
@@ -175,6 +181,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             dcr: Some(s.dcr),
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
+            session_policy: Some(s.session_policy),
             attributes: Some(s.attributes),
         }
     }
@@ -253,6 +260,12 @@ pub struct BootstrapOidcIdpConfig {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_session_endpoint: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_supported: bool,
+    #[serde(default)]
+    pub backchannel_logout_supported: bool,
     #[serde(default = "default_oidc_scopes")]
     pub scopes: String,
 }
@@ -332,13 +345,14 @@ impl AdminService {
                             None => existing.settings.clone(),
                         };
                         let updated = self
-                            .upsert_tenant(
+                            .upsert_tenant_inner(
                                 slug.clone(),
                                 entry.display_name,
                                 issuer,
                                 entry.enabled,
                                 Some(settings),
                                 None,
+                                false,
                             )
                             .await?;
                         summary.tenants += 1;
@@ -353,13 +367,14 @@ impl AdminService {
                         None => TenantSettings::default(),
                     };
                     let t = self
-                        .upsert_tenant(
+                        .upsert_tenant_inner(
                             slug.clone(),
                             entry.display_name,
                             issuer,
                             entry.enabled,
                             Some(settings),
                             None,
+                            false,
                         )
                         .await?;
                     summary.tenants += 1;
@@ -446,6 +461,7 @@ impl AdminService {
                     dpop_bound_access_tokens: c.dpop_bound_access_tokens,
                     enabled: c.enabled,
                     obo_policy: c.obo_policy,
+                    auth_flow_slug: existing.as_ref().and_then(|ex| ex.auth_flow_slug.clone()),
                     token_contract: existing.as_ref().and_then(|ex| ex.token_contract.clone()),
                     software_id: existing.as_ref().and_then(|ex| ex.software_id.clone()),
                     client_secret_expires_at: existing
@@ -458,6 +474,8 @@ impl AdminService {
                 self.invalidator.notify("clients", tenant.id).await?;
                 summary.clients += 1;
             }
+
+            self.ensure_default_bff_client(tenant.id, now).await?;
 
             for u in entry.users {
                 let email = EmailAddress::parse(u.email)?;
@@ -518,6 +536,9 @@ impl AdminService {
                     authorization_endpoint: o.authorization_endpoint,
                     token_endpoint: o.token_endpoint,
                     jwks_uri: o.jwks_uri,
+                    end_session_endpoint: o.end_session_endpoint,
+                    frontchannel_logout_supported: o.frontchannel_logout_supported,
+                    backchannel_logout_supported: o.backchannel_logout_supported,
                     scopes: o.scopes,
                 });
                 let model = IdentityProvider {
@@ -645,6 +666,9 @@ impl AdminService {
                         authorization_endpoint: o.authorization_endpoint,
                         token_endpoint: o.token_endpoint,
                         jwks_uri: o.jwks_uri,
+                        end_session_endpoint: o.end_session_endpoint,
+                        frontchannel_logout_supported: o.frontchannel_logout_supported,
+                        backchannel_logout_supported: o.backchannel_logout_supported,
                         scopes: o.scopes,
                     }),
                     saml: idp.saml,
@@ -673,5 +697,548 @@ impl AdminService {
             global_scopes,
             tenants: exported_tenants,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use async_trait::async_trait;
+    use rciam_domain::models::client::Client;
+    use rciam_domain::models::federation::{FederationAuthState, IdentityProvider};
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::tenant::{ScopeDefinition, Tenant};
+    use rciam_domain::models::token::DpopProofClaims;
+    use rciam_domain::models::user::{Group, User};
+    use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+    use rciam_domain::ports::repositories::{
+        CacheInvalidator, ClientRepository, FederationRepository, KeyRepository, TenantRepository,
+        UserRepository,
+    };
+    use rciam_domain::values::ids::{ClientId, GroupId, KeyId, TenantId, UserId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge, Scope};
+    use rciam_domain::values::web::{EmailAddress, IssuerUrl, TenantSlug};
+    use secrecy::{ExposeSecret, SecretString};
+
+    use super::*;
+    use crate::keys::KeyManagerService;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(fut);
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => val,
+            Poll::Pending => panic!("mock future returned Pending"),
+        }
+    }
+
+    #[derive(Default)]
+    struct MemTenants(Mutex<Vec<Tenant>>);
+    #[async_trait]
+    impl TenantRepository for MemTenants {
+        async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError> {
+            Ok(self.0.lock().unwrap().iter().find(|t| t.id == id).cloned())
+        }
+        async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.slug == slug)
+                .cloned())
+        }
+        async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.issuer == issuer)
+                .cloned())
+        }
+        async fn list_all(&self) -> Result<Vec<Tenant>, DomainError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn upsert(&self, tenant: &Tenant) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|t| t.id == tenant.id) {
+                guard[pos] = tenant.clone();
+            } else {
+                guard.push(tenant.clone());
+            }
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemClients(Mutex<Vec<Client>>);
+    #[async_trait]
+    impl ClientRepository for MemClients {
+        async fn find(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+        ) -> Result<Option<Client>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && &c.id == client_id)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard
+                .iter()
+                .position(|c| c.tenant_id == client.tenant_id && c.id == client.id)
+            {
+                guard[pos] = client.clone();
+            } else {
+                guard.push(client.clone());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemUsers;
+    #[async_trait]
+    impl UserRepository for MemUsers {
+        async fn find_by_id(&self, _: TenantId, _: UserId) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_email(
+            &self,
+            _: TenantId,
+            _: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemKeys(Mutex<Vec<SigningKey>>);
+    #[async_trait]
+    impl KeyRepository for MemKeys {
+        async fn list_valid(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn list_active(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.tenant_id == tenant_id && k.status == KeyStatus::Active)
+                .cloned()
+                .collect())
+        }
+        async fn get_active(&self, tenant_id: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|k| k.tenant_id == tenant_id && k.status == KeyStatus::Active)
+                .cloned())
+        }
+        async fn save(&self, key: &SigningKey) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(key.clone());
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct StubFed;
+    #[async_trait]
+    impl FederationRepository for StubFed {
+        async fn upsert_idp(&self, _: &IdentityProvider) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_idp_by_slug(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<IdentityProvider>, DomainError> {
+            Ok(None)
+        }
+        async fn list_idps(&self, _: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+            Ok(vec![])
+        }
+        async fn save_state(&self, _: &FederationAuthState) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_state(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<FederationAuthState>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubSigner;
+    #[async_trait]
+    impl TokenSigner for StubSigner {
+        async fn generate_signing_key(
+            &self,
+            tenant_id: TenantId,
+            key_id: KeyId,
+            algorithm: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            Ok(SigningKey {
+                id: key_id,
+                tenant_id,
+                algorithm,
+                private_pkcs8_pem: SecretString::from("priv".to_owned()),
+                public_jwk: serde_json::json!({"kty": "OKP"}),
+                status: KeyStatus::Active,
+                created_at: Utc::now(),
+                retires_at: None,
+            })
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unimplemented!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            Ok("jwt".into())
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            Ok("jwe".into())
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            Ok(vec![])
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unimplemented!()
+        }
+        fn sha256_base64url(&self, v: &str) -> String {
+            v.into()
+        }
+        fn sha256_hex(&self, v: &str) -> String {
+            v.into()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            true
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(SecretString::from(secret.expose_secret().to_owned()))
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(secret.expose_secret() == hash.expose_secret())
+        }
+    }
+
+    struct NoopInvalidator;
+    #[async_trait]
+    impl CacheInvalidator for NoopInvalidator {
+        async fn notify(&self, _: &str, _: TenantId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    fn make_admin(clients: Arc<MemClients>) -> AdminService {
+        let keys_repo = Arc::new(MemKeys::default());
+        let signer: Arc<dyn TokenSigner> = Arc::new(StubSigner);
+        let km = KeyManagerService::new(keys_repo.clone(), signer.clone());
+        AdminService::new(
+            Arc::new(MemTenants::default()),
+            clients,
+            Arc::new(MemUsers),
+            keys_repo,
+            Arc::new(StubFed),
+            km,
+            signer,
+            Arc::new(StubHasher),
+            Arc::new(NoopInvalidator),
+        )
+    }
+
+    #[test]
+    fn import_manifest_preserves_bff_global_scope_when_overwrite_false() {
+        let clients = Arc::new(MemClients::default());
+        let admin = make_admin(clients.clone());
+
+        let manifest = BootstrapManifest {
+            overwrite: false,
+            global_scopes: Vec::<ScopeDefinition>::new(),
+            tenants: vec![
+                BootstrapTenant {
+                    slug: "dev".into(),
+                    display_name: "Dev".into(),
+                    issuer: "http://localhost:8080/t/dev".into(),
+                    enabled: true,
+                    settings: None,
+                    groups: vec![],
+                    clients: vec![BootstrapClient {
+                        id: "rciam-admin-bff".into(),
+                        name: "rCIAM Global Admin BFF".into(),
+                        kind: Some(ClientKind::Confidential),
+                        auth_method: Some(ClientAuthMethod::ClientSecretBasic),
+                        secret: Some("custom-secret".into()),
+                        redirect_uris: vec!["http://localhost:3000/bff/callback".into()],
+                        allowed_grants: vec!["authorization_code".into(), "refresh_token".into()],
+                        allowed_scopes:
+                            "openid profile email offline_access rciam:admin rciam:admin:global"
+                                .into(),
+                        consent_required: false,
+                        dpop_bound_access_tokens: false,
+                        enabled: true,
+                        obo_policy: ClientOboPolicy::default(),
+                        resource_policy: ClientResourcePolicy::default(),
+                        jwks: None,
+                        jwks_uri: None,
+                    }],
+                    applications: vec![],
+                    users: vec![],
+                    identity_providers: vec![],
+                },
+                BootstrapTenant {
+                    slug: "acme".into(),
+                    display_name: "Acme".into(),
+                    issuer: "http://localhost:8080/t/acme".into(),
+                    enabled: true,
+                    settings: None,
+                    groups: vec![],
+                    clients: vec![],
+                    applications: vec![],
+                    users: vec![],
+                    identity_providers: vec![],
+                },
+            ],
+        };
+
+        let summary = block_on(admin.import_manifest(manifest, Some(false))).unwrap();
+        assert_eq!(summary.tenants, 2);
+        assert_eq!(summary.clients, 1);
+
+        let dev = block_on(
+            admin
+                .tenants
+                .find_by_slug(&TenantSlug::parse("dev").unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        let dev_bff = block_on(clients.find(dev.id, &ClientId::parse("rciam-admin-bff").unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(
+            dev_bff
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin:global").unwrap())
+        );
+
+        // Tenant without rciam-admin-bff in manifest gets default BFF client auto-provisioned.
+        let acme = block_on(
+            admin
+                .tenants
+                .find_by_slug(&TenantSlug::parse("acme").unwrap()),
+        )
+        .unwrap()
+        .unwrap();
+        let acme_bff =
+            block_on(clients.find(acme.id, &ClientId::parse("rciam-admin-bff").unwrap()))
+                .unwrap()
+                .unwrap();
+        assert!(
+            acme_bff
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin").unwrap())
+        );
+        assert!(
+            !acme_bff
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin:global").unwrap())
+        );
     }
 }

@@ -1,16 +1,16 @@
 tenants:
-  - slug: dev
-    display_name: "rCIAM Dev Tenant"
-    issuer: "http://localhost:8080/t/dev"
+  - slug: admin
+    display_name: "rCIAM Admin Tenant"
+    issuer: "http://localhost:8080/t/amdin"
     enabled: true
     clients:
-      - id: dev-confidential
+      - id: admin-confidential
         name: "Dev Confidential Client"
         secret: "dev-secret"
         allowed_grants:
           - client_credentials
         allowed_scopes: "read:users write:users rciam:admin"
-      - id: dev-spa
+      - id: admin-spa
         name: "Dev Public SPA (PKCE)"
         redirect_uris:
           - "http://localhost:3000/callback"
@@ -38,7 +38,3 @@ tenants:
         email_verified: true
         groups:
           - "global-admins"
-      - email: "alice@example.com"
-        display_name: "Alice Developer"
-        password: "password123"
-        email_verified: true

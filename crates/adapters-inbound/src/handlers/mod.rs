@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod auth_flow;
 pub mod auth_ui;
 pub mod discovery;
 pub mod federation;

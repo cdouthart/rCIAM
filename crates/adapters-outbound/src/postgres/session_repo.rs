@@ -14,7 +14,13 @@ struct SessionRow {
     tenant_id: Uuid,
     user_id: Uuid,
     amr: Vec<String>,
+    acr: Option<String>,
+    upstream_idp_slug: Option<String>,
+    upstream_subject: Option<String>,
+    upstream_sid: Option<String>,
+    upstream_id_token: Option<String>,
     expires_at: DateTime<Utc>,
+    last_activity_at: DateTime<Utc>,
     revoked_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
 }
@@ -26,7 +32,13 @@ impl From<SessionRow> for Session {
             tenant_id: TenantId::from_uuid(row.tenant_id),
             user_id: UserId::from_uuid(row.user_id),
             amr: row.amr,
+            acr: row.acr,
+            upstream_idp_slug: row.upstream_idp_slug,
+            upstream_subject: row.upstream_subject,
+            upstream_sid: row.upstream_sid,
+            upstream_id_token: row.upstream_id_token,
             expires_at: row.expires_at,
+            last_activity_at: row.last_activity_at,
             revoked_at: row.revoked_at,
             created_at: row.created_at,
         }
@@ -49,14 +61,20 @@ impl PostgresSessionRepository {
 impl SessionRepository for PostgresSessionRepository {
     async fn create(&self, session: &Session) -> Result<(), DomainError> {
         sqlx::query(
-            "INSERT INTO sessions (id, tenant_id, user_id, amr, expires_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO sessions (id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(session.id.as_uuid())
         .bind(session.tenant_id.as_uuid())
         .bind(session.user_id.as_uuid())
         .bind(&session.amr)
+        .bind(&session.acr)
+        .bind(&session.upstream_idp_slug)
+        .bind(&session.upstream_subject)
+        .bind(&session.upstream_sid)
+        .bind(&session.upstream_id_token)
         .bind(session.expires_at)
+        .bind(session.last_activity_at)
         .bind(session.revoked_at)
         .bind(session.created_at)
         .execute(&self.pool)
@@ -72,12 +90,134 @@ impl SessionRepository for PostgresSessionRepository {
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, amr, expires_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > NOW()",
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(row.map(Session::from))
+    }
+
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Option<Session>, DomainError> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+             FROM sessions \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(row.map(Session::from))
+    }
+
+    async fn list_active_for_tenant(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<Session>, DomainError> {
+        let rows: Vec<SessionRow> = sqlx::query_as(
+            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+             FROM sessions \
+             WHERE tenant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() \
+             ORDER BY last_activity_at DESC",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(rows.into_iter().map(Session::from).collect())
+    }
+
+    async fn find_active_by_upstream(
+        &self,
+        tenant_id: TenantId,
+        idp_slug: &str,
+        upstream_sid: Option<&str>,
+        upstream_subject: Option<&str>,
+    ) -> Result<Vec<Session>, DomainError> {
+        let rows: Vec<SessionRow> = match (upstream_sid, upstream_subject) {
+            (Some(sid), _) => {
+                sqlx::query_as(
+                    "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                     FROM sessions \
+                     WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_sid = $3 \
+                       AND revoked_at IS NULL AND expires_at > NOW()",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(idp_slug)
+                .bind(sid)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("database error: {e}")))?
+            }
+            (None, Some(sub)) => {
+                sqlx::query_as(
+                    "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                     FROM sessions \
+                     WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_subject = $3 \
+                       AND revoked_at IS NULL AND expires_at > NOW()",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(idp_slug)
+                .bind(sub)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("database error: {e}")))?
+            }
+            (None, None) => Vec::new(),
+        };
+
+        Ok(rows.into_iter().map(Session::from).collect())
+    }
+
+    async fn touch_activity(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE sessions SET last_activity_at = $3 WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn extend(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        new_expires_at: DateTime<Utc>,
+        activity_at: DateTime<Utc>,
+    ) -> Result<Option<Session>, DomainError> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "UPDATE sessions \
+             SET expires_at = $3, last_activity_at = $4 \
+             WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL \
+             RETURNING id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(new_expires_at)
+        .bind(activity_at)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;

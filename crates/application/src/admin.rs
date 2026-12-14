@@ -1,34 +1,56 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use secrecy::SecretString;
 
 use rciam_domain::error::DomainError;
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, ClientCreationSource, SessionRevokedBy,
+    TenantRef, UserCreationSource,
+};
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
-use rciam_domain::models::client::Client;
-use rciam_domain::models::federation::IdentityProvider;
+use rciam_domain::models::auth_flow::AuthFlow;
+use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::federation::{
+    FederationProtocol, IdentityProvider, OidcDiscoveryMetadata,
+};
 use rciam_domain::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
-use rciam_domain::models::resource::Resource;
+use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::security::{
     GLOBAL_ADMIN_POLICY, PrincipalClaims, RequestContext, SecurityPolicy, TENANT_ADMIN_POLICY,
 };
+use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::{
     ScopeDefinition, Tenant, TenantSettings, default_global_scopes, validate_cidr,
 };
 use rciam_domain::models::token_contract::{ContractScope, TokenContract};
 use rciam_domain::models::user::{Group, User};
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::federation::OidcFederationClient;
 use rciam_domain::ports::repositories::{
-    CacheInvalidator, ClientRepository, FederationRepository, GlobalScopeRepository, KeyRepository,
-    ResourceRepository, TenantRepository, TokenContractRepository, UserRepository,
+    AuthFlowRepository, CacheInvalidator, ClientRepository, FederationRepository,
+    GlobalScopeRepository, KeyRepository, ResourceRepository, SessionRepository, TenantRepository,
+    TokenContractRepository, TokenRepository, UserRepository,
 };
-use rciam_domain::values::ids::{ClientId, GroupId, KeyId, TenantId, UserId};
-use rciam_domain::values::web::{EmailAddress, IssuerUrl, TenantSlug};
+use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
+use rciam_domain::values::oauth::{GrantType, ScopeSet};
+use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
 
+use crate::audit::NoopAuditPublisher;
 use crate::contracts::{EvaluatedContractClaims, TokenContractService};
 use crate::keys::KeyManagerService;
 use crate::tenant::TenantService;
+
+/// Enriched active session information for the tenant admin API / UI.
+#[derive(Debug, Clone)]
+pub struct AdminSessionInfo {
+    pub session: Session,
+    pub user_email: Option<String>,
+    pub user_display_name: Option<String>,
+    pub idle_expires_at: Option<DateTime<Utc>>,
+}
 
 /// Management API service for tenant-scoped clients, users, keys, IdPs, and JS hooks.
 #[derive(Clone)]
@@ -44,9 +66,14 @@ pub struct AdminService {
     token_contracts: Option<Arc<dyn TokenContractRepository>>,
     contract_service: Option<TokenContractService>,
     resources: Option<Arc<dyn ResourceRepository>>,
+    auth_flows: Option<Arc<dyn AuthFlowRepository>>,
+    sessions: Option<Arc<dyn SessionRepository>>,
+    tokens: Option<Arc<dyn TokenRepository>>,
+    oidc_client: Option<Arc<dyn OidcFederationClient>>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
+    pub(crate) audit: Arc<dyn AuditPublisher>,
 }
 
 impl AdminService {
@@ -75,10 +102,21 @@ impl AdminService {
             token_contracts: None,
             contract_service: None,
             resources: None,
+            auth_flows: None,
+            sessions: None,
+            tokens: None,
+            oidc_client: None,
             signer,
             hasher,
             invalidator,
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     #[must_use]
@@ -96,6 +134,29 @@ impl AdminService {
     #[must_use]
     pub fn with_resources(mut self, repo: Arc<dyn ResourceRepository>) -> Self {
         self.resources = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_auth_flows(mut self, repo: Arc<dyn AuthFlowRepository>) -> Self {
+        self.auth_flows = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_repos(
+        mut self,
+        sessions: Arc<dyn SessionRepository>,
+        tokens: Arc<dyn TokenRepository>,
+    ) -> Self {
+        self.sessions = Some(sessions);
+        self.tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub fn with_oidc_client(mut self, client: Arc<dyn OidcFederationClient>) -> Self {
+        self.oidc_client = Some(client);
         self
     }
 
@@ -141,6 +202,14 @@ impl AdminService {
         if let Some(repo) = &self.global_scopes {
             repo.upsert(&scope).await?;
         }
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::system(),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::GlobalScopeUpserted {
+                scope_name: scope.name.clone(),
+            },
+        ));
         Ok(scope)
     }
 
@@ -151,10 +220,21 @@ impl AdminService {
                 "standard OpenID scope '{name}' cannot be deleted"
             )));
         }
-        match &self.global_scopes {
-            Some(repo) => repo.delete(name).await,
-            None => Ok(false),
+        let deleted = match &self.global_scopes {
+            Some(repo) => repo.delete(name).await?,
+            None => false,
+        };
+        if deleted {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::system(),
+                Some(ActorRef::admin("admin")),
+                AuditDetails::GlobalScopeDeleted {
+                    scope_name: name.to_owned(),
+                },
+            ));
         }
+        Ok(deleted)
     }
 
     pub async fn verify_bearer(
@@ -267,6 +347,29 @@ impl AdminService {
         settings: Option<TenantSettings>,
         attributes: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<Tenant, DomainError> {
+        self.upsert_tenant_inner(
+            slug,
+            display_name,
+            issuer,
+            enabled,
+            settings,
+            attributes,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upsert_tenant_inner(
+        &self,
+        slug: TenantSlug,
+        display_name: String,
+        issuer: IssuerUrl,
+        enabled: bool,
+        settings: Option<TenantSettings>,
+        attributes: Option<serde_json::Map<String, serde_json::Value>>,
+        auto_provision_bff: bool,
+    ) -> Result<Tenant, DomainError> {
         let now = Utc::now();
         let existing = self.tenants.find_by_slug(&slug).await?;
         let mut resolved_settings = settings.unwrap_or_else(|| {
@@ -292,7 +395,27 @@ impl AdminService {
             ts.invalidate_all();
         }
         self.key_manager.ensure_active_key(tenant.id).await?;
+        if auto_provision_bff {
+            self.ensure_default_bff_client(tenant.id, now).await?;
+        }
         self.invalidator.notify("tenant", tenant.id).await?;
+        let details = if existing.is_some() {
+            AuditDetails::TenantUpdated {
+                tenant_id: tenant.id,
+                tenant_slug: tenant.slug.as_str().to_owned(),
+            }
+        } else {
+            AuditDetails::TenantCreated {
+                tenant_id: tenant.id,
+                tenant_slug: tenant.slug.as_str().to_owned(),
+            }
+        };
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            details,
+        ));
         Ok(tenant)
     }
 
@@ -303,6 +426,10 @@ impl AdminService {
     ) -> Result<TenantSettings, DomainError> {
         settings
             .password_policy
+            .validate_policy()
+            .map_err(DomainError::Validation)?;
+        settings
+            .session_policy
             .validate_policy()
             .map_err(DomainError::Validation)?;
         for cidr in settings
@@ -320,6 +447,15 @@ impl AdminService {
             ts.invalidate_all();
         }
         self.invalidator.notify("tenant", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::TenantUpdated {
+                tenant_id: tenant.id,
+                tenant_slug: tenant.slug.as_str().to_owned(),
+            },
+        ));
         Ok(settings)
     }
 
@@ -340,8 +476,34 @@ impl AdminService {
         ctx: &RequestContext,
         client: &Client,
     ) -> Result<(), DomainError> {
+        let existed = self
+            .clients
+            .find(ctx.tenant.id, &client.id)
+            .await?
+            .is_some();
         self.clients.upsert(client).await?;
-        self.invalidator.notify("clients", ctx.tenant.id).await
+        self.invalidator.notify("clients", ctx.tenant.id).await?;
+        let details = if existed {
+            AuditDetails::ClientUpdated {
+                client_id: client.id.clone(),
+            }
+        } else {
+            AuditDetails::ClientCreated {
+                client_id: client.id.clone(),
+                kind: match client.kind {
+                    ClientKind::Public => "public".into(),
+                    ClientKind::Confidential => "confidential".into(),
+                },
+                source: ClientCreationSource::Admin,
+            }
+        };
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(ctx.tenant.id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            details,
+        ));
+        Ok(())
     }
 
     pub async fn list_users(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {
@@ -375,6 +537,16 @@ impl AdminService {
             updated_at: now,
         };
         self.users.upsert(&user).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::UserCreated {
+                user_id: user.id,
+                source: UserCreationSource::Admin,
+                email_verified: user.email_verified,
+            },
+        ));
         Ok(user)
     }
 
@@ -392,6 +564,15 @@ impl AdminService {
         user.tags = tags;
         user.updated_at = Utc::now();
         self.users.upsert(&user).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::UserUpdated {
+                user_id: user.id,
+                changed_fields: vec!["tags".into()],
+            },
+        ));
         Ok(user)
     }
 
@@ -416,6 +597,15 @@ impl AdminService {
             created_at: Utc::now(),
         };
         self.users.upsert_group(&group).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::GroupCreated {
+                group_id: group.id,
+                group_name: group.name.clone(),
+            },
+        ));
         Ok(group)
     }
 
@@ -443,7 +633,17 @@ impl AdminService {
     ) -> Result<(), DomainError> {
         self.users
             .set_user_groups(tenant_id, user_id, group_ids)
-            .await
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::UserGroupsUpdated {
+                user_id,
+                group_ids: group_ids.to_vec(),
+            },
+        ));
+        Ok(())
     }
 
     pub async fn list_keys(&self, tenant_id: TenantId) -> Result<Vec<SigningKey>, DomainError> {
@@ -460,6 +660,16 @@ impl AdminService {
     pub async fn generate_key(&self, tenant_id: TenantId) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.generate_active_key(tenant_id).await?;
         self.invalidator.notify("jwks", tenant_id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyGenerated {
+                key_id: key.id.clone(),
+                key_use: "sig".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
@@ -473,6 +683,16 @@ impl AdminService {
             .generate_active_key_with_algorithm(tenant_id, algorithm)
             .await?;
         self.invalidator.notify("jwks", tenant_id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyGenerated {
+                key_id: key.id.clone(),
+                key_use: "sig".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
@@ -486,17 +706,48 @@ impl AdminService {
             .generate_encryption_key(tenant_id, algorithm)
             .await?;
         self.invalidator.notify("jwks", tenant_id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyGenerated {
+                key_id: key.id.clone(),
+                key_use: "enc".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
     pub async fn deactivate_key(&self, tenant: &Tenant, key_id: &KeyId) -> Result<(), DomainError> {
         self.key_manager.deactivate_key(tenant, key_id).await?;
-        self.invalidator.notify("jwks", tenant.id).await
+        self.invalidator.notify("jwks", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyDeactivated {
+                key_id: key_id.clone(),
+                key_use: "sig".into(),
+                algorithm: "unknown".into(),
+            },
+        ));
+        Ok(())
     }
 
     pub async fn rotate_key(&self, tenant: &Tenant) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.rotate_key(tenant).await?;
         self.invalidator.notify("jwks", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyRotated {
+                key_id: key.id.clone(),
+                key_use: "sig".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
@@ -510,6 +761,16 @@ impl AdminService {
             .rotate_key_with_algorithm(tenant, algorithm)
             .await?;
         self.invalidator.notify("jwks", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyRotated {
+                key_id: key.id.clone(),
+                key_use: "sig".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
@@ -523,6 +784,16 @@ impl AdminService {
             .rotate_encryption_key(tenant, algorithm)
             .await?;
         self.invalidator.notify("jwks", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::KeyRotated {
+                key_id: key.id.clone(),
+                key_use: "enc".into(),
+                algorithm: format!("{:?}", key.algorithm),
+            },
+        ));
         Ok(key)
     }
 
@@ -541,9 +812,88 @@ impl AdminService {
         self.federation.find_idp_by_slug(tenant_id, slug).await
     }
 
+    pub async fn discover_oidc_idp(
+        &self,
+        issuer_url: &str,
+    ) -> Result<OidcDiscoveryMetadata, DomainError> {
+        let client = self.oidc_client.as_ref().ok_or_else(|| {
+            DomainError::Internal("OIDC federation client not configured on AdminService".into())
+        })?;
+        client.discover_metadata(issuer_url).await
+    }
+
     pub async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
-        self.federation.upsert_idp(idp).await?;
-        self.invalidator.notify("idps", idp.tenant_id).await
+        let mut idp = idp.clone();
+        if let Some(ref mut oidc) = idp.oidc {
+            let needs_discovery = oidc.authorization_endpoint.trim().is_empty()
+                || oidc.token_endpoint.trim().is_empty()
+                || oidc.jwks_uri.trim().is_empty();
+            if needs_discovery && let Some(client) = &self.oidc_client {
+                let meta = client.discover_metadata(&oidc.issuer_url).await?;
+                if oidc.authorization_endpoint.trim().is_empty()
+                    && let Some(v) = meta.authorization_endpoint
+                {
+                    oidc.authorization_endpoint = v;
+                }
+                if oidc.token_endpoint.trim().is_empty()
+                    && let Some(v) = meta.token_endpoint
+                {
+                    oidc.token_endpoint = v;
+                }
+                if oidc.jwks_uri.trim().is_empty()
+                    && let Some(v) = meta.jwks_uri
+                {
+                    oidc.jwks_uri = v;
+                }
+                if oidc.end_session_endpoint.is_none() {
+                    oidc.end_session_endpoint = meta.end_session_endpoint;
+                }
+                if !oidc.frontchannel_logout_supported {
+                    oidc.frontchannel_logout_supported = meta.frontchannel_logout_supported;
+                }
+                if !oidc.backchannel_logout_supported {
+                    oidc.backchannel_logout_supported = meta.backchannel_logout_supported;
+                }
+            }
+            if oidc.authorization_endpoint.trim().is_empty()
+                || oidc.token_endpoint.trim().is_empty()
+                || oidc.jwks_uri.trim().is_empty()
+            {
+                return Err(DomainError::Validation(
+                    "OIDC identity provider requires authorization_endpoint, token_endpoint, and jwks_uri"
+                        .into(),
+                ));
+            }
+        }
+        let existed = self
+            .federation
+            .find_idp_by_slug(idp.tenant_id, &idp.slug)
+            .await?
+            .is_some();
+        self.federation.upsert_idp(&idp).await?;
+        self.invalidator.notify("idps", idp.tenant_id).await?;
+        let protocol = match idp.protocol {
+            FederationProtocol::Oidc => "oidc".to_owned(),
+            FederationProtocol::Saml2 => "saml2".to_owned(),
+        };
+        let details = if existed {
+            AuditDetails::IdpUpdated {
+                idp_id: idp.id,
+                protocol,
+            }
+        } else {
+            AuditDetails::IdpCreated {
+                idp_id: idp.id,
+                protocol,
+            }
+        };
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(idp.tenant_id),
+            Some(ActorRef::admin("admin")),
+            details,
+        ));
+        Ok(())
     }
 
     pub async fn update_hooks(
@@ -558,6 +908,14 @@ impl AdminService {
             ts.invalidate_all();
         }
         self.invalidator.notify("tenant", tenant.id).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::HooksUpdated {
+                tenant_id: tenant.id,
+            },
+        ));
         Ok(hooks)
     }
 
@@ -623,6 +981,16 @@ impl AdminService {
         if let Some(tid) = saved.tenant_id {
             self.invalidator.notify("token_contracts", tid).await?;
         }
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            saved
+                .tenant_id
+                .map_or_else(TenantRef::system, TenantRef::by_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::TokenContractUpserted {
+                contract_id: saved.slug.clone(),
+            },
+        ));
         Ok(saved)
     }
 
@@ -642,6 +1010,14 @@ impl AdminService {
             if let Some(tid) = tenant_id {
                 self.invalidator.notify("token_contracts", tid).await?;
             }
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_id.map_or_else(TenantRef::system, TenantRef::by_id),
+                Some(ActorRef::admin("admin")),
+                AuditDetails::TokenContractDeleted {
+                    contract_id: slug.to_owned(),
+                },
+            ));
         }
         Ok(deleted)
     }
@@ -717,6 +1093,293 @@ impl AdminService {
             self.invalidator.notify("resources", ctx.tenant.id).await?;
         }
         Ok(deleted)
+    }
+
+    fn require_session_repo(&self) -> Result<&Arc<dyn SessionRepository>, DomainError> {
+        self.sessions.as_ref().ok_or_else(|| {
+            DomainError::Internal("session repository not configured on AdminService".into())
+        })
+    }
+
+    /// Lists active sessions for the tenant, lazily revoking any that have exceeded the
+    /// inactivity timeout and enriching remaining sessions with user email/display_name.
+    pub async fn list_active_sessions(
+        &self,
+        tenant: &Tenant,
+    ) -> Result<Vec<AdminSessionInfo>, DomainError> {
+        let sessions_repo = self.require_session_repo()?;
+        let raw_sessions = sessions_repo.list_active_for_tenant(tenant.id).await?;
+        let users = self.users.list_for_tenant(tenant.id).await?;
+        let user_map: HashMap<UserId, User> = users.into_iter().map(|u| (u.id, u)).collect();
+        let now = Utc::now();
+        let mut active = Vec::with_capacity(raw_sessions.len());
+
+        for session in raw_sessions {
+            if !session.is_active_at(now, &tenant.settings.session_policy) {
+                crate::session::revoke_session_and_tokens(
+                    sessions_repo.as_ref(),
+                    self.tokens.as_deref(),
+                    tenant.id,
+                    session.id,
+                )
+                .await?;
+                continue;
+            }
+            let user = user_map.get(&session.user_id);
+            let idle_expires_at = session.idle_expires_at(&tenant.settings.session_policy);
+            active.push(AdminSessionInfo {
+                user_email: user.map(|u| u.email.as_str().to_owned()),
+                user_display_name: user.and_then(|u| u.display_name.clone()),
+                idle_expires_at,
+                session,
+            });
+        }
+
+        Ok(active)
+    }
+
+    /// Revokes an active user session and all linked refresh token families.
+    pub async fn revoke_session(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<(), DomainError> {
+        let sessions_repo = self.require_session_repo()?;
+        crate::session::revoke_session_and_tokens_with_audit(
+            sessions_repo.as_ref(),
+            self.tokens.as_deref(),
+            tenant_id,
+            session_id,
+            SessionRevokedBy::Admin,
+            self.audit.as_ref(),
+        )
+        .await
+    }
+
+    /// Extends an active user session's absolute expiration by `extend_by_secs`
+    /// (from `max(session.expires_at, now)`) and refreshes `last_activity_at`.
+    pub async fn extend_session(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        extend_by_secs: u64,
+    ) -> Result<AdminSessionInfo, DomainError> {
+        if extend_by_secs == 0 {
+            return Err(DomainError::Validation(
+                "extend_by_secs must be greater than 0".into(),
+            ));
+        }
+        let sessions_repo = self.require_session_repo()?;
+        let existing = sessions_repo
+            .find_by_id(tenant.id, session_id)
+            .await?
+            .ok_or_else(|| DomainError::Validation(format!("session {session_id} not found")))?;
+        if existing.revoked_at.is_some() {
+            return Err(DomainError::Validation(
+                "cannot extend a revoked session".into(),
+            ));
+        }
+        let now = Utc::now();
+        let base = existing.expires_at.max(now);
+        let delta = Duration::seconds(i64::try_from(extend_by_secs).unwrap_or(3_600));
+        let updated = sessions_repo
+            .extend(tenant.id, session_id, base + delta, now)
+            .await?
+            .ok_or_else(|| DomainError::Validation(format!("session {session_id} not found")))?;
+
+        let user = self.users.find_by_id(tenant.id, updated.user_id).await?;
+        let idle_expires_at = updated.idle_expires_at(&tenant.settings.session_policy);
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::SessionExtended {
+                session_id,
+                user_id: updated.user_id,
+                new_expires_at: updated.expires_at,
+            },
+        ));
+        Ok(AdminSessionInfo {
+            user_email: user.as_ref().map(|u| u.email.as_str().to_owned()),
+            user_display_name: user.and_then(|u| u.display_name),
+            idle_expires_at,
+            session: updated,
+        })
+    }
+
+    fn require_auth_flow_repo(&self) -> Result<&Arc<dyn AuthFlowRepository>, DomainError> {
+        self.auth_flows.as_ref().ok_or_else(|| {
+            DomainError::Internal("auth flow repository is not configured on AdminService".into())
+        })
+    }
+
+    /// Lists all custom authentication flows configured for a tenant.
+    pub async fn list_auth_flows(&self, tenant_id: TenantId) -> Result<Vec<AuthFlow>, DomainError> {
+        self.require_auth_flow_repo()?
+            .list_for_tenant(tenant_id)
+            .await
+    }
+
+    /// Fetches a single authentication flow by ID.
+    pub async fn get_auth_flow(
+        &self,
+        tenant_id: TenantId,
+        id: uuid::Uuid,
+    ) -> Result<Option<AuthFlow>, DomainError> {
+        self.require_auth_flow_repo()?
+            .find_by_id(tenant_id, id)
+            .await
+    }
+
+    /// Fetches a single authentication flow by slug.
+    pub async fn get_auth_flow_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<AuthFlow>, DomainError> {
+        self.require_auth_flow_repo()?
+            .find_by_slug(tenant_id, slug)
+            .await
+    }
+
+    /// Creates a new authentication flow for a tenant.
+    pub async fn create_auth_flow(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+        if flow.slug.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "auth flow slug cannot be empty".into(),
+            ));
+        }
+        if flow.display_name.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "auth flow display_name cannot be empty".into(),
+            ));
+        }
+        self.require_auth_flow_repo()?.create(flow).await?;
+        self.invalidator
+            .notify("auth_flows", flow.tenant_id)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(flow.tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::AuthFlowConfigCreated {
+                flow_slug: flow.slug.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    /// Updates an existing authentication flow.
+    pub async fn update_auth_flow(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+        if flow.slug.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "auth flow slug cannot be empty".into(),
+            ));
+        }
+        if flow.display_name.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "auth flow display_name cannot be empty".into(),
+            ));
+        }
+        self.require_auth_flow_repo()?.update(flow).await?;
+        self.invalidator
+            .notify("auth_flows", flow.tenant_id)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(flow.tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::AuthFlowConfigUpdated {
+                flow_slug: flow.slug.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    /// Deletes a custom authentication flow by ID (built-in flows cannot be deleted).
+    pub async fn delete_auth_flow(
+        &self,
+        tenant_id: TenantId,
+        id: uuid::Uuid,
+    ) -> Result<bool, DomainError> {
+        let repo = self.require_auth_flow_repo()?;
+        let existing = repo.find_by_id(tenant_id, id).await?;
+        if let Some(ref flow) = existing
+            && flow.is_builtin
+        {
+            return Err(DomainError::Validation(
+                "cannot delete built-in authentication flow".into(),
+            ));
+        }
+        let deleted = repo.delete(tenant_id, id).await?;
+        if deleted {
+            self.invalidator.notify("auth_flows", tenant_id).await?;
+            let flow_slug = existing.map_or_else(|| id.to_string(), |f| f.slug);
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::by_id(tenant_id),
+                Some(ActorRef::admin("admin")),
+                AuditDetails::AuthFlowConfigDeleted { flow_slug },
+            ));
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn ensure_default_bff_client(
+        &self,
+        tenant_id: TenantId,
+        now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        let bff_client_id = ClientId::parse("rciam-admin-bff")?;
+        if self
+            .clients
+            .find(tenant_id, &bff_client_id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+
+        let raw_secret =
+            std::env::var("BFF_CLIENT_SECRET").unwrap_or_else(|_| "bff-dev-secret".into());
+        let secret_hash = self
+            .hasher
+            .hash_secret(&SecretString::from(raw_secret))
+            .await?;
+
+        let bff_public_url =
+            std::env::var("BFF_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".into());
+        let callback_uri = format!("{}/bff/callback", bff_public_url.trim_end_matches('/'));
+        let redirect_uri = RedirectUri::parse(callback_uri)?;
+
+        let bff_client = Client {
+            id: bff_client_id,
+            tenant_id,
+            name: "rCIAM Admin BFF".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: Some(secret_hash),
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![redirect_uri],
+            allowed_grants: BTreeSet::from([GrantType::AuthorizationCode, GrantType::RefreshToken]),
+            allowed_scopes: ScopeSet::parse_space_delimited(
+                "openid profile email offline_access rciam:admin",
+            )?,
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            auth_flow_slug: None,
+            token_contract: None,
+            software_id: None,
+            client_secret_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.clients.upsert(&bff_client).await?;
+        self.invalidator.notify("clients", tenant_id).await
     }
 }
 

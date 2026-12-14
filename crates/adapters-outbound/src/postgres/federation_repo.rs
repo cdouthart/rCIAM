@@ -83,6 +83,7 @@ struct StateRow {
     nonce: Option<String>,
     code_verifier: Option<String>,
     return_to: Option<String>,
+    flow_session_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -96,6 +97,7 @@ impl From<StateRow> for FederationAuthState {
             nonce: r.nonce,
             code_verifier: r.code_verifier,
             return_to: r.return_to,
+            flow_session_id: r.flow_session_id,
             expires_at: r.expires_at,
             created_at: r.created_at,
         }
@@ -216,8 +218,8 @@ impl FederationRepository for PostgresFederationRepository {
     async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO federation_auth_states \
-             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&state.state)
         .bind(state.tenant_id.as_uuid())
@@ -225,6 +227,7 @@ impl FederationRepository for PostgresFederationRepository {
         .bind(&state.nonce)
         .bind(&state.code_verifier)
         .bind(&state.return_to)
+        .bind(state.flow_session_id)
         .bind(state.expires_at)
         .bind(state.created_at)
         .execute(&self.pool)
@@ -242,7 +245,7 @@ impl FederationRepository for PostgresFederationRepository {
         let row: Option<StateRow> = sqlx::query_as(
             "DELETE FROM federation_auth_states \
              WHERE tenant_id = $1 AND state = $2 AND expires_at > NOW() \
-             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, expires_at, created_at",
+             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, expires_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(state)

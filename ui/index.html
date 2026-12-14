@@ -5,20 +5,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rCIAM Admin Console</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 
 <body>
   <div id="loginGate" class="login-gate">
     <div class="brand" style="justify-content:center;border:0;padding:0;margin-bottom:0.5rem;">
       <div class="brand-badge">r</div>
-      <div class="brand-title">rCIAM Console</div>
+      <div id="loginGateTitle" class="brand-title">Global Admin Console</div>
     </div>
-    <p style="color:var(--muted);font-size:0.9rem;">Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 +
+    <p id="loginGateSubtitle" style="color:var(--muted);font-size:0.9rem;">Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 +
       HttpOnly session).</p>
-    <label for="loginTenant" style="text-align:left;">Tenant Slug</label>
-    <input id="loginTenant" type="text" value="dev" />
-    <button class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in with OIDC</button>
+    <div id="loginError" class="login-error" style="display:none;" role="alert"></div>
+    <button id="loginGateBtn" class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in as Global Admin</button>
   </div>
 
   <div id="appShell" class="layout" style="display:none;">
@@ -32,19 +31,22 @@
       <button class="nav-item active" data-view="dashboard" onclick="switchView('dashboard')">Dashboard</button>
 
       <div class="nav-section">Identity &amp; Access</div>
-      <button class="nav-item" data-view="tenants" onclick="switchView('tenants')">Tenants</button>
+      <button class="nav-item" data-view="tenants" data-global-only="true" onclick="switchView('tenants')">Tenants</button>
       <button class="nav-item" data-view="clients" onclick="switchView('clients')">Applications / Clients</button>
       <button class="nav-item" data-view="dcr" onclick="switchView('dcr')">Dynamic Client Reg. (DCR)</button>
       <button class="nav-item" data-view="cimd" onclick="switchView('cimd')">CIMD Policy</button>
       <button class="nav-item" data-view="users" onclick="switchView('users')">Users</button>
+      <button class="nav-item" data-view="sessions" onclick="switchView('sessions')">User Sessions</button>
       <button class="nav-item" data-view="registration" onclick="switchView('registration')">User Registration</button>
       <button class="nav-item" data-view="groups" onclick="switchView('groups')">Groups</button>
 
       <div class="nav-section">Security &amp; Federation</div>
       <button class="nav-item" data-view="keys" onclick="switchView('keys')">Signing Keys (JWKS)</button>
       <button class="nav-item" data-view="idps" onclick="switchView('idps')">Identity Providers</button>
+      <button class="nav-item" data-view="auth-flows" onclick="switchView('auth-flows')">Authentication Flows</button>
 
       <div class="nav-section">Customization</div>
+      <button class="nav-item" data-view="branding" onclick="switchView('branding')">Branding &amp; Theme</button>
       <button class="nav-item" data-view="policies" onclick="switchView('policies')">Token Policy</button>
       <button class="nav-item" data-view="scopes" onclick="switchView('scopes')">Scope Management</button>
       <button class="nav-item" data-view="resources" onclick="switchView('resources')">Resources (RFC 8707)</button>
@@ -57,6 +59,7 @@
         <div class="topbar-left">
           <span style="color:var(--muted);font-size:0.85rem;">Active Tenant:</span>
           <span id="activeTenantBadge" class="badge badge-blue">dev</span>
+          <select id="tenantSwitcher" onchange="switchActiveTenant(this.value)" style="display:none;width:auto;margin-top:0;padding:0.3rem 0.6rem;font-size:0.85rem;"></select>
         </div>
         <div class="topbar-right">
           <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank"
@@ -66,6 +69,20 @@
           <button class="btn btn-secondary btn-sm" onclick="bffLogout()">Sign Out</button>
         </div>
       </header>
+
+      <div id="errorBanner" class="error-banner" style="display:none;" role="alert">
+        <div class="error-banner-body">
+          <strong id="errorBannerTitle">Error</strong>
+          <span id="errorBannerMsg"></span>
+        </div>
+        <div class="error-banner-actions">
+          <button id="errorBannerReauthBtn" class="btn btn-sm" style="display:none;"
+            onclick="reauthenticateBff()">Re-authenticate</button>
+          <button id="errorBannerRetryBtn" class="btn btn-secondary btn-sm" style="display:none;"
+            onclick="retryRefreshAll()">Retry</button>
+          <button class="btn btn-secondary btn-sm" onclick="dismissErrorBanner()">Dismiss</button>
+        </div>
+      </div>
 
       <main class="content">
         <!-- Dashboard -->
@@ -332,6 +349,45 @@
           </div>
         </section>
 
+        <!-- Active User Sessions -->
+        <section id="view-sessions" class="view" style="display:none;">
+          <div class="view-header">
+            <h2>Active User Sessions</h2>
+            <div class="toolbar">
+              <input id="sessionSearch" class="search-input" type="text"
+                placeholder="Search user email or session ID..." oninput="renderSessions()" />
+              <select id="sessionExtendSecs" style="width:auto;">
+                <option value="1800">Extend +30m</option>
+                <option value="3600" selected>Extend +1h</option>
+                <option value="14400">Extend +4h</option>
+                <option value="43200">Extend +12h</option>
+              </select>
+              <button class="btn btn-secondary" onclick="loadSessions()">Refresh</button>
+            </div>
+          </div>
+          <div class="card"
+            style="margin-bottom:1rem;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
+            <div id="sessionPolicySummary" style="color:var(--muted);font-size:0.9rem;"></div>
+            <button class="btn btn-secondary btn-sm" onclick="switchView('policies')">Configure Session Policy</button>
+          </div>
+          <div class="card table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Session ID</th>
+                  <th>AMR</th>
+                  <th>Last Activity</th>
+                  <th>Expires At</th>
+                  <th>Idle Expires</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="sessionsTable"></tbody>
+            </table>
+          </div>
+        </section>
+
         <!-- User Registration -->
         <section id="view-registration" class="view" style="display:none;">
           <div class="view-header">
@@ -557,7 +613,221 @@
           </div>
         </section>
 
+        <!-- Authentication Flows -->
+        <section id="view-auth-flows" class="view" style="display:none;">
+          <div class="view-header">
+            <div>
+              <h2>Authentication Flows</h2>
+              <p style="margin:0.2rem 0 0;font-size:0.86rem;color:var(--muted);">Configure stage-by-stage login, MFA, federation, and custom script journeys.</p>
+            </div>
+            <button class="btn" onclick="openAuthFlowModal()">+ New Flow</button>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+              <div style="flex:1;min-width:260px;">
+                <label for="tenantDefaultFlowSelect" style="margin-top:0;">Tenant Default Authentication Flow</label>
+                <select id="tenantDefaultFlowSelect">
+                  <option value="">browser-default (Built-in Default)</option>
+                </select>
+              </div>
+              <button class="btn btn-secondary" onclick="saveTenantDefaultAuthFlow()">Save Default Flow</button>
+            </div>
+            <p style="margin:0.5rem 0 0;font-size:0.8rem;color:var(--muted);">
+              Resolution order: <code>acr_values</code> query parameter → Client override → Tenant default → <code>browser-default</code>.
+            </p>
+          </div>
+
+          <div id="authFlowsList" class="flow-cards-grid"></div>
+        </section>
+
         <!-- Token Policy -->
+        <!-- Branding & Theme -->
+        <section id="view-branding" class="view" style="display:none;">
+          <div class="view-header">
+            <div>
+              <h2>Branding &amp; Theme</h2>
+              <p style="color:var(--muted);font-size:0.86rem;margin:0.2rem 0 0;">Customize the tenant sign-in experience, brand identity, color tokens, and layout.</p>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-secondary" onclick="resetBrandingToDefaults()">Reset to Defaults</button>
+              <button type="button" class="btn" onclick="saveBrandingSettings()">Save Branding &amp; Theme</button>
+            </div>
+          </div>
+
+          <div id="brandingValidationError" class="login-error" style="display:none;margin-bottom:1rem;" role="alert"></div>
+
+          <div class="branding-workspace">
+            <div class="branding-controls">
+              <div class="card">
+                <h3 style="margin:0 0 0.25rem;">Brand Identity</h3>
+                <p style="color:var(--muted);font-size:0.84rem;margin:0 0 0.75rem;">Shown on login, registration, consent, and account screens.</p>
+                <div class="row-2">
+                  <div>
+                    <label for="brandDisplayName">Display Name</label>
+                    <input id="brandDisplayName" type="text" placeholder="e.g. Acme Identity" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandTagline">Tagline</label>
+                    <input id="brandTagline" type="text" placeholder="e.g. Secure access to your workspace" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandLogoUrl">Logo URL</label>
+                    <input id="brandLogoUrl" type="text" placeholder="https://cdn.example.com/logo.svg or /logo.png" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandLogoAlt">Logo Alt Text</label>
+                    <input id="brandLogoAlt" type="text" placeholder="e.g. Acme Corp logo" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandFaviconUrl">Favicon URL</label>
+                    <input id="brandFaviconUrl" type="text" placeholder="https://cdn.example.com/favicon.ico" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandFooterText">Footer Text</label>
+                    <input id="brandFooterText" type="text" placeholder="e.g. © 2026 Acme Corp" oninput="updateBrandingPreview()" />
+                  </div>
+                </div>
+                <div class="row-3" style="margin-top:0.25rem;">
+                  <div>
+                    <label for="brandSupportUrl">Support URL</label>
+                    <input id="brandSupportUrl" type="text" placeholder="https://support.example.com" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandPrivacyUrl">Privacy Policy URL</label>
+                    <input id="brandPrivacyUrl" type="text" placeholder="https://example.com/privacy" oninput="updateBrandingPreview()" />
+                  </div>
+                  <div>
+                    <label for="brandTermsUrl">Terms of Service URL</label>
+                    <input id="brandTermsUrl" type="text" placeholder="https://example.com/terms" oninput="updateBrandingPreview()" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <h3 style="margin:0 0 0.25rem;">Theme &amp; Layout</h3>
+                <p style="color:var(--muted);font-size:0.84rem;margin:0 0 0.75rem;">Choose a base visual preset, color mode, page layout, corner radius, and typography.</p>
+                <div class="row-2">
+                  <div>
+                    <label for="brandPreset">Theme Preset</label>
+                    <select id="brandPreset" onchange="onBrandingThemeOptionChange()">
+                      <option value="modern">Modern</option>
+                      <option value="minimal">Minimal</option>
+                      <option value="corporate">Corporate</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="brandColorMode">Color Mode</label>
+                    <select id="brandColorMode" onchange="onBrandingThemeOptionChange()">
+                      <option value="auto">Auto (System Preference)</option>
+                      <option value="light">Light</option>
+                      <option value="dark">Dark</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="brandLayout">Auth Layout</label>
+                    <select id="brandLayout" onchange="updateBrandingPreview()">
+                      <option value="centered">Centered Card</option>
+                      <option value="split_screen">Split Screen</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="brandBorderRadius">Border Radius</label>
+                    <select id="brandBorderRadius" onchange="updateBrandingPreview()">
+                      <option value="sharp">Sharp</option>
+                      <option value="rounded">Rounded</option>
+                      <option value="pill">Pill</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="brandFontFamily">Font Family</label>
+                    <select id="brandFontFamily" onchange="updateBrandingPreview()">
+                      <option value="system">System UI</option>
+                      <option value="sans">Sans-Serif</option>
+                      <option value="serif">Serif</option>
+                      <option value="mono">Monospace</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+                  <div>
+                    <h3 style="margin:0 0 0.25rem;">Color Tokens</h3>
+                    <p style="color:var(--muted);font-size:0.84rem;margin:0;">Override individual palette tokens with CSS hex colors (<code>#RGB</code>, <code>#RRGGBB</code>, or <code>#RRGGBBAA</code>), or reset to the preset default.</p>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="clearAllBrandColors()">Clear All Overrides</button>
+                </div>
+
+                <div class="color-tokens-grid">
+                  <div class="color-token-field">
+                    <label for="brandPrimaryColorHex">Primary Color</label>
+                    <div class="color-input-group">
+                      <input id="brandPrimaryColorPicker" type="color" aria-label="Primary color picker" oninput="syncColorFromPicker('PrimaryColor')" />
+                      <input id="brandPrimaryColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('PrimaryColor')" />
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('PrimaryColor')">Reset</button>
+                    </div>
+                  </div>
+                  <div class="color-token-field">
+                    <label for="brandAccentColorHex">Accent Color</label>
+                    <div class="color-input-group">
+                      <input id="brandAccentColorPicker" type="color" aria-label="Accent color picker" oninput="syncColorFromPicker('AccentColor')" />
+                      <input id="brandAccentColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('AccentColor')" />
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('AccentColor')">Reset</button>
+                    </div>
+                  </div>
+                  <div class="color-token-field">
+                    <label for="brandBackgroundColorHex">Background Color</label>
+                    <div class="color-input-group">
+                      <input id="brandBackgroundColorPicker" type="color" aria-label="Background color picker" oninput="syncColorFromPicker('BackgroundColor')" />
+                      <input id="brandBackgroundColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('BackgroundColor')" />
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('BackgroundColor')">Reset</button>
+                    </div>
+                  </div>
+                  <div class="color-token-field">
+                    <label for="brandSurfaceColorHex">Surface Color</label>
+                    <div class="color-input-group">
+                      <input id="brandSurfaceColorPicker" type="color" aria-label="Surface color picker" oninput="syncColorFromPicker('SurfaceColor')" />
+                      <input id="brandSurfaceColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('SurfaceColor')" />
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('SurfaceColor')">Reset</button>
+                    </div>
+                  </div>
+                  <div class="color-token-field">
+                    <label for="brandTextColorHex">Text Color</label>
+                    <div class="color-input-group">
+                      <input id="brandTextColorPicker" type="color" aria-label="Text color picker" oninput="syncColorFromPicker('TextColor')" />
+                      <input id="brandTextColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('TextColor')" />
+                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('TextColor')">Reset</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;gap:0.65rem;margin-bottom:1.25rem;">
+                <button type="button" class="btn btn-secondary" onclick="resetBrandingToDefaults()">Reset to Defaults</button>
+                <button type="button" class="btn" onclick="saveBrandingSettings()">Save Branding &amp; Theme</button>
+              </div>
+            </div>
+
+            <div class="branding-preview-column">
+              <div class="card branding-preview-card">
+                <div class="branding-preview-header">
+                  <div>
+                    <h3 style="margin:0;font-size:1rem;">Live Sign-In Preview</h3>
+                    <div id="brandingPreviewMeta" style="font-size:0.78rem;color:var(--muted);margin-top:0.15rem;">modern · auto · centered</div>
+                  </div>
+                  <div id="brandingPreviewModeToggle" class="preview-mode-toggle" title="Simulate light or dark system preference when Color Mode is Auto">
+                    <button type="button" class="preview-mode-btn active" data-mode="light" onclick="setBrandingPreviewSimMode('light')">Light</button>
+                    <button type="button" class="preview-mode-btn" data-mode="dark" onclick="setBrandingPreviewSimMode('dark')">Dark</button>
+                  </div>
+                </div>
+                <div id="brandingPreviewStage" class="branding-preview-stage"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section id="view-policies" class="view" style="display:none;">
           <div class="view-header">
             <h2>Token Policy</h2>
@@ -568,6 +838,10 @@
               <div><label>ID Token TTL (seconds)</label><input id="polIdTtl" type="number" /></div>
               <div><label>Refresh Token TTL (seconds)</label><input id="polRefreshTtl" type="number" /></div>
               <div><label>Deactivated Key JWKS Grace (secs)</label><input id="polKeyGrace" type="number" /></div>
+              <div><label>Session Max TTL (seconds, default 12h)</label><input id="polSessionMaxTtl" type="number"
+                  min="60" value="43200" /></div>
+              <div><label>Session Inactivity Timeout (secs, optional)</label><input id="polSessionInactivity"
+                  type="number" min="1" placeholder="Disabled" /></div>
             </div>
             <label class="checkbox-item" style="margin-top:1rem;">
               <input id="polRequirePkce" type="checkbox" /> Enforce PKCE (S256) for public clients
@@ -638,6 +912,23 @@
             </div>
 
             <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
+            <h3 style="margin:0 0 0.35rem;">Pushed Authorization Requests (RFC 9126)</h3>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Allows clients to push authorization
+              parameters via back-channel <code>POST /oauth/par</code> before redirecting the browser.</p>
+            <div class="checkbox-grid" style="margin-bottom:0.85rem;">
+              <label class="checkbox-item"><input id="polParEnabled" type="checkbox" checked /> PAR Enabled</label>
+              <label class="checkbox-item"><input id="polParRequire" type="checkbox" /> Require PAR (reject unpushed
+                <code>/authorize</code>)</label>
+            </div>
+            <div class="row-2">
+              <div>
+                <label>Request URI TTL (s)</label>
+                <input id="polParTtl" type="number" min="10" value="90" />
+              </div>
+              <div></div>
+            </div>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
             <h3 style="margin:0 0 0.35rem;">Tenant Attributes (JSON)</h3>
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom key-value attributes (e.g.
               <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.
@@ -656,7 +947,7 @@
           <div class="view-header">
             <h2>Scope Management</h2>
           </div>
-          <div class="card" style="margin-bottom:1.25rem;">
+          <div class="card" data-global-only="true" style="margin-bottom:1.25rem;">
             <h3 style="margin-top:0;">Global Scopes (Available to All Tenants)</h3>
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">All standard OpenID Connect scopes are global.
               Global custom scopes are automatically published in <code>/.well-known/openid-configuration</code> for
@@ -850,7 +1141,7 @@
           <div class="view-header">
             <h2>Token Contracts (Native Path + CEL)</h2>
             <div class="toolbar">
-              <button class="btn btn-secondary" onclick="openContractModal(null, true)">+ New Global Contract</button>
+              <button class="btn btn-secondary" data-global-only="true" onclick="openContractModal(null, true)">+ New Global Contract</button>
               <button class="btn" onclick="openContractModal(null, false)">+ New Tenant Contract</button>
             </div>
           </div>
@@ -879,7 +1170,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" data-global-only="true">
             <h3 style="margin-top:0;">Global Token Contracts (Platform-Wide)</h3>
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
               Available to all tenants and clients as <code>global:&lt;slug&gt;</code>. Editing requires
@@ -1125,6 +1416,10 @@
       <select id="cTokenContract">
         <option value="">Default (Tenant / Global)</option>
       </select>
+      <label>Authentication Flow Override (optional)</label>
+      <select id="cAuthFlowSlug">
+        <option value="">Inherit Tenant Default</option>
+      </select>
       <label>Allowed Grants</label>
       <div id="cGrantsGrid" class="checkbox-grid"></div>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="cEnabled" type="checkbox" checked /> Client
@@ -1316,7 +1611,12 @@
         <option value="saml2">SAML 2.0 (Service Provider)</option>
       </select>
       <div id="oidcFields">
-        <label>Issuer URL</label><input id="iOidcIssuer" type="text" placeholder="https://accounts.google.com" />
+        <label>Issuer URL</label>
+        <div style="display:flex;gap:0.5rem;align-items:center;">
+          <input id="iOidcIssuer" type="text" placeholder="https://accounts.google.com" style="flex:1;" />
+          <button type="button" class="btn btn-secondary btn-sm" onclick="discoverOidcMetadata()">Discover
+            Metadata</button>
+        </div>
         <label>Client ID</label><input id="iOidcClientId" type="text" />
         <label>Remote Client Auth Method</label>
         <select id="iOidcAuthMethod" onchange="toggleOidcAuthFields()">
@@ -1336,11 +1636,21 @@
         <label>Authorization Endpoint</label><input id="iOidcAuthUrl" type="text" />
         <label>Token Endpoint</label><input id="iOidcTokenUrl" type="text" />
         <label>JWKS URI</label><input id="iOidcJwksUrl" type="text" />
+        <label>End Session Endpoint (optional, RP-initiated logout)</label><input id="iOidcEndSessionUrl" type="text"
+          placeholder="https://idp.example.com/logout" />
+        <div class="checkbox-grid" style="margin-top:0.5rem;">
+          <label class="checkbox-item"><input id="iOidcFrontLogout" type="checkbox" /> Front-Channel Logout
+            Supported</label>
+          <label class="checkbox-item"><input id="iOidcBackLogout" type="checkbox" /> Back-Channel Logout
+            Supported</label>
+        </div>
         <label>Scopes</label><input id="iOidcScopes" type="text" value="openid profile email" />
       </div>
       <div id="samlFields" style="display:none;">
         <label>IdP Entity ID</label><input id="iSamlEntity" type="text" placeholder="https://idp.example.com" />
         <label>IdP SSO URL</label><input id="iSamlSso" type="text" placeholder="https://idp.example.com/sso" />
+        <label>IdP Single Logout (SLO) URL (optional)</label><input id="iSamlSlo" type="text"
+          placeholder="https://idp.example.com/slo" />
         <label>IdP Signing Certificate (PEM, optional)</label><textarea id="iSamlCert" rows="3"></textarea>
       </div>
       <label>Tags (<code>key=val1,val2</code> per line)</label>
@@ -1444,8 +1754,55 @@
     </div>
   </div>
 
+  <!-- Auth Flow Builder Modal -->
+  <div id="authFlowModal" class="modal-backdrop">
+    <div class="modal" style="max-width:920px;width:95vw;">
+      <div class="modal-header">
+        <h3 id="authFlowModalTitle">New Authentication Flow</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('authFlowModal')">✕</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.75rem;">
+        <div>
+          <label style="margin-top:0;">Flow Slug</label>
+          <input id="afSlug" type="text" placeholder="e.g. corp-mfa-flow" />
+        </div>
+        <div>
+          <label style="margin-top:0;">Display Name</label>
+          <input id="afDisplayName" type="text" placeholder="e.g. Corporate MFA Flow" />
+        </div>
+        <div>
+          <label style="margin-top:0;">ACR Value (optional)</label>
+          <input id="afAcrValue" type="text" placeholder="e.g. urn:rciam:corp:2" />
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-top:0.85rem;flex-wrap:wrap;">
+        <label class="checkbox-item" style="margin:0;"><input id="afEnabled" type="checkbox" checked /> Flow Enabled</label>
+        <button type="button" id="afRawToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleAuthFlowRawJson()">Show Raw JSON</button>
+      </div>
+
+      <div id="afLiveSummary" class="flow-summary-box" style="margin-top:0.85rem;"></div>
+
+      <div id="afVisualBuilder" style="margin-top:0.85rem;">
+        <div id="afStagesContainer" style="display:flex;flex-direction:column;gap:0.85rem;"></div>
+        <button type="button" class="btn btn-secondary" style="margin-top:0.85rem;width:100%;" onclick="addAuthFlowStage()">+ Add Stage</button>
+      </div>
+
+      <div id="afRawJsonSection" style="display:none;margin-top:0.85rem;">
+        <label style="margin-top:0;">Flow Root JSON (<code>FlowNode</code>)</label>
+        <textarea id="afRawJson" rows="16" style="font-family:monospace;font-size:0.82rem;"></textarea>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('authFlowModal')">Cancel</button>
+        <button class="btn" onclick="submitAuthFlow()">Save Flow</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
-  <script src="app.js?v=20261202"></script>
+  <script src="/app.js?v=20261202"></script>
 </body>
 
 </html>

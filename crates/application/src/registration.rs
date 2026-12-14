@@ -15,13 +15,19 @@ type HmacSha256 = Hmac<Sha256>;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::TagMap;
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef, UserCreationSource,
+};
 use rciam_domain::models::tenant::{CaptchaProvider, Tenant, ip_matches_cidr};
 use rciam_domain::models::user::{EmailVerificationToken, OIDC_PROFILE_ATTRIBUTE_KEYS, User};
+use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::mfa::{CaptchaVerifier, EmailSender};
 use rciam_domain::ports::repositories::{EmailVerificationRepository, UserRepository};
 use rciam_domain::values::ids::{TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
+
+use crate::audit::NoopAuditPublisher;
 
 const MAX_RATE_LIMIT_KEYS: usize = 10_000;
 const MAX_FORM_TOKEN_AGE_SECS: i64 = 3_600;
@@ -81,6 +87,7 @@ pub struct RegistrationService {
     captcha: Arc<dyn CaptchaVerifier>,
     hmac_secret: [u8; 32],
     rate_buckets: RateBucketMap,
+    audit: Arc<dyn AuditPublisher>,
 }
 
 impl RegistrationService {
@@ -107,7 +114,14 @@ impl RegistrationService {
             captcha,
             hmac_secret,
             rate_buckets: Arc::new(RwLock::new(HashMap::new())),
+            audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Generates signed form-timing and optional built-in CAPTCHA challenge tokens.
@@ -231,6 +245,16 @@ impl RegistrationService {
             updated_at: now,
         };
         self.users.upsert(&user).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::UserCreated {
+                user_id: user.id,
+                source: UserCreationSource::Registration,
+                email_verified: false,
+            },
+        ));
 
         if !policy.default_groups.is_empty() {
             let tenant_groups = self.users.list_groups(tenant.id).await?;
@@ -275,6 +299,14 @@ impl RegistrationService {
         self.users
             .mark_email_verified(tenant.id, record.user_id)
             .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(record.user_id)),
+            AuditDetails::UserEmailVerified {
+                user_id: record.user_id,
+            },
+        ));
         Ok(record.email)
     }
 
@@ -310,6 +342,12 @@ impl RegistrationService {
                 .await?;
             self.issue_and_send_verification(tenant, user.id, &user.email, return_to)
                 .await?;
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                Some(ActorRef::user(user.id)),
+                AuditDetails::UserEmailVerificationResent { user_id: user.id },
+            ));
         }
         Ok(())
     }

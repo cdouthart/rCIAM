@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
+use axum::body::Bytes;
 use axum::extract::{OriginalUri, Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Form, Json};
@@ -14,26 +15,165 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use rciam_application::audit::enrich_correlation;
 use rciam_application::{
     AdminService, AuthService, AuthorizeInput, AuthorizeOutcome, DcrInput, DcrResult,
-    DeviceAuthorizationService, DynamicClientRegistrationService, TokenRequestInput, TokenService,
+    DeviceAuthorizationService, DynamicClientRegistrationService, PushAuthRequestInput,
+    TokenRequestInput, TokenService,
 };
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::values::ids::{ClientId, SessionId};
 use rciam_domain::values::oauth::{CodeVerifier, GrantType, PkceChallenge, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
-use crate::dto::{DeviceAuthorizationResponseDto, TokenResponseDto};
+use crate::dto::{DeviceAuthorizationResponseDto, ParResponseDto, TokenResponseDto};
 use crate::error::AppError;
 use crate::extractors::TenantContext;
 use crate::handlers::auth_ui::SESSION_COOKIE_NAME;
 use crate::templates::TemplateEngine;
 
+/// RFC 9126 Pushed Authorization Request (`POST /oauth/par`) form parameters.
+#[derive(Debug, Deserialize, ToSchema)]
+#[allow(dead_code)]
+pub struct ParFormRequest {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
+    pub response_type: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub dpop_jkt: Option<String>,
+    pub prompt: Option<String>,
+    pub request_uri: Option<String>,
+    pub resource: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, String>,
+}
+
+/// RFC 9126 Pushed Authorization Request Endpoint (`POST /oauth/par`).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/oauth/par",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug")
+    ),
+    request_body(content = ParFormRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 201, description = "Pushed authorization request accepted", body = ParResponseDto),
+        (status = 400, description = "OAuth error", body = crate::error::ErrorResponseBody),
+        (status = 401, description = "Invalid client", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn par(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let mut client_id = None;
+    let mut client_secret = None;
+    let mut client_assertion_type = None;
+    let mut client_assertion = None;
+    let mut response_type = None;
+    let mut redirect_uri = None;
+    let mut scope = None;
+    let mut state = None;
+    let mut nonce = None;
+    let mut code_challenge = None;
+    let mut code_challenge_method = None;
+    let mut dpop_jkt = None;
+    let mut prompt = None;
+    let mut request_uri_present = false;
+    let mut resources = Vec::new();
+    let mut extra_params = BTreeMap::new();
+
+    for (k, v) in url::form_urlencoded::parse(&body) {
+        match k.as_ref() {
+            "client_id" => client_id = Some(v.into_owned()),
+            "client_secret" => client_secret = Some(v.into_owned()),
+            "client_assertion_type" => client_assertion_type = Some(v.into_owned()),
+            "client_assertion" => client_assertion = Some(v.into_owned()),
+            "response_type" => response_type = Some(v.into_owned()),
+            "redirect_uri" => redirect_uri = Some(v.into_owned()),
+            "scope" => scope = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "nonce" => nonce = Some(v.into_owned()),
+            "code_challenge" => code_challenge = Some(v.into_owned()),
+            "code_challenge_method" => code_challenge_method = Some(v.into_owned()),
+            "dpop_jkt" => dpop_jkt = Some(v.into_owned()),
+            "prompt" => prompt = Some(v.into_owned()),
+            "request_uri" => request_uri_present = true,
+            "resource" => {
+                if !v.trim().is_empty() {
+                    resources.push(v.into_owned());
+                }
+            }
+            other => {
+                extra_params.insert(other.to_owned(), v.into_owned());
+            }
+        }
+    }
+
+    if let Some(method) = code_challenge_method.as_deref()
+        && method != "S256"
+    {
+        return Err(AppError(DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "only code_challenge_method=S256 is supported".into(),
+        }));
+    }
+
+    let (basic_id, basic_secret) = parse_basic_auth(&headers)?;
+    let raw_client_id = basic_id.or(client_id);
+    let parsed_client_id = raw_client_id.map(ClientId::parse).transpose()?;
+    if let Some(ref cid) = parsed_client_id {
+        let cid = cid.clone();
+        enrich_correlation(|c| c.client_id = Some(cid));
+    }
+    let parsed_client_secret = basic_secret.or(client_secret).map(SecretString::from);
+
+    let input = PushAuthRequestInput {
+        client_id: parsed_client_id,
+        client_secret: parsed_client_secret,
+        client_assertion_type,
+        client_assertion,
+        response_type,
+        redirect_uri: redirect_uri.map(RedirectUri::parse).transpose()?,
+        scope: ScopeSet::parse_space_delimited(scope.as_deref().unwrap_or("openid"))?,
+        state,
+        nonce,
+        code_challenge: code_challenge.map(PkceChallenge::parse).transpose()?,
+        dpop_jkt,
+        resources,
+        prompt,
+        request_uri_present,
+        extra_params,
+    };
+
+    let out = auth.push_authorization_request(&tenant, input).await?;
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, "no-store")],
+        Json(ParResponseDto {
+            request_uri: out.request_uri,
+            expires_in: out.expires_in,
+        }),
+    )
+        .into_response())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
-    pub response_type: String,
+    pub response_type: Option<String>,
     pub client_id: String,
-    pub redirect_uri: String,
+    pub redirect_uri: Option<String>,
+    pub request_uri: Option<String>,
     pub scope: Option<String>,
     pub state: Option<String>,
     pub nonce: Option<String>,
@@ -70,28 +210,82 @@ pub async fn authorize(
     OriginalUri(orig_uri): OriginalUri,
     Query(q): Query<AuthorizeQuery>,
 ) -> Result<Response, AppError> {
-    if q.response_type != "code" {
-        return Err(AppError(DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "only response_type=code is supported".into(),
-        }));
-    }
+    let client_id = ClientId::parse(q.client_id)?;
+    let cid_for_corr = client_id.clone();
+    enrich_correlation(|c| c.client_id = Some(cid_for_corr));
+    let (
+        effective_redirect_uri,
+        effective_scope,
+        effective_state,
+        effective_nonce,
+        effective_code_challenge,
+        effective_dpop_jkt,
+        effective_resources,
+        effective_prompt,
+    ) = if let Some(ref req_uri) = q.request_uri {
+        let par = auth
+            .resolve_par_for_authorize(&tenant, &client_id, req_uri)
+            .await?;
+        (
+            par.redirect_uri,
+            par.scope,
+            par.state,
+            par.nonce,
+            par.code_challenge,
+            par.dpop_jkt,
+            par.resources,
+            par.prompt,
+        )
+    } else {
+        if q.response_type.as_deref() != Some("code") {
+            return Err(AppError(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "only response_type=code is supported".into(),
+            }));
+        }
 
-    if let Some(method) = q.code_challenge_method.as_deref()
-        && method != "S256"
-    {
-        return Err(AppError(DomainError::OAuth {
+        if let Some(method) = q.code_challenge_method.as_deref()
+            && method != "S256"
+        {
+            return Err(AppError(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "only code_challenge_method=S256 is supported".into(),
+            }));
+        }
+
+        let raw_redirect_uri = q.redirect_uri.ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::InvalidRequest,
-            description: "only code_challenge_method=S256 is supported".into(),
-        }));
-    }
+            description: "redirect_uri is required".into(),
+        })?;
+
+        let resources: Vec<String> = orig_uri
+            .query()
+            .map(|qs| {
+                url::form_urlencoded::parse(qs.as_bytes())
+                    .filter(|(k, v)| k == "resource" && !v.trim().is_empty())
+                    .map(|(_, v)| v.into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        (
+            RedirectUri::parse(raw_redirect_uri)?,
+            ScopeSet::parse_space_delimited(q.scope.as_deref().unwrap_or("openid"))?,
+            q.state,
+            q.nonce,
+            q.code_challenge.map(PkceChallenge::parse).transpose()?,
+            q.dpop_jkt,
+            resources,
+            q.prompt,
+        )
+    };
 
     let wants_html = headers
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/html"));
 
-    if let Some(raw_prompt) = q.prompt.as_deref() {
+    if let Some(raw_prompt) = effective_prompt.as_deref() {
         let prompts: Vec<&str> = raw_prompt.split_whitespace().collect();
         if prompts.contains(&"none") && prompts.len() > 1 {
             return Err(AppError(DomainError::OAuth {
@@ -161,30 +355,22 @@ pub async fn authorize(
         }));
     };
 
-    let resources: Vec<String> = orig_uri
-        .query()
-        .map(|qs| {
-            url::form_urlencoded::parse(qs.as_bytes())
-                .filter(|(k, v)| k == "resource" && !v.trim().is_empty())
-                .map(|(_, v)| v.into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
     let input = AuthorizeInput {
-        client_id: ClientId::parse(q.client_id)?,
-        redirect_uri: RedirectUri::parse(q.redirect_uri)?,
-        scope: ScopeSet::parse_space_delimited(q.scope.as_deref().unwrap_or("openid"))?,
-        state: q.state,
-        nonce: q.nonce,
-        code_challenge: q.code_challenge.map(PkceChallenge::parse).transpose()?,
-        dpop_jkt: q.dpop_jkt,
-        resources,
+        client_id,
+        redirect_uri: effective_redirect_uri,
+        scope: effective_scope,
+        state: effective_state,
+        nonce: effective_nonce,
+        code_challenge: effective_code_challenge,
+        dpop_jkt: effective_dpop_jkt,
+        resources: effective_resources,
+        request_uri: q.request_uri,
     };
 
-    match auth
-        .authorize(&tenant, SessionId::from_uuid(sid_uuid), input)
-        .await
-    {
+    let sid = SessionId::from_uuid(sid_uuid);
+    enrich_correlation(|c| c.session_id = Some(sid));
+
+    match auth.authorize(&tenant, sid, input).await {
         Ok(AuthorizeOutcome::Redirect(redirect_to)) => {
             Ok(Redirect::to(&redirect_to).into_response())
         }
@@ -208,8 +394,9 @@ pub async fn authorize(
                     })
                 })
                 .collect();
-            let html = templates.render(
+            let html = templates.render_with_branding(
                 tenant.slug.as_str(),
+                &tenant.settings.branding,
                 "consent.html",
                 context! {
                     tenant_slug => tenant.slug.as_str(),
@@ -224,6 +411,7 @@ pub async fn authorize(
                     code_challenge => prompt.code_challenge.map(|c| c.as_str().to_owned()),
                     dpop_jkt => prompt.dpop_jkt,
                     resources_joined => prompt.resources.join(" "),
+                    request_uri => prompt.request_uri,
                 },
             )?;
             Ok(Html(html).into_response())
@@ -248,6 +436,7 @@ pub struct ConsentSubmitForm {
     pub code_challenge: Option<String>,
     pub dpop_jkt: Option<String>,
     pub resources: Option<String>,
+    pub request_uri: Option<String>,
     pub decision: String,
 }
 
@@ -274,6 +463,8 @@ pub async fn consent_submit(
     let scope = ScopeSet::parse_space_delimited(form.scope.as_deref().unwrap_or("openid"))?;
     let scope_str = scope.to_space_delimited();
     let client_id = ClientId::parse(form.client_id)?;
+    let cid_for_corr = client_id.clone();
+    enrich_correlation(|c| c.client_id = Some(cid_for_corr));
     let resources: Vec<String> = form
         .resources
         .as_deref()
@@ -288,11 +479,17 @@ pub async fn consent_submit(
         code_challenge: form.code_challenge.map(PkceChallenge::parse).transpose()?,
         dpop_jkt: form.dpop_jkt,
         resources,
+        request_uri: form.request_uri,
     };
 
-    let (user_id, redirect_to) = auth
-        .submit_consent(&tenant, SessionId::from_uuid(sid_uuid), input, approved)
-        .await?;
+    let sid = SessionId::from_uuid(sid_uuid);
+    let cid_for_corr = client_id.clone();
+    enrich_correlation(|c| {
+        c.session_id = Some(sid);
+        c.client_id = Some(cid_for_corr);
+    });
+
+    let (user_id, redirect_to) = auth.submit_consent(&tenant, sid, input, approved).await?;
 
     tracing::info!(
         tenant_slug = %tenant.slug.as_str(),
@@ -360,6 +557,10 @@ pub async fn token(
 
     let raw_client_id = basic_id.or(form.client_id);
     let client_id = raw_client_id.map(ClientId::parse).transpose()?;
+    if let Some(ref cid) = client_id {
+        let cid = cid.clone();
+        enrich_correlation(|c| c.client_id = Some(cid));
+    }
     let client_secret = basic_secret.or(form.client_secret).map(SecretString::from);
     let scope = form
         .scope
@@ -449,6 +650,8 @@ pub async fn device_authorization(
     Form(form): Form<DeviceAuthFormRequest>,
 ) -> Result<Json<DeviceAuthorizationResponseDto>, AppError> {
     let client_id = ClientId::parse(form.client_id)?;
+    let cid_for_corr = client_id.clone();
+    enrich_correlation(|c| c.client_id = Some(cid_for_corr));
     let scope = form
         .scope
         .as_deref()
@@ -484,8 +687,9 @@ pub async fn device_page(
             .map(|rec| rec.scope.iter().map(|s| s.as_str().to_owned()).collect())
             .unwrap_or_default()
     };
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "device.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -523,14 +727,12 @@ pub async fn device_verify(
         description: "invalid session cookie".into(),
     })?;
 
+    let sid = SessionId::from_uuid(sid_uuid);
+    enrich_correlation(|c| c.session_id = Some(sid));
+
     let approved = form.decision.as_deref() != Some("deny");
     let res = device
-        .authorize_user_code(
-            &tenant,
-            SessionId::from_uuid(sid_uuid),
-            &form.user_code,
-            approved,
-        )
+        .authorize_user_code(&tenant, sid, &form.user_code, approved)
         .await;
 
     let (message, error) = match res {
@@ -555,8 +757,9 @@ pub async fn device_verify(
         Err(e) => (None, Some(e.to_string())),
     };
 
-    let html = templates.render(
+    let html = templates.render_with_branding(
         tenant.slug.as_str(),
+        &tenant.settings.branding,
         "device.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -571,6 +774,37 @@ pub async fn device_verify(
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RevokeFormRequest {
     pub token: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct IntrospectFormRequest {
+    pub token: String,
+    pub token_type_hint: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IntrospectionResponseDto {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 /// RFC 7009 Token Revocation Endpoint (`POST /oauth/revoke`).
@@ -593,6 +827,63 @@ pub async fn revoke(
 ) -> Result<StatusCode, AppError> {
     tokens.revoke_token(&tenant, &form.token).await?;
     Ok(StatusCode::OK)
+}
+
+/// OAuth 2.0 Token Introspection Endpoint (RFC 7662, `POST /oauth/introspect`).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/oauth/introspect",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug")
+    ),
+    request_body(content = IntrospectFormRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Token introspection result", body = IntrospectionResponseDto),
+        (status = 401, description = "Invalid client credentials", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn introspect(
+    TenantContext(tenant): TenantContext,
+    State(tokens): State<TokenService>,
+    headers: HeaderMap,
+    Form(form): Form<IntrospectFormRequest>,
+) -> Result<Json<IntrospectionResponseDto>, AppError> {
+    let (basic_id, basic_secret) = parse_basic_auth(&headers)?;
+    let raw_client_id = basic_id
+        .or(form.client_id)
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidClient,
+            description: "client_id is required for introspection".into(),
+        })?;
+    let client_id = ClientId::parse(raw_client_id)?;
+    let cid_for_corr = client_id.clone();
+    enrich_correlation(|c| c.client_id = Some(cid_for_corr));
+    let client_secret = basic_secret.or(form.client_secret).map(SecretString::from);
+
+    let res = tokens
+        .introspect_token(
+            &tenant,
+            &client_id,
+            client_secret.as_ref(),
+            form.client_assertion_type.as_deref(),
+            form.client_assertion.as_deref(),
+            &form.token,
+            form.token_type_hint.as_deref(),
+        )
+        .await?;
+
+    Ok(Json(IntrospectionResponseDto {
+        active: res.active,
+        scope: res.scope,
+        client_id: res.client_id,
+        sub: res.sub,
+        exp: res.exp,
+        iat: res.iat,
+        iss: res.iss,
+        token_type: res.token_type,
+        sid: res.sid,
+    }))
 }
 
 /// OIDC UserInfo Endpoint (`GET /oauth/userinfo`).

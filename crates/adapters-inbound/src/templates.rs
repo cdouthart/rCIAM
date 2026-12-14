@@ -3,29 +3,719 @@ use std::path::PathBuf;
 use minijinja::{Environment, Value};
 
 use rciam_domain::error::DomainError;
+use rciam_domain::models::tenant::TenantBranding;
 
 const BASE_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
+{%- set b = branding | default({}) -%}
+{%- set brand_name = b.display_name | default(tenant_name) -%}
+{%- set preset = b.preset | default('modern') -%}
+{%- set color_mode = b.color_mode | default('auto') -%}
+{%- set layout = b.layout | default('centered') -%}
+{%- set radius_scale = b.border_radius | default('rounded') -%}
+{%- set font_family = b.font_family | default('system') -%}
+<html lang="en" data-preset="{{ preset }}" data-mode="{{ color_mode }}" data-layout="{{ layout }}" data-radius="{{ radius_scale }}" data-font="{{ font_family }}" style="{% if b.primary_color %}--rciam-primary:{{ b.primary_color }};--rciam-primary-hover:{{ b.primary_color }};{% endif %}{% if b.accent_color %}--rciam-accent:{{ b.accent_color }};{% endif %}{% if b.background_color %}--rciam-bg:{{ b.background_color }};{% endif %}{% if b.surface_color %}--rciam-surface:{{ b.surface_color }};{% endif %}{% if b.text_color %}--rciam-text:{{ b.text_color }};{% endif %}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{% block title %}{{ tenant_name }} — Sign In{% endblock %}</title>
+  <title>{% block title %}{{ brand_name }} — Sign In{% endblock %}</title>
+  {% if b.favicon_url %}<link rel="icon" href="{{ b.favicon_url }}" />{% endif %}
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #f4f6f8; color: #111827; margin: 0; padding: 2rem; }
-    .card { max-width: 420px; margin: 2rem auto; background: #fff; border-radius: 10px; padding: 2rem; box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
-    h1 { font-size: 1.25rem; margin-top: 0; }
-    label { display: block; font-size: 0.875rem; font-weight: 600; margin-top: 1rem; }
-    input { width: 100%; box-sizing: border-box; padding: 0.6rem; margin-top: 0.25rem; border: 1px solid #d1d5db; border-radius: 6px; }
-    button { width: 100%; margin-top: 1.25rem; padding: 0.7rem; background: #2563eb; color: #fff; border: 0; border-radius: 6px; font-weight: 600; cursor: pointer; }
-    button.secondary { background: #4b5563; margin-top: 0.75rem; }
-    .error { background: #fee2e2; color: #991b1b; padding: 0.6rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.875rem; }
-    .ok { background: #dcfce7; color: #166534; padding: 0.6rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.875rem; }
+    :root {
+      --rciam-primary: #2563eb;
+      --rciam-primary-hover: #1d4ed8;
+      --rciam-accent: #4f46e5;
+      --rciam-bg: #f1f5f9;
+      --rciam-surface: #ffffff;
+      --rciam-surface-subtle: #f8fafc;
+      --rciam-text: #0f172a;
+      --rciam-muted: #64748b;
+      --rciam-border: #e2e8f0;
+      --rciam-input-bg: #ffffff;
+      --rciam-input-border: #cbd5e1;
+      --rciam-radius: 12px;
+      --rciam-input-radius: 8px;
+      --rciam-btn-radius: 8px;
+      --rciam-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --rciam-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.08), 0 4px 10px -6px rgba(15, 23, 42, 0.04);
+      --rciam-error-bg: #fef2f2;
+      --rciam-error-text: #991b1b;
+      --rciam-error-border: #fecaca;
+      --rciam-ok-bg: #f0fdf4;
+      --rciam-ok-text: #166534;
+      --rciam-ok-border: #bbf7d0;
+      --rciam-info-bg: #eff6ff;
+      --rciam-info-text: #1e40af;
+      --rciam-info-border: #bfdbfe;
+    }
+
+    html[data-preset="minimal"] {
+      --rciam-primary: #18181b;
+      --rciam-primary-hover: #27272a;
+      --rciam-accent: #52525b;
+      --rciam-bg: #ffffff;
+      --rciam-surface: #ffffff;
+      --rciam-surface-subtle: #fafafa;
+      --rciam-text: #18181b;
+      --rciam-muted: #71717a;
+      --rciam-border: #e4e4e7;
+      --rciam-input-border: #d4d4d8;
+      --rciam-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    }
+
+    html[data-preset="corporate"] {
+      --rciam-primary: #1e40af;
+      --rciam-primary-hover: #1e3a8a;
+      --rciam-accent: #0f766e;
+      --rciam-bg: #f8fafc;
+      --rciam-surface: #ffffff;
+      --rciam-surface-subtle: #f1f5f9;
+      --rciam-text: #0f172a;
+      --rciam-muted: #475569;
+      --rciam-border: #cbd5e1;
+      --rciam-input-border: #94a3b8;
+      --rciam-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+    }
+
+    html[data-radius="sharp"] {
+      --rciam-radius: 4px;
+      --rciam-input-radius: 3px;
+      --rciam-btn-radius: 3px;
+    }
+
+    html[data-radius="pill"] {
+      --rciam-radius: 20px;
+      --rciam-input-radius: 9999px;
+      --rciam-btn-radius: 9999px;
+    }
+
+    html[data-font="sans"] {
+      --rciam-font: "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    html[data-font="serif"] {
+      --rciam-font: Georgia, Cambria, "Times New Roman", Times, serif;
+    }
+
+    html[data-font="mono"] {
+      --rciam-font: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-mode="dark"] {
+      --rciam-bg: #0b1120;
+      --rciam-surface: #111827;
+      --rciam-surface-subtle: #1e293b;
+      --rciam-text: #f8fafc;
+      --rciam-muted: #94a3b8;
+      --rciam-border: #1e293b;
+      --rciam-input-bg: #0f172a;
+      --rciam-input-border: #334155;
+      --rciam-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      --rciam-error-bg: rgba(127, 29, 29, 0.35);
+      --rciam-error-text: #fecaca;
+      --rciam-error-border: rgba(248, 113, 113, 0.35);
+      --rciam-ok-bg: rgba(20, 83, 45, 0.35);
+      --rciam-ok-text: #bbf7d0;
+      --rciam-ok-border: rgba(74, 222, 128, 0.35);
+      --rciam-info-bg: rgba(30, 58, 138, 0.35);
+      --rciam-info-text: #bfdbfe;
+      --rciam-info-border: rgba(96, 165, 250, 0.35);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      html[data-mode="auto"] {
+        --rciam-bg: #0b1120;
+        --rciam-surface: #111827;
+        --rciam-surface-subtle: #1e293b;
+        --rciam-text: #f8fafc;
+        --rciam-muted: #94a3b8;
+        --rciam-border: #1e293b;
+        --rciam-input-bg: #0f172a;
+        --rciam-input-border: #334155;
+        --rciam-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+        --rciam-error-bg: rgba(127, 29, 29, 0.35);
+        --rciam-error-text: #fecaca;
+        --rciam-error-border: rgba(248, 113, 113, 0.35);
+        --rciam-ok-bg: rgba(20, 83, 45, 0.35);
+        --rciam-ok-text: #bbf7d0;
+        --rciam-ok-border: rgba(74, 222, 128, 0.35);
+        --rciam-info-bg: rgba(30, 58, 138, 0.35);
+        --rciam-info-text: #bfdbfe;
+        --rciam-info-border: rgba(96, 165, 250, 0.35);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      font-family: var(--rciam-font);
+      background: var(--rciam-bg);
+      color: var(--rciam-text);
+      margin: 0;
+      min-height: 100vh;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .rciam-shell {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem 1rem;
+    }
+
+    .rciam-brand-panel {
+      display: none;
+    }
+
+    .rciam-main-panel {
+      width: 100%;
+      max-width: 440px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .rciam-brand-header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      margin-bottom: 1.25rem;
+    }
+
+    .rciam-logo-img {
+      max-height: 44px;
+      max-width: 180px;
+      object-fit: contain;
+      margin-bottom: 0.65rem;
+    }
+
+    .rciam-monogram {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--rciam-primary), var(--rciam-accent));
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1.25rem;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.65rem;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    }
+
+    .rciam-brand-name {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--rciam-text);
+    }
+
+    .rciam-brand-tagline {
+      font-size: 0.85rem;
+      color: var(--rciam-muted);
+      margin-top: 0.2rem;
+    }
+
+    .card {
+      width: 100%;
+      background: var(--rciam-surface);
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-radius);
+      padding: 2rem;
+      box-shadow: var(--rciam-shadow);
+    }
+
+    html[data-layout="split_screen"] .rciam-shell {
+      padding: 0;
+      flex-direction: row;
+      align-items: stretch;
+      justify-content: stretch;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 3rem;
+      width: 44%;
+      background: linear-gradient(145deg, var(--rciam-primary), var(--rciam-accent));
+      color: #ffffff;
+      position: relative;
+      overflow: hidden;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 20% 20%, rgba(255,255,255,0.14), transparent 55%),
+                  radial-gradient(circle at 80% 80%, rgba(0,0,0,0.18), transparent 55%);
+      pointer-events: none;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel-inner {
+      position: relative;
+      z-index: 1;
+      max-width: 380px;
+      margin: 0 auto;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel .rciam-monogram {
+      background: rgba(255, 255, 255, 0.18);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      width: 56px;
+      height: 56px;
+      font-size: 1.4rem;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel .rciam-brand-name {
+      color: #ffffff;
+      font-size: 1.75rem;
+      line-height: 1.2;
+    }
+
+    html[data-layout="split_screen"] .rciam-brand-panel .rciam-brand-tagline {
+      color: rgba(255, 255, 255, 0.88);
+      font-size: 1rem;
+      margin-top: 0.6rem;
+    }
+
+    html[data-layout="split_screen"] .rciam-main-panel {
+      width: 56%;
+      max-width: none;
+      justify-content: center;
+      padding: 2.5rem 1.5rem;
+    }
+
+    html[data-layout="split_screen"] .rciam-main-panel .card {
+      max-width: 440px;
+    }
+
+    html[data-layout="split_screen"] .rciam-main-panel .rciam-brand-header {
+      display: none;
+    }
+
+    @media (max-width: 860px) {
+      html[data-layout="split_screen"] .rciam-shell {
+        flex-direction: column;
+        padding: 1.5rem 1rem;
+        justify-content: center;
+      }
+      html[data-layout="split_screen"] .rciam-brand-panel {
+        display: none;
+      }
+      html[data-layout="split_screen"] .rciam-main-panel {
+        width: 100%;
+        padding: 0;
+      }
+      html[data-layout="split_screen"] .rciam-main-panel .rciam-brand-header {
+        display: flex;
+      }
+    }
+
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      margin: 0 0 0.35rem 0;
+      color: var(--rciam-text);
+    }
+
+    .rciam-subtitle {
+      font-size: 0.9rem;
+      color: var(--rciam-muted);
+      margin: 0 0 1.25rem 0;
+    }
+
+    label {
+      display: block;
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-top: 1rem;
+      color: var(--rciam-text);
+    }
+
+    input, select {
+      width: 100%;
+      padding: 0.65rem 0.8rem;
+      margin-top: 0.35rem;
+      background: var(--rciam-input-bg);
+      color: var(--rciam-text);
+      border: 1px solid var(--rciam-input-border);
+      border-radius: var(--rciam-input-radius);
+      font-family: inherit;
+      font-size: 0.95rem;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input:focus, select:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
+      outline: none;
+      border-color: var(--rciam-primary);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--rciam-primary) 22%, transparent);
+    }
+
+    .rciam-pw-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      margin-top: 0.35rem;
+    }
+
+    .rciam-pw-wrap input {
+      margin-top: 0;
+      padding-right: 2.75rem;
+    }
+
+    .rciam-pw-toggle {
+      position: absolute;
+      right: 0.45rem;
+      top: 50%;
+      transform: translateY(-50%);
+      width: auto;
+      margin: 0;
+      padding: 0.3rem;
+      background: transparent;
+      color: var(--rciam-muted);
+      border: 0;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .rciam-pw-toggle:hover {
+      color: var(--rciam-text);
+      background: var(--rciam-surface-subtle);
+    }
+
+    button {
+      width: 100%;
+      margin-top: 1.25rem;
+      padding: 0.72rem 1rem;
+      background: var(--rciam-primary);
+      color: #ffffff;
+      border: 1px solid transparent;
+      border-radius: var(--rciam-btn-radius);
+      font-family: inherit;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s ease, opacity 0.15s ease, transform 0.05s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--rciam-primary-hover);
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    button.secondary {
+      background: var(--rciam-surface-subtle);
+      color: var(--rciam-text);
+      border: 1px solid var(--rciam-border);
+      margin-top: 0.75rem;
+    }
+
+    button.secondary:hover:not(:disabled) {
+      background: var(--rciam-border);
+    }
+
+    button.btn-inline {
+      width: auto;
+      margin-top: 0;
+      padding: 0.38rem 0.7rem;
+      font-size: 0.8rem;
+      white-space: nowrap;
+    }
+
+    .rciam-btn-row {
+      display: flex;
+      gap: 0.75rem;
+      margin-top: 1.25rem;
+    }
+
+    .rciam-btn-row button {
+      margin-top: 0;
+      flex: 1;
+    }
+
+    .alert, .error, .ok, .info {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.6rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: var(--rciam-input-radius);
+      margin-bottom: 1rem;
+      font-size: 0.875rem;
+      border: 1px solid transparent;
+    }
+
+    .error {
+      background: var(--rciam-error-bg);
+      color: var(--rciam-error-text);
+      border-color: var(--rciam-error-border);
+    }
+
+    .ok {
+      background: var(--rciam-ok-bg);
+      color: var(--rciam-ok-text);
+      border-color: var(--rciam-ok-border);
+    }
+
+    .info {
+      background: var(--rciam-info-bg);
+      color: var(--rciam-info-text);
+      border-color: var(--rciam-info-border);
+    }
+
+    .rciam-alert-icon {
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      margin-top: 1px;
+    }
+
+    .rciam-divider {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 1.25rem 0 0.85rem;
+      color: var(--rciam-muted);
+      font-size: 0.8rem;
+    }
+
+    .rciam-divider::before, .rciam-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--rciam-border);
+    }
+
+    .rciam-idp-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      text-decoration: none;
+      margin-top: 0.5rem;
+      padding: 0.65rem 0.9rem;
+      background: var(--rciam-surface);
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-btn-radius);
+      color: var(--rciam-text);
+      font-weight: 600;
+      font-size: 0.9rem;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .rciam-idp-btn:hover {
+      background: var(--rciam-surface-subtle);
+      border-color: var(--rciam-input-border);
+    }
+
+    .rciam-link {
+      color: var(--rciam-primary);
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .rciam-link:hover {
+      text-decoration: underline;
+    }
+
+    .rciam-text-center {
+      text-align: center;
+      margin-top: 1.1rem;
+      font-size: 0.875rem;
+      color: var(--rciam-muted);
+    }
+
+    .rciam-panel {
+      background: var(--rciam-surface-subtle);
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-input-radius);
+      padding: 0.85rem;
+      margin: 1rem 0;
+    }
+
+    .rciam-qr-box {
+      display: flex;
+      justify-content: center;
+      margin: 1rem 0;
+      padding: 0.85rem;
+      background: #ffffff;
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-input-radius);
+    }
+
+    .rciam-copy-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-top: 0.45rem;
+    }
+
+    .rciam-code-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.82rem;
+      word-break: break-all;
+      background: var(--rciam-input-bg);
+      color: var(--rciam-text);
+      padding: 0.4rem 0.55rem;
+      border: 1px solid var(--rciam-border);
+      border-radius: 6px;
+      flex: 1;
+      margin: 0;
+      white-space: pre-wrap;
+    }
+
+    .rciam-scope-list {
+      list-style: none;
+      padding: 0;
+      margin: 0.85rem 0 1.25rem;
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-input-radius);
+      overflow: hidden;
+    }
+
+    .rciam-scope-item {
+      padding: 0.65rem 0.85rem;
+      background: var(--rciam-surface-subtle);
+      border-bottom: 1px solid var(--rciam-border);
+      font-size: 0.875rem;
+    }
+
+    .rciam-scope-item:last-child {
+      border-bottom: 0;
+    }
+
+    .rciam-scope-name {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-weight: 600;
+      color: var(--rciam-text);
+    }
+
+    .rciam-scope-desc {
+      color: var(--rciam-muted);
+      font-size: 0.82rem;
+      margin-top: 0.15rem;
+    }
+
+    .rciam-footer {
+      width: 100%;
+      max-width: 440px;
+      margin-top: 1.25rem;
+      text-align: center;
+      font-size: 0.78rem;
+      color: var(--rciam-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+
+    .rciam-footer-links {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+
+    .rciam-footer a {
+      color: var(--rciam-muted);
+      text-decoration: none;
+    }
+
+    .rciam-footer a:hover {
+      color: var(--rciam-text);
+      text-decoration: underline;
+    }
+
+    details.rciam-details {
+      margin-top: 1rem;
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-input-radius);
+      padding: 0.6rem 0.85rem;
+      background: var(--rciam-surface-subtle);
+      font-size: 0.85rem;
+    }
+
+    details.rciam-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--rciam-text);
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    {% block content %}{% endblock %}
+  <div class="rciam-shell">
+    <aside class="rciam-brand-panel" aria-label="Brand information">
+      <div class="rciam-brand-panel-inner">
+        {% if b.logo_url %}
+        <img class="rciam-logo-img" src="{{ b.logo_url }}" alt="{{ b.logo_alt | default(brand_name) }}" />
+        {% else %}
+        <div class="rciam-monogram" aria-hidden="true">{{ brand_name[:1] | upper }}</div>
+        {% endif %}
+        <div class="rciam-brand-name">{{ brand_name }}</div>
+        {% if b.tagline %}<div class="rciam-brand-tagline">{{ b.tagline }}</div>{% endif %}
+      </div>
+    </aside>
+
+    <main class="rciam-main-panel">
+      <div class="rciam-brand-header">
+        {% if b.logo_url %}
+        <img class="rciam-logo-img" src="{{ b.logo_url }}" alt="{{ b.logo_alt | default(brand_name) }}" />
+        {% else %}
+        <div class="rciam-monogram" aria-hidden="true">{{ brand_name[:1] | upper }}</div>
+        {% endif %}
+        <div class="rciam-brand-name">{{ brand_name }}</div>
+        {% if b.tagline %}<div class="rciam-brand-tagline">{{ b.tagline }}</div>{% endif %}
+      </div>
+
+      <div class="card">
+        {% block content %}{% endblock %}
+      </div>
+
+      {% if b.support_url or b.privacy_url or b.terms_url or b.footer_text %}
+      <footer class="rciam-footer">
+        {% if b.support_url or b.privacy_url or b.terms_url %}
+        <div class="rciam-footer-links">
+          {% if b.support_url %}<a href="{{ b.support_url }}" target="_blank" rel="noopener noreferrer">Support</a>{% endif %}
+          {% if b.privacy_url %}<a href="{{ b.privacy_url }}" target="_blank" rel="noopener noreferrer">Privacy</a>{% endif %}
+          {% if b.terms_url %}<a href="{{ b.terms_url }}" target="_blank" rel="noopener noreferrer">Terms</a>{% endif %}
+        </div>
+        {% endif %}
+        {% if b.footer_text %}<div>{{ b.footer_text }}</div>{% endif %}
+      </footer>
+      {% endif %}
+    </main>
   </div>
+  <script>
+  function togglePassword(inputId, btn) {
+    const input = document.getElementById(inputId);
+    if (!input) return;
+    const isHidden = input.type === 'password';
+    input.type = isHidden ? 'text' : 'password';
+    btn.setAttribute('aria-pressed', isHidden ? 'true' : 'false');
+    btn.setAttribute('aria-label', isHidden ? 'Hide password' : 'Show password');
+    btn.innerHTML = isHidden
+      ? '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>'
+      : '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+  }
+  </script>
 </body>
 </html>
 "#;
@@ -33,32 +723,45 @@ const BASE_HTML: &str = r#"<!DOCTYPE html>
 const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Sign in to {{ tenant_name }}</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<p class="rciam-subtitle">Enter your credentials to continue.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if show_password is not defined or show_password %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/login/form">
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
   <label for="email">Email</label>
-  <input id="email" name="email" type="email" required autocomplete="username webauthn" />
+  <input id="email" name="email" type="email" required autocomplete="username webauthn" placeholder="you@example.com" />
   <label for="password">Password</label>
-  <input id="password" name="password" type="password" required autocomplete="current-password" />
+  <div class="rciam-pw-wrap">
+    <input id="password" name="password" type="password" required autocomplete="current-password" />
+    <button type="button" class="rciam-pw-toggle" aria-label="Show password" aria-pressed="false" onclick="togglePassword('password', this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </div>
   <button type="submit">Sign In</button>
 </form>
+{% endif %}
+{% if show_passkey is not defined or show_passkey %}
+{% if show_password is not defined or show_password %}<div class="rciam-divider">or</div>{% endif %}
 <button type="button" class="secondary" onclick="signInWithPasskey()">Sign in with Passkey</button>
-{% if self_registration_enabled %}
-<p style="text-align:center;margin-top:1rem;font-size:0.875rem;">
-  Don't have an account?
-  <a href="/t/{{ tenant_slug }}/auth/register?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Create an account</a>
-</p>
 {% endif %}
 {% if idps %}
-<div style="margin-top:1.25rem;border-top:1px solid #e5e7eb;padding-top:1rem;">
-  <div style="font-size:0.8rem;color:#6b7280;margin-bottom:0.5rem;">Or continue with</div>
-  {% for idp in idps %}
-  <a href="/t/{{ tenant_slug }}/federation/{{ idp.protocol }}/{{ idp.slug }}/login?{{ return_to_encoded | default('') }}"
-     style="display:block;text-align:center;text-decoration:none;margin-top:0.5rem;padding:0.65rem;border:1px solid #d1d5db;border-radius:6px;color:#111827;font-weight:600;font-size:0.9rem;">
-    {{ idp.display_name }}
-  </a>
-  {% endfor %}
-</div>
+<div class="rciam-divider">Or continue with</div>
+{% for idp in idps %}
+<a href="/t/{{ tenant_slug }}/federation/{{ idp.protocol }}/{{ idp.slug }}/login?{{ return_to_encoded | default('') }}" class="rciam-idp-btn">
+  {{ idp.display_name }}
+</a>
+{% endfor %}
+{% endif %}
+{% if self_registration_enabled %}
+<p class="rciam-text-center">
+  Don't have an account?
+  <a href="/t/{{ tenant_slug }}/auth/register?{{ return_to_encoded | default('') }}" class="rciam-link">Create an account</a>
+</p>
 {% endif %}
 <script>
 async function signInWithPasskey() {
@@ -85,15 +788,142 @@ async function signInWithPasskey() {
 const MFA_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Two-Factor Verification</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<p class="rciam-subtitle">Enter the verification code to finish signing in.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if email_otp_sent %}
+<div class="info" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+  <span>A one-time verification code has been sent to your email.</span>
+</div>
+{% endif %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/mfa/verify">
   <input type="hidden" name="pending_id" value="{{ pending_id }}" />
+  {% if flow_session_id %}<input type="hidden" name="flow_session_id" value="{{ flow_session_id }}" />{% endif %}
+  {% if node_id %}<input type="hidden" name="node_id" value="{{ node_id }}" />{% endif %}
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
   <label for="method">Method</label>
   <input id="method" name="method" value="{{ method | default('totp') }}" />
   <label for="code">6-digit Code</label>
-  <input id="code" name="code" type="text" inputmode="numeric" required autofocus />
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus placeholder="000000" />
   <button type="submit">Verify</button>
+</form>
+{% endblock %}
+"#;
+
+const MFA_ENROLL_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>Set Up Two-Factor Authentication</h1>
+<p class="rciam-subtitle">Protect your account with an authenticator app.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if otpauth_uri %}
+  {% if qr_svg %}
+  <p style="font-size:0.9rem;color:var(--rciam-muted);margin:0 0 0.5rem;">Scan this QR code with your authenticator app:</p>
+  <div class="rciam-qr-box">
+    {{ qr_svg | safe }}
+  </div>
+  {% endif %}
+  <div class="rciam-panel">
+    <div style="font-size:0.8rem;font-weight:600;color:var(--rciam-text);margin-bottom:0.4rem;">Manual entry</div>
+    {% if totp_secret %}
+    <div class="rciam-copy-row">
+      <code id="totp-secret" class="rciam-code-box">{{ totp_secret }}</code>
+      <button type="button" class="secondary btn-inline" onclick="copyEnrollValue('totp-secret', this)">Copy Key</button>
+    </div>
+    {% endif %}
+    <div class="rciam-copy-row">
+      <pre id="otpauth-uri" class="rciam-code-box">{{ otpauth_uri }}</pre>
+      <button type="button" class="secondary btn-inline" onclick="copyEnrollValue('otpauth-uri', this)">Copy URI</button>
+    </div>
+  </div>
+{% endif %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/mfa/enroll">
+  <input type="hidden" name="flow_session_id" value="{{ flow_session_id | default('') }}" />
+  <input type="hidden" name="node_id" value="{{ node_id | default('') }}" />
+  <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
+  <label for="code">6-digit Code</label>
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus placeholder="000000" />
+  <button type="submit">Confirm Enrollment</button>
+</form>
+<script>
+function copyEnrollValue(elementId, btn) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const text = (el.textContent || '').trim();
+  const done = () => {
+    const prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = prev; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); } catch (_) {}
+  document.body.removeChild(ta);
+}
+</script>
+{% endblock %}
+"#;
+
+const CUSTOM_STEP_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>{{ title | default('Additional Verification') }}</h1>
+<p class="rciam-subtitle">Please complete the requested information below.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/flow/custom">
+  <input type="hidden" name="flow_session_id" value="{{ flow_session_id | default('') }}" />
+  <input type="hidden" name="node_id" value="{{ node_id | default('') }}" />
+  <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
+  {% for field in prompt_fields %}
+  <label for="{{ field.name }}">{{ field.label | default(field.name) }}</label>
+  <input id="{{ field.name }}" name="{{ field.name }}" type="{{ field.kind | default('text') }}" />
+  {% endfor %}
+  <button type="submit">Continue</button>
+</form>
+{% endblock %}
+"#;
+
+const IDENTIFIER_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>Sign in to {{ tenant_name }}</h1>
+<p class="rciam-subtitle">Enter your email address to continue.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/login/form">
+  <input type="hidden" name="flow_session_id" value="{{ flow_session_id | default('') }}" />
+  <input type="hidden" name="node_id" value="{{ node_id | default('') }}" />
+  <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
+  <label for="email">Email</label>
+  <input id="email" name="email" type="email" required autofocus autocomplete="username" placeholder="you@example.com" />
+  <button type="submit">Continue</button>
 </form>
 {% endblock %}
 "#;
@@ -101,55 +931,134 @@ const MFA_HTML: &str = r#"{% extends "base.html" %}
 const ACCOUNT_PASSWORD_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Change Password ({{ tenant_name }})</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
-{% if message %}<div class="ok">{{ message }}</div>{% endif %}
+<p class="rciam-subtitle">Choose a strong password for your account.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if message %}
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+{% endif %}
 <form method="post" action="/t/{{ tenant_slug }}/account/password">
   <label for="current_password">Current Password</label>
-  <input id="current_password" name="current_password" type="password" required />
+  <div class="rciam-pw-wrap">
+    <input id="current_password" name="current_password" type="password" required autocomplete="current-password" />
+    <button type="button" class="rciam-pw-toggle" aria-label="Show password" aria-pressed="false" onclick="togglePassword('current_password', this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </div>
   <label for="new_password">New Password (min 8 chars)</label>
-  <input id="new_password" name="new_password" type="password" minlength="8" required />
+  <div class="rciam-pw-wrap">
+    <input id="new_password" name="new_password" type="password" minlength="8" required autocomplete="new-password" />
+    <button type="button" class="rciam-pw-toggle" aria-label="Show password" aria-pressed="false" onclick="togglePassword('new_password', this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </div>
   <button type="submit">Update Password</button>
 </form>
+<p class="rciam-text-center">
+  <a href="/t/{{ tenant_slug }}/account/security" class="rciam-link">Back to Account Security</a>
+</p>
 {% endblock %}
 "#;
 
 const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Account Security ({{ tenant_name }})</h1>
-{% if message %}<div class="ok">{{ message }}</div>{% endif %}
+<p class="rciam-subtitle">Manage your two-factor authentication and password settings.</p>
+{% if message %}
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+{% endif %}
 {% if otpauth_uri %}
-  <p>Scan or import this TOTP URI into your authenticator app:</p>
-  <code>{{ otpauth_uri }}</code>
+  {% if qr_svg %}
+  <p style="font-size:0.9rem;color:var(--rciam-muted);margin:0 0 0.5rem;">Scan this QR code with your authenticator app:</p>
+  <div class="rciam-qr-box">
+    {{ qr_svg | safe }}
+  </div>
+  {% endif %}
+  <div class="rciam-panel">
+    <div style="font-size:0.8rem;font-weight:600;color:var(--rciam-text);margin-bottom:0.4rem;">Manual entry</div>
+    {% if secret %}
+    <div class="rciam-copy-row">
+      <code id="totp-secret" class="rciam-code-box">{{ secret }}</code>
+      <button type="button" class="secondary btn-inline" onclick="copyEnrollValue('totp-secret', this)">Copy Key</button>
+    </div>
+    {% endif %}
+    <div class="rciam-copy-row">
+      <pre id="otpauth-uri" class="rciam-code-box">{{ otpauth_uri }}</pre>
+      <button type="button" class="secondary btn-inline" onclick="copyEnrollValue('otpauth-uri', this)">Copy URI</button>
+    </div>
+  </div>
   <form method="post" action="/t/{{ tenant_slug }}/account/mfa/totp/confirm">
     <label for="code">Verification Code</label>
-    <input id="code" name="code" type="text" required />
+    <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="000000" />
     <button type="submit">Confirm TOTP</button>
   </form>
+  <script>
+  function copyEnrollValue(elementId, btn) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    const text = (el.textContent || '').trim();
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = prev; }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {});
+    }
+  }
+  </script>
 {% else %}
   <form method="post" action="/t/{{ tenant_slug }}/account/mfa/totp/start">
     <button type="submit">Enroll Authenticator App (TOTP)</button>
   </form>
 {% endif %}
-<p><a href="/t/{{ tenant_slug }}/account/password">Change Password</a></p>
+<p class="rciam-text-center">
+  <a href="/t/{{ tenant_slug }}/account/password" class="rciam-link">Change Password</a>
+</p>
 {% endblock %}
 "#;
 
 const DEVICE_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Authorize Device ({{ tenant_name }})</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
-{% if message %}<div class="ok">{{ message }}</div>{% endif %}
+<p class="rciam-subtitle">Confirm the code shown on your device.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if message %}
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+{% endif %}
 {% if scopes %}
-<p style="font-size:0.9rem;color:#374151;">Requested permissions:</p>
-<ul style="font-size:0.875rem;color:#111827;padding-left:1.25rem;">
-  {% for sc in scopes %}<li><code>{{ sc }}</code></li>{% endfor %}
+<p style="font-size:0.875rem;color:var(--rciam-muted);margin:0 0 0.5rem;">Requested permissions:</p>
+<ul class="rciam-scope-list">
+  {% for sc in scopes %}
+  <li class="rciam-scope-item"><span class="rciam-scope-name">{{ sc }}</span></li>
+  {% endfor %}
 </ul>
 {% endif %}
 <form method="post" action="/t/{{ tenant_slug }}/oauth/device">
   <label for="user_code">Device Code</label>
-  <input id="user_code" name="user_code" type="text" value="{{ user_code | default('') }}" required />
-  <button type="submit" name="decision" value="approve">Approve Device</button>
-  <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+  <input id="user_code" name="user_code" type="text" value="{{ user_code | default('') }}" required autocomplete="off" style="text-transform:uppercase;letter-spacing:0.08em;font-weight:600;" />
+  <div class="rciam-btn-row">
+    <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+    <button type="submit" name="decision" value="approve">Approve Device</button>
+  </div>
 </form>
 {% endblock %}
 "#;
@@ -157,13 +1066,16 @@ const DEVICE_HTML: &str = r#"{% extends "base.html" %}
 const CONSENT_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Authorize {{ client_name }}</h1>
-<p style="font-size:0.9rem;color:#374151;">
+<p class="rciam-subtitle">
   <strong>{{ client_name }}</strong> (<code>{{ client_id }}</code>) is requesting access to your
-  <strong>{{ tenant_name }}</strong> account with the following scopes:
+  <strong>{{ tenant_name }}</strong> account.
 </p>
-<ul style="font-size:0.875rem;color:#111827;padding-left:1.25rem;margin-bottom:1.25rem;">
+<ul class="rciam-scope-list">
   {% for sc in scopes %}
-  <li><code>{{ sc.name }}</code>{% if sc.description %} — {{ sc.description }}{% endif %}</li>
+  <li class="rciam-scope-item">
+    <div class="rciam-scope-name">{{ sc.name }}</div>
+    {% if sc.description %}<div class="rciam-scope-desc">{{ sc.description }}</div>{% endif %}
+  </li>
   {% endfor %}
 </ul>
 <form method="post" action="/t/{{ tenant_slug }}/oauth/consent">
@@ -175,8 +1087,10 @@ const CONSENT_HTML: &str = r#"{% extends "base.html" %}
   {% if code_challenge %}<input type="hidden" name="code_challenge" value="{{ code_challenge }}" />{% endif %}
   {% if dpop_jkt %}<input type="hidden" name="dpop_jkt" value="{{ dpop_jkt }}" />{% endif %}
   {% if resources_joined %}<input type="hidden" name="resources" value="{{ resources_joined }}" />{% endif %}
-  <button type="submit" name="decision" value="approve">Allow</button>
-  <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+  <div class="rciam-btn-row">
+    <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
+    <button type="submit" name="decision" value="approve">Allow</button>
+  </div>
 </form>
 {% endblock %}
 "#;
@@ -185,15 +1099,24 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
 {% block title %}{{ tenant_name }} — Create Account{% endblock %}
 {% block content %}
 <h1>Create your {{ tenant_name }} account</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<p class="rciam-subtitle">Fill in your details to get started.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
 {% if message %}
-<div class="ok">{{ message }}</div>
-<p style="font-size:0.875rem;color:#374151;">
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+<p class="rciam-text-center">
   Didn't receive an email?
-  <a href="/t/{{ tenant_slug }}/auth/verify-email?{{ return_to_encoded | default('') }}" style="color:#2563eb;">Resend verification email</a>
+  <a href="/t/{{ tenant_slug }}/auth/verify-email?{{ return_to_encoded | default('') }}" class="rciam-link">Resend verification email</a>
 </p>
-<p style="font-size:0.875rem;">
-  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;">Back to Sign In</a>
+<p class="rciam-text-center">
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" class="rciam-link">Back to Sign In</a>
 </p>
 {% else %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/register/form" id="registerForm">
@@ -219,8 +1142,8 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
   <label for="preferred_username">Preferred Username</label>
   <input id="preferred_username" name="preferred_username" type="text" autocomplete="username" />
 
-  <details style="margin-top:0.85rem;font-size:0.85rem;">
-    <summary style="cursor:pointer;color:#374151;font-weight:600;">Additional OIDC Profile Details (optional)</summary>
+  <details class="rciam-details">
+    <summary>Additional OIDC Profile Details (optional)</summary>
     <label for="middle_name">Middle Name</label>
     <input id="middle_name" name="middle_name" type="text" autocomplete="additional-name" />
     <label for="nickname">Nickname</label>
@@ -242,24 +1165,34 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
   </details>
 
   <label for="password">Password *</label>
-  <input id="password" name="password" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
+  <div class="rciam-pw-wrap">
+    <input id="password" name="password" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
+    <button type="button" class="rciam-pw-toggle" aria-label="Show password" aria-pressed="false" onclick="togglePassword('password', this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </div>
 
-  <div id="pwRules" style="margin-top:0.5rem;padding:0.65rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;font-size:0.8rem;">
-    <div style="font-weight:600;margin-bottom:0.35rem;color:#374151;">Password requirements:</div>
-    <div id="rule-length" style="color:#6b7280;">• At least {{ password_policy.min_length }} characters (max {{ password_policy.max_length }})</div>
-    {% if password_policy.require_uppercase %}<div id="rule-upper" style="color:#6b7280;">• At least one uppercase letter (A-Z)</div>{% endif %}
-    {% if password_policy.require_lowercase %}<div id="rule-lower" style="color:#6b7280;">• At least one lowercase letter (a-z)</div>{% endif %}
-    {% if password_policy.require_digit %}<div id="rule-digit" style="color:#6b7280;">• At least one digit (0-9)</div>{% endif %}
-    {% if password_policy.require_special %}<div id="rule-special" style="color:#6b7280;">• At least one special character</div>{% endif %}
-    {% if password_policy.disallow_email_substring %}<div id="rule-email" style="color:#6b7280;">• Must not contain your email address</div>{% endif %}
+  <div id="pwRules" class="rciam-panel" style="font-size:0.8rem;margin:0.65rem 0 0;">
+    <div style="font-weight:600;margin-bottom:0.35rem;color:var(--rciam-text);">Password requirements:</div>
+    <div id="rule-length" style="color:var(--rciam-muted);">• At least {{ password_policy.min_length }} characters (max {{ password_policy.max_length }})</div>
+    {% if password_policy.require_uppercase %}<div id="rule-upper" style="color:var(--rciam-muted);">• At least one uppercase letter (A-Z)</div>{% endif %}
+    {% if password_policy.require_lowercase %}<div id="rule-lower" style="color:var(--rciam-muted);">• At least one lowercase letter (a-z)</div>{% endif %}
+    {% if password_policy.require_digit %}<div id="rule-digit" style="color:var(--rciam-muted);">• At least one digit (0-9)</div>{% endif %}
+    {% if password_policy.require_special %}<div id="rule-special" style="color:var(--rciam-muted);">• At least one special character</div>{% endif %}
+    {% if password_policy.disallow_email_substring %}<div id="rule-email" style="color:var(--rciam-muted);">• Must not contain your email address</div>{% endif %}
   </div>
 
   <label for="password_confirm">Confirm Password *</label>
-  <input id="password_confirm" name="password_confirm" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
-  <div id="pwMatchMsg" style="font-size:0.8rem;margin-top:0.25rem;"></div>
+  <div class="rciam-pw-wrap">
+    <input id="password_confirm" name="password_confirm" type="password" required autocomplete="new-password" oninput="updatePasswordFeedback()" />
+    <button type="button" class="rciam-pw-toggle" aria-label="Show password" aria-pressed="false" onclick="togglePassword('password_confirm', this)">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+    </button>
+  </div>
+  <div id="pwMatchMsg" style="font-size:0.8rem;margin-top:0.3rem;"></div>
 
   {% if captcha_enabled %}
-  <div style="margin-top:1rem;padding:0.75rem;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;">
+  <div class="rciam-panel">
     {% if captcha_provider == "builtin" %}
       <input type="hidden" name="captcha_token" value="{{ captcha_token | default('') }}" />
       <label for="captcha_response" style="margin-top:0;">Security Check: {{ captcha_question }}</label>
@@ -279,9 +1212,9 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
 
   <button type="submit" id="submitBtn">Create Account</button>
 </form>
-<p style="text-align:center;margin-top:1rem;font-size:0.875rem;">
+<p class="rciam-text-center">
   Already have an account?
-  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Sign In</a>
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" class="rciam-link">Sign In</a>
 </p>
 <script>
 const PW_POLICY = {
@@ -298,7 +1231,7 @@ function setRuleState(id, ok) {
   if (!el) return true;
   const text = el.textContent.replace(/^[✓✗•]\s*/, '');
   el.textContent = (ok ? '✓ ' : '✗ ') + text;
-  el.style.color = ok ? '#166534' : '#991b1b';
+  el.style.color = ok ? 'var(--rciam-ok-text)' : 'var(--rciam-error-text)';
   return ok;
 }
 function updatePasswordFeedback() {
@@ -323,7 +1256,7 @@ function updatePasswordFeedback() {
   if (confirm.length > 0) {
     const matches = pw === confirm;
     matchEl.textContent = matches ? '✓ Passwords match' : '✗ Passwords do not match';
-    matchEl.style.color = matches ? '#166534' : '#991b1b';
+    matchEl.style.color = matches ? 'var(--rciam-ok-text)' : 'var(--rciam-error-text)';
     allOk = allOk && matches;
   } else {
     matchEl.textContent = '';
@@ -343,18 +1276,27 @@ const VERIFY_EMAIL_HTML: &str = r#"{% extends "base.html" %}
 {% block title %}{{ tenant_name }} — Verify Email{% endblock %}
 {% block content %}
 <h1>Email Verification ({{ tenant_name }})</h1>
-{% if error %}<div class="error">{{ error }}</div>{% endif %}
+<p class="rciam-subtitle">Verify your email address to activate your account.</p>
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
 {% if message %}
-<div class="ok">{{ message }}</div>
-<p style="font-size:0.875rem;">
-  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" style="color:#2563eb;font-weight:600;">Continue to Sign In</a>
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+<p class="rciam-text-center">
+  <a href="/t/{{ tenant_slug }}/auth/login?{{ return_to_encoded | default('') }}" class="rciam-link">Continue to Sign In</a>
 </p>
 {% endif %}
 {% if show_resend %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/verify-email/resend">
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
   <label for="email">Resend verification email</label>
-  <input id="email" name="email" type="email" required placeholder="you@example.com" />
+  <input id="email" name="email" type="email" required placeholder="you@example.com" autocomplete="email" />
   <button type="submit">Send Verification Link</button>
 </form>
 {% endif %}
@@ -385,6 +1327,26 @@ impl TemplateEngine {
         template_name: &str,
         ctx: Value,
     ) -> Result<String, DomainError> {
+        self.render_inner(tenant_slug, None, template_name, ctx)
+    }
+
+    pub fn render_with_branding(
+        &self,
+        tenant_slug: &str,
+        branding: &TenantBranding,
+        template_name: &str,
+        ctx: Value,
+    ) -> Result<String, DomainError> {
+        self.render_inner(tenant_slug, Some(branding), template_name, ctx)
+    }
+
+    fn render_inner(
+        &self,
+        tenant_slug: &str,
+        branding: Option<&TenantBranding>,
+        template_name: &str,
+        ctx: Value,
+    ) -> Result<String, DomainError> {
         let mut env = Environment::new();
         env.set_auto_escape_callback(|name| {
             if name.ends_with(".html") {
@@ -393,11 +1355,17 @@ impl TemplateEngine {
                 minijinja::AutoEscape::None
             }
         });
+        if let Some(b) = branding {
+            env.add_global("branding", Value::from_serialize(b));
+        }
 
         let builtins = [
             ("base.html", BASE_HTML),
             ("login.html", LOGIN_HTML),
             ("mfa.html", MFA_HTML),
+            ("mfa_enroll.html", MFA_ENROLL_HTML),
+            ("custom_step.html", CUSTOM_STEP_HTML),
+            ("identifier.html", IDENTIFIER_HTML),
             ("account_password.html", ACCOUNT_PASSWORD_HTML),
             ("account_security.html", ACCOUNT_SECURITY_HTML),
             ("device.html", DEVICE_HTML),
@@ -455,5 +1423,159 @@ mod tests {
             .unwrap();
         assert!(html.contains("Sign in to Dev &lt;script&gt;alert(1)&lt;"));
         assert!(!html.contains("<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn renders_branding_tokens_and_presets() {
+        let engine = TemplateEngine::new(None);
+        let html = engine
+            .render(
+                "acme",
+                "login.html",
+                context! {
+                    tenant_slug => "acme",
+                    tenant_name => "Acme Corp",
+                    branding => context! {
+                        display_name => "Acme Identity",
+                        tagline => "Zero-trust access for everyone",
+                        favicon_url => "https://acme.example/favicon.ico",
+                        logo_url => "https://acme.example/logo.svg",
+                        logo_alt => "Acme Logo",
+                        support_url => "https://acme.example/support",
+                        privacy_url => "https://acme.example/privacy",
+                        terms_url => "https://acme.example/terms",
+                        footer_text => "© 2026 Acme Corp",
+                        preset => "corporate",
+                        color_mode => "dark",
+                        layout => "split_screen",
+                        border_radius => "pill",
+                        font_family => "serif",
+                        primary_color => "#123456",
+                        accent_color => "#654321",
+                    },
+                },
+            )
+            .unwrap();
+        assert!(html.contains(r#"data-preset="corporate""#));
+        assert!(html.contains(r#"data-mode="dark""#));
+        assert!(html.contains(r#"data-layout="split_screen""#));
+        assert!(html.contains(r#"data-radius="pill""#));
+        assert!(html.contains(r#"data-font="serif""#));
+        assert!(html.contains("--rciam-primary:#123456;"));
+        assert!(html.contains("--rciam-accent:#654321;"));
+        assert!(html.contains(
+            r#"<link rel="icon" href="https:&#x2f;&#x2f;acme.example&#x2f;favicon.ico" />"#
+        ));
+        assert!(html.contains("Acme Identity"));
+        assert!(html.contains("Zero-trust access for everyone"));
+        assert!(html.contains("acme.example&#x2f;support"));
+        assert!(html.contains("acme.example&#x2f;privacy"));
+        assert!(html.contains("acme.example&#x2f;terms"));
+        assert!(html.contains("© 2026 Acme Corp"));
+    }
+
+    #[test]
+    fn render_with_branding_applies_domain_struct() {
+        use rciam_domain::models::tenant::{
+            AuthLayout, BorderRadiusScale, ColorMode, FontFamily, ThemePreset,
+        };
+        let engine = TemplateEngine::new(None);
+        let branding = TenantBranding {
+            display_name: Some("Branded Tenant".into()),
+            preset: ThemePreset::Minimal,
+            color_mode: ColorMode::Light,
+            layout: AuthLayout::SplitScreen,
+            border_radius: BorderRadiusScale::Sharp,
+            font_family: FontFamily::Mono,
+            primary_color: Some("#0ea5e9".into()),
+            ..TenantBranding::default()
+        };
+        let html = engine
+            .render_with_branding(
+                "acme",
+                &branding,
+                "login.html",
+                context! {
+                    tenant_slug => "acme",
+                    tenant_name => "Acme",
+                },
+            )
+            .unwrap();
+        assert!(html.contains(r#"data-preset="minimal""#));
+        assert!(html.contains(r#"data-mode="light""#));
+        assert!(html.contains(r#"data-layout="split_screen""#));
+        assert!(html.contains(r#"data-radius="sharp""#));
+        assert!(html.contains(r#"data-font="mono""#));
+        assert!(html.contains("--rciam-primary:#0ea5e9;"));
+        assert!(html.contains("Branded Tenant"));
+    }
+
+    #[test]
+    fn renders_all_screen_templates() {
+        let engine = TemplateEngine::new(None);
+
+        let screens: Vec<(&str, Value)> = vec![
+            (
+                "login.html",
+                context! { tenant_slug => "t", tenant_name => "T", show_password => true, show_passkey => true, self_registration_enabled => true, idps => vec![context!{ protocol => "oidc", slug => "google", display_name => "Google" }] },
+            ),
+            (
+                "identifier.html",
+                context! { tenant_slug => "t", tenant_name => "T" },
+            ),
+            (
+                "register.html",
+                context! {
+                    tenant_slug => "t",
+                    tenant_name => "T",
+                    password_policy => context! {
+                        min_length => 8,
+                        max_length => 128,
+                        require_uppercase => true,
+                        require_lowercase => true,
+                        require_digit => true,
+                        require_special => false,
+                        disallow_email_substring => true,
+                    },
+                },
+            ),
+            (
+                "verify_email.html",
+                context! { tenant_slug => "t", tenant_name => "T", show_resend => true },
+            ),
+            (
+                "mfa.html",
+                context! { tenant_slug => "t", tenant_name => "T", pending_id => "p1", email_otp_sent => true },
+            ),
+            (
+                "mfa_enroll.html",
+                context! { tenant_slug => "t", tenant_name => "T", otpauth_uri => "otpauth://totp/x", totp_secret => "SECRET", qr_svg => "<svg/>" },
+            ),
+            (
+                "custom_step.html",
+                context! { tenant_slug => "t", tenant_name => "T", prompt_fields => vec![context!{ name => "pin", label => "PIN", kind => "text" }] },
+            ),
+            (
+                "consent.html",
+                context! { tenant_slug => "t", tenant_name => "T", client_id => "c1", client_name => "App", redirect_uri => "https://app/cb", scope => "openid", scopes => vec![context!{ name => "openid", description => "Sign in" }] },
+            ),
+            (
+                "device.html",
+                context! { tenant_slug => "t", tenant_name => "T", user_code => "ABCD-1234", scopes => vec!["openid"] },
+            ),
+            (
+                "account_security.html",
+                context! { tenant_slug => "t", tenant_name => "T" },
+            ),
+            (
+                "account_password.html",
+                context! { tenant_slug => "t", tenant_name => "T" },
+            ),
+        ];
+
+        for (name, ctx) in screens {
+            let html = engine.render("t", name, ctx).unwrap();
+            assert!(html.contains("rciam-shell"), "missing shell in {name}");
+        }
     }
 }

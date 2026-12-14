@@ -36,14 +36,18 @@ Every tenant-issued access token includes:
 rCIAM separates administrative access into two tiers:
 
 1. **Tenant-scoped Admin (`rciam:admin`)**
-   - Allowed on all tenant-specific endpoints (clients, users, groups, keys, IdPs, hooks, tenant settings, effective scopes).
+   - Allowed on all tenant-specific endpoints (clients, users, groups, sessions, keys, IdPs, auth flows, token contracts, hooks, tenant settings, effective scopes).
    - **Enforces tenant binding:** the token's `tenant_id` and `tenant_slug` claims must match the `{tenant_slug}` in the request URI.
-   - Rejected (`403 Forbidden`) on global endpoints (`/admin/tenants`, `/admin/scopes/global`).
+   - Rejected (`403 Forbidden`) on global endpoints (`/admin/tenants`, `/admin/scopes/global`, `/admin/global-contracts`).
 
 2. **Global Admin (`rciam:admin:global`)**
-   - **Required** on global endpoints that manage tenants and global scopes (`/admin/tenants`, `/admin/scopes/global`, `/admin/scopes/global/{name}`).
+   - **Required** on global endpoints that manage tenants, global scopes, and global token contracts (`/admin/tenants`, `/admin/scopes/global`, `/admin/scopes/global/{name}`, `/admin/global-contracts`).
    - **Also allowed** on all tenant-specific endpoints across any tenant without enforcing `tenant_slug` / `tenant_id` matching.
-   - When a `rciam:admin:global` token issued by tenant `A` is used on tenant `B`'s endpoint, `AdminService::authorize` looks up tenant `A` by the token's `iss` claim and verifies the JWT signature against tenant `A`'s JWKS before evaluating the policy.
+   - When a `rciam:admin:global` token issued by tenant `A` is used on tenant `B`'s endpoint, `AdminService::authorize_with_dpop` looks up tenant `A` by the token's `iss` claim and verifies the JWT signature against tenant `A`'s JWKS (and any `DPoP` proof binding if `Authorization: DPoP` is used) before evaluating the policy.
+
+### Bearer & DPoP Authorization
+
+Both `Authorized<S>` and `require_security_policy` support `Authorization: Bearer <token>` and `Authorization: DPoP <token>` (RFC 9449). When `DPoP` is used, the `DPoP` proof header is validated against the request HTTP method (`htm`), target URI (`htu`), and the token's `cnf.jkt` thumbprint.
 
 ---
 
@@ -180,9 +184,17 @@ pub async fn upsert_client(
 
 ---
 
-## 6. Key Files Reference
+## 6. Transport, Cryptographic & Audit Security
+
+- **Classical & Post-Quantum Cryptography:** Per-tenant keys support classical signing (`EdDSA`, `ES256`, `RS256`), NIST FIPS 204 post-quantum signing (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), and NIST FIPS 203 post-quantum JWE key encapsulation (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` with `A256GCM`), implemented with RustCrypto crates (`unsafe_code = "forbid"` at the workspace level). Passwords are hashed with Argon2.
+- **Request Correlation & PII-Free Audit Trail:** `correlation_middleware` (`crates/adapters-inbound/src/correlation.rs`) propagates `x-request-id`, W3C `traceparent`, `flow_id`, `session_id`, and `client_id` via `tokio::task_local!`, while `AsyncAuditPublisher` streams strongly typed, HMAC-pseudonymized audit events to Valkey Streams and structured logs (see [audit-events.md](audit-events.md)).
+
+---
+
+## 7. Key Files Reference
 
 - `crates/domain/src/models/security.rs` — `SecurityPolicy`, `TenantIsolation`, `PrincipalClaims`, `RequestContext`, `TENANT_ADMIN_POLICY`, `GLOBAL_ADMIN_POLICY`
-- `crates/application/src/admin.rs` — `AdminService::authorize` and downstream `RequestContext` usage (`list_clients`, `upsert_client`)
+- `crates/application/src/admin.rs` — `AdminService::authorize_with_dpop` and downstream `RequestContext` usage (`list_clients`, `upsert_client`)
 - `crates/adapters-inbound/src/security.rs` — `SecuritySpec`, `TenantAdmin`, `GlobalAdmin`, `Authorized<S>`, `require_security_policy`
+- `crates/adapters-inbound/src/correlation.rs` — `correlation_middleware` for request/trace/flow correlation
 - `crates/adapters-inbound/src/handlers/admin.rs` — Admin handlers using `Authorized<TenantAdmin>` and `Authorized<GlobalAdmin>`

@@ -1,18 +1,19 @@
 # rCIAM
 
-**rCIAM is an open-source, multi-tenant Customer Identity and Access Management (CIAM) service written in Rust.** It is an API-first OAuth 2.0 Authorization Server and OpenID Connect Provider, with local identity, upstream federation, and a decoupled management console.
+**rCIAM is an opinionated, open-source, multi-tenant Customer Identity and Access Management (CIAM) service written in Rust.** It is an API-first OAuth 2.0 Authorization Server and OpenID Connect Provider, with local identity, upstream federation, and a decoupled management console.
 
 The project is under active development and is also a learning project. Its documented milestones cover the main protocol and platform building blocks, but rCIAM has not yet had the independent security review, operational hardening, or production validation expected of a production identity provider. Do not use it to protect production accounts or data without a thorough review and your own security testing.
 
 ## What it does
 
-- **OAuth 2.0 and OpenID Connect:** Authorization Code with PKCE, Client Credentials, Device Authorization, Token Exchange, JWT Bearer and SAML 2.0 Bearer assertion grants; OIDC ID tokens, UserInfo, discovery, and token revocation.
-- **Client authentication and registration:** Public and confidential clients, client secret and `private_key_jwt` authentication, and OAuth Client ID Metadata Documents (CIMD).
-- **Tenant-scoped identity:** Tenant-specific issuer URLs, clients, users, sessions, signing keys, and JWKS. Tenant selection supports path-based routing (`/t/{tenant_slug}/...`) and host-based routing.
-- **Local sign-in:** Password-based login, server-side sessions, password self-service, TOTP and email OTP MFA, and WebAuthn passkeys.
-- **Federation:** Upstream OIDC and SAML 2.0 identity providers, just-in-time user provisioning, and attribute mapping.
+- **OAuth 2.0 and OpenID Connect:** Authorization Code with PKCE, Pushed Authorization Requests (PAR, RFC 9126), Client Credentials, Device Authorization, Token Exchange (with agentic On-Behalf-Of policies; see [docs/agentic-flows.md](docs/agentic-flows.md)), JWT Bearer and SAML 2.0 Bearer assertion grants; OIDC ID tokens, UserInfo, discovery, token introspection (RFC 7662), and token revocation.
+- **Client authentication and registration:** Public and confidential clients, client secret and `private_key_jwt` authentication, Dynamic Client Registration (RFC 7591), and OAuth Client ID Metadata Documents (CIMD).
+- **Token binding & resource scoping:** Demonstrating Proof-of-Possession (DPoP, RFC 9449) and Resource Indicators (RFC 8707).
+- **Tenant-scoped identity:** Tenant-specific issuer URLs, clients, users, sessions, signing/encryption keys, and JWKS. Tenant selection supports path-based routing (`/t/{tenant_slug}/...`) and host-based routing.
+- **Local sign-in, registration & flows:** Password-based login, self-service registration with email verification and CAPTCHA, server-side session management, password self-service, TOTP and email OTP MFA, WebAuthn passkeys, and a customizable **Authentication Flow Engine**.
+- **Federation:** Upstream OIDC and SAML 2.0 identity providers, just-in-time user provisioning, attribute mapping, and federated logout (OIDC back-channel/front-channel logout and SAML SLO).
 - **Token customization & contracts:** Global and tenant-scoped **Token Contracts** with single-level inheritance (`extends`), fast native `path`/`static` claim mapping, and save-time type-checked **CEL** expressions evaluated from a cached AST across all grant types—plus optional JavaScript (`rquickjs`) and REST lifecycle hooks.
-- **Key and token lifecycle:** Per-tenant signing keys and JWKS, key lifecycle management, refresh-token rotation, and refresh-token replay detection.
+- **Key and token lifecycle:** Per-tenant classical (`RS256`, `ES256`, `EdDSA`) and post-quantum (NIST FIPS 204 `ML-DSA` signing, NIST FIPS 203 `ML-KEM` JWE encryption) keys and JWKS, zero-downtime key rotation, refresh-token rotation, and refresh-token replay detection.
 - **Management API and UI:** Bearer-protected REST management endpoints and a separate SPA. The development BFF uses OIDC Authorization Code with PKCE and keeps OAuth tokens server-side.
 - **Horizontal scaling foundations:** PostgreSQL-backed persistence, database notifications for cache invalidation, and a PostgreSQL-backed background job worker.
 
@@ -91,8 +92,10 @@ All meaningful identity, authentication, MFA, session, token, client, federation
 - PostgreSQL with SQLx migrations and connection pooling
 - Valkey Streams (`redis` client) for durable, ordered audit event streaming
 - Serde and Figment for serialization and layered configuration
-- `utoipa` for OpenAPI
-- `aws-lc-rs`, `jsonwebtoken`, and Argon2 for cryptographic and password-hashing operations
+- `utoipa` for OpenAPI 3.1
+- RustCrypto (`ed25519-dalek`, `p256`, `rsa`, `ml-dsa`, `ml-kem`, `aes-gcm`, `argon2`, `sha2`, `hmac`, `hkdf`) for classical and post-quantum cryptography and password hashing
+- `minijinja`, `totp-rs`, `webauthn-rs`, and `lettre` for server-rendered auth/registration UI, MFA, passkeys, and SMTP email
+- `rquickjs` for optional embedded JavaScript hooks
 - `tracing` for structured diagnostics
 
 ## Run locally
@@ -111,8 +114,9 @@ Then open:
 - Server health: <http://localhost:8080/healthz>
 - OpenAPI document: <http://localhost:8080/openapi.json>
 - Tenant OIDC discovery: <http://localhost:8080/t/dev/.well-known/openid-configuration>
+- Mailpit (local email inbox): <http://localhost:8025>
 
-The development bootstrap data includes `alice@example.com` with password `password123`. These credentials, the configured client secrets, and the Compose PostgreSQL credentials are **for local development only**. Never expose this stack publicly or reuse these credentials. To remove the local database volume and its data:
+Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded with `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only**. Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
 
 ```sh
 docker compose down -v
@@ -216,4 +220,4 @@ Please do not publish exploit details in public issues. Use GitHub's private vul
 
 ## License
 
-The Cargo workspace declares Apache-2.0. Add an Apache-2.0 `LICENSE` file before distributing this repository.
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).

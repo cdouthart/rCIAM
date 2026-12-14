@@ -12,11 +12,13 @@ All examples assume the local development server from `config/dev-bootstrap.yaml
 |---|---|---|
 | **OAuth 2.0 Core** (RFC 6749) | Authorization Code, Client Credentials, Refresh Token | `/oauth/authorize`, `/oauth/token` |
 | **PKCE** (RFC 7636) | `S256` code challenge method (enforced for public clients by default) | `code_challenge`, `code_challenge_method=S256`, `code_verifier` |
+| **Pushed Authorization Requests (PAR)** (RFC 9126) | Pushed authorization parameters returning `request_uri` | `/oauth/par`, `request_uri` |
 | **OpenID Connect Core 1.0** | Authorization Code flow, `openid` scope, ID tokens, `nonce`, UserInfo | `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo` |
 | **OIDC Discovery 1.0** | Tenant-scoped provider metadata | `/.well-known/openid-configuration` |
 | **OAuth 2.0 Authorization Server Metadata** (RFC 8414) | Tenant-scoped authorization server metadata | `/.well-known/oauth-authorization-server` |
-| **JSON Web Key Set (JWKS)** (RFC 7517) | Per-tenant public signing keys (`RS256`, `ES256`, `EdDSA`) | `/.well-known/jwks.json` |
+| **JSON Web Key Set (JWKS)** (RFC 7517) | Per-tenant classical (`RS256`, `ES256`, `EdDSA`) & post-quantum (`ML-DSA-44/65/87`, `ML-KEM-512/768/1024`) keys | `/.well-known/jwks.json` |
 | **OAuth 2.0 Token Revocation** (RFC 7009) | Revoke access or refresh tokens | `/oauth/revoke` |
+| **OAuth 2.0 Token Introspection** (RFC 7662) | Inspect active/inactive token metadata | `/oauth/introspect` |
 | **OAuth 2.0 Device Authorization Grant** (RFC 8628) | Device code + user verification UI + token polling | `/oauth/device_authorization`, `/oauth/device`, `/oauth/token` |
 | **OAuth 2.0 Token Exchange** (RFC 8693) | Subject/actor token exchange with agentic On-Behalf-Of (OBO) policies | `urn:ietf:params:oauth:grant-type:token-exchange` |
 | **JWT Profile for OAuth 2.0** (RFC 7523) | `private_key_jwt` client auth & `jwt-bearer` assertion grant | `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`, `urn:ietf:params:oauth:grant-type:jwt-bearer` |
@@ -54,7 +56,10 @@ Example response:
   "userinfo_endpoint": "http://localhost:8080/t/dev/oauth/userinfo",
   "jwks_uri": "http://localhost:8080/t/dev/.well-known/jwks.json",
   "revocation_endpoint": "http://localhost:8080/t/dev/oauth/revoke",
+  "introspection_endpoint": "http://localhost:8080/t/dev/oauth/introspect",
   "device_authorization_endpoint": "http://localhost:8080/t/dev/oauth/device_authorization",
+  "pushed_authorization_request_endpoint": "http://localhost:8080/t/dev/oauth/par",
+  "require_pushed_authorization_requests": false,
   "response_types_supported": ["code"],
   "grant_types_supported": [
     "authorization_code",
@@ -66,7 +71,20 @@ Example response:
     "urn:ietf:params:oauth:grant-type:saml2-bearer"
   ],
   "subject_types_supported": ["public"],
-  "id_token_signing_alg_values_supported": ["RS256", "ES256", "EdDSA"],
+  "id_token_signing_alg_values_supported": [
+    "RS256",
+    "ES256",
+    "EdDSA",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
+  ],
+  "id_token_encryption_alg_values_supported": [
+    "ML-KEM-512",
+    "ML-KEM-768",
+    "ML-KEM-1024"
+  ],
+  "id_token_encryption_enc_values_supported": ["A256GCM"],
   "scopes_supported": [
     "openid",
     "profile",
@@ -86,11 +104,17 @@ Example response:
   ],
   "code_challenge_methods_supported": ["S256"],
   "client_id_metadata_document_supported": true,
-  "dpop_signing_alg_values_supported": ["ES256", "ES384", "EdDSA", "RS256"]
+  "dpop_signing_alg_values_supported": ["ES256", "ES384", "EdDSA", "RS256"],
+  "prompt_values_supported": ["login", "consent"],
+  "acr_values_supported": [
+    "urn:rciam:loa:1",
+    "urn:rciam:loa:2",
+    "urn:rciam:loa:fed"
+  ]
 }
 ```
 
-*(Note: `registration_endpoint` is included when Dynamic Client Registration is enabled for the tenant, and `dpop_signing_alg_values_supported` is included when DPoP is enabled.)*
+*(Note: `registration_endpoint` is included when Dynamic Client Registration is enabled for the tenant, `pushed_authorization_request_endpoint` is included when PAR is enabled, `dpop_signing_alg_values_supported` is included when DPoP is enabled, and `prompt_values_supported` includes `"create"` when self-registration is enabled.)*
 
 ### JWKS (RFC 7517)
 
@@ -161,6 +185,32 @@ Example response (includes `id_token` when `openid` scope is granted, and `refre
   "id_token": "eyJ..."
 }
 ```
+
+#### Optional: Pushed Authorization Requests (PAR, RFC 9126)
+
+Instead of sending authorization parameters in the browser query string, clients can push them directly to `POST /t/{tenant_slug}/oauth/par`:
+
+```sh
+curl -X POST http://localhost:8080/t/dev/oauth/par \
+  -u "dev-confidential:dev-secret" \
+  -d "response_type=code" \
+  -d "redirect_uri=http://localhost:3000/callback" \
+  -d "scope=openid profile email" \
+  -d "state=xyz123" \
+  -d "code_challenge=<CODE_CHALLENGE>" \
+  -d "code_challenge_method=S256"
+```
+
+Returns `201 Created` with a short-lived `request_uri`:
+
+```json
+{
+  "request_uri": "urn:ietf:params:oauth:request_uri:...",
+  "expires_in": 90
+}
+```
+
+Then redirect the user to `/t/dev/oauth/authorize?client_id=dev-confidential&request_uri=urn:ietf:params:oauth:request_uri:...`. If `require_pushed_authorization_requests` is enabled on the tenant or client, `/oauth/authorize` rejects requests without a valid `request_uri`.
 
 ---
 
@@ -252,6 +302,8 @@ Supports exchanging an existing JWT or access token for a new downscoped token, 
   - `urn:ietf:params:oauth:token-type:access_token`
   - `urn:ietf:params:oauth:token-type:jwt`
 - Supports delegation chains via the `act` claim, `max_delegation_depth` enforcement, `require_scope_downscoping`, `blocked_scopes`, and `allowed_audiences`.
+
+For full Admin Console and API configuration of multi-hop agentic OBO flows, see [agentic-flows.md](agentic-flows.md).
 
 ```sh
 curl -X POST http://localhost:8080/t/dev/oauth/token \
@@ -394,6 +446,35 @@ curl -X POST http://localhost:8080/t/dev/oauth/revoke \
 ```
 
 Returns `200 OK`.
+
+### 6.4 Token Introspection (RFC 7662)
+
+Authenticated clients can inspect whether an access or refresh token is currently active and retrieve its associated metadata:
+
+```sh
+curl -X POST http://localhost:8080/t/dev/oauth/introspect \
+  -u "dev-confidential:dev-secret" \
+  -d "token=<ACCESS_OR_REFRESH_TOKEN>" \
+  -d "token_type_hint=access_token"
+```
+
+Example response for an active token:
+
+```json
+{
+  "active": true,
+  "scope": "openid profile",
+  "client_id": "dev-spa",
+  "sub": "user-uuid",
+  "exp": 1734199000,
+  "iat": 1734198100,
+  "iss": "http://localhost:8080/t/dev",
+  "token_type": "Bearer",
+  "sid": "session-uuid"
+}
+```
+
+Inactive, expired, or revoked tokens return `{"active": false}`.
 
 ---
 

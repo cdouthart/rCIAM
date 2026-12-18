@@ -6,6 +6,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 KEEP_STACK=0
 KEEP_VOLUMES=0
+NO_BUILD=0
 SUITE_ARGS=()
 
 for arg in "$@"; do
@@ -15,6 +16,9 @@ for arg in "$@"; do
       ;;
     --keep-volumes)
       KEEP_VOLUMES=1
+      ;;
+    --no-build)
+      NO_BUILD=1
       ;;
     *)
       SUITE_ARGS+=("$arg")
@@ -47,7 +51,11 @@ if [[ "$KEEP_VOLUMES" -eq 0 ]]; then
 fi
 
 echo "[run.sh] Starting Docker Compose stack..."
-docker compose "${COMPOSE_FILES[@]}" up -d --build
+if [[ "$NO_BUILD" -eq 1 ]]; then
+  docker compose "${COMPOSE_FILES[@]}" up -d --no-build
+else
+  docker compose "${COMPOSE_FILES[@]}" up -d --build
+fi
 
 wait_for_url() {
   local name="$1"

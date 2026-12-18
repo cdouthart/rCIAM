@@ -1,0 +1,380 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build multi-arch binaries and container images without pushing to GHCR or creating a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+
+jobs:
+  verify:
+    name: Pre-Release Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      owner_lc: ${{ steps.meta.outputs.owner_lc }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          owner_lc="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "owner_lc=${owner_lc}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${REF_TYPE}" == "tag" && "${REF_NAME}" == v* ]]; then
+            version="${REF_NAME}"
+          else
+            version="v0.0.0-dryrun.${SHORT_SHA:0:7}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${version}" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN_INPUT}" == "false" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-verify
+
+      - name: Install cargo-nextest and cargo-deny
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: nextest,cargo-deny
+
+      - name: Verify supply-chain & license policy
+        run: cargo deny check
+
+      - name: Run workspace test suite
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
+  build-binaries:
+    name: Build Linux Binaries (${{ matrix.target }})
+    needs:
+      - verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            export_openapi: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            export_openapi: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies (${{ matrix.target }})
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-bin-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin rciam-server --bin rciam-bff
+
+      - name: Package release archive
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          EXPORT_OPENAPI: ${{ matrix.export_openapi }}
+        run: |
+          pkg_name="rciam-${VERSION}-${TARGET}"
+          stage_dir="/tmp/${pkg_name}"
+          mkdir -p "${stage_dir}/config" /tmp/release-dist
+
+          cp "target/${TARGET}/release/rciam-server" "${stage_dir}/"
+          cp "target/${TARGET}/release/rciam-bff" "${stage_dir}/"
+          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
+          cp LICENSE README.md "${stage_dir}/"
+          cp config/default.toml config/bootstrap.example.yaml "${stage_dir}/config/"
+          cp -r migrations "${stage_dir}/migrations"
+
+          tar -C /tmp -czf "/tmp/release-dist/${pkg_name}.tar.gz" "${pkg_name}"
+
+          if [[ "${EXPORT_OPENAPI}" == "true" ]]; then
+            "target/${TARGET}/release/rciam-server" --print-openapi > /tmp/release-dist/openapi.json
+            jq -e '.openapi | startswith("3.1")' /tmp/release-dist/openapi.json >/dev/null
+          fi
+
+      - name: Upload binary release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-binaries-${{ matrix.target }}
+          path: /tmp/release-dist/*
+          retention-days: 5
+          if-no-files-found: error
+
+  build-containers:
+    name: Build Container (${{ matrix.target.image }} / ${{ matrix.platform.arch }})
+    needs:
+      - verify
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+        target:
+          - image: rciam-server
+            dockerfile: Dockerfile
+          - image: rciam-bff
+            dockerfile: docker/bff.Dockerfile
+          - image: rciam-ui
+            dockerfile: docker/ui.Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.should_publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.target.image }}
+
+      - name: Build and push image by digest (publish mode)
+        if: needs.verify.outputs.should_publish == 'true'
+        id: build_push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.target.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.target.image }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=release-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+
+      - name: Build image locally (dry-run mode)
+        if: needs.verify.outputs.should_publish != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.target.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          load: true
+          tags: ${{ matrix.target.image }}:dryrun-${{ matrix.platform.arch }}
+          cache-from: type=gha,scope=release-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+
+      - name: Export pushed image digest
+        if: needs.verify.outputs.should_publish == 'true'
+        env:
+          DIGEST: ${{ steps.build_push.outputs.digest }}
+          IMAGE: ${{ matrix.target.image }}
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          mkdir -p "/tmp/digests/${IMAGE}"
+          digest_hex="${DIGEST#sha256:}"
+          touch "/tmp/digests/${IMAGE}/${digest_hex}"
+          echo "Built ${IMAGE} (${ARCH}): ${DIGEST}"
+
+      - name: Upload image digest artifact
+        if: needs.verify.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          path: /tmp/digests/${{ matrix.target.image }}/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-manifests:
+    name: Publish Multi-Arch Manifests & Sign (${{ matrix.image }})
+    if: needs.verify.outputs.should_publish == 'true'
+    needs:
+      - verify
+      - build-containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - rciam-server
+          - rciam-bff
+          - rciam-ui
+    steps:
+      - name: Download per-arch digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          merge-multiple: true
+          path: /tmp/digests/${{ matrix.image }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate OCI tags & annotations
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ needs.verify.outputs.is_prerelease == 'false' && github.ref_type == 'tag' }}
+
+      - name: Create and push multi-arch OCI manifest index
+        id: manifest
+        env:
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ -n "${tag}" ]] && tag_args+=(-t "${tag}")
+          done <<< "${TAGS}"
+
+          src_args=()
+          for digest_file in "/tmp/digests/${{ matrix.image }}"/*; do
+            digest_hex="$(basename "${digest_file}")"
+            src_args+=("${IMAGE_REPO}@sha256:${digest_hex}")
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${src_args[@]}"
+
+          first_tag="$(head -n 1 <<< "${TAGS}")"
+          index_digest="$(docker buildx imagetools inspect "${first_tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
+          echo "Published \`${IMAGE_REPO}@${index_digest}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign multi-arch image index with Cosign (keyless OIDC)
+        env:
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.image }}
+          INDEX_DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_REPO}@${INDEX_DIGEST}"
+
+      - name: Attest SLSA build provenance for container image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ needs.verify.outputs.owner_lc }}/${{ matrix.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  github-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - verify
+      - build-binaries
+      - publish-manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release binary archives & OpenAPI spec
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-binaries-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum rciam-*.tar.gz openapi.json > SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest SLSA build provenance for release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: rCIAM ${{ github.ref_name }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/rciam-*.tar.gz
+            dist/openapi.json
+            dist/SHA256SUMS

@@ -1,4 +1,5 @@
-FROM rust:1-slim-bookworm AS builder
+# syntax=docker/dockerfile:1
+FROM rust:1-slim-bookworm AS chef
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -8,10 +9,42 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     && rm -rf /var/lib/apt/lists/*
 
-COPY . .
-RUN cargo build --release --bin rciam-bff
+# Pre-build workspace dependencies in an isolated cached layer
+FROM chef AS deps
+COPY Cargo.toml Cargo.lock ./
+COPY crates/domain/Cargo.toml crates/domain/Cargo.toml
+COPY crates/application/Cargo.toml crates/application/Cargo.toml
+COPY crates/adapters-inbound/Cargo.toml crates/adapters-inbound/Cargo.toml
+COPY crates/adapters-outbound/Cargo.toml crates/adapters-outbound/Cargo.toml
+COPY apps/server/Cargo.toml apps/server/Cargo.toml
+COPY apps/bff/Cargo.toml apps/bff/Cargo.toml
 
-FROM debian:bookworm-slim
+RUN mkdir -p \
+      crates/domain/src \
+      crates/application/src \
+      crates/adapters-inbound/src \
+      crates/adapters-outbound/src \
+      apps/server/src \
+      apps/bff/src \
+    && printf 'pub fn _stub() {}\n' > crates/domain/src/lib.rs \
+    && printf 'pub fn _stub() {}\n' > crates/application/src/lib.rs \
+    && printf 'pub fn _stub() {}\n' > crates/adapters-inbound/src/lib.rs \
+    && printf 'pub fn _stub() {}\n' > crates/adapters-outbound/src/lib.rs \
+    && printf 'fn main() {}\n' > apps/server/src/main.rs \
+    && printf 'fn main() {}\n' > apps/bff/src/main.rs \
+    && cargo build --release --locked --bin rciam-bff \
+    && rm -rf crates apps \
+      target/release/.fingerprint/rciam-* \
+      target/release/deps/librciam_* \
+      target/release/deps/rciam_* \
+      target/release/rciam-*
+
+FROM deps AS builder
+COPY crates crates
+COPY apps apps
+RUN cargo build --release --locked --bin rciam-bff
+
+FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -24,4 +57,3 @@ COPY ui /app/ui
 EXPOSE 3000
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/rciam-bff"]
-

@@ -191,6 +191,11 @@ impl Modify for SecurityAddon {
 )]
 pub struct ApiDoc;
 
+/// Serializes the OpenAPI 3.1 specification as pretty-printed JSON.
+pub fn openapi_json_pretty() -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&ApiDoc::openapi())
+}
+
 /// Builds the Axum HTTP router with OpenAPI 3.1 spec at `/openapi.json`.
 pub fn build_router<S>(state: S) -> Router
 where
@@ -5726,8 +5731,13 @@ tenants:
         let acme = &export_json["tenants"][0];
         assert_eq!(acme["slug"], "acme");
         assert_eq!(acme["display_name"], "Acme Corporation");
-        assert_eq!(acme["clients"][0]["id"], "acme-api");
-        assert!(acme["clients"][0].get("secret").is_none());
+        let acme_api_client = acme["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "acme-api")
+            .unwrap();
+        assert!(acme_api_client.get("secret").is_none());
         assert_eq!(acme["users"][0]["email"], "eng@acme.example");
         assert!(acme["users"][0].get("password").is_none());
         assert_eq!(acme["users"][0]["groups"], serde_json::json!(["engineers"]));
@@ -7832,7 +7842,7 @@ tenants:
             .unwrap();
         assert_eq!(enroll_page_res.status(), StatusCode::OK);
         let enroll_html = String::from_utf8(
-            axum::body::to_bytes(enroll_page_res.into_body(), 32_768)
+            axum::body::to_bytes(enroll_page_res.into_body(), 131_072)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -8178,7 +8188,7 @@ tenants:
             .unwrap();
         assert_eq!(post_login_res.status(), StatusCode::OK);
         let enroll_html = String::from_utf8(
-            axum::body::to_bytes(post_login_res.into_body(), 32_768)
+            axum::body::to_bytes(post_login_res.into_body(), 131_072)
                 .await
                 .unwrap()
                 .to_vec(),
@@ -8426,5 +8436,21 @@ tenants:
             .await
             .unwrap();
         assert_eq!(ui_post_body.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn openapi_json_pretty_produces_valid_openapi_3_1_document() {
+        let json_str = openapi_json_pretty().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert!(
+            parsed["openapi"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("3.1"))
+        );
+        assert!(
+            parsed["paths"]
+                .as_object()
+                .is_some_and(|paths| !paths.is_empty())
+        );
     }
 }

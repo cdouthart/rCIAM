@@ -12,5 +12,5 @@ pub mod security;
 pub mod templates;
 
 pub use correlation::correlation_middleware;
-pub use router::build_router;
+pub use router::{ApiDoc, build_router, openapi_json_pretty};
 pub use templates::TemplateEngine;

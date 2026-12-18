@@ -1,7 +1,26 @@
+# Build outputs & VCS
 target/
 .git/
+.github/
 .gitignore
-*.log
+.dockerignore
+.hadolint.yaml
+.openidea/
 
-tests/conformance/.work/
-tests/functional/node_modules/
+# Documentation & project metadata
+*.md
+*.log
+deny.toml
+LICENSE
+docs/
+examples/
+
+# Local / dev-only state & bootstrap credentials (never bake into images)
+local/
+config/local.toml
+config/admin-bootstrap.yaml
+config/bootstrap.example.yaml
+docker-compose.yml
+
+# Test suites & working directories
+tests/

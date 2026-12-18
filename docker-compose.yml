@@ -37,6 +37,7 @@ services:
       MP_DATABASE: /data/mailpit.db
 
   rciam:
+    image: ${RCIAM_SERVER_IMAGE:-rciam-server:local}
     build:
       context: .
       dockerfile: Dockerfile
@@ -65,9 +66,11 @@ services:
     ports:
       - "8080:8080"
     volumes:
+      - ./config/admin-bootstrap.yaml:/app/config/bootstrap.d/01-admin-bootstrap.yaml:ro,Z
       - ./local/bootstrap.d:/app/local/bootstrap.d:ro,Z
 
   bff:
+    image: ${RCIAM_BFF_IMAGE:-rciam-bff:local}
     build:
       context: .
       dockerfile: docker/bff.Dockerfile

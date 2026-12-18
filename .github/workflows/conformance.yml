@@ -1,0 +1,119 @@
+name: OIDF Conformance
+
+on:
+  schedule:
+    # Run weekly on Sundays at 04:30 UTC against main
+    - cron: "30 4 * * 0"
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: "Optional single OIDF plan spec (leave empty to run all plans in tests/conformance/plans.txt)"
+        required: false
+        default: ""
+        type: string
+      oidf_suite_ref:
+        description: "Git ref/tag of openid/conformance-suite to run"
+        required: false
+        default: "release-v5.1.30"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  oidf-conformance:
+    name: OpenID Foundation Conformance Suite
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'run-conformance')
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Resolve OIDF suite ref
+        id: suite
+        env:
+          INPUT_REF: ${{ inputs.oidf_suite_ref }}
+        run: |
+          ref="${INPUT_REF:-release-v5.1.30}"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OIDF conformance suite build & Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/conformance/.work/conformance-suite
+            tests/conformance/.work/m2
+          key: oidf-suite-${{ runner.os }}-${{ steps.suite.outputs.ref }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Pre-build rciam-server image with BuildKit GHA cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: rciam-server:local
+          cache-from: type=gha,scope=rciam-server
+          cache-to: type=gha,mode=max,scope=rciam-server
+
+      - name: Run OIDF conformance test plans
+        env:
+          OIDF_SUITE_REF: ${{ steps.suite.outputs.ref }}
+          PLAN_FILTER: ${{ inputs.plan }}
+        run: |
+          args=(--verbose)
+          if [[ -n "${PLAN_FILTER}" ]]; then
+            args+=(--plan "${PLAN_FILTER}")
+          fi
+          tests/conformance/run.sh "${args[@]}"
+
+      - name: Prepare conformance summary and export artifacts
+        if: always()
+        run: |
+          mkdir -p /tmp/conformance-artifacts
+          if [[ -L tests/conformance/.work/logs/latest ]]; then
+            latest_dir="$(readlink -f tests/conformance/.work/logs/latest)"
+            cp -a "${latest_dir}/." /tmp/conformance-artifacts/
+          fi
+          {
+            echo "### OIDF Conformance Run Summary"
+            echo ""
+            if [[ -f /tmp/conformance-artifacts/summary.txt ]]; then
+              echo '```yaml'
+              cat /tmp/conformance-artifacts/summary.txt
+              echo '```'
+            fi
+            if [[ -f /tmp/conformance-artifacts/failures/failures-summary.md ]]; then
+              echo ""
+              cat /tmp/conformance-artifacts/failures/failures-summary.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload OIDF conformance logs & plan results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oidf-conformance-results-${{ github.run_id }}
+          path: /tmp/conformance-artifacts/
+          retention-days: 14
+          if-no-files-found: warn

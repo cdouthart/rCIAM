@@ -45,6 +45,7 @@ pub struct AuthorizeInput {
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
     pub request_uri: Option<String>,
+    pub max_age: Option<i64>,
 }
 
 /// Input for `POST /oauth/par` (RFC 9126).
@@ -537,6 +538,29 @@ impl AuthService {
         Ok(())
     }
 
+    /// Verifies that `client_id` exists, is enabled, and has `redirect_uri` registered.
+    pub async fn validate_client_redirect_uri(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+        redirect_uri: &RedirectUri,
+    ) -> Result<(), DomainError> {
+        let client = self.resolve_client(tenant, client_id).await?;
+        if !client.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client is disabled".into(),
+            });
+        }
+        if !client.redirect_uris.contains(redirect_uri) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "redirect_uri is not registered for client".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validates `/oauth/authorize` and either returns a consent prompt or issues
     /// a single-use authorization code redirect URL.
     pub async fn authorize(
@@ -577,6 +601,18 @@ impl AuthService {
             code: OAuthErrorCode::AccessDenied,
             description: "authentication required".into(),
         })?;
+
+        if let Some(max_age) = input.max_age {
+            let age_secs = Utc::now()
+                .signed_duration_since(session.created_at)
+                .num_seconds();
+            if age_secs > max_age {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "authentication required".into(),
+                });
+            }
+        }
 
         let user = self.users.find_by_id(tenant.id, session.user_id).await?;
         if let Some(ref u) = user
@@ -725,6 +761,18 @@ impl AuthService {
             code: OAuthErrorCode::AccessDenied,
             description: "authentication required".into(),
         })?;
+
+        if let Some(max_age) = input.max_age {
+            let age_secs = Utc::now()
+                .signed_duration_since(session.created_at)
+                .num_seconds();
+            if age_secs > max_age {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "authentication required".into(),
+                });
+            }
+        }
 
         let client = self.resolve_client(tenant, &input.client_id).await?;
         if !client.enabled {
@@ -981,18 +1029,48 @@ impl AuthService {
         let groups = self.users.list_groups_for_user(tenant.id, user.id).await?;
         let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
 
+        let scopes: std::collections::BTreeSet<&str> = claims
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(|s| s.split_whitespace().collect())
+            .unwrap_or_default();
+
         let mut claims_obj = serde_json::Map::new();
         claims_obj.insert(
             "sub".into(),
             serde_json::json!(user.id.as_uuid().to_string()),
         );
-        claims_obj.insert("email".into(), serde_json::json!(user.email.as_str()));
-        claims_obj.insert(
-            "email_verified".into(),
-            serde_json::json!(user.email_verified),
-        );
-        populate_oidc_profile_claims(&user, &mut claims_obj);
-        claims_obj.insert("groups".into(), serde_json::json!(group_names));
+        if scopes.contains("email") {
+            claims_obj.insert("email".into(), serde_json::json!(user.email.as_str()));
+            claims_obj.insert(
+                "email_verified".into(),
+                serde_json::json!(user.email_verified),
+            );
+        }
+        if scopes.contains("profile") {
+            populate_oidc_profile_claims(&user, &mut claims_obj);
+        }
+        if scopes.contains("address")
+            && let Some(addr) = user.attributes.get("address")
+            && !addr.is_null()
+        {
+            claims_obj.insert("address".into(), addr.clone());
+        }
+        if scopes.contains("phone") {
+            if let Some(phone) = user.attributes.get("phone_number")
+                && !phone.is_null()
+            {
+                claims_obj.insert("phone_number".into(), phone.clone());
+            }
+            if let Some(verified) = user.attributes.get("phone_number_verified")
+                && !verified.is_null()
+            {
+                claims_obj.insert("phone_number_verified".into(), verified.clone());
+            }
+        }
+        if tenant.settings.include_groups_in_id_token || scopes.contains("groups") {
+            claims_obj.insert("groups".into(), serde_json::json!(group_names));
+        }
 
         Ok(serde_json::Value::Object(claims_obj))
     }
@@ -1682,6 +1760,7 @@ mod tests {
             dpop_jkt: resolved.dpop_jkt.clone(),
             resources: resolved.resources.clone(),
             request_uri: Some(outcome.request_uri.clone()),
+            max_age: None,
         };
 
         let first = block_on(svc.authorize(&tenant, session.id, auth_input.clone())).unwrap();
@@ -1775,6 +1854,7 @@ mod tests {
             dpop_jkt: None,
             resources: vec![],
             request_uri: None,
+            max_age: None,
         };
         let err = block_on(svc.authorize(&tenant, SessionId::new(), input)).unwrap_err();
         assert!(matches!(

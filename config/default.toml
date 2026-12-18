@@ -6,7 +6,7 @@ url = "postgres://postgres:postgres@localhost:5432/rciam"
 max_connections = 30
 
 [bootstrap]
-file = "config/dev-bootstrap.yaml"
+dir = "config/bootstrap.d"
 
 [audit]
 enabled = true

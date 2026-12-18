@@ -8,7 +8,6 @@ use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::client::ClientKind;
 use rciam_domain::models::token::RefreshTokenRecord;
-use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{SessionRepository, TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -86,14 +85,32 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             })?;
 
         let code_hash = self.signer.sha256_hex(raw_code);
-        let auth_code = self
+        let auth_code = match self
             .tokens
             .consume_auth_code(ctx.tenant.id, &code_hash)
             .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "authorization code is invalid, expired, or already used".into(),
-            })?;
+        {
+            Some(code) => code,
+            None => {
+                if let Some(sid) = self
+                    .tokens
+                    .find_consumed_auth_code_session(ctx.tenant.id, &code_hash)
+                    .await?
+                {
+                    let _ = self
+                        .tokens
+                        .revoke_refresh_token_families_by_session(ctx.tenant.id, sid)
+                        .await;
+                    if let Some(sessions) = &self.sessions {
+                        let _ = sessions.revoke(ctx.tenant.id, sid).await;
+                    }
+                }
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "authorization code is invalid, expired, or already used".into(),
+                });
+            }
+        };
 
         if auth_code.client_id != ctx.client.id || &auth_code.redirect_uri != redirect_uri {
             return Err(DomainError::OAuth {
@@ -218,16 +235,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
                 "aud": ctx.client.id.as_str(),
                 "iat": now_ts,
                 "exp": id_exp,
-                "email": user.email.as_str(),
-                "email_verified": user.email_verified,
-                "name": user.display_name,
             });
-            let profile_scope = Scope::parse("profile")?;
-            if auth_code.scope.contains(&profile_scope)
-                && let Some(obj) = id_claims.as_object_mut()
-            {
-                populate_oidc_profile_claims(&user, obj);
-            }
             if ctx.tenant.settings.include_groups_in_id_token
                 && let Some(obj) = id_claims.as_object_mut()
             {

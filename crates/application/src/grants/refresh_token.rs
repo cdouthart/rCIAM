@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::token::RefreshTokenRecord;
-use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::repositories::{SessionRepository, TokenRepository, UserRepository};
 use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -202,16 +201,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
                 "aud": ctx.client.id.as_str(),
                 "iat": now_ts,
                 "exp": id_exp,
-                "email": user.email.as_str(),
-                "email_verified": user.email_verified,
-                "name": user.display_name,
             });
-            let profile_scope = Scope::parse("profile")?;
-            if record.scope.contains(&profile_scope)
-                && let Some(obj) = id_claims.as_object_mut()
-            {
-                populate_oidc_profile_claims(&user, obj);
-            }
             if ctx.tenant.settings.include_groups_in_id_token
                 && let Some(obj) = id_claims.as_object_mut()
             {

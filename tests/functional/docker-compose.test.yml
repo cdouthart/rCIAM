@@ -1,0 +1,6 @@
+services:
+  rciam:
+    environment:
+      RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/test-bootstrap.d"
+    volumes:
+      - ./tests/functional/bootstrap.d:/app/test-bootstrap.d:ro,Z

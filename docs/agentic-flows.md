@@ -192,7 +192,147 @@ curl -s -X POST http://localhost:8080/t/my-tenant/oauth/register \
 
 ### 5. Declarative Bootstrap YAML
 
-For Infrastructure-as-Code setups, `token_exchange` and `cimd` can also be declared in your bootstrap YAML (e.g., `config/admin-bootstrap.yaml`) under each tenant's settings, alongside `clients`.
+For Infrastructure-as-Code setups, place numbered YAML files inside `bootstrap.dir` (e.g., `config/bootstrap.d/02-agentic-flows.yaml`); files are applied in strict lexicographic order on startup.
+
+The example manifest below provisions the `my-tenant` tenant, policies (`token_exchange`, `cimd`, `dpop`, `dcr`), and clients (`web-app`, `cli-agent`, `orchestrator-agent`, `sql-worker-agent`) used in the scenarios below:
+
+```yaml
+# config/bootstrap.d/02-agentic-flows.yaml
+overwrite: false
+
+tenants:
+  - slug: my-tenant
+    display_name: "Agentic Flows Demo"
+    issuer: "http://localhost:8080/t/my-tenant"
+    enabled: true
+    settings:
+      access_token_ttl_secs: 900
+      id_token_ttl_secs: 900
+      refresh_token_ttl_secs: 2592000
+      require_pkce_for_public_clients: true
+      allowed_grants:
+        - authorization_code
+        - client_credentials
+        - refresh_token
+        - urn:ietf:params:oauth:grant-type:device_code
+        - urn:ietf:params:oauth:grant-type:token-exchange
+      supported_scopes:
+        - name: "tools:read"
+          description: "Read-only access to MCP tools"
+        - name: "tools:write"
+          description: "Write access to MCP tools"
+      token_exchange:
+        enabled: true
+        allow_impersonation: false
+        require_actor_token: false
+        require_scope_downscoping: true
+        max_delegation_depth: 3
+        max_ttl_secs: 300
+        blocked_scopes:
+          - rciam:admin
+          - rciam:admin:global
+          - offline_access
+        allowed_audiences:
+          - https://mcp-tools.internal
+          - https://db-proxy.internal
+          - https://billing-api.internal
+      cimd:
+        enabled: true
+        block_private_networks: true
+        allowed_domains:
+          - agents.example.com
+          - "*.partner.org"
+        blocked_domains: []
+        allowed_scopes:
+          - openid
+          - profile
+          - tools:read
+          - tools:write
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+          - urn:ietf:params:oauth:grant-type:token-exchange
+        require_private_key_jwt_for_obo: true
+      dpop:
+        enabled: true
+        require_dpop_for_public_clients: false
+        require_nonce: false
+      dcr:
+        enabled: true
+        require_initial_access_token: true
+        required_initial_access_scope: rciam:dcr
+        allowed_auth_methods:
+          - private_key_jwt
+          - client_secret_basic
+        allowed_grants:
+          - client_credentials
+        allowed_scopes:
+          - tools:read
+    clients:
+      - id: web-app
+        name: "Web Application"
+        kind: public
+        auth_method: none
+        redirect_uris:
+          - http://localhost:3000/callback
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile tools:read tools:write"
+        consent_required: false
+
+      - id: cli-agent
+        name: "CLI Agent"
+        kind: public
+        auth_method: none
+        allowed_grants:
+          - urn:ietf:params:oauth:grant-type:device_code
+          - refresh_token
+        allowed_scopes: "openid profile tools:read"
+        consent_required: false
+
+      - id: orchestrator-agent
+        name: "Orchestrator Agent"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "orchestrator-secret"
+        allowed_grants:
+          - client_credentials
+          - urn:ietf:params:oauth:grant-type:token-exchange
+        allowed_scopes: "tools:read tools:write"
+        consent_required: false
+        dpop_bound_access_tokens: false
+        obo_policy:
+          allow_impersonation: false
+          require_actor_token: false
+          allowed_subject_clients:
+            - web-app
+            - cli-agent
+          allowed_audiences:
+            - https://mcp-tools.internal
+
+      - id: sql-worker-agent
+        name: "SQL Worker Agent"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "worker-secret"
+        allowed_grants:
+          - urn:ietf:params:oauth:grant-type:token-exchange
+        allowed_scopes: "tools:read"
+        consent_required: false
+        obo_policy:
+          allow_impersonation: false
+          require_actor_token: false
+          allowed_subject_clients:
+            - orchestrator-agent
+          allowed_audiences:
+            - https://db-proxy.internal
+    users:
+      - email: "user@example.com"
+        display_name: "Demo User"
+        password: "Password123!"
+        email_verified: true
+```
 
 ---
 

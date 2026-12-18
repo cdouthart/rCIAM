@@ -1,5 +1,7 @@
 # Example production/staging bootstrap manifest for rCIAM.
-# Set RCIAM_BOOTSTRAP__FILE=/path/to/bootstrap.yaml (and optionally RCIAM_BOOTSTRAP__ENABLED=true).
+# Place YAML files in your bootstrap directory (e.g., config/bootstrap.d/01-bootstrap.yaml);
+# files are applied in strict lexicographic order by file name (e.g., 01-XYz.yaml before 02-ABC.yaml).
+# Set RCIAM_BOOTSTRAP__DIR=/path/to/bootstrap.d (and optionally RCIAM_BOOTSTRAP__ENABLED=true).
 # By default `overwrite: false` seeds missing entities on initial startup without overwriting runtime edits.
 overwrite: false
 

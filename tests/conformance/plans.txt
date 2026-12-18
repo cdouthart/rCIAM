@@ -1,0 +1,15 @@
+# OIDF test plans to run, one per line:
+#   <plan-spec> [| <config file relative to tests/conformance/configs>]
+# Config defaults to rciam.json. Add profiles here as rCIAM matures.
+# Expected failures/skips live in expectations/*.json (see README).
+
+oidcc-config-certification-test-plan
+oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]
+
+# Future profiles (enable once the corresponding features land):
+# oidcc-implicit-certification-test-plan[server_metadata=discovery][client_registration=static_client]
+# oidcc-hybrid-certification-test-plan[server_metadata=discovery][client_registration=static_client]
+# oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]
+# oidcc-dynamic-certification-test-plan
+# oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]
+# oidcc-backchannel-logout-certification-test-plan[response_type=code][client_registration=static_client]

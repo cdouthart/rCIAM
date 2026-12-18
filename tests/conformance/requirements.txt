@@ -1,0 +1,2 @@
+# Python deps for the OIDF suite's scripts/run-test-plan.py (installed with uv).
+httpx

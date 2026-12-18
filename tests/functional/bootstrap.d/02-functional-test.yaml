@@ -1,0 +1,235 @@
+overwrite: false
+tenants:
+  - slug: ft-primary
+    display_name: "Functional Test Primary"
+    issuer: "http://localhost:8080/t/ft-primary"
+    enabled: true
+    settings:
+      access_token_ttl_secs: 900
+      id_token_ttl_secs: 900
+      refresh_token_ttl_secs: 86400
+      require_pkce_for_public_clients: true
+      include_groups_in_access_token: true
+      include_groups_in_id_token: true
+      allowed_grants:
+        - authorization_code
+        - client_credentials
+        - refresh_token
+        - urn:ietf:params:oauth:grant-type:device_code
+        - urn:ietf:params:oauth:grant-type:token-exchange
+        - urn:ietf:params:oauth:grant-type:jwt-bearer
+        - urn:ietf:params:oauth:grant-type:saml2-bearer
+      supported_scopes:
+        - name: "tools:read"
+          description: "Read access to functional test tools"
+          standard: false
+        - name: "tools:write"
+          description: "Write access to functional test tools"
+          standard: false
+      token_exchange:
+        enabled: true
+        allow_impersonation: false
+        require_actor_token: false
+        require_scope_downscoping: true
+        max_delegation_depth: 3
+        max_ttl_secs: 300
+        blocked_scopes:
+          - rciam:admin
+          - rciam:admin:global
+          - offline_access
+        allowed_audiences:
+          - https://mcp-tools.internal
+          - https://db-proxy.internal
+      dpop:
+        enabled: true
+        require_dpop_for_public_clients: false
+        require_nonce: false
+      dcr:
+        enabled: true
+        require_initial_access_token: true
+        required_initial_access_scope: rciam:dcr
+        allowed_auth_methods:
+          - private_key_jwt
+          - client_secret_basic
+        allowed_grants:
+          - client_credentials
+        allowed_scopes:
+          - tools:read
+      resource_policy:
+        require_registered_resources: false
+        default_client_access: allow_by_default
+      self_registration:
+        enabled: true
+        require_email_verification: true
+        captcha:
+          enabled: false
+        bot_detection:
+          honeypot_enabled: false
+          min_submit_secs: 0
+          block_suspicious_user_agents: false
+        default_groups:
+          - ft-members
+    groups:
+      - name: ft-admins
+        description: "Functional test administrators"
+      - name: ft-members
+        description: "Functional test default members"
+    clients:
+      - id: ft-web-consent
+        name: "FT Web App (Consent)"
+        kind: public
+        auth_method: none
+        redirect_uris:
+          - "http://127.0.0.1:18081/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email offline_access tools:read tools:write"
+        consent_required: true
+      - id: ft-web-noconsent
+        name: "FT Web App (No Consent)"
+        kind: public
+        auth_method: none
+        redirect_uris:
+          - "http://127.0.0.1:18081/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email offline_access tools:read tools:write"
+        consent_required: false
+      - id: ft-cli-device
+        name: "FT CLI Device Client"
+        kind: public
+        auth_method: none
+        allowed_grants:
+          - urn:ietf:params:oauth:grant-type:device_code
+          - refresh_token
+        allowed_scopes: "openid profile offline_access tools:read"
+        consent_required: false
+      - id: ft-m2m-basic
+        name: "FT M2M Basic Client"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "ft-m2m-basic-secret"
+        allowed_grants:
+          - client_credentials
+        allowed_scopes: "tools:read tools:write rciam:dcr"
+        consent_required: false
+      - id: ft-m2m-post
+        name: "FT M2M Post Client"
+        kind: confidential
+        auth_method: client_secret_post
+        secret: "ft-m2m-post-secret"
+        allowed_grants:
+          - client_credentials
+        allowed_scopes: "tools:read"
+        consent_required: false
+      - id: ft-m2m-jwt
+        name: "FT M2M Private Key JWT Client"
+        kind: confidential
+        auth_method: private_key_jwt
+        jwks:
+          keys:
+            - kty: OKP
+              crv: Ed25519
+              use: sig
+              alg: EdDSA
+              kid: ft-m2m-jwt-ed25519-1
+              x: EhFPIDbAlBlFWlnk38NND0p5psfHooXb7XWkixtF3kI
+        allowed_grants:
+          - client_credentials
+          - urn:ietf:params:oauth:grant-type:jwt-bearer
+          - urn:ietf:params:oauth:grant-type:saml2-bearer
+        allowed_scopes: "tools:read tools:write"
+        consent_required: false
+      - id: ft-m2m-dpop
+        name: "FT M2M DPoP Client"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "ft-m2m-dpop-secret"
+        dpop_bound_access_tokens: true
+        allowed_grants:
+          - client_credentials
+        allowed_scopes: "tools:read"
+        consent_required: false
+      - id: ft-orchestrator-agent
+        name: "FT Orchestrator Agent"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "ft-orchestrator-secret"
+        allowed_grants:
+          - client_credentials
+          - urn:ietf:params:oauth:grant-type:token-exchange
+        allowed_scopes: "tools:read tools:write"
+        consent_required: false
+        obo_policy:
+          allow_impersonation: false
+          require_actor_token: false
+          allowed_subject_clients:
+            - ft-web-noconsent
+            - ft-web-consent
+            - ft-cli-device
+          allowed_audiences:
+            - https://mcp-tools.internal
+      - id: ft-sql-worker-agent
+        name: "FT SQL Worker Agent"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "ft-worker-secret"
+        allowed_grants:
+          - urn:ietf:params:oauth:grant-type:token-exchange
+        allowed_scopes: "tools:read"
+        consent_required: false
+        obo_policy:
+          allow_impersonation: false
+          require_actor_token: false
+          allowed_subject_clients:
+            - ft-orchestrator-agent
+          allowed_audiences:
+            - https://db-proxy.internal
+    users:
+      - email: "ft-local@example.com"
+        display_name: "FT Local User"
+        password: "FtPassword123!"
+        email_verified: true
+        groups:
+          - ft-members
+        attributes:
+          department: "qa"
+      - email: "ft-mfa-totp@example.com"
+        display_name: "FT MFA TOTP User"
+        password: "FtPassword123!"
+        email_verified: true
+        groups:
+          - ft-members
+      - email: "ft-mfa-email@example.com"
+        display_name: "FT MFA Email User"
+        password: "FtPassword123!"
+        email_verified: true
+        groups:
+          - ft-members
+    identity_providers:
+      - slug: ft-upstream-oidc
+        display_name: "FT Upstream OIDC IdP"
+        protocol: oidc
+        enabled: true
+        oidc:
+          issuer_url: "http://127.0.0.1:8080/t/ft-idp"
+          client_id: "ft-sp-client"
+          auth_method: client_secret_basic
+          client_secret: "ft-sp-secret"
+          authorization_endpoint: "http://127.0.0.1:8080/t/ft-idp/oauth/authorize"
+          token_endpoint: "http://127.0.0.1:8080/t/ft-idp/oauth/token"
+          jwks_uri: "http://127.0.0.1:8080/t/ft-idp/.well-known/jwks.json"
+          scopes: "openid profile email"
+        attribute_mapping:
+          - source_claim: "department"
+            target_attribute: "department"
+      - slug: ft-upstream-saml
+        display_name: "FT Upstream SAML IdP"
+        protocol: saml2
+        enabled: true
+        saml:
+          entity_id: "http://127.0.0.1:18082/saml/metadata"
+          sso_url: "http://127.0.0.1:18082/sso"
+          idp_certificate_pem: ""

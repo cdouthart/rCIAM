@@ -2,7 +2,7 @@
 /target/
 **/*.rs.bk
 *.pdb
-
+/local/
 # Note: Cargo.lock is intentionally tracked for binary applications (apps/server, apps/bff)
 
 # Environment & Secrets

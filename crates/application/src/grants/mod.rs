@@ -792,7 +792,7 @@ pub async fn verify_dpop_resource_binding(
     Ok(())
 }
 
-/// Populates `sid`, `amr`, and `acr` claims in an ID token JSON object from the session.
+/// Populates `sid`, `auth_time`, `amr`, and `acr` claims in an ID token JSON object from the session.
 pub async fn populate_session_claims_in_id_token(
     sessions: Option<&dyn rciam_domain::ports::repositories::SessionRepository>,
     tenant_id: rciam_domain::values::ids::TenantId,
@@ -807,6 +807,10 @@ pub async fn populate_session_claims_in_id_token(
         if let Some(repo) = sessions
             && let Some(session) = repo.find_by_id(tenant_id, sid).await?
         {
+            obj.insert(
+                "auth_time".into(),
+                serde_json::json!(session.created_at.timestamp()),
+            );
             if !session.amr.is_empty() {
                 obj.insert("amr".into(), serde_json::json!(session.amr));
             }

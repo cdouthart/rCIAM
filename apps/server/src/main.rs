@@ -2,9 +2,9 @@ mod config;
 mod state;
 mod workers;
 
-use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context;
 use sqlx::postgres::PgPoolOptions;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
@@ -25,7 +25,8 @@ use rciam_domain::ports::mfa::EmailSender;
 use secrecy::SecretString;
 
 use crate::config::{
-    AppConfig, AuditTransportKind, EmailTransportKind, SmtpTlsModeConfig, load_bootstrap_manifest,
+    AppConfig, AuditTransportKind, EmailTransportKind, SmtpTlsModeConfig,
+    load_bootstrap_manifests_from_spec,
 };
 use crate::state::AppState;
 use crate::workers::AuditWorkerConfig;
@@ -56,11 +57,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(bootstrap) = &cfg.bootstrap
         && bootstrap.enabled
     {
-        if Path::new(&bootstrap.file).exists() {
-            seed_bootstrap(&state, &bootstrap.file).await?;
-        } else {
-            tracing::warn!(path = %bootstrap.file, "bootstrap file not found; skipping");
-        }
+        seed_bootstrap(&state, &bootstrap.dir).await?;
     }
 
     let app = build_router(state).layer(TraceLayer::new_for_http());
@@ -245,17 +242,37 @@ async fn connect_with_retry(url: &str, max_connections: u32) -> anyhow::Result<s
     ))
 }
 
-async fn seed_bootstrap(state: &AppState, path: &str) -> anyhow::Result<()> {
-    let manifest = load_bootstrap_manifest(path)?;
-    let summary = state.admin_service.import_manifest(manifest, None).await?;
-    tracing::info!(
-        global_scopes = summary.global_scopes,
-        tenants = summary.tenants,
-        groups = summary.groups,
-        clients = summary.clients,
-        users = summary.users,
-        identity_providers = summary.identity_providers,
-        "bootstrap manifest applied"
-    );
+async fn seed_bootstrap(state: &AppState, dirs_spec: &str) -> anyhow::Result<()> {
+    let manifests = load_bootstrap_manifests_from_spec(dirs_spec)?;
+    if manifests.is_empty() {
+        tracing::info!(
+            dir = %dirs_spec,
+            "no bootstrap yaml files found; skipping"
+        );
+        return Ok(());
+    }
+
+    for (file_path, manifest) in manifests {
+        let summary = state
+            .admin_service
+            .import_manifest(manifest, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to apply bootstrap manifest '{}'",
+                    file_path.display()
+                )
+            })?;
+        tracing::info!(
+            file = %file_path.display(),
+            global_scopes = summary.global_scopes,
+            tenants = summary.tenants,
+            groups = summary.groups,
+            clients = summary.clients,
+            users = summary.users,
+            identity_providers = summary.identity_providers,
+            "bootstrap manifest applied"
+        );
+    }
     Ok(())
 }

@@ -1,0 +1,29 @@
+[
+  {
+    "test-name": "oidcc-claims-essential",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "EnsureUserInfoContainsName",
+    "expected-result": "warning",
+    "comment": "OIDC claims JSON request parameter (OIDC Core 5.5) is not yet implemented"
+  },
+  {
+    "test-name": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "WebRunner",
+    "expected-result": "failure",
+    "comment": "rCIAM treats non-reserved /oauth/authorize query parameters as required user/IdP runtime tags"
+  },
+  {
+    "test-name": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "expected-result": "failure",
+    "comment": "rCIAM treats non-reserved /oauth/authorize query parameters as required user/IdP runtime tags"
+  }
+]

@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use figment::Figment;
 use figment::providers::{Env, Format, Toml, Yaml};
 use serde::Deserialize;
@@ -31,7 +32,7 @@ pub struct DatabaseConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BootstrapSettings {
-    pub file: String,
+    pub dir: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -166,19 +167,106 @@ impl AppConfig {
     }
 }
 
-/// Loads a declarative [`BootstrapManifest`] from a YAML or JSON file.
-pub fn load_bootstrap_manifest(path: impl AsRef<Path>) -> anyhow::Result<BootstrapManifest> {
-    let path = path.as_ref();
-    let is_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    if is_json {
-        let content = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&content)?)
-    } else {
-        Ok(Figment::new().merge(Yaml::file(path)).extract()?)
+/// Loads a declarative [`BootstrapManifest`] from a YAML file.
+fn load_bootstrap_yaml(path: &Path) -> anyhow::Result<BootstrapManifest> {
+    Ok(Figment::new().merge(Yaml::file(path)).extract()?)
+}
+
+/// Collects bootstrap YAML file paths from a directory in strict lexicographic order.
+///
+/// Only non-hidden regular files (or symlinks to files) with a `.yaml` or `.yml` extension
+/// (case-insensitive) are collected, sorted by file name (e.g., `01-XYz.yaml` before `02-ABC.yaml`).
+pub fn collect_bootstrap_files(dir: impl AsRef<Path>) -> anyhow::Result<Vec<PathBuf>> {
+    let dir = dir.as_ref();
+    if !dir.is_dir() {
+        anyhow::bail!(
+            "bootstrap path '{}' does not exist or is not a directory",
+            dir.display()
+        );
     }
+
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read bootstrap directory '{}'", dir.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in bootstrap directory '{}'",
+                dir.display()
+            )
+        })?;
+        let entry_path = entry.path();
+        if !entry_path.is_file() {
+            continue;
+        }
+        let Some(file_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let is_yaml = entry_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if is_yaml {
+            files.push(entry_path);
+        }
+    }
+
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(files)
+}
+
+/// Loads all [`BootstrapManifest`]s from one or more directories (separated by `:` on Unix)
+/// of YAML files in strict lexicographic order by file name.
+pub fn load_bootstrap_manifests_from_spec(
+    dirs_spec: &str,
+) -> anyhow::Result<Vec<(PathBuf, BootstrapManifest)>> {
+    let mut files = Vec::new();
+    for dir in std::env::split_paths(dirs_spec) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if !dir.exists() {
+            tracing::warn!(dir = %dir.display(), "bootstrap directory not found; skipping");
+            continue;
+        }
+        files.extend(collect_bootstrap_files(&dir)?);
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    let mut manifests = Vec::with_capacity(files.len());
+    for file_path in files {
+        let manifest = load_bootstrap_yaml(&file_path).with_context(|| {
+            format!(
+                "failed to load bootstrap manifest '{}'",
+                file_path.display()
+            )
+        })?;
+        manifests.push((file_path, manifest));
+    }
+    Ok(manifests)
+}
+
+/// Loads all [`BootstrapManifest`]s from a single directory of YAML files
+/// in strict lexicographic order by file name.
+#[cfg(test)]
+pub fn load_bootstrap_manifests(
+    dir: impl AsRef<Path>,
+) -> anyhow::Result<Vec<(PathBuf, BootstrapManifest)>> {
+    let files = collect_bootstrap_files(dir)?;
+    let mut manifests = Vec::with_capacity(files.len());
+    for file_path in files {
+        let manifest = load_bootstrap_yaml(&file_path).with_context(|| {
+            format!(
+                "failed to load bootstrap manifest '{}'",
+                file_path.display()
+            )
+        })?;
+        manifests.push((file_path, manifest));
+    }
+    Ok(manifests)
 }
 
 #[cfg(test)]
@@ -319,5 +407,145 @@ max_len = 50000
         assert_eq!(cfg.audit.valkey.stream_key, "custom:audit");
         assert_eq!(cfg.audit.valkey.consumer_group, "custom-group");
         assert_eq!(cfg.audit.valkey.max_len, 50_000);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rciam_bootstrap_test_{}_{}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn loads_bootstrap_directory_in_strict_lexicographic_order() {
+        let dir = TempDirGuard::new("lex_order");
+
+        // Create files out of order and include edge cases:
+        // - uppercase vs lowercase ASCII lexicographic order: 'A' < 'X' < 'a'
+        // - numeric prefix order: 01 < 02 < 10
+        // - .yml and .yaml extensions
+        // - dotfiles, subdirectories, and non-yaml files should be ignored
+        let files = [
+            ("10-final.yml", "final"),
+            ("02-ABC.yaml", "two_abc"),
+            ("01-XYz.yaml", "one_xyz"),
+            ("01-ABC.yaml", "one_abc"),
+            ("01-abc.yaml", "one_lower_abc"),
+        ];
+        for (filename, slug) in files {
+            let content = format!(
+                "tenants:\n  - slug: {slug}\n    display_name: \"{slug}\"\n    issuer: \"https://auth.example/t/{slug}\"\n"
+            );
+            std::fs::write(dir.0.join(filename), content).unwrap();
+        }
+
+        // Ignored entries
+        std::fs::write(dir.0.join(".hidden.yaml"), "tenants: []\n").unwrap();
+        std::fs::write(dir.0.join("README.md"), "# docs\n").unwrap();
+        std::fs::write(dir.0.join("00-ignored.yaml.bak"), "tenants: []\n").unwrap();
+        std::fs::create_dir_all(dir.0.join("00-subdir.yaml")).unwrap();
+
+        let manifests = load_bootstrap_manifests(&dir.0).unwrap();
+        let loaded_names: Vec<&str> = manifests
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            loaded_names,
+            vec![
+                "01-ABC.yaml",
+                "01-XYz.yaml",
+                "01-abc.yaml",
+                "02-ABC.yaml",
+                "10-final.yml",
+            ]
+        );
+
+        let loaded_slugs: Vec<&str> = manifests
+            .iter()
+            .map(|(_, m)| m.tenants[0].slug.as_str())
+            .collect();
+        assert_eq!(
+            loaded_slugs,
+            vec!["one_abc", "one_xyz", "one_lower_abc", "two_abc", "final"]
+        );
+    }
+
+    #[test]
+    fn rejects_non_directory_and_handles_empty_directory() {
+        let dir = TempDirGuard::new("empty_and_file_err");
+        let manifests = load_bootstrap_manifests(&dir.0).unwrap();
+        assert!(manifests.is_empty());
+
+        let single = dir.0.join("single.yaml");
+        std::fs::write(&single, "tenants: []\n").unwrap();
+        assert!(load_bootstrap_manifests(&single).is_err());
+    }
+
+    #[test]
+    fn bootstrap_settings_parses_dir() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+
+[bootstrap]
+dir = "config/bootstrap.d"
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        let bootstrap = cfg.bootstrap.unwrap();
+        assert_eq!(bootstrap.dir, "config/bootstrap.d");
+        assert!(bootstrap.enabled);
+    }
+
+    #[test]
+    fn loads_multiple_bootstrap_directories_in_strict_lexicographic_order() {
+        let dir1 = TempDirGuard::new("multi_dir_1");
+        let dir2 = TempDirGuard::new("multi_dir_2");
+
+        std::fs::write(
+            dir1.0.join("01-base.yaml"),
+            "tenants:\n  - slug: base\n    display_name: \"Base\"\n    issuer: \"https://auth.example/t/base\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.0.join("02-local.yaml"),
+            "tenants:\n  - slug: local\n    display_name: \"Local\"\n    issuer: \"https://auth.example/t/local\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.0.join("00-pre.yaml"),
+            "tenants:\n  - slug: pre\n    display_name: \"Pre\"\n    issuer: \"https://auth.example/t/pre\"\n",
+        )
+        .unwrap();
+
+        let missing = dir1.0.join("does-not-exist");
+        let spec = std::env::join_paths([&dir1.0, &missing, &dir2.0]).unwrap();
+        let manifests = load_bootstrap_manifests_from_spec(spec.to_str().unwrap()).unwrap();
+        let loaded_slugs: Vec<&str> = manifests
+            .iter()
+            .map(|(_, m)| m.tenants[0].slug.as_str())
+            .collect();
+        assert_eq!(loaded_slugs, vec!["pre", "base", "local"]);
     }
 }

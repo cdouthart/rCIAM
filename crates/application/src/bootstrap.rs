@@ -105,6 +105,8 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_encryption_algorithm: Option<rciam_domain::models::key::EncryptionAlgorithm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_token_contract: Option<rciam_domain::models::token_contract::ContractRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -150,7 +152,7 @@ impl BootstrapTenantSettings {
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
             session_policy: self.session_policy.unwrap_or(base.session_policy),
-            default_token_contract: base.default_token_contract,
+            default_token_contract: self.default_token_contract.or(base.default_token_contract),
             default_auth_flow_slug: base.default_auth_flow_slug,
             branding: base.branding,
             attributes: self.attributes.unwrap_or(base.attributes),
@@ -182,6 +184,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
             session_policy: Some(s.session_policy),
+            default_token_contract: s.default_token_contract,
             attributes: Some(s.attributes),
         }
     }

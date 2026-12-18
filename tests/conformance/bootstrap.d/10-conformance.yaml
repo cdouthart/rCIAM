@@ -1,0 +1,76 @@
+overwrite: false
+# Tenant used exclusively by the OpenID Foundation conformance suite.
+# Test-only credentials: never reuse outside the conformance stack.
+tenants:
+  - slug: conformance
+    display_name: "OIDF Conformance"
+    # Must match the Caddy TLS front-end alias (see docker-compose.conformance.yml).
+    issuer: "https://op.rciam.test/t/conformance"
+    enabled: true
+    settings:
+      access_token_ttl_secs: 900
+      id_token_ttl_secs: 900
+      refresh_token_ttl_secs: 86400
+      require_pkce_for_public_clients: true
+      include_groups_in_id_token: false
+      default_token_contract: "global:m2m-service"
+      allowed_grants:
+        - authorization_code
+        - refresh_token
+      dcr:
+        enabled: false
+    clients:
+      # OIDF plans need two distinct clients ("client" and "client2").
+      - id: oidf-client
+        name: "OIDF Conformance Client 1"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "oidf-client-secret-0123456789abcdef"
+        redirect_uris:
+          - "https://localhost:8443/test/a/rciam/callback"
+          - "https://localhost.emobix.co.uk:8443/test/a/rciam/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email address phone offline_access"
+        consent_required: false
+      - id: oidf-client2
+        name: "OIDF Conformance Client 2"
+        kind: confidential
+        auth_method: client_secret_post
+        secret: "oidf-client2-secret-0123456789abcdef"
+        redirect_uris:
+          - "https://localhost:8443/test/a/rciam/callback"
+          - "https://localhost.emobix.co.uk:8443/test/a/rciam/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email address phone offline_access"
+        consent_required: false
+    users:
+      - email: "oidf-user@example.com"
+        display_name: "OIDF Test User"
+        password: "OidfPassword123!"
+        email_verified: true
+        attributes:
+          given_name: "OIDF"
+          family_name: "User"
+          middle_name: "Test"
+          nickname: "oidf"
+          preferred_username: "oidf-user"
+          profile: "https://op.rciam.test/users/oidf-user"
+          picture: "https://op.rciam.test/users/oidf-user/avatar.png"
+          website: "https://op.rciam.test"
+          gender: "non-binary"
+          birthdate: "1990-01-01"
+          zoneinfo: "UTC"
+          locale: "en-US"
+          phone_number: "+1 555 555 0100"
+          phone_number_verified: true
+          address:
+            formatted: "123 Conformance Way, Test City, TC 12345, US"
+            street_address: "123 Conformance Way"
+            locality: "Test City"
+            region: "TC"
+            postal_code: "12345"
+            country: "US"

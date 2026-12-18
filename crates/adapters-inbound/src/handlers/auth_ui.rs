@@ -199,10 +199,18 @@ const RESERVED_AUTH_PARAMS: &[&str] = &[
     "response_mode",
     "prompt",
     "max_age",
+    "display",
     "ui_locales",
+    "claims_locales",
+    "claims",
     "id_token_hint",
     "login_hint",
     "acr_values",
+    "request",
+    "request_uri",
+    "registration",
+    "resource",
+    "dpop_jkt",
     "return_to",
     "idp",
 ];
@@ -1127,4 +1135,33 @@ pub async fn passkey_login_finish(
             pending_mfa_id: None,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_required_tags_ignores_standard_oidc_authorize_params() {
+        let return_to = "/t/conformance/oauth/authorize?client_id=oidf-client&redirect_uri=https%3A%2F%2Fexample.com%2Fcb&scope=openid&response_type=code&display=page&claims=%7B%22userinfo%22%3A%7B%7D%7D&claims_locales=se&request=eyJ&request_uri=urn%3Areq&resource=https%3A%2F%2Fapi.example.com";
+        let tags = extract_required_tags(Some(return_to), &BTreeMap::new());
+        assert!(tags.is_empty(), "expected no tags, got {tags:?}");
+    }
+
+    #[test]
+    fn extract_required_tags_reads_custom_runtime_and_extra_tags() {
+        let return_to = "/t/demo/oauth/authorize?client_id=c1&siteId=site1&display=popup";
+        let extra = BTreeMap::from([
+            ("region".to_owned(), "us-east".to_owned()),
+            ("scope".to_owned(), "openid".to_owned()),
+        ]);
+        let tags = extract_required_tags(Some(return_to), &extra);
+        assert_eq!(
+            tags,
+            BTreeMap::from([
+                ("siteId".to_owned(), "site1".to_owned()),
+                ("region".to_owned(), "us-east".to_owned()),
+            ])
+        );
+    }
 }

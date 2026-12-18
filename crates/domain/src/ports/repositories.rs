@@ -217,6 +217,15 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         code_hash: &str,
     ) -> Result<Option<AuthorizationCode>, DomainError>;
+    /// Returns the `session_id` of an already-consumed authorization code, if any,
+    /// so callers can revoke tokens/sessions on code replay (RFC 6749 §4.1.2).
+    async fn find_consumed_auth_code_session(
+        &self,
+        _tenant_id: TenantId,
+        _code_hash: &str,
+    ) -> Result<Option<SessionId>, DomainError> {
+        Ok(None)
+    }
 
     async fn save_refresh_token(&self, token: &RefreshTokenRecord) -> Result<(), DomainError>;
     async fn find_refresh_token_by_hash(

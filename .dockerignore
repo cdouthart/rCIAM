@@ -3,3 +3,5 @@ target/
 .gitignore
 *.log
 
+tests/conformance/.work/
+tests/functional/node_modules/

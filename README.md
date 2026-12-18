@@ -116,7 +116,7 @@ Then open:
 - Tenant OIDC discovery: <http://localhost:8080/t/dev/.well-known/openid-configuration>
 - Mailpit (local email inbox): <http://localhost:8025>
 
-Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded with `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only**. Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
+Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded from `/app/config/bootstrap.d/01-admin-bootstrap.yaml`, copied from `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only**. Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
 
 ```sh
 docker compose down -v
@@ -148,11 +148,11 @@ For example:
 ```sh
 export RCIAM_SERVER__BIND_ADDR=0.0.0.0:8080
 export RCIAM_DATABASE__URL=postgres://postgres:postgres@localhost:5432/rciam
-export RCIAM_BOOTSTRAP__FILE=config/dev-bootstrap.yaml
+export RCIAM_BOOTSTRAP__DIR=config/bootstrap.d
 cargo run --bin rciam-server
 ```
 
-At startup the server applies SQLx migrations. If `bootstrap.enabled` is `true` (default) and the configured `bootstrap.file` exists, it seeds:
+At startup the server applies SQLx migrations. If `bootstrap.enabled` is `true` (default) and the configured `bootstrap.dir` directory exists, it loads all non-hidden `.yaml`/`.yml` files in that directory in strict lexicographic order by file name (e.g. `01-XYz.yaml` before `02-ABC.yaml`, similar to systemd drop-in directories) and applies them sequentially to seed:
 
 - `tenants` (including optional `settings`: token TTLs, `allowed_grants`, `supported_scopes`, `cimd`, `hooks`, `external_apis`)
 - `groups`
@@ -160,7 +160,7 @@ At startup the server applies SQLx migrations. If `bootstrap.enabled` is `true` 
 - `users` (including `password`, `attributes`, and `groups` membership)
 - `identity_providers` (OIDC and SAML 2.0)
 
-By default (`overwrite: false`), existing records are preserved on restart and only missing entities are created. Set `overwrite: true` in the YAML manifest to update matching records on startup, or set `RCIAM_BOOTSTRAP__ENABLED=false` to disable seeding. See [config/bootstrap.example.yaml](config/bootstrap.example.yaml) for a full template. The supplied `config/dev-bootstrap.yaml` contains development credentials; use a separate, securely managed bootstrap configuration—or disable bootstrap—for non-development environments.
+By default (`overwrite: false`), existing records are preserved on restart and only missing entities are created. Set `overwrite: true` in a YAML manifest to update matching records on startup, or set `RCIAM_BOOTSTRAP__ENABLED=false` to disable seeding. See [config/bootstrap.example.yaml](config/bootstrap.example.yaml) for a full template. The supplied `config/admin-bootstrap.yaml` contains development credentials; use a separate, securely managed bootstrap directory—or disable bootstrap—for non-development environments.
 
 Example requests:
 

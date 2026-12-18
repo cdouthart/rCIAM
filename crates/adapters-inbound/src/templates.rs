@@ -802,7 +802,7 @@ const MFA_HTML: &str = r#"{% extends "base.html" %}
 </div>
 {% endif %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/mfa/verify">
-  <input type="hidden" name="pending_id" value="{{ pending_id }}" />
+  {% if pending_id %}<input type="hidden" name="pending_id" value="{{ pending_id }}" />{% endif %}
   {% if flow_session_id %}<input type="hidden" name="flow_session_id" value="{{ flow_session_id }}" />{% endif %}
   {% if node_id %}<input type="hidden" name="node_id" value="{{ node_id }}" />{% endif %}
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />

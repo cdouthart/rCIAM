@@ -1,0 +1,31 @@
+# Overlay on top of the root docker-compose.yml. Adds a TLS front-end for rCIAM
+# and the conformance tenant, and joins rCIAM to the network shared with the
+# OIDF suite (which runs as a separate compose project).
+services:
+  rciam:
+    environment:
+      RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/conformance-bootstrap.d"
+    volumes:
+      - ./tests/conformance/bootstrap.d:/app/conformance-bootstrap.d:ro,Z
+    networks:
+      - default
+      - conformance
+
+  op-tls:
+    image: caddy:2-alpine
+    container_name: rciam-op-tls
+    depends_on:
+      - rciam
+    volumes:
+      - ./tests/conformance/caddy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - ./tests/conformance/.work/certs:/certs:ro,Z
+    networks:
+      default: {}
+      conformance:
+        aliases:
+          - op.rciam.test
+
+networks:
+  conformance:
+    external: true
+    name: rciam-conformance

@@ -1,0 +1,35 @@
+# Overlay for the OIDF conformance-suite compose project (run.sh passes it with -f).
+# Joins the suite's `server` to the shared network and makes its JVM trust the
+# self-signed cert fronting rCIAM.
+services:
+  server:
+    environment:
+      JAVA_TOOL_OPTIONS: >-
+        -Djavax.net.ssl.trustStore=/rciam-truststore/truststore.jks
+        -Djavax.net.ssl.trustStorePassword=changeit
+    volumes:
+      - ${RCIAM_CONF_WORK_DIR}/truststore:/rciam-truststore:ro,Z
+      # Re-declare the suite's own mounts with :Z (SELinux hosts); merged by container path.
+      - ./target/:/server/:Z
+    networks:
+      - default
+      - rciam-conformance
+  httpd:
+    networks:
+      default:
+        aliases:
+          - localhost.emobix.co.uk
+  mongodb:
+    volumes:
+      # Named volume instead of the suite's ./mongo/data bind mount: avoids root-owned
+      # files in the checkout (which break the rCIAM docker build context) and is
+      # wiped by 'down -v'.
+      - mongo_data:/data/db
+
+volumes:
+  mongo_data:
+
+networks:
+  rciam-conformance:
+    external: true
+    name: rciam-conformance

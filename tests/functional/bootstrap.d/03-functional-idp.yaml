@@ -1,0 +1,31 @@
+overwrite: false
+tenants:
+  - slug: ft-idp
+    display_name: "Functional Test Upstream OIDC IdP"
+    issuer: "http://127.0.0.1:8080/t/ft-idp"
+    enabled: true
+    settings:
+      allowed_grants:
+        - authorization_code
+        - refresh_token
+      require_pkce_for_public_clients: false
+    clients:
+      - id: ft-sp-client
+        name: "FT Primary Service Provider"
+        kind: confidential
+        auth_method: client_secret_basic
+        secret: "ft-sp-secret"
+        redirect_uris:
+          - "http://localhost:8080/t/ft-primary/federation/oidc/ft-upstream-oidc/callback"
+        allowed_grants:
+          - authorization_code
+          - refresh_token
+        allowed_scopes: "openid profile email"
+        consent_required: false
+    users:
+      - email: "ft-fed-oidc@example.com"
+        display_name: "Federated OIDC User"
+        password: "FtPassword123!"
+        email_verified: true
+        attributes:
+          department: "federated-eng"

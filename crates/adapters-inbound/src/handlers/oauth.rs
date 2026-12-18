@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Query, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, PRAGMA};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use axum_extra::extract::CookieJar;
@@ -171,7 +171,7 @@ pub async fn par(
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub response_type: Option<String>,
-    pub client_id: String,
+    pub client_id: Option<String>,
     pub redirect_uri: Option<String>,
     pub request_uri: Option<String>,
     pub scope: Option<String>,
@@ -181,8 +181,88 @@ pub struct AuthorizeQuery {
     pub code_challenge_method: Option<String>,
     pub dpop_jkt: Option<String>,
     pub prompt: Option<String>,
+    pub max_age: Option<String>,
+    pub request: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
+}
+
+fn render_authorize_error_or_err(wants_html: bool, err: DomainError) -> Result<Response, AppError> {
+    if wants_html
+        && let DomainError::OAuth {
+            ref code,
+            ref description,
+        } = err
+    {
+        let escaped_desc = description
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        let body = format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>Authorization Error</title></head>\
+             <body><h1>Authorization Error</h1><p id=\"oauth_error\">{}</p><p>{escaped_desc}</p></body></html>",
+            code.as_str(),
+        );
+        return Ok((StatusCode::BAD_REQUEST, Html(body)).into_response());
+    }
+    Err(AppError(err))
+}
+
+fn build_oauth_error_redirect(
+    redirect_uri: &RedirectUri,
+    error: &str,
+    state: Option<&str>,
+) -> Result<Redirect, AppError> {
+    let mut url = url::Url::parse(redirect_uri.as_str())
+        .map_err(|e| AppError(DomainError::Internal(format!("invalid redirect_uri: {e}"))))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("error", error);
+        if let Some(st) = state {
+            pairs.append_pair("state", st);
+        }
+    }
+    Ok(Redirect::to(url.as_str()))
+}
+
+fn build_login_redirect(
+    tenant_slug: &str,
+    raw_path: &str,
+    raw_query: Option<&str>,
+    strip_login_prompt: bool,
+) -> Redirect {
+    let return_to = match raw_query {
+        Some(qs) if !qs.is_empty() => {
+            if strip_login_prompt {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    if k == "prompt" {
+                        let remaining: Vec<&str> =
+                            v.split_whitespace().filter(|p| *p != "login").collect();
+                        if !remaining.is_empty() {
+                            ser.append_pair("prompt", &remaining.join(" "));
+                        }
+                    } else {
+                        ser.append_pair(&k, &v);
+                    }
+                }
+                let filtered = ser.finish();
+                if filtered.is_empty() {
+                    raw_path.to_owned()
+                } else {
+                    format!("{raw_path}?{filtered}")
+                }
+            } else {
+                format!("{raw_path}?{qs}")
+            }
+        }
+        _ => raw_path.to_owned(),
+    };
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("return_to", &return_to)
+        .finish();
+    Redirect::to(&format!("/t/{tenant_slug}/auth/login?{encoded}"))
 }
 
 /// OAuth 2.0 / OIDC Authorization Endpoint (`GET /oauth/authorize`).
@@ -210,7 +290,117 @@ pub async fn authorize(
     OriginalUri(orig_uri): OriginalUri,
     Query(q): Query<AuthorizeQuery>,
 ) -> Result<Response, AppError> {
-    let client_id = ClientId::parse(q.client_id)?;
+    let raw_path = orig_uri.path().to_owned();
+    let raw_query = orig_uri.query().map(str::to_owned);
+    authorize_inner(
+        tenant, auth, admin, templates, jar, headers, raw_path, raw_query, q,
+    )
+    .await
+}
+
+fn parse_authorize_form(body: &[u8]) -> AuthorizeQuery {
+    let mut q = AuthorizeQuery {
+        client_id: None,
+        response_type: None,
+        redirect_uri: None,
+        request_uri: None,
+        scope: None,
+        state: None,
+        nonce: None,
+        code_challenge: None,
+        code_challenge_method: None,
+        dpop_jkt: None,
+        prompt: None,
+        max_age: None,
+        request: None,
+        extra: BTreeMap::new(),
+    };
+    for (k, v) in url::form_urlencoded::parse(body) {
+        let val = v.into_owned();
+        match k.as_ref() {
+            "client_id" => q.client_id = Some(val),
+            "response_type" => q.response_type = Some(val),
+            "redirect_uri" => q.redirect_uri = Some(val),
+            "request_uri" => q.request_uri = Some(val),
+            "scope" => q.scope = Some(val),
+            "state" => q.state = Some(val),
+            "nonce" => q.nonce = Some(val),
+            "code_challenge" => q.code_challenge = Some(val),
+            "code_challenge_method" => q.code_challenge_method = Some(val),
+            "dpop_jkt" => q.dpop_jkt = Some(val),
+            "prompt" => q.prompt = Some(val),
+            "max_age" => q.max_age = Some(val),
+            "request" => q.request = Some(val),
+            other => {
+                q.extra.insert(other.to_owned(), val);
+            }
+        }
+    }
+    q
+}
+
+/// OAuth 2.0 / OIDC Authorization Endpoint (`POST /oauth/authorize`, OIDC Core 3.1.2.1).
+#[allow(clippy::too_many_arguments)]
+pub async fn authorize_post(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    State(admin): State<AdminService>,
+    State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    OriginalUri(orig_uri): OriginalUri,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let raw_path = orig_uri.path().to_owned();
+    let raw_query = String::from_utf8(body.to_vec()).map_err(|_| DomainError::OAuth {
+        code: OAuthErrorCode::InvalidRequest,
+        description: "authorization request body must be valid UTF-8".into(),
+    })?;
+    let q = parse_authorize_form(&body);
+    authorize_inner(
+        tenant,
+        auth,
+        admin,
+        templates,
+        jar,
+        headers,
+        raw_path,
+        Some(raw_query),
+        q,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_inner(
+    tenant: rciam_domain::models::tenant::Tenant,
+    auth: AuthService,
+    admin: AdminService,
+    templates: TemplateEngine,
+    jar: CookieJar,
+    headers: HeaderMap,
+    raw_path: String,
+    raw_query: Option<String>,
+    q: AuthorizeQuery,
+) -> Result<Response, AppError> {
+    let wants_html = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|a| !a.contains("application/json"));
+
+    let Some(raw_client_id) = q.client_id else {
+        return render_authorize_error_or_err(
+            wants_html,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "client_id is required".into(),
+            },
+        );
+    };
+    let client_id = match ClientId::parse(raw_client_id) {
+        Ok(cid) => cid,
+        Err(e) => return render_authorize_error_or_err(wants_html, e),
+    };
     let cid_for_corr = client_id.clone();
     enrich_correlation(|c| c.client_id = Some(cid_for_corr));
     let (
@@ -237,11 +427,53 @@ pub async fn authorize(
             par.prompt,
         )
     } else {
-        if q.response_type.as_deref() != Some("code") {
-            return Err(AppError(DomainError::OAuth {
-                code: OAuthErrorCode::InvalidRequest,
-                description: "only response_type=code is supported".into(),
-            }));
+        let Some(raw_redirect_uri) = q.redirect_uri else {
+            return render_authorize_error_or_err(
+                wants_html,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "redirect_uri is required".into(),
+                },
+            );
+        };
+        let parsed_redirect_uri = match RedirectUri::parse(raw_redirect_uri) {
+            Ok(u) => u,
+            Err(e) => return render_authorize_error_or_err(wants_html, e),
+        };
+        if let Err(e) = auth
+            .validate_client_redirect_uri(&tenant, &client_id, &parsed_redirect_uri)
+            .await
+        {
+            return render_authorize_error_or_err(wants_html, e);
+        }
+
+        if q.request.is_some() {
+            return Ok(build_oauth_error_redirect(
+                &parsed_redirect_uri,
+                "request_not_supported",
+                q.state.as_deref(),
+            )?
+            .into_response());
+        }
+
+        match q.response_type.as_deref() {
+            Some("code") => {}
+            None => {
+                return Ok(build_oauth_error_redirect(
+                    &parsed_redirect_uri,
+                    "invalid_request",
+                    q.state.as_deref(),
+                )?
+                .into_response());
+            }
+            Some(_) => {
+                return Ok(build_oauth_error_redirect(
+                    &parsed_redirect_uri,
+                    "unsupported_response_type",
+                    q.state.as_deref(),
+                )?
+                .into_response());
+            }
         }
 
         if let Some(method) = q.code_challenge_method.as_deref()
@@ -253,13 +485,8 @@ pub async fn authorize(
             }));
         }
 
-        let raw_redirect_uri = q.redirect_uri.ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "redirect_uri is required".into(),
-        })?;
-
-        let resources: Vec<String> = orig_uri
-            .query()
+        let resources: Vec<String> = raw_query
+            .as_deref()
             .map(|qs| {
                 url::form_urlencoded::parse(qs.as_bytes())
                     .filter(|(k, v)| k == "resource" && !v.trim().is_empty())
@@ -269,7 +496,7 @@ pub async fn authorize(
             .unwrap_or_default();
 
         (
-            RedirectUri::parse(raw_redirect_uri)?,
+            parsed_redirect_uri,
             ScopeSet::parse_space_delimited(q.scope.as_deref().unwrap_or("openid"))?,
             q.state,
             q.nonce,
@@ -280,11 +507,33 @@ pub async fn authorize(
         )
     };
 
-    let wants_html = headers
-        .get(ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("text/html"));
+    let max_age_secs = q
+        .max_age
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<i64>()
+                .ok()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "max_age must be a non-negative integer".into(),
+                })
+        })
+        .transpose()?;
 
+    if q.request.is_some() {
+        auth.validate_client_redirect_uri(&tenant, &client_id, &effective_redirect_uri)
+            .await?;
+        return Ok(build_oauth_error_redirect(
+            &effective_redirect_uri,
+            "request_not_supported",
+            effective_state.as_deref(),
+        )?
+        .into_response());
+    }
+
+    let mut prompt_none = false;
+    let mut prompt_login = false;
     if let Some(raw_prompt) = effective_prompt.as_deref() {
         let prompts: Vec<&str> = raw_prompt.split_whitespace().collect();
         if prompts.contains(&"none") && prompts.len() > 1 {
@@ -293,6 +542,8 @@ pub async fn authorize(
                 description: "prompt=none cannot be combined with other prompt values".into(),
             }));
         }
+        prompt_none = prompts.contains(&"none");
+        prompt_login = prompts.contains(&"login");
         if prompts.contains(&"create") {
             if !tenant.settings.self_registration.enabled {
                 return Err(AppError(DomainError::OAuth {
@@ -303,7 +554,7 @@ pub async fn authorize(
             let remaining_prompts: Vec<&str> =
                 prompts.into_iter().filter(|p| *p != "create").collect();
             let mut qs = url::form_urlencoded::Serializer::new(String::new());
-            if let Some(raw_qs) = orig_uri.query() {
+            if let Some(raw_qs) = raw_query.as_deref() {
                 for (k, v) in url::form_urlencoded::parse(raw_qs.as_bytes()) {
                     if k == "prompt" {
                         if !remaining_prompts.is_empty() {
@@ -314,7 +565,7 @@ pub async fn authorize(
                     }
                 }
             }
-            let return_to = format!("{}?{}", orig_uri.path(), qs.finish());
+            let return_to = format!("{raw_path}?{}", qs.finish());
             let encoded = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("return_to", &return_to)
                 .finish();
@@ -325,19 +576,32 @@ pub async fn authorize(
         }
     }
 
-    let login_redirect = || -> Redirect {
-        let return_to = orig_uri
-            .path_and_query()
-            .map_or_else(|| orig_uri.path().to_owned(), |pq| pq.as_str().to_owned());
-        let encoded = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("return_to", &return_to)
-            .finish();
-        Redirect::to(&format!("/t/{}/auth/login?{encoded}", tenant.slug))
+    let login_redirect = |strip_login_prompt: bool| -> Redirect {
+        build_login_redirect(
+            tenant.slug.as_str(),
+            &raw_path,
+            raw_query.as_deref(),
+            strip_login_prompt,
+        )
     };
 
+    if prompt_login {
+        return Ok(login_redirect(true).into_response());
+    }
+
     let Some(sid_raw) = jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_owned()) else {
+        if prompt_none {
+            auth.validate_client_redirect_uri(&tenant, &client_id, &effective_redirect_uri)
+                .await?;
+            return Ok(build_oauth_error_redirect(
+                &effective_redirect_uri,
+                "login_required",
+                effective_state.as_deref(),
+            )?
+            .into_response());
+        }
         if wants_html {
-            return Ok(login_redirect().into_response());
+            return Ok(login_redirect(false).into_response());
         }
         return Err(AppError(DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
@@ -346,8 +610,18 @@ pub async fn authorize(
     };
 
     let Ok(sid_uuid) = Uuid::parse_str(&sid_raw) else {
+        if prompt_none {
+            auth.validate_client_redirect_uri(&tenant, &client_id, &effective_redirect_uri)
+                .await?;
+            return Ok(build_oauth_error_redirect(
+                &effective_redirect_uri,
+                "login_required",
+                effective_state.as_deref(),
+            )?
+            .into_response());
+        }
         if wants_html {
-            return Ok(login_redirect().into_response());
+            return Ok(login_redirect(false).into_response());
         }
         return Err(AppError(DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
@@ -356,15 +630,16 @@ pub async fn authorize(
     };
 
     let input = AuthorizeInput {
-        client_id,
-        redirect_uri: effective_redirect_uri,
+        client_id: client_id.clone(),
+        redirect_uri: effective_redirect_uri.clone(),
         scope: effective_scope,
-        state: effective_state,
+        state: effective_state.clone(),
         nonce: effective_nonce,
         code_challenge: effective_code_challenge,
         dpop_jkt: effective_dpop_jkt,
         resources: effective_resources,
         request_uri: q.request_uri,
+        max_age: max_age_secs,
     };
 
     let sid = SessionId::from_uuid(sid_uuid);
@@ -375,6 +650,14 @@ pub async fn authorize(
             Ok(Redirect::to(&redirect_to).into_response())
         }
         Ok(AuthorizeOutcome::ConsentRequired(prompt)) => {
+            if prompt_none {
+                return Ok(build_oauth_error_redirect(
+                    &effective_redirect_uri,
+                    "consent_required",
+                    effective_state.as_deref(),
+                )?
+                .into_response());
+            }
             let global_scopes = admin.list_global_scopes().await?;
             let scope_items: Vec<serde_json::Value> = prompt
                 .requested_scopes
@@ -419,8 +702,25 @@ pub async fn authorize(
         Err(DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
             ref description,
-        }) if wants_html && description == "authentication required" => {
-            Ok(login_redirect().into_response())
+        }) if description == "authentication required" => {
+            if prompt_none {
+                auth.validate_client_redirect_uri(&tenant, &client_id, &effective_redirect_uri)
+                    .await?;
+                return Ok(build_oauth_error_redirect(
+                    &effective_redirect_uri,
+                    "login_required",
+                    effective_state.as_deref(),
+                )
+                .into_response());
+            }
+            if wants_html {
+                Ok(login_redirect(false).into_response())
+            } else {
+                Err(AppError(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "authentication required".into(),
+                }))
+            }
         }
         Err(e) => Err(AppError(e)),
     }
@@ -480,6 +780,7 @@ pub async fn consent_submit(
         dpop_jkt: form.dpop_jkt,
         resources,
         request_uri: form.request_uri,
+        max_age: None,
     };
 
     let sid = SessionId::from_uuid(sid_uuid);
@@ -602,7 +903,11 @@ pub async fn token(
     };
 
     match tokens.exchange_token(tenant.clone(), input).await {
-        Ok(response) => Ok(Json(TokenResponseDto::from(response)).into_response()),
+        Ok(response) => Ok((
+            [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
+            Json(TokenResponseDto::from(response)),
+        )
+            .into_response()),
         Err(DomainError::OAuth {
             code: OAuthErrorCode::UseDpopNonce,
             description,
@@ -886,7 +1191,7 @@ pub async fn introspect(
     }))
 }
 
-/// OIDC UserInfo Endpoint (`GET /oauth/userinfo`).
+/// OIDC UserInfo Endpoint (`GET /oauth/userinfo`, OIDC Core 5.3.1).
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/oauth/userinfo",
@@ -904,30 +1209,61 @@ pub async fn userinfo(
     State(auth): State<AuthService>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let auth_header = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "missing Authorization header".into(),
-        })?;
-    let (scheme, token) = if let Some(t) = auth_header.strip_prefix("Bearer ") {
-        ("Bearer", t.trim())
-    } else if let Some(t) = auth_header.strip_prefix("DPoP ") {
-        ("DPoP", t.trim())
-    } else {
-        return Err(AppError(DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "missing Bearer or DPoP token".into(),
-        }));
-    };
+    userinfo_inner(tenant, auth, Method::GET, headers, Bytes::new()).await
+}
+
+/// OIDC UserInfo Endpoint (`POST /oauth/userinfo`, OIDC Core 5.3.1).
+pub async fn userinfo_post(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    userinfo_inner(tenant, auth, Method::POST, headers, body).await
+}
+
+async fn userinfo_inner(
+    tenant: rciam_domain::models::tenant::Tenant,
+    auth: AuthService,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let owned_token: String;
+    let (scheme, token) =
+        if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+            if let Some(t) = auth_header.strip_prefix("Bearer ") {
+                ("Bearer", t.trim())
+            } else if let Some(t) = auth_header.strip_prefix("DPoP ") {
+                ("DPoP", t.trim())
+            } else {
+                return Err(AppError(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "missing Bearer or DPoP token".into(),
+                }));
+            }
+        } else if method == Method::POST {
+            owned_token = url::form_urlencoded::parse(&body)
+                .find(|(k, v)| k == "access_token" && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_owned())
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "missing Authorization header or access_token parameter".into(),
+                })?;
+            ("Bearer", owned_token.as_str())
+        } else {
+            return Err(AppError(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "missing Authorization header".into(),
+            }));
+        };
     let dpop_proof = headers
         .get("DPoP")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
     let htu = tenant.issuer.endpoint("/oauth/userinfo");
     let claims = auth
-        .userinfo_with_dpop(&tenant, scheme, token, dpop_proof, "GET", &htu)
+        .userinfo_with_dpop(&tenant, scheme, token, dpop_proof, method.as_str(), &htu)
         .await?;
     Ok(Json(claims))
 }

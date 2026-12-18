@@ -1,0 +1,99 @@
+{
+  "alias": "rciam",
+  "description": "rCIAM OP conformance (tenant: conformance)",
+  "publish": "no",
+  "server": {
+    "discoveryUrl": "https://op.rciam.test/t/conformance/.well-known/openid-configuration"
+  },
+  "client": {
+    "client_id": "oidf-client",
+    "client_secret": "oidf-client-secret-0123456789abcdef"
+  },
+  "client2": {
+    "client_id": "oidf-client2",
+    "client_secret": "oidf-client2-secret-0123456789abcdef"
+  },
+  "browser": [
+    {
+      "match": "https://op.rciam.test/t/conformance/*",
+      "tasks": [
+        {
+          "task": "Login",
+          "optional": true,
+          "match": "https://op.rciam.test/t/conformance/auth/login*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "email",
+              10
+            ],
+            [
+              "wait",
+              "xpath",
+              "//*",
+              10,
+              "(?s).*Sign in.*",
+              "update-image-placeholder-optional"
+            ],
+            [
+              "text",
+              "id",
+              "email",
+              "oidf-user@example.com"
+            ],
+            [
+              "text",
+              "id",
+              "password",
+              "OidfPassword123!"
+            ],
+            [
+              "click",
+              "css",
+              "button[type=submit]"
+            ],
+            [
+              "wait",
+              "match",
+              "https://localhost.*/test/a/rciam/callback.*",
+              15
+            ]
+          ]
+        },
+        {
+          "task": "Verify Complete",
+          "optional": true,
+          "match": "https://localhost*/test/a/rciam/callback*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "submission_complete",
+              10
+            ]
+          ]
+        },
+        {
+          "task": "Error Page",
+          "optional": true,
+          "match": "https://op.rciam.test/t/conformance/oauth/authorize*",
+          "commands": [
+            [
+              "wait",
+              "xpath",
+              "//*",
+              10,
+              "(?s).*Authorization Error.*",
+              "update-image-placeholder-optional"
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "client_secret_post": {
+    "client_id": "oidf-client2",
+    "client_secret": "oidf-client2-secret-0123456789abcdef"
+  }
+}

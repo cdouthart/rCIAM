@@ -295,7 +295,10 @@ where
             "/account/passkeys/register/finish",
             post(auth_ui::passkey_reg_finish),
         )
-        .route("/oauth/authorize", get(oauth::authorize))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize).post(oauth::authorize_post),
+        )
         .route("/oauth/consent", post(oauth::consent_submit))
         .route(
             "/oauth/device_authorization",
@@ -307,7 +310,10 @@ where
         )
         .route("/oauth/revoke", post(oauth::revoke))
         .route("/oauth/introspect", post(oauth::introspect))
-        .route("/oauth/userinfo", get(oauth::userinfo))
+        .route(
+            "/oauth/userinfo",
+            get(oauth::userinfo).post(oauth::userinfo_post),
+        )
         .route("/oauth/register", post(oauth::register_client))
         .route(
             "/federation/oidc/{idp_slug}/login",
@@ -492,7 +498,10 @@ where
             "/t/{tenant_slug}/account/passkeys/register/finish",
             post(auth_ui::passkey_reg_finish),
         )
-        .route("/t/{tenant_slug}/oauth/authorize", get(oauth::authorize))
+        .route(
+            "/t/{tenant_slug}/oauth/authorize",
+            get(oauth::authorize).post(oauth::authorize_post),
+        )
         .route(
             "/t/{tenant_slug}/oauth/consent",
             post(oauth::consent_submit),
@@ -507,7 +516,10 @@ where
         )
         .route("/t/{tenant_slug}/oauth/revoke", post(oauth::revoke))
         .route("/t/{tenant_slug}/oauth/introspect", post(oauth::introspect))
-        .route("/t/{tenant_slug}/oauth/userinfo", get(oauth::userinfo))
+        .route(
+            "/t/{tenant_slug}/oauth/userinfo",
+            get(oauth::userinfo).post(oauth::userinfo_post),
+        )
         .route(
             "/t/{tenant_slug}/oauth/register",
             post(oauth::register_client),
@@ -8213,5 +8225,206 @@ tenants:
             .unwrap();
         assert_eq!(enroll_res.status(), StatusCode::SEE_OTHER);
         assert!(extract_cookie_value(enroll_res.headers(), "rciam_sid").is_some());
+    }
+
+    #[tokio::test]
+    async fn oidc_conformance_p0_endpoints_and_prompt_max_age() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. prompt=none without a session must redirect to redirect_uri with error=login_required.
+        let none_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid&state=st-none&prompt=none&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+                    .header(ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(none_res.status(), StatusCode::SEE_OTHER);
+        let loc = none_res
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.starts_with("http://localhost:3000/callback?")
+                && loc.contains("error=login_required")
+                && loc.contains("state=st-none"),
+            "unexpected prompt=none redirect: {loc}"
+        );
+
+        // 2. Log in via /t/dev/auth/login to obtain a session cookie.
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let sid = extract_cookie_value(login_res.headers(), "rciam_sid").unwrap();
+
+        // 3. prompt=login with an active session must redirect to /auth/login and strip login from prompt.
+        let prompt_login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid&state=st-pl&prompt=login&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+                    .header(ACCEPT, "text/html")
+                    .header(COOKIE, format!("rciam_sid={sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt_login_res.status(), StatusCode::SEE_OTHER);
+        let pl_loc = prompt_login_res
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            pl_loc.starts_with("/t/dev/auth/login?return_to="),
+            "expected login redirect, got: {pl_loc}"
+        );
+        assert!(
+            !pl_loc.contains("prompt%3Dlogin"),
+            "expected login stripped from prompt in return_to, got: {pl_loc}"
+        );
+
+        // 4. POST /oauth/authorize with form-urlencoded body + max_age=10000 issues an auth code.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(verifier.as_bytes());
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+        };
+        let auth_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("response_type", "code")
+            .append_pair("client_id", "dev-spa")
+            .append_pair("redirect_uri", "http://localhost:3000/callback")
+            .append_pair("scope", "openid")
+            .append_pair("state", "st-post")
+            .append_pair("max_age", "10000")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .finish();
+        let auth_post_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/authorize")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, format!("rciam_sid={sid}"))
+                    .body(Body::from(auth_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_post_res.status(), StatusCode::SEE_OTHER);
+        let cb_loc = auth_post_res
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let cb_url = url::Url::parse(cb_loc).unwrap();
+        let code = cb_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+
+        // 5. POST /oauth/token must return Cache-Control: no-store and Pragma: no-cache, and ID token must contain auth_time.
+        let token_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", "dev-spa")
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", "http://localhost:3000/callback")
+            .append_pair("code_verifier", verifier)
+            .finish();
+        let token_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(token_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::OK);
+        assert_eq!(
+            token_res
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            token_res
+                .headers()
+                .get(axum::http::header::PRAGMA)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let token_bytes = axum::body::to_bytes(token_res.into_body(), 16_384)
+            .await
+            .unwrap();
+        let token_json: serde_json::Value = serde_json::from_slice(&token_bytes).unwrap();
+        let access_token = token_json["access_token"].as_str().unwrap().to_owned();
+        let id_token = token_json["id_token"].as_str().unwrap();
+        let payload_b64 = id_token.split('.').nth(1).unwrap();
+        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .unwrap();
+        let id_claims: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+        assert!(
+            id_claims["auth_time"].as_i64().is_some(),
+            "expected auth_time in id_token, got {id_claims}"
+        );
+
+        // 6. POST /oauth/userinfo with Bearer header and with form-encoded access_token.
+        let ui_post_hdr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/userinfo")
+                    .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_post_hdr.status(), StatusCode::OK);
+
+        let ui_post_body = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/userinfo")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("access_token={access_token}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_post_body.status(), StatusCode::OK);
     }
 }

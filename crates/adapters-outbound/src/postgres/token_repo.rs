@@ -157,6 +157,24 @@ impl TokenRepository for PostgresTokenRepository {
         row.map(AuthorizationCode::try_from).transpose()
     }
 
+    async fn find_consumed_auth_code_session(
+        &self,
+        tenant_id: TenantId,
+        code_hash: &str,
+    ) -> Result<Option<SessionId>, DomainError> {
+        let row: Option<(Option<Uuid>,)> = sqlx::query_as(
+            "SELECT session_id FROM authorization_codes \
+             WHERE tenant_id = $1 AND code_hash = $2 AND consumed_at IS NOT NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(row.and_then(|(sid,)| sid).map(SessionId::from_uuid))
+    }
+
     async fn save_refresh_token(&self, token: &RefreshTokenRecord) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO refresh_tokens \

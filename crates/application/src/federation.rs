@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -10,8 +11,10 @@ use rciam_domain::models::audit::{
 };
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::federation::{
-    AttributeMappingRule, FederatedIdentity, FederationAuthState, FederationProtocol,
-    IdentityProvider,
+    AttributeMappingRule, ClaimMappingEvaluation, DryRunErrorDetail, DryRunResolvedIdentity,
+    FederatedIdentity, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
+    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcDryRunResponseDetails,
+    SamlDryRunResponseDetails,
 };
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
@@ -36,6 +39,31 @@ pub struct FederationCallbackResult {
     pub flow_session_id: Option<Uuid>,
     pub idp_slug: String,
     pub protocol: FederationProtocol,
+}
+
+/// Outcome returned by `handle_oidc_callback` and `handle_saml_acs`, distinguishing
+/// production user logins from zero-side-effect admin IDP dry runs.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum FederationCallbackOutcome {
+    Login(FederationCallbackResult),
+    DryRunCompleted {
+        dry_run_id: Uuid,
+        idp_slug: String,
+        protocol: FederationProtocol,
+        success: bool,
+    },
+}
+
+/// Query parameters received on `/federation/oidc/{idp_slug}/callback`.
+#[derive(Debug, Clone, Default)]
+pub struct OidcCallbackInput {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub error_uri: Option<String>,
+    pub extra_params: BTreeMap<String, String>,
 }
 
 /// Orchestrates upstream OIDC Relying Party and SAML 2.0 Service Provider login flows.
@@ -169,6 +197,7 @@ impl FederationService {
                 code_verifier: None,
                 return_to,
                 flow_session_id,
+                dry_run_id: None,
                 expires_at: now + Duration::minutes(10),
                 created_at: now,
             })
@@ -228,7 +257,17 @@ impl FederationService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid or expired federation state".into(),
             })?;
+        self.finish_oidc_login_from_state(tenant, idp_slug, auth_state, code)
+            .await
+    }
 
+    async fn finish_oidc_login_from_state(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        auth_state: FederationAuthState,
+        code: &str,
+    ) -> Result<FederationCallbackResult, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
             .await?;
@@ -347,6 +386,7 @@ impl FederationService {
                 code_verifier: None,
                 return_to,
                 flow_session_id,
+                dry_run_id: None,
                 expires_at: now + Duration::minutes(10),
                 created_at: now,
             })
@@ -401,7 +441,17 @@ impl FederationService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid or expired SAML RelayState".into(),
             })?;
+        self.finish_saml_login_from_state(tenant, idp_slug, auth_state, saml_response_b64)
+            .await
+    }
 
+    async fn finish_saml_login_from_state(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        auth_state: FederationAuthState,
+        saml_response_b64: &str,
+    ) -> Result<FederationCallbackResult, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
             .await?;
@@ -441,6 +491,515 @@ impl FederationService {
             flow_session_id: auth_state.flow_session_id,
             idp_slug: idp.slug,
             protocol: FederationProtocol::Saml2,
+        })
+    }
+
+    /// Initiates an interactive IDP dry-run diagnostic flow (allowing disabled IDPs)
+    /// reusing the standard OIDC callback or SAML ACS endpoint.
+    pub async fn start_idp_dry_run(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+    ) -> Result<FederationDryRunSession, DomainError> {
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, idp_slug)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Validation(format!("identity provider '{idp_slug}' not found"))
+            })?;
+
+        let dry_run_id = Uuid::new_v4();
+        let now = Utc::now();
+        let expires_at = now + Duration::minutes(10);
+
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                let cfg = idp.oidc.as_ref().ok_or_else(|| {
+                    DomainError::Validation("OIDC identity provider missing oidc config".into())
+                })?;
+                let state = Uuid::new_v4().simple().to_string();
+                let nonce = Uuid::new_v4().simple().to_string();
+                let callback = tenant
+                    .issuer
+                    .endpoint(&format!("/federation/oidc/{}/callback", idp.slug));
+                let mut url = Url::parse(&cfg.authorization_endpoint).map_err(|e| {
+                    DomainError::Validation(format!("invalid authorization_endpoint: {e}"))
+                })?;
+                url.query_pairs_mut()
+                    .append_pair("response_type", "code")
+                    .append_pair("client_id", &cfg.client_id)
+                    .append_pair("redirect_uri", &callback)
+                    .append_pair("scope", &cfg.scopes)
+                    .append_pair("state", &state)
+                    .append_pair("nonce", &nonce);
+                let authorization_url: String = url.into();
+
+                let request_details = serde_json::json!({
+                    "authorization_endpoint": cfg.authorization_endpoint,
+                    "token_endpoint": cfg.token_endpoint,
+                    "jwks_uri": cfg.jwks_uri,
+                    "issuer_url": cfg.issuer_url,
+                    "client_id": cfg.client_id,
+                    "redirect_uri": callback,
+                    "scopes": cfg.scopes,
+                    "auth_method": cfg.auth_method,
+                    "response_type": "code",
+                    "state": state,
+                    "nonce": nonce,
+                });
+
+                let session = FederationDryRunSession {
+                    id: dry_run_id,
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug.clone(),
+                    protocol: FederationProtocol::Oidc,
+                    status: FederationDryRunStatus::Pending,
+                    authorization_url,
+                    callback_or_acs_url: callback,
+                    request_details,
+                    result: None,
+                    expires_at,
+                    completed_at: None,
+                    created_at: now,
+                };
+                self.repo.save_dry_run(&session).await?;
+                self.repo
+                    .save_state(&FederationAuthState {
+                        state,
+                        tenant_id: tenant.id,
+                        idp_slug: idp.slug,
+                        nonce: Some(nonce),
+                        code_verifier: None,
+                        return_to: None,
+                        flow_session_id: None,
+                        dry_run_id: Some(dry_run_id),
+                        expires_at,
+                        created_at: now,
+                    })
+                    .await?;
+                Ok(session)
+            }
+            FederationProtocol::Saml2 => {
+                let cfg = idp.saml.as_ref().ok_or_else(|| {
+                    DomainError::Validation("SAML identity provider missing saml config".into())
+                })?;
+                let relay_state = Uuid::new_v4().simple().to_string();
+                let acs_url = tenant
+                    .issuer
+                    .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
+                let sp_entity_id = tenant.issuer.as_str();
+                let authn_info = self.saml_client.build_authn_request_with_xml(
+                    sp_entity_id,
+                    &acs_url,
+                    cfg,
+                    &relay_state,
+                )?;
+
+                let request_details = serde_json::json!({
+                    "sso_url": cfg.sso_url,
+                    "sp_entity_id": sp_entity_id,
+                    "acs_url": acs_url,
+                    "idp_entity_id": cfg.entity_id,
+                    "relay_state": relay_state,
+                    "authn_request_xml": authn_info.authn_request_xml,
+                });
+
+                let session = FederationDryRunSession {
+                    id: dry_run_id,
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug.clone(),
+                    protocol: FederationProtocol::Saml2,
+                    status: FederationDryRunStatus::Pending,
+                    authorization_url: authn_info.redirect_url,
+                    callback_or_acs_url: acs_url,
+                    request_details,
+                    result: None,
+                    expires_at,
+                    completed_at: None,
+                    created_at: now,
+                };
+                self.repo.save_dry_run(&session).await?;
+                self.repo
+                    .save_state(&FederationAuthState {
+                        state: relay_state,
+                        tenant_id: tenant.id,
+                        idp_slug: idp.slug,
+                        nonce: None,
+                        code_verifier: None,
+                        return_to: None,
+                        flow_session_id: None,
+                        dry_run_id: Some(dry_run_id),
+                        expires_at,
+                        created_at: now,
+                    })
+                    .await?;
+                Ok(session)
+            }
+        }
+    }
+
+    /// Loads an existing IDP dry-run session and captured diagnostic report.
+    pub async fn get_idp_dry_run(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        dry_run_id: Uuid,
+    ) -> Result<FederationDryRunSession, DomainError> {
+        self.repo
+            .find_dry_run(tenant.id, dry_run_id)
+            .await?
+            .filter(|s| s.idp_slug == idp_slug)
+            .ok_or_else(|| {
+                DomainError::Validation(format!(
+                    "dry-run session '{dry_run_id}' not found for identity provider '{idp_slug}'"
+                ))
+            })
+    }
+
+    /// Handles `/federation/oidc/{idp_slug}/callback` for both production logins and admin dry runs.
+    pub async fn handle_oidc_callback(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        input: OidcCallbackInput,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        let state_val = input.state.as_deref().map(str::trim).unwrap_or("");
+        if state_val.is_empty() {
+            if let Some(err_code) = input.error.as_deref().filter(|s| !s.is_empty()) {
+                return Err(DomainError::OAuth {
+                    code: map_oauth_error_code(err_code),
+                    description: input
+                        .error_description
+                        .unwrap_or_else(|| format!("upstream OIDC error: {err_code}")),
+                });
+            }
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "missing state parameter in OIDC callback".into(),
+            });
+        }
+
+        let auth_state = self
+            .repo
+            .consume_state(tenant.id, state_val)
+            .await?
+            .filter(|s| s.idp_slug == idp_slug)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or expired federation state".into(),
+            })?;
+
+        if let Some(dry_run_id) = auth_state.dry_run_id {
+            return self
+                .complete_oidc_dry_run(tenant, idp_slug, dry_run_id, auth_state, input)
+                .await;
+        }
+
+        if let Some(err_code) = input.error.as_deref().filter(|s| !s.is_empty()) {
+            return Err(DomainError::OAuth {
+                code: map_oauth_error_code(err_code),
+                description: input
+                    .error_description
+                    .unwrap_or_else(|| format!("upstream OIDC error: {err_code}")),
+            });
+        }
+
+        let code = input
+            .code
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "missing authorization code in OIDC callback".into(),
+            })?;
+
+        let login = self
+            .finish_oidc_login_from_state(tenant, idp_slug, auth_state, code)
+            .await?;
+        Ok(FederationCallbackOutcome::Login(login))
+    }
+
+    async fn complete_oidc_dry_run(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        dry_run_id: Uuid,
+        auth_state: FederationAuthState,
+        input: OidcCallbackInput,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, idp_slug)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Validation(format!("identity provider '{idp_slug}' not found"))
+            })?;
+        if idp.protocol != FederationProtocol::Oidc {
+            return Err(DomainError::Validation(format!(
+                "identity provider '{idp_slug}' is not an OIDC provider"
+            )));
+        }
+        let cfg = idp
+            .oidc
+            .clone()
+            .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
+
+        let code_opt = input.code.as_deref().filter(|s| !s.is_empty());
+        let code_received = code_opt.is_some();
+        let mut callback_params = BTreeMap::new();
+        for (k, v) in &input.extra_params {
+            let safe_val = if matches!(
+                k.as_str(),
+                "code" | "access_token" | "id_token" | "refresh_token"
+            ) {
+                "<redacted>".to_owned()
+            } else {
+                v.clone()
+            };
+            callback_params.insert(k.clone(), safe_val);
+        }
+        if let Some(st) = input.state.as_ref() {
+            callback_params.insert("state".into(), st.clone());
+        }
+        if code_received {
+            callback_params.insert("code".into(), "<redacted>".into());
+        }
+        if let Some(err) = input.error.as_ref() {
+            callback_params.insert("error".into(), err.clone());
+        }
+        if let Some(desc) = input.error_description.as_ref() {
+            callback_params.insert("error_description".into(), desc.clone());
+        }
+        if let Some(uri) = input.error_uri.as_ref() {
+            callback_params.insert("error_uri".into(), uri.clone());
+        }
+
+        let callback_url = tenant
+            .issuer
+            .endpoint(&format!("/federation/oidc/{}/callback", idp.slug));
+
+        let result = if let Some(err_code) = input.error.as_deref().filter(|s| !s.is_empty()) {
+            let description = input.error_description.clone().unwrap_or_else(|| {
+                format!("Upstream OIDC provider returned error '{err_code}' on callback.")
+            });
+            let err_detail = DryRunErrorDetail {
+                code: err_code.to_owned(),
+                description,
+                error_uri: input.error_uri.clone(),
+                http_status: None,
+                raw_response: None,
+            };
+            let details = OidcDryRunResponseDetails {
+                code_received,
+                callback_params,
+                ..OidcDryRunResponseDetails::default()
+            };
+            evaluate_claim_mappings_and_advice(
+                &idp,
+                &callback_url,
+                false,
+                None,
+                None,
+                Some(details),
+                None,
+                Some("authorization_callback".into()),
+                Some(err_detail),
+                Vec::new(),
+            )
+        } else if let Some(code) = code_opt {
+            let decrypt_keys = if let Some(km) = &self.key_manager {
+                km.list_valid_encryption_keys(tenant.id).await?
+            } else {
+                Vec::new()
+            };
+            let mut report = self
+                .oidc_client
+                .exchange_code_dry_run(
+                    &cfg,
+                    code,
+                    &callback_url,
+                    auth_state.nonce.as_deref(),
+                    auth_state.code_verifier.as_deref(),
+                    &decrypt_keys,
+                )
+                .await;
+            report.details.code_received = true;
+            report.details.callback_params = callback_params;
+            let success = report.error.is_none() && report.identity.is_some();
+            let raw_claims_owned = report
+                .identity
+                .as_ref()
+                .map(|i| i.raw_claims.clone())
+                .or_else(|| {
+                    report
+                        .details
+                        .id_token
+                        .as_ref()
+                        .and_then(|t| t.payload.clone())
+                });
+            evaluate_claim_mappings_and_advice(
+                &idp,
+                &callback_url,
+                success,
+                report.identity.as_ref(),
+                raw_claims_owned.as_ref(),
+                Some(report.details),
+                None,
+                report.error_stage,
+                report.error,
+                report.warnings,
+            )
+        } else {
+            let err_detail = DryRunErrorDetail {
+                code: "missing_code".into(),
+                description:
+                    "Upstream OIDC callback did not include an authorization 'code' or 'error' query parameter."
+                        .into(),
+                error_uri: None,
+                http_status: None,
+                raw_response: None,
+            };
+            let details = OidcDryRunResponseDetails {
+                code_received: false,
+                callback_params,
+                ..OidcDryRunResponseDetails::default()
+            };
+            evaluate_claim_mappings_and_advice(
+                &idp,
+                &callback_url,
+                false,
+                None,
+                None,
+                Some(details),
+                None,
+                Some("authorization_callback".into()),
+                Some(err_detail),
+                Vec::new(),
+            )
+        };
+
+        let status = if result.success {
+            FederationDryRunStatus::Completed
+        } else {
+            FederationDryRunStatus::Failed
+        };
+        let success = result.success;
+        self.repo
+            .complete_dry_run(tenant.id, dry_run_id, status, &result, Utc::now())
+            .await?;
+
+        Ok(FederationCallbackOutcome::DryRunCompleted {
+            dry_run_id,
+            idp_slug: idp.slug,
+            protocol: FederationProtocol::Oidc,
+            success,
+        })
+    }
+
+    /// Handles `/federation/saml/{idp_slug}/acs` for both production logins and admin dry runs.
+    pub async fn handle_saml_acs(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        relay_state: &str,
+        saml_response_b64: &str,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        let auth_state = self
+            .repo
+            .consume_state(tenant.id, relay_state)
+            .await?
+            .filter(|s| s.idp_slug == idp_slug)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or expired SAML RelayState".into(),
+            })?;
+
+        if let Some(dry_run_id) = auth_state.dry_run_id {
+            return self
+                .complete_saml_dry_run(tenant, idp_slug, dry_run_id, saml_response_b64)
+                .await;
+        }
+
+        let login = self
+            .finish_saml_login_from_state(tenant, idp_slug, auth_state, saml_response_b64)
+            .await?;
+        Ok(FederationCallbackOutcome::Login(login))
+    }
+
+    async fn complete_saml_dry_run(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        dry_run_id: Uuid,
+        saml_response_b64: &str,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, idp_slug)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Validation(format!("identity provider '{idp_slug}' not found"))
+            })?;
+        if idp.protocol != FederationProtocol::Saml2 {
+            return Err(DomainError::Validation(format!(
+                "identity provider '{idp_slug}' is not a SAML 2.0 provider"
+            )));
+        }
+        let cfg = idp
+            .saml
+            .clone()
+            .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
+
+        let acs_url = tenant
+            .issuer
+            .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
+        let report = self
+            .saml_client
+            .inspect_saml_response(saml_response_b64, &cfg, tenant.issuer.as_str(), &acs_url)
+            .await;
+
+        let success = report.error.is_none() && report.identity.is_some();
+        let raw_claims_owned = report
+            .identity
+            .as_ref()
+            .map(|i| i.raw_claims.clone())
+            .or_else(|| {
+                report
+                    .details
+                    .assertion
+                    .as_ref()
+                    .map(|a| a.attributes.clone())
+            });
+
+        let result = evaluate_claim_mappings_and_advice(
+            &idp,
+            &acs_url,
+            success,
+            report.identity.as_ref(),
+            raw_claims_owned.as_ref(),
+            None,
+            Some(report.details),
+            report.error_stage,
+            report.error,
+            report.warnings,
+        );
+
+        let status = if result.success {
+            FederationDryRunStatus::Completed
+        } else {
+            FederationDryRunStatus::Failed
+        };
+        let ok = result.success;
+        self.repo
+            .complete_dry_run(tenant.id, dry_run_id, status, &result, Utc::now())
+            .await?;
+
+        Ok(FederationCallbackOutcome::DryRunCompleted {
+            dry_run_id,
+            idp_slug: idp.slug,
+            protocol: FederationProtocol::Saml2,
+            success: ok,
         })
     }
 
@@ -887,8 +1446,949 @@ fn apply_attribute_mapping(
     target: &mut serde_json::Map<String, serde_json::Value>,
 ) {
     for rule in rules {
-        if let Some(val) = upstream.get(&rule.source_claim) {
+        if let Some(val) = upstream.get(&rule.source_claim)
+            && !val.is_null()
+        {
             target.insert(rule.target_attribute.clone(), val.clone());
         }
+    }
+}
+
+fn map_oauth_error_code(code: &str) -> OAuthErrorCode {
+    match code {
+        "invalid_request" => OAuthErrorCode::InvalidRequest,
+        "invalid_client" => OAuthErrorCode::InvalidClient,
+        "invalid_grant" => OAuthErrorCode::InvalidGrant,
+        "unauthorized_client" => OAuthErrorCode::UnauthorizedClient,
+        "unsupported_grant_type" => OAuthErrorCode::UnsupportedGrantType,
+        "invalid_scope" => OAuthErrorCode::InvalidScope,
+        "invalid_redirect_uri" | "redirect_uri_mismatch" => OAuthErrorCode::InvalidRedirectUri,
+        "server_error" => OAuthErrorCode::ServerError,
+        _ => OAuthErrorCode::AccessDenied,
+    }
+}
+
+fn synthesize_fallback_email(subject: &str, idp_slug: &str) -> String {
+    format!(
+        "{}@{}.federated.local",
+        subject.replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+        idp_slug
+    )
+}
+
+fn normalize_claim_token(raw: &str) -> String {
+    let tail = raw.rsplit(['/', ':']).next().unwrap_or(raw).trim();
+    tail.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn claim_alias_group(norm: &str) -> Option<&'static str> {
+    match norm {
+        "email" | "emailaddress" | "mail" | "upn" | "userprincipalname" | "preferredusername" => {
+            Some("email")
+        }
+        "groups" | "group" | "memberof" | "roles" | "role" => Some("groups"),
+        "givenname" | "firstname" | "gn" => Some("given_name"),
+        "familyname" | "lastname" | "surname" | "sn" => Some("family_name"),
+        "name" | "displayname" | "cn" | "commonname" | "fullname" => Some("display_name"),
+        "department" | "dept" | "ou" | "organizationalunit" => Some("department"),
+        "phonenumber" | "phone" | "mobile" | "telephonenumber" => Some("phone"),
+        _ => None,
+    }
+}
+
+fn find_suggested_source_claims(
+    wanted: &str,
+    raw_claims: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let wanted_norm = normalize_claim_token(wanted);
+    if wanted_norm.is_empty() {
+        return Vec::new();
+    }
+    let wanted_group = claim_alias_group(&wanted_norm);
+    let mut suggestions = Vec::new();
+
+    for (key, val) in raw_claims {
+        if val.is_null() || key == wanted {
+            continue;
+        }
+        let key_norm = normalize_claim_token(key);
+        if key_norm.is_empty() {
+            continue;
+        }
+        let matches = key.eq_ignore_ascii_case(wanted)
+            || key_norm == wanted_norm
+            || (wanted_norm.len() >= 4
+                && (key_norm.contains(&wanted_norm) || wanted_norm.contains(&key_norm)))
+            || (wanted_group.is_some() && claim_alias_group(&key_norm) == wanted_group);
+        if matches && !suggestions.contains(key) {
+            suggestions.push(key.clone());
+        }
+    }
+    suggestions.sort();
+    suggestions
+}
+
+fn required_oidc_scope_for_standard_claim(claim: &str) -> Option<&'static str> {
+    match claim {
+        "email" | "email_verified" => Some("email"),
+        "name" | "family_name" | "given_name" | "middle_name" | "nickname"
+        | "preferred_username" | "profile" | "picture" | "website" | "gender" | "birthdate"
+        | "zoneinfo" | "locale" | "updated_at" => Some("profile"),
+        "phone_number" | "phone_number_verified" => Some("phone"),
+        "address" => Some("address"),
+        _ => None,
+    }
+}
+
+fn oidc_scopes_contain(configured_scopes: &str, target_scope: &str) -> bool {
+    configured_scopes
+        .split_whitespace()
+        .any(|s| s == target_scope)
+}
+
+fn push_unique(vec: &mut Vec<String>, msg: String) {
+    if !vec.contains(&msg) {
+        vec.push(msg);
+    }
+}
+
+fn extract_string_claim_for_preview(
+    claims: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for k in keys {
+        if let Some(val) = claims.get(*k) {
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_owned());
+            }
+            if let Some(arr) = val.as_array()
+                && let Some(first) = arr
+                    .iter()
+                    .find_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            {
+                return Some(first.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_claim_mappings_and_advice(
+    idp: &IdentityProvider,
+    callback_or_acs_url: &str,
+    success: bool,
+    ident: Option<&FederatedIdentity>,
+    raw_claims: Option<&serde_json::Map<String, serde_json::Value>>,
+    oidc_details: Option<OidcDryRunResponseDetails>,
+    saml_details: Option<SamlDryRunResponseDetails>,
+    error_stage: Option<String>,
+    error: Option<DryRunErrorDetail>,
+    initial_warnings: Vec<String>,
+) -> FederationDryRunResult {
+    let mut warnings = Vec::new();
+    for w in initial_warnings {
+        push_unique(&mut warnings, w);
+    }
+    let mut advice = Vec::new();
+
+    // 1. Actionable advice for upstream OAuth / OIDC / SAML errors
+    if let Some(ref err) = error {
+        let code_lower = err.code.to_ascii_lowercase();
+        let desc_lower = err.description.to_ascii_lowercase();
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                if code_lower == "invalid_client" || code_lower == "unauthorized_client" {
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "Verify client_id, client_secret (or private_key_jwt key/kid), and client authentication method ('{:?}') match the upstream OIDC client registration.",
+                            idp.oidc.as_ref().map(|o| o.auth_method)
+                        ),
+                    );
+                } else if code_lower == "invalid_scope" {
+                    let scopes = idp
+                        .oidc
+                        .as_ref()
+                        .map(|o| o.scopes.as_str())
+                        .unwrap_or("openid");
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "One or more configured scopes ('{scopes}') were rejected by the upstream OIDC provider. Check the provider's scopes_supported discovery metadata."
+                        ),
+                    );
+                } else if code_lower == "redirect_uri_mismatch"
+                    || code_lower == "invalid_redirect_uri"
+                    || desc_lower.contains("redirect_uri")
+                {
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "Register the exact Callback URI '{callback_or_acs_url}' in the upstream OIDC provider's Allowed Redirect URIs."
+                        ),
+                    );
+                } else if code_lower == "invalid_grant" {
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "Authorization code exchange returned 'invalid_grant'. Confirm Callback URI '{callback_or_acs_url}' matches the upstream client configuration and server clocks are synchronized."
+                        ),
+                    );
+                } else if code_lower == "access_denied" {
+                    push_unique(
+                        &mut advice,
+                        "Upstream authentication was denied by user cancellation or upstream IDP access policy.".into(),
+                    );
+                } else if code_lower == "missing_code" {
+                    push_unique(
+                        &mut advice,
+                        "Verify the upstream OIDC provider is configured for Authorization Code flow (response_type=code) and redirects query parameters to the callback URI.".into(),
+                    );
+                }
+            }
+            FederationProtocol::Saml2 => {
+                if desc_lower.contains("destination") || desc_lower.contains("acs") {
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "Ensure the upstream SAML IDP Assertion Consumer Service (ACS) URL is set to '{callback_or_acs_url}'."
+                        ),
+                    );
+                }
+                if desc_lower.contains("audience") {
+                    push_unique(
+                        &mut advice,
+                        "Ensure the upstream SAML IDP Audience URI / SP Entity ID matches this tenant's issuer URL (check SP Metadata XML).".into(),
+                    );
+                }
+                if desc_lower.contains("certificate") || desc_lower.contains("signature") {
+                    push_unique(
+                        &mut advice,
+                        "Compare the X.509 signing certificate in the SAML response against the configured idp_certificate_pem on this Identity Provider.".into(),
+                    );
+                }
+                if code_lower.contains("responder")
+                    || code_lower.contains("requester")
+                    || code_lower.contains("authnfailed")
+                    || error_stage.as_deref() == Some("saml_response_validation")
+                {
+                    push_unique(
+                        &mut advice,
+                        format!(
+                            "Inspect <samlp:StatusCode> and <samlp:StatusMessage> in the SAML response details; verify SP Entity ID and ACS URL ('{callback_or_acs_url}') on the upstream SAML IDP."
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Granular JWT / SAML inspection checks even if error advice didn't catch them
+    if let Some(ref oidc) = oidc_details
+        && let Some(ref id_tok) = oidc.id_token
+    {
+        if !id_tok.issuer_matched {
+            let expected_iss = idp
+                .oidc
+                .as_ref()
+                .map(|o| o.issuer_url.as_str())
+                .unwrap_or("");
+            let actual_iss = id_tok
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("iss"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("<missing>");
+            push_unique(
+                &mut advice,
+                format!(
+                    "ID token 'iss' claim ('{actual_iss}') does not match configured issuer_url ('{expected_iss}'). Update issuer_url (watch for trailing slashes)."
+                ),
+            );
+        }
+        if !id_tok.audience_matched {
+            let expected_aud = idp
+                .oidc
+                .as_ref()
+                .map(|o| o.client_id.as_str())
+                .unwrap_or("");
+            push_unique(
+                &mut advice,
+                format!(
+                    "ID token 'aud' claim does not include configured client_id ('{expected_aud}')."
+                ),
+            );
+        }
+        if !id_tok.signature_verified {
+            push_unique(
+                &mut advice,
+                "ID token JWS signature verification failed. Verify jwks_uri points to the upstream IDP's active signing keys.".into(),
+            );
+        }
+        if !id_tok.nonce_matched {
+            push_unique(
+                &mut advice,
+                "ID token 'nonce' claim did not match the outbound authorization request nonce."
+                    .into(),
+            );
+        }
+        if !id_tok.not_expired {
+            push_unique(
+                &mut advice,
+                "ID token is expired ('exp' is in the past). Verify NTP clock synchronization between rCIAM and the upstream IDP.".into(),
+            );
+        }
+    }
+
+    if let Some(ref saml) = saml_details
+        && let Some(ref assertion) = saml.assertion
+        && assertion.certificate_matches_config == Some(false)
+    {
+        push_unique(
+            &mut advice,
+            "The X.509 certificate embedded in <ds:Signature> does not match idp_certificate_pem configured on this SAML IDP.".into(),
+        );
+    }
+
+    // 3. Evaluate configured AttributeMappingRules against raw_claims
+    let access_token_payload = oidc_details
+        .as_ref()
+        .and_then(|d| d.access_token.as_ref())
+        .and_then(|at| at.payload.as_ref());
+
+    let mut claim_mappings = Vec::new();
+    if let Some(claims_map) = raw_claims {
+        for rule in &idp.attribute_mapping {
+            if let Some(val) = claims_map.get(&rule.source_claim)
+                && !val.is_null()
+            {
+                claim_mappings.push(ClaimMappingEvaluation {
+                    source_claim: rule.source_claim.clone(),
+                    target_attribute: rule.target_attribute.clone(),
+                    present: true,
+                    value: Some(val.clone()),
+                    suggested_source_claims: Vec::new(),
+                    advice: None,
+                });
+            } else {
+                let suggested = find_suggested_source_claims(&rule.source_claim, claims_map);
+                let mut rule_msg = match idp.protocol {
+                    FederationProtocol::Oidc => {
+                        let configured_scopes = idp
+                            .oidc
+                            .as_ref()
+                            .map(|o| o.scopes.as_str())
+                            .unwrap_or("openid");
+                        if let Some(req_scope) =
+                            required_oidc_scope_for_standard_claim(&rule.source_claim)
+                            && !oidc_scopes_contain(configured_scopes, req_scope)
+                        {
+                            format!(
+                                "Claim '{}' (mapped to '{}') is missing from the ID token. Add '{}' to the OIDC scopes configuration (currently '{}').",
+                                rule.source_claim,
+                                rule.target_attribute,
+                                req_scope,
+                                configured_scopes
+                            )
+                        } else if access_token_payload
+                            .and_then(|p| p.get(&rule.source_claim))
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            format!(
+                                "Claim '{}' (mapped to '{}') was found in the JWT access_token but is missing from the id_token. Configure the upstream OIDC IDP claim mapper to include '{}' in ID tokens.",
+                                rule.source_claim, rule.target_attribute, rule.source_claim
+                            )
+                        } else {
+                            format!(
+                                "Claim '{}' (mapped to '{}') was not returned in the OIDC ID token. Configure an upstream IDP claim mapper to release '{}' in the ID token.",
+                                rule.source_claim, rule.target_attribute, rule.source_claim
+                            )
+                        }
+                    }
+                    FederationProtocol::Saml2 => format!(
+                        "SAML attribute '{}' (mapped to '{}') was not found in <saml:AttributeStatement>. Configure the upstream SAML IDP attribute release policy to emit <Attribute Name=\"{}\">.",
+                        rule.source_claim, rule.target_attribute, rule.source_claim
+                    ),
+                };
+
+                if !suggested.is_empty() {
+                    rule_msg.push_str(&format!(
+                        " Candidate claim(s) found in response: {}.",
+                        suggested.join(", ")
+                    ));
+                }
+
+                push_unique(
+                    &mut warnings,
+                    format!(
+                        "Mapped source claim '{}' -> '{}' is missing from the IDP response.",
+                        rule.source_claim, rule.target_attribute
+                    ),
+                );
+                push_unique(&mut advice, rule_msg.clone());
+
+                claim_mappings.push(ClaimMappingEvaluation {
+                    source_claim: rule.source_claim.clone(),
+                    target_attribute: rule.target_attribute.clone(),
+                    present: false,
+                    value: None,
+                    suggested_source_claims: suggested,
+                    advice: Some(rule_msg),
+                });
+            }
+        }
+    }
+
+    // 4. Build DryRunResolvedIdentity (from verified FederatedIdentity or unverified payload preview)
+    let resolved_identity = if let Some(ident) = ident {
+        let mut mapped_user_attributes = serde_json::Map::new();
+        apply_attribute_mapping(
+            &idp.attribute_mapping,
+            &ident.raw_claims,
+            &mut mapped_user_attributes,
+        );
+        let email_str = ident.email.as_ref().map(|e| e.as_str().to_owned());
+        let synthesized_fallback_email = if email_str.is_none() {
+            Some(synthesize_fallback_email(&ident.subject, &idp.slug))
+        } else {
+            None
+        };
+        Some(DryRunResolvedIdentity {
+            subject: ident.subject.clone(),
+            email: email_str,
+            synthesized_fallback_email,
+            email_verified: ident.email_verified,
+            display_name: ident.display_name.clone(),
+            session_index: ident.session_index.clone(),
+            mapped_user_attributes,
+        })
+    } else if let Some(claims_map) = raw_claims {
+        let preview_subject =
+            extract_string_claim_for_preview(claims_map, &["sub"]).or_else(|| {
+                saml_details
+                    .as_ref()
+                    .and_then(|s| s.assertion.as_ref())
+                    .and_then(|a| a.subject_name_id.clone())
+            });
+        preview_subject.map(|subject| {
+            let mut mapped_user_attributes = serde_json::Map::new();
+            apply_attribute_mapping(
+                &idp.attribute_mapping,
+                claims_map,
+                &mut mapped_user_attributes,
+            );
+            let email_candidate = extract_string_claim_for_preview(
+                claims_map,
+                &[
+                    "email",
+                    "mail",
+                    "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+                ],
+            )
+            .or_else(|| {
+                if subject.contains('@') {
+                    Some(subject.clone())
+                } else {
+                    None
+                }
+            })
+            .and_then(|raw| EmailAddress::parse(raw).ok())
+            .map(|e| e.as_str().to_owned());
+            let synthesized_fallback_email = if email_candidate.is_none() {
+                Some(synthesize_fallback_email(&subject, &idp.slug))
+            } else {
+                None
+            };
+            let email_verified = claims_map
+                .get("email_verified")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let display_name = extract_string_claim_for_preview(
+                claims_map,
+                &[
+                    "name",
+                    "displayName",
+                    "cn",
+                    "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+                ],
+            );
+            let session_index =
+                extract_string_claim_for_preview(claims_map, &["sid"]).or_else(|| {
+                    saml_details
+                        .as_ref()
+                        .and_then(|s| s.assertion.as_ref())
+                        .and_then(|a| a.session_index.clone())
+                });
+            DryRunResolvedIdentity {
+                subject,
+                email: email_candidate,
+                synthesized_fallback_email,
+                email_verified,
+                display_name,
+                session_index,
+                mapped_user_attributes,
+            }
+        })
+    } else {
+        None
+    };
+
+    // 5. Core identity & federated logout hints when an identity/claims payload was inspected
+    if let Some(ref resolved) = resolved_identity {
+        if let Some(ref fallback) = resolved.synthesized_fallback_email {
+            push_unique(
+                &mut warnings,
+                format!(
+                    "No valid 'email' claim/attribute was found; JIT provisioning would synthesize fallback email '{fallback}'."
+                ),
+            );
+            match idp.protocol {
+                FederationProtocol::Oidc => {
+                    let configured_scopes = idp
+                        .oidc
+                        .as_ref()
+                        .map(|o| o.scopes.as_str())
+                        .unwrap_or("openid");
+                    if !oidc_scopes_contain(configured_scopes, "email") {
+                        push_unique(
+                            &mut advice,
+                            format!(
+                                "Add 'email' to the OIDC scopes configuration (currently '{configured_scopes}') so the upstream provider returns the user's email address."
+                            ),
+                        );
+                    } else {
+                        let email_suggestions = raw_claims
+                            .map(|m| find_suggested_source_claims("email", m))
+                            .unwrap_or_default();
+                        if email_suggestions.is_empty() {
+                            push_unique(
+                                &mut advice,
+                                "The 'email' scope is requested, but the ID token omitted 'email'. Configure the upstream OIDC IDP to release the 'email' claim in ID tokens.".into(),
+                            );
+                        } else {
+                            push_unique(
+                                &mut advice,
+                                format!(
+                                    "The 'email' claim is missing from the ID token; candidate email-like claims in payload: {}.",
+                                    email_suggestions.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                }
+                FederationProtocol::Saml2 => {
+                    push_unique(
+                        &mut advice,
+                        "Configure the upstream SAML IDP to emit an 'email' (or 'mail' / WS-Federation 'emailaddress') attribute in <saml:AttributeStatement>, or use an email-formatted <saml:NameID>.".into(),
+                    );
+                }
+            }
+        }
+
+        if resolved.display_name.is_none() {
+            match idp.protocol {
+                FederationProtocol::Oidc => {
+                    let configured_scopes = idp
+                        .oidc
+                        .as_ref()
+                        .map(|o| o.scopes.as_str())
+                        .unwrap_or("openid");
+                    if !oidc_scopes_contain(configured_scopes, "profile") {
+                        push_unique(
+                            &mut advice,
+                            "Optional: add the 'profile' scope to receive the 'name' claim for user display_name.".into(),
+                        );
+                    } else {
+                        push_unique(
+                            &mut advice,
+                            "Optional: no 'name' claim was returned in the OIDC ID token for user display_name.".into(),
+                        );
+                    }
+                }
+                FederationProtocol::Saml2 => {
+                    push_unique(
+                        &mut advice,
+                        "Optional: no 'displayName' or 'cn' attribute was returned in <saml:AttributeStatement> for user display_name.".into(),
+                    );
+                }
+            }
+        }
+
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                if let Some(ref cfg) = idp.oidc
+                    && (cfg.frontchannel_logout_supported || cfg.backchannel_logout_supported)
+                    && resolved.session_index.is_none()
+                {
+                    push_unique(
+                        &mut warnings,
+                        "OIDC front-channel/back-channel logout is enabled, but the ID token did not include a 'sid' (Session ID) claim.".into(),
+                    );
+                    push_unique(
+                        &mut advice,
+                        "Configure the upstream OIDC IDP to include 'sid' in ID tokens so federated logout can target specific upstream sessions.".into(),
+                    );
+                }
+            }
+            FederationProtocol::Saml2 => {
+                if let Some(ref cfg) = idp.saml
+                    && cfg.slo_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && resolved.session_index.is_none()
+                {
+                    push_unique(
+                        &mut warnings,
+                        "SAML Single Logout (slo_url) is configured, but <saml:AuthnStatement> did not include a SessionIndex attribute.".into(),
+                    );
+                    push_unique(
+                        &mut advice,
+                        "Configure the upstream SAML IDP to include SessionIndex in <saml:AuthnStatement> for reliable Single Logout correlation.".into(),
+                    );
+                }
+            }
+        }
+    }
+
+    if !idp.enabled {
+        push_unique(
+            &mut advice,
+            "Note: This Identity Provider is currently disabled (enabled = false) and hidden from end-user login pages. Enable it once dry-run diagnostics look good.".into(),
+        );
+    }
+
+    FederationDryRunResult {
+        protocol: idp.protocol,
+        success,
+        error_stage,
+        error,
+        resolved_identity,
+        oidc: oidc_details,
+        saml: saml_details,
+        claim_mappings,
+        warnings,
+        advice,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use rciam_domain::models::federation::{
+        DecodedAccessTokenInspection, DecodedJwtInspection, OidcClientAuthMethod, OidcIdpConfig,
+        SamlIdpConfig,
+    };
+
+    fn sample_oidc_idp(scopes: &str, logout_enabled: bool, enabled: bool) -> IdentityProvider {
+        IdentityProvider {
+            id: Uuid::new_v4(),
+            tenant_id: TenantId::new(),
+            slug: "okta-corp".into(),
+            display_name: "Okta Corp".into(),
+            protocol: FederationProtocol::Oidc,
+            oidc: Some(OidcIdpConfig {
+                issuer_url: "https://okta.example.com".into(),
+                client_id: "rciam-client".into(),
+                auth_method: OidcClientAuthMethod::ClientSecretBasic,
+                client_secret: None,
+                private_key_pem: None,
+                private_key_kid: None,
+                authorization_endpoint: "https://okta.example.com/authorize".into(),
+                token_endpoint: "https://okta.example.com/token".into(),
+                jwks_uri: "https://okta.example.com/jwks".into(),
+                end_session_endpoint: Some("https://okta.example.com/logout".into()),
+                frontchannel_logout_supported: logout_enabled,
+                backchannel_logout_supported: logout_enabled,
+                scopes: scopes.into(),
+            }),
+            saml: None,
+            attribute_mapping: vec![
+                AttributeMappingRule {
+                    source_claim: "department".into(),
+                    target_attribute: "dept".into(),
+                },
+                AttributeMappingRule {
+                    source_claim: "groups".into(),
+                    target_attribute: "idp_groups".into(),
+                },
+            ],
+            tags: BTreeMap::new(),
+            enabled,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn evaluate_claim_mappings_all_present_has_no_missing_claim_warnings() {
+        let idp = sample_oidc_idp("openid profile email", false, true);
+        let mut raw_claims = serde_json::Map::new();
+        raw_claims.insert("sub".into(), serde_json::json!("user-123"));
+        raw_claims.insert("email".into(), serde_json::json!("alice@example.com"));
+        raw_claims.insert("name".into(), serde_json::json!("Alice Smith"));
+        raw_claims.insert("department".into(), serde_json::json!("Engineering"));
+        raw_claims.insert("groups".into(), serde_json::json!(["admins", "devs"]));
+
+        let ident = FederatedIdentity {
+            subject: "user-123".into(),
+            email: Some(EmailAddress::parse("alice@example.com").unwrap()),
+            email_verified: true,
+            display_name: Some("Alice Smith".into()),
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: raw_claims.clone(),
+        };
+
+        let res = evaluate_claim_mappings_and_advice(
+            &idp,
+            "http://localhost:8080/t/dev/federation/oidc/okta-corp/callback",
+            true,
+            Some(&ident),
+            Some(&raw_claims),
+            Some(OidcDryRunResponseDetails::default()),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+
+        assert!(res.success);
+        assert!(
+            res.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            res.warnings
+        );
+        assert!(res.advice.is_empty(), "unexpected advice: {:?}", res.advice);
+        assert_eq!(res.claim_mappings.len(), 2);
+        assert!(res.claim_mappings.iter().all(|m| m.present));
+        let resolved = res.resolved_identity.unwrap();
+        assert_eq!(resolved.email.as_deref(), Some("alice@example.com"));
+        assert!(resolved.synthesized_fallback_email.is_none());
+        assert_eq!(
+            resolved.mapped_user_attributes.get("dept"),
+            Some(&serde_json::json!("Engineering"))
+        );
+    }
+
+    #[test]
+    fn evaluate_claim_mappings_suggests_fuzzy_uri_and_access_token_claims() {
+        let mut idp = sample_oidc_idp("openid profile email", true, false);
+        idp.attribute_mapping = vec![
+            AttributeMappingRule {
+                source_claim: "department".into(),
+                target_attribute: "dept".into(),
+            },
+            AttributeMappingRule {
+                source_claim: "roles".into(),
+                target_attribute: "user_roles".into(),
+            },
+        ];
+
+        let mut raw_claims = serde_json::Map::new();
+        raw_claims.insert("sub".into(), serde_json::json!("u-42"));
+        raw_claims.insert(
+            "http://schemas.example.org/claims/Department".into(),
+            serde_json::json!("Security"),
+        );
+
+        let mut at_payload = serde_json::Map::new();
+        at_payload.insert("roles".into(), serde_json::json!(["secops"]));
+
+        let ident = FederatedIdentity {
+            subject: "u-42".into(),
+            email: Some(EmailAddress::parse("u42@example.com").unwrap()),
+            email_verified: true,
+            display_name: Some("User 42".into()),
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: raw_claims.clone(),
+        };
+
+        let oidc_details = OidcDryRunResponseDetails {
+            code_received: true,
+            access_token: Some(DecodedAccessTokenInspection {
+                format: "jwt".into(),
+                header: None,
+                payload: Some(at_payload),
+            }),
+            ..OidcDryRunResponseDetails::default()
+        };
+
+        let res = evaluate_claim_mappings_and_advice(
+            &idp,
+            "http://localhost:8080/t/dev/federation/oidc/okta-corp/callback",
+            true,
+            Some(&ident),
+            Some(&raw_claims),
+            Some(oidc_details),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+
+        let dept_eval = &res.claim_mappings[0];
+        assert!(!dept_eval.present);
+        assert_eq!(
+            dept_eval.suggested_source_claims,
+            vec!["http://schemas.example.org/claims/Department".to_string()]
+        );
+        assert!(
+            dept_eval
+                .advice
+                .as_deref()
+                .unwrap()
+                .contains("http://schemas.example.org/claims/Department")
+        );
+
+        let roles_eval = &res.claim_mappings[1];
+        assert!(!roles_eval.present);
+        assert!(
+            roles_eval
+                .advice
+                .as_deref()
+                .unwrap()
+                .contains("found in the JWT access_token")
+        );
+
+        // Logout sid warning & disabled IDP note
+        assert!(res.warnings.iter().any(|w| w.contains("'sid'")));
+        assert!(res.advice.iter().any(|a| a.contains("enabled = false")));
+    }
+
+    #[test]
+    fn evaluate_claim_mappings_emits_oidc_scope_and_fallback_email_hints() {
+        let mut idp = sample_oidc_idp("openid", false, true);
+        idp.attribute_mapping = vec![AttributeMappingRule {
+            source_claim: "given_name".into(),
+            target_attribute: "first_name".into(),
+        }];
+
+        let mut raw_claims = serde_json::Map::new();
+        raw_claims.insert("sub".into(), serde_json::json!("abc-99"));
+
+        let ident = FederatedIdentity {
+            subject: "abc-99".into(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: raw_claims.clone(),
+        };
+
+        let res = evaluate_claim_mappings_and_advice(
+            &idp,
+            "http://localhost:8080/t/dev/federation/oidc/okta-corp/callback",
+            true,
+            Some(&ident),
+            Some(&raw_claims),
+            Some(OidcDryRunResponseDetails {
+                id_token: Some(DecodedJwtInspection {
+                    was_encrypted: false,
+                    header: None,
+                    payload: Some(raw_claims.clone()),
+                    signature_verified: true,
+                    issuer_matched: true,
+                    audience_matched: true,
+                    nonce_matched: true,
+                    not_expired: true,
+                    verification_error: None,
+                }),
+                ..OidcDryRunResponseDetails::default()
+            }),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+
+        let resolved = res.resolved_identity.unwrap();
+        assert!(resolved.email.is_none());
+        assert_eq!(
+            resolved.synthesized_fallback_email.as_deref(),
+            Some("abc_99@okta-corp.federated.local")
+        );
+        assert!(res.warnings.iter().any(|w| w.contains("fallback email")));
+        assert!(
+            res.advice
+                .iter()
+                .any(|a| a.contains("Add 'email' to the OIDC scopes"))
+        );
+        assert!(
+            res.claim_mappings[0]
+                .advice
+                .as_deref()
+                .unwrap()
+                .contains("Add 'profile'")
+        );
+    }
+
+    #[test]
+    fn evaluate_claim_mappings_emits_saml_slo_and_attribute_statement_hints() {
+        let idp = IdentityProvider {
+            id: Uuid::new_v4(),
+            tenant_id: TenantId::new(),
+            slug: "entra-saml".into(),
+            display_name: "Entra SAML".into(),
+            protocol: FederationProtocol::Saml2,
+            oidc: None,
+            saml: Some(SamlIdpConfig {
+                entity_id: "https://sts.windows.net/tenant/".into(),
+                sso_url: "https://login.microsoftonline.com/tenant/saml2".into(),
+                slo_url: Some("https://login.microsoftonline.com/tenant/saml2/logout".into()),
+                idp_certificate_pem: String::new(),
+            }),
+            attribute_mapping: vec![AttributeMappingRule {
+                source_claim: "email".into(),
+                target_attribute: "contact_email".into(),
+            }],
+            tags: BTreeMap::new(),
+            enabled: true,
+            created_at: Utc::now(),
+        };
+
+        let mut raw_claims = serde_json::Map::new();
+        raw_claims.insert(
+            "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress".into(),
+            serde_json::json!("bob@corp.example.com"),
+        );
+
+        let ident = FederatedIdentity {
+            subject: "bob-oid-123".into(),
+            email: None,
+            email_verified: false,
+            display_name: None,
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: raw_claims.clone(),
+        };
+
+        let res = evaluate_claim_mappings_and_advice(
+            &idp,
+            "http://localhost:8080/t/dev/federation/saml/entra-saml/acs",
+            true,
+            Some(&ident),
+            Some(&raw_claims),
+            None,
+            Some(SamlDryRunResponseDetails::default()),
+            None,
+            None,
+            Vec::new(),
+        );
+
+        assert!(!res.claim_mappings[0].present);
+        assert_eq!(
+            res.claim_mappings[0].suggested_source_claims,
+            vec!["http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress".to_string()]
+        );
+        assert!(res.warnings.iter().any(|w| w.contains("SessionIndex")));
+        assert!(
+            res.advice
+                .iter()
+                .any(|a| a.contains("<saml:AttributeStatement>"))
+        );
     }
 }

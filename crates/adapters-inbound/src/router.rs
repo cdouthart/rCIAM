@@ -18,7 +18,7 @@ use crate::dto::{
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
     AuthFlowDto, BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest,
-    EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto, IdpSummaryDto,
+    EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto,
     KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto,
     OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
     TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
@@ -103,6 +103,8 @@ impl Modify for SecurityAddon {
         admin::list_idps,
         admin::upsert_idp,
         admin::discover_oidc_idp,
+        admin::start_idp_dry_run,
+        admin::get_idp_dry_run,
         admin::get_hooks,
         admin::update_hooks,
         admin::list_tenants,
@@ -174,6 +176,7 @@ impl Modify for SecurityAddon {
         OidcIdpSummaryDto,
         OidcDiscoverRequest,
         OidcDiscoveryMetadataDto,
+        IdpDryRunSessionDto,
         IdpSummaryDto,
         UpsertIdpRequest,
         TenantSummaryDto,
@@ -390,6 +393,14 @@ where
         .route("/admin/keys/rotate", post(admin::rotate_key))
         .route("/admin/idps", get(admin::list_idps).post(admin::upsert_idp))
         .route("/admin/idps/oidc/discover", post(admin::discover_oidc_idp))
+        .route(
+            "/admin/idps/{idp_slug}/dry-run",
+            post(admin::start_idp_dry_run),
+        )
+        .route(
+            "/admin/idps/{idp_slug}/dry-run/{dry_run_id}",
+            get(admin::get_idp_dry_run),
+        )
         .route(
             "/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
@@ -612,6 +623,14 @@ where
             post(admin::discover_oidc_idp),
         )
         .route(
+            "/t/{tenant_slug}/admin/idps/{idp_slug}/dry-run",
+            post(admin::start_idp_dry_run),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/idps/{idp_slug}/dry-run/{dry_run_id}",
+            get(admin::get_idp_dry_run),
+        )
+        .route(
             "/t/{tenant_slug}/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
         )
@@ -751,8 +770,8 @@ mod tests {
     use rciam_domain::models::auth_flow::{AuthFlow, AuthFlowSession};
     use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind};
     use rciam_domain::models::federation::{
-        AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider,
-        SamlIdpConfig,
+        AttributeMappingRule, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
+        FederationDryRunStatus, FederationProtocol, IdentityProvider, SamlIdpConfig,
     };
     use rciam_domain::models::key::{EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey};
     use rciam_domain::models::mfa::{
@@ -1920,6 +1939,7 @@ mod tests {
     struct InMemoryFederationRepo {
         idps: RwLock<Vec<IdentityProvider>>,
         states: RwLock<Vec<FederationAuthState>>,
+        dry_runs: RwLock<HashMap<(TenantId, Uuid), FederationDryRunSession>>,
     }
 
     #[async_trait::async_trait]
@@ -1951,7 +1971,15 @@ mod tests {
                 .collect())
         }
         async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
-            self.idps.write().await.push(idp.clone());
+            let mut guard = self.idps.write().await;
+            if let Some(existing) = guard
+                .iter_mut()
+                .find(|i| i.tenant_id == idp.tenant_id && i.slug == idp.slug)
+            {
+                *existing = idp.clone();
+            } else {
+                guard.push(idp.clone());
+            }
             Ok(())
         }
         async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
@@ -1970,6 +1998,46 @@ mod tests {
                 return Ok(Some(guard.remove(pos)));
             }
             Ok(None)
+        }
+        async fn save_dry_run(&self, session: &FederationDryRunSession) -> Result<(), DomainError> {
+            self.dry_runs
+                .write()
+                .await
+                .insert((session.tenant_id, session.id), session.clone());
+            Ok(())
+        }
+        async fn find_dry_run(
+            &self,
+            tenant_id: TenantId,
+            dry_run_id: Uuid,
+        ) -> Result<Option<FederationDryRunSession>, DomainError> {
+            Ok(self
+                .dry_runs
+                .read()
+                .await
+                .get(&(tenant_id, dry_run_id))
+                .filter(|s| s.expires_at > Utc::now())
+                .cloned())
+        }
+        async fn complete_dry_run(
+            &self,
+            tenant_id: TenantId,
+            dry_run_id: Uuid,
+            status: FederationDryRunStatus,
+            result: &FederationDryRunResult,
+            completed_at: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            if let Some(entry) = self
+                .dry_runs
+                .write()
+                .await
+                .get_mut(&(tenant_id, dry_run_id))
+            {
+                entry.status = status;
+                entry.result = Some(result.clone());
+                entry.completed_at = Some(completed_at);
+            }
+            Ok(())
         }
     }
 
@@ -8452,5 +8520,655 @@ tenants:
                 .as_object()
                 .is_some_and(|paths| !paths.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn idp_dry_run_enforces_tenant_admin_auth_and_reuses_oidc_callback_without_side_effects()
+    {
+        let (app, tenant, crypto, _clients) = setup_app().await;
+
+        // 1. Verify unauthenticated and non-admin tokens receive 403 Forbidden
+        let unauth_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/corp-saml/dry-run")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_start.status(), StatusCode::FORBIDDEN);
+
+        let non_admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "read:users")
+                .await;
+        let non_admin_start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/corp-saml/dry-run")
+                    .header(AUTHORIZATION, format!("Bearer {non_admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_admin_start.status(), StatusCode::FORBIDDEN);
+
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_tok}");
+
+        // 2. Spin up mock upstream OIDC token + JWKS server
+        let idp_sig_key = crypto
+            .generate_signing_key(
+                tenant.id,
+                KeyId::parse("upstream-oidc-kid").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_iss = format!("http://{addr}");
+
+        let shared_nonce: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let nonce_for_srv = shared_nonce.clone();
+        let iss_for_srv = upstream_iss.clone();
+        let crypto_for_srv = crypto.clone();
+        let sig_key_for_srv = idp_sig_key.clone();
+        let jwks_val = serde_json::json!({ "keys": [idp_sig_key.public_jwk] });
+
+        let mock_oidc = axum::Router::new()
+            .route(
+                "/jwks",
+                axum::routing::get(move || {
+                    let j = jwks_val.clone();
+                    async move { axum::Json(j) }
+                }),
+            )
+            .route(
+                "/token",
+                axum::routing::post(move || {
+                    let nonce_lock = nonce_for_srv.clone();
+                    let iss = iss_for_srv.clone();
+                    let signer = crypto_for_srv.clone();
+                    let key = sig_key_for_srv.clone();
+                    async move {
+                        let nonce = nonce_lock.read().await.clone();
+                        let now_ts = Utc::now().timestamp();
+                        let mut id_claims = serde_json::json!({
+                            "iss": iss,
+                            "sub": "dry-run-user-007",
+                            "aud": "rciam-dryrun-rp",
+                            "email": "dryrun.user@example.com",
+                            "email_verified": true,
+                            "name": "Dry Run User",
+                            "Department": "Platform",
+                            "iat": now_ts,
+                            "exp": now_ts + 300,
+                        });
+                        if let Some(n) = nonce {
+                            id_claims["nonce"] = serde_json::Value::String(n);
+                        }
+                        let id_token = signer.sign_jwt(&key, &id_claims).await.unwrap();
+                        let at_claims = serde_json::json!({
+                            "iss": iss,
+                            "sub": "dry-run-user-007",
+                            "scope": "openid profile email",
+                            "exp": now_ts + 300,
+                        });
+                        let access_token = signer.sign_jwt(&key, &at_claims).await.unwrap();
+                        axum::Json(serde_json::json!({
+                            "access_token": access_token,
+                            "id_token": id_token,
+                            "refresh_token": "rt-secret-should-not-leak",
+                            "token_type": "Bearer",
+                            "expires_in": 300,
+                            "scope": "openid profile email"
+                        }))
+                    }
+                }),
+            );
+        let _mock_handle = tokio::spawn(async move {
+            axum::serve(listener, mock_oidc).await.unwrap();
+        });
+
+        // 3. Create a DISABLED OIDC IDP with a present/fuzzy-missing claim mapping
+        let upsert_idp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "okta-staging",
+                            "display_name": "Okta Staging (Disabled)",
+                            "protocol": "oidc",
+                            "enabled": false,
+                            "oidc": {
+                                "issuer_url": upstream_iss,
+                                "client_id": "rciam-dryrun-rp",
+                                "client_secret": "top-secret",
+                                "auth_method": "client_secret_post",
+                                "authorization_endpoint": format!("{upstream_iss}/authorize"),
+                                "token_endpoint": format!("{upstream_iss}/token"),
+                                "jwks_uri": format!("{upstream_iss}/jwks"),
+                                "frontchannel_logout_supported": true,
+                                "scopes": "openid profile email"
+                            },
+                            "attribute_mapping": [
+                                { "source_claim": "department", "target_attribute": "dept" },
+                                { "source_claim": "email", "target_attribute": "work_email" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert_idp_res.status(), StatusCode::CREATED);
+
+        // Snapshot users & sessions before dry run
+        let users_before: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/t/dev/admin/users")
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(users_before.as_array().unwrap().len(), 1);
+
+        // 4. Initiate OIDC dry run -> MUST return 200 OK (UI api() compatibility!)
+        let start_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/okta-staging/dry-run")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_res.status(), StatusCode::OK);
+        let start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dry_run_id = start_json["dry_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(start_json["status"], "pending");
+        assert_eq!(start_json["protocol"], "oidc");
+        assert_eq!(
+            start_json["callback_or_acs_url"],
+            "http://localhost:8080/t/dev/federation/oidc/okta-staging/callback"
+        );
+        let auth_url = Url::parse(start_json["authorization_url"].as_str().unwrap()).unwrap();
+        let state = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let nonce = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        *shared_nonce.write().await = Some(nonce);
+
+        // 5. Complete via existing /t/dev/federation/oidc/okta-staging/callback
+        let cb_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/federation/oidc/okta-staging/callback?code=auth-code-xyz&state={state}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_res.status(), StatusCode::OK);
+        assert!(
+            cb_res.headers().get(SET_COOKIE).is_none(),
+            "dry-run callback must NOT set rciam_sid session cookie"
+        );
+        let popup_html = String::from_utf8(
+            axum::body::to_bytes(cb_res.into_body(), 65_536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(popup_html.contains("Dry-Run Response Captured"));
+        assert!(popup_html.contains("rciam:idp-dry-run-complete"));
+        assert!(!popup_html.contains("dryrun.user@example.com"));
+        assert!(!popup_html.contains("rt-secret-should-not-leak"));
+
+        // 6. Poll GET /t/dev/admin/idps/okta-staging/dry-run/{dry_run_id} (require TenantAdmin)
+        let unauth_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/admin/idps/okta-staging/dry-run/{dry_run_id}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_get.status(), StatusCode::FORBIDDEN);
+
+        let report_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/admin/idps/okta-staging/dry-run/{dry_run_id}"
+                    ))
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report_res.status(), StatusCode::OK);
+        let report_raw = axum::body::to_bytes(report_res.into_body(), 65_536)
+            .await
+            .unwrap();
+        let report_str = String::from_utf8_lossy(&report_raw);
+        assert!(
+            !report_str.contains("auth-code-xyz"),
+            "raw auth code must be redacted"
+        );
+        assert!(
+            !report_str.contains("rt-secret-should-not-leak"),
+            "raw refresh token must not be stored"
+        );
+
+        let report_json: serde_json::Value = serde_json::from_slice(&report_raw).unwrap();
+        assert_eq!(report_json["status"], "completed");
+        assert_eq!(report_json["result"]["success"], true);
+        assert_eq!(report_json["result"]["oidc"]["code_received"], true);
+        assert_eq!(
+            report_json["result"]["oidc"]["callback_params"]["code"],
+            "<redacted>"
+        );
+        assert_eq!(
+            report_json["result"]["oidc"]["id_token"]["signature_verified"],
+            true
+        );
+        assert_eq!(
+            report_json["result"]["oidc"]["id_token"]["payload"]["sub"],
+            "dry-run-user-007"
+        );
+        assert_eq!(
+            report_json["result"]["oidc"]["access_token"]["format"],
+            "jwt"
+        );
+
+        // Verify missing claim 'department' suggested 'Department' & present claim 'email' succeeded
+        let mappings = report_json["result"]["claim_mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[0]["source_claim"], "department");
+        assert_eq!(mappings[0]["present"], false);
+        assert_eq!(
+            mappings[0]["suggested_source_claims"],
+            serde_json::json!(["Department"])
+        );
+        assert_eq!(mappings[1]["source_claim"], "email");
+        assert_eq!(mappings[1]["present"], true);
+        assert_eq!(mappings[1]["value"], "dryrun.user@example.com");
+
+        // Verify upstream OAuth error callback on second dry run
+        let err_start_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/okta-staging/dry-run")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let err_start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(err_start_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let err_dry_id = err_start_json["dry_run_id"].as_str().unwrap();
+        let err_state = Url::parse(err_start_json["authorization_url"].as_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let err_cb_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/federation/oidc/okta-staging/callback?error=invalid_scope&error_description=Unknown+scope&state={err_state}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_cb_res.status(), StatusCode::OK);
+        assert!(err_cb_res.headers().get(SET_COOKIE).is_none());
+
+        let err_report_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/t/dev/admin/idps/okta-staging/dry-run/{err_dry_id}"
+                            ))
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_report_json["status"], "failed");
+        assert_eq!(err_report_json["result"]["success"], false);
+        assert_eq!(
+            err_report_json["result"]["error_stage"],
+            "authorization_callback"
+        );
+        assert_eq!(err_report_json["result"]["error"]["code"], "invalid_scope");
+
+        // 7. Confirm ZERO user or session side effects
+        let users_after: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/t/dev/admin/users")
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            users_after.as_array().unwrap().len(),
+            1,
+            "dry run must not JIT-provision any user"
+        );
+
+        let sessions_after: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.oneshot(
+                    Request::builder()
+                        .uri("/t/dev/admin/sessions")
+                        .header(AUTHORIZATION, &admin_bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            sessions_after.as_array().unwrap().is_empty(),
+            "dry run must not create any user session"
+        );
+    }
+
+    #[tokio::test]
+    async fn idp_dry_run_reuses_saml_acs_captures_assertions_errors_and_advice_without_side_effects()
+     {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_tok}");
+
+        // 1. Start SAML dry run against pre-seeded 'corp-saml' (which maps 'department' -> 'dept')
+        let start_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/idps/corp-saml/dry-run")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_res.status(), StatusCode::OK);
+        let start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dry_run_id = start_json["dry_run_id"].as_str().unwrap().to_owned();
+        assert_eq!(start_json["protocol"], "saml2");
+        assert_eq!(
+            start_json["callback_or_acs_url"],
+            "http://localhost:8080/t/dev/federation/saml/corp-saml/acs"
+        );
+        assert!(
+            start_json["request_details"]["authn_request_xml"]
+                .as_str()
+                .unwrap()
+                .contains("AuthnRequest")
+        );
+        let relay_state = start_json["request_details"]["relay_state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. Post SAML assertion missing 'department' (sending 'DepartmentName' instead) to existing ACS
+        let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let saml_xml = format!(
+            r#"<samlp:Response ID="_resp1" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">saml.dryrun@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement SessionIndex="idx-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name="DepartmentName"><saml:AttributeValue>Security</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
+        );
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLResponse", &STANDARD.encode(saml_xml.as_bytes()))
+            .append_pair("RelayState", &relay_state)
+            .finish();
+
+        let acs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/federation/saml/corp-saml/acs")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(acs_res.status(), StatusCode::OK);
+        assert!(acs_res.headers().get(SET_COOKIE).is_none());
+
+        // 3. Fetch report and inspect decoded SAML assertion & missing attribute advice
+        let report_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/t/dev/admin/idps/corp-saml/dry-run/{dry_run_id}"))
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                65_536,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report_json["status"], "completed");
+        assert_eq!(report_json["result"]["success"], true);
+        assert_eq!(
+            report_json["result"]["saml"]["assertion"]["subject_name_id"],
+            "saml.dryrun@example.com"
+        );
+        assert_eq!(
+            report_json["result"]["claim_mappings"][0]["source_claim"],
+            "department"
+        );
+        assert_eq!(report_json["result"]["claim_mappings"][0]["present"], false);
+        assert_eq!(
+            report_json["result"]["claim_mappings"][0]["suggested_source_claims"],
+            serde_json::json!(["DepartmentName"])
+        );
+
+        // 4. Second SAML dry run with non-Success SAML Responder error status
+        let err_start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/admin/idps/corp-saml/dry-run")
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let err_dry_id = err_start_json["dry_run_id"].as_str().unwrap();
+        let err_relay = err_start_json["request_details"]["relay_state"]
+            .as_str()
+            .unwrap();
+        let err_xml = r#"<samlp:Response ID="_err1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"/><samlp:StatusMessage>Unknown SP EntityID</samlp:StatusMessage></samlp:Status></samlp:Response>"#;
+        let err_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLResponse", &STANDARD.encode(err_xml.as_bytes()))
+            .append_pair("RelayState", err_relay)
+            .finish();
+        let err_acs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/federation/saml/corp-saml/acs")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(err_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_acs_res.status(), StatusCode::OK);
+        assert!(err_acs_res.headers().get(SET_COOKIE).is_none());
+
+        let err_report: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/t/dev/admin/idps/corp-saml/dry-run/{err_dry_id}"))
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_report["status"], "failed");
+        assert_eq!(err_report["result"]["success"], false);
+        assert!(
+            err_report["result"]["saml"]["status_message"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown SP EntityID")
+        );
+
+        // 5. Confirm zero users or sessions created
+        let users_after: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.oneshot(
+                    Request::builder()
+                        .uri("/t/dev/admin/users")
+                        .header(AUTHORIZATION, &admin_bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                32_768,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(users_after.as_array().unwrap().len(), 1);
     }
 }

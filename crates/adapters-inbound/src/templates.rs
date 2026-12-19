@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 
+use minijinja::context;
 use minijinja::value::Serde;
 use minijinja::{Environment, Value};
+use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::tenant::TenantBranding;
+use rciam_domain::models::tenant::{Tenant, TenantBranding};
 
 const BASE_HTML: &str = r#"<!DOCTYPE html>
 {%- set b = branding | default({}) -%}
@@ -1304,6 +1306,41 @@ const VERIFY_EMAIL_HTML: &str = r#"{% extends "base.html" %}
 {% endblock %}
 "#;
 
+const FEDERATION_DRY_RUN_COMPLETE_HTML: &str = r#"{% extends "base.html" %}
+{% block title %}{{ tenant_name }} — IDP Dry-Run Captured{% endblock %}
+{% block content %}
+<h1>Dry-Run Response Captured</h1>
+<p class="rciam-subtitle">Return to the Admin Console to inspect full diagnostics for <code>{{ idp_slug }}</code>.</p>
+{% if success %}
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>Dry-Run Response Captured — Return to the Admin Console to inspect full diagnostics, decoded payloads, and claim mappings.</span>
+</div>
+{% else %}
+<div class="info" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+  <span>Dry-Run Response Captured — Upstream error or verification issue recorded. Return to the Admin Console to inspect full diagnostics and advice.</span>
+</div>
+{% endif %}
+<p style="font-size:0.85rem;color:var(--rciam-muted);margin:0.5rem 0 0;">
+  No user account or browser session was modified during this dry run.
+</p>
+<button type="button" onclick="window.close()">Close Window</button>
+<script>
+if (window.opener) {
+  try {
+    window.opener.postMessage({
+      type: "rciam:idp-dry-run-complete",
+      dry_run_id: {{ dry_run_id_json | safe }},
+      idp_slug: {{ idp_slug_json | safe }},
+      success: {% if success %}true{% else %}false{% endif %}
+    }, "*");
+  } catch (_) {}
+}
+</script>
+{% endblock %}
+"#;
+
 /// Customizable Jinja2-compatible HTML template renderer with per-tenant override support.
 #[derive(Clone)]
 pub struct TemplateEngine {
@@ -1341,6 +1378,36 @@ impl TemplateEngine {
         self.render_inner(tenant_slug, Some(branding), template_name, ctx)
     }
 
+    pub fn render_federation_dry_run_complete(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        dry_run_id: Uuid,
+        success: bool,
+    ) -> Result<String, DomainError> {
+        let dry_run_id_str = dry_run_id.to_string();
+        let dry_run_id_json = serde_json::to_string(&dry_run_id_str)
+            .map_err(|e| DomainError::Internal(format!("serialize dry_run_id: {e}")))?
+            .replace("</", "<\\/");
+        let idp_slug_json = serde_json::to_string(idp_slug)
+            .map_err(|e| DomainError::Internal(format!("serialize idp_slug: {e}")))?
+            .replace("</", "<\\/");
+        self.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "federation_dry_run_complete.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => tenant.display_name.as_str(),
+                idp_slug => idp_slug,
+                dry_run_id => dry_run_id_str,
+                dry_run_id_json => dry_run_id_json,
+                idp_slug_json => idp_slug_json,
+                success => success,
+            },
+        )
+    }
+
     fn render_inner(
         &self,
         tenant_slug: &str,
@@ -1373,6 +1440,10 @@ impl TemplateEngine {
             ("consent.html", CONSENT_HTML),
             ("register.html", REGISTER_HTML),
             ("verify_email.html", VERIFY_EMAIL_HTML),
+            (
+                "federation_dry_run_complete.html",
+                FEDERATION_DRY_RUN_COMPLETE_HTML,
+            ),
         ];
 
         for (name, default_src) in builtins {
@@ -1572,11 +1643,54 @@ mod tests {
                 "account_password.html",
                 context! { tenant_slug => "t", tenant_name => "T" },
             ),
+            (
+                "federation_dry_run_complete.html",
+                context! {
+                    tenant_slug => "t",
+                    tenant_name => "T",
+                    idp_slug => "okta",
+                    dry_run_id_json => "\"00000000-0000-0000-0000-000000000000\"",
+                    idp_slug_json => "\"okta\"",
+                    success => true,
+                },
+            ),
         ];
 
         for (name, ctx) in screens {
             let html = engine.render("t", name, ctx).unwrap();
             assert!(html.contains("rciam-shell"), "missing shell in {name}");
         }
+    }
+
+    #[test]
+    fn renders_federation_dry_run_complete_safely_with_post_message() {
+        use chrono::Utc;
+        use rciam_domain::models::tenant::TenantSettings;
+        use rciam_domain::values::ids::TenantId;
+        use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+        let now = Utc::now();
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev Tenant".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let engine = TemplateEngine::new(None);
+        let dry_id = Uuid::nil();
+        let html = engine
+            .render_federation_dry_run_complete(&tenant, "okta-prod", dry_id, true)
+            .unwrap();
+        assert!(html.contains("Dry-Run Response Captured"));
+        assert!(html.contains("Return to the Admin Console to inspect full diagnostics"));
+        assert!(html.contains("Close Window"));
+        assert!(html.contains(r#"type: "rciam:idp-dry-run-complete""#));
+        assert!(html.contains(&format!(r#"dry_run_id: "{dry_id}""#)));
+        assert!(html.contains(r#"idp_slug: "okta-prod""#));
+        assert!(html.contains("success: true"));
     }
 }

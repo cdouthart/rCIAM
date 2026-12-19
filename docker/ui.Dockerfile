@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM nginx/nginx-unprivileged:1.30-alpine
+FROM nginx/nginx-unprivileged:1.31-alpine
 USER root
 RUN apk upgrade --no-cache
 COPY ui /usr/share/nginx/html

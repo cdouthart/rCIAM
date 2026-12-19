@@ -7,6 +7,7 @@ use axum::{Form, Json};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use minijinja::context;
+use minijinja::value::Serde;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -294,7 +295,7 @@ fn render_prompt_html(
                 tenant_slug => tenant.slug.as_str(),
                 tenant_name => &tenant.display_name,
                 flow_session_id => flow_sid_str,
-                node_id => enroll_opt.node_id,
+                node_id => enroll_opt.node_id.clone(),
                 otpauth_uri => otpauth_uri,
                 totp_secret => totp_secret,
                 qr_svg => qr_svg,
@@ -330,7 +331,7 @@ fn render_prompt_html(
                 tenant_slug => tenant.slug.as_str(),
                 tenant_name => &tenant.display_name,
                 flow_session_id => flow_sid_str,
-                node_id => mfa_opt.node_id,
+                node_id => mfa_opt.node_id.clone(),
                 method => default_method,
                 email_otp_sent => email_otp_sent,
                 return_to => return_to,
@@ -355,9 +356,9 @@ fn render_prompt_html(
                 tenant_slug => tenant.slug.as_str(),
                 tenant_name => &tenant.display_name,
                 flow_session_id => flow_sid_str,
-                node_id => custom_opt.node_id,
+                node_id => custom_opt.node_id.clone(),
                 title => title,
-                prompt_fields => &custom_opt.prompt_fields,
+                prompt_fields => Serde(&custom_opt.prompt_fields),
                 return_to => return_to,
                 error => error,
             },
@@ -379,7 +380,7 @@ fn render_prompt_html(
                 tenant_slug => tenant.slug.as_str(),
                 tenant_name => &tenant.display_name,
                 flow_session_id => flow_sid_str,
-                node_id => ident_opt.node_id,
+                node_id => ident_opt.node_id.clone(),
                 return_to => return_to,
                 error => error,
             },
@@ -426,7 +427,7 @@ fn render_prompt_html(
             return_to_encoded => return_to_encoded,
             show_password => show_password,
             show_passkey => show_passkey,
-            idps => idp_views,
+            idps => Serde(idp_views),
             self_registration_enabled => tenant.settings.self_registration.enabled,
             error => error,
         },

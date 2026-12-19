@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -741,9 +741,8 @@ impl SecretHasher for CryptoProvider {
             .map_err(|e| DomainError::Internal(format!("argon2 semaphore closed: {e}")))?;
         let secret = secret.clone();
         let hash = tokio::task::spawn_blocking(move || {
-            let salt = SaltString::generate(&mut OsRng);
             Argon2::default()
-                .hash_password(secret.expose_secret().as_bytes(), &salt)
+                .hash_password(secret.expose_secret().as_bytes())
                 .map(|h| h.to_string())
                 .map_err(|e| DomainError::Internal(format!("argon2 hash failed: {e}")))
         })

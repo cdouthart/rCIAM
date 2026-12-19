@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 
 pub use smtp::{SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode};
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
 use url::Url;
 use webauthn_rs::prelude::{
     Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -30,11 +30,18 @@ impl TotpAdapter {
         secret_base32: &str,
         issuer: Option<String>,
         account: String,
-    ) -> Result<TOTP, DomainError> {
-        let secret = Secret::Encoded(secret_base32.to_owned())
-            .to_bytes()
+    ) -> Result<Totp, DomainError> {
+        let secret = Secret::try_from_base32(secret_base32)
             .map_err(|e| DomainError::Internal(format!("invalid TOTP secret: {e}")))?;
-        TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, issuer, account)
+        Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .with_issuer(issuer)
+            .with_account_name(account)
+            .build()
             .map_err(|e| DomainError::Internal(format!("TOTP init failed: {e}")))
     }
 }
@@ -46,10 +53,12 @@ impl TotpProvider for TotpAdapter {
         issuer: &str,
         account: &str,
     ) -> Result<(SecretString, String), DomainError> {
-        let secret = Secret::generate_secret();
-        let encoded = secret.to_encoded().to_string();
+        let secret = Secret::generate();
+        let encoded = secret.to_base32();
         let totp = Self::build_totp(&encoded, Some(issuer.to_owned()), account.to_owned())?;
-        let uri = totp.get_url();
+        let uri = totp
+            .to_url()
+            .map_err(|e| DomainError::Internal(format!("TOTP URL failed: {e}")))?;
         Ok((SecretString::from(encoded), uri))
     }
 
@@ -59,8 +68,7 @@ impl TotpProvider for TotpAdapter {
         code: &str,
     ) -> Result<bool, DomainError> {
         let totp = Self::build_totp(secret_base32.expose_secret(), None, "user".into())?;
-        totp.check_current(code)
-            .map_err(|e| DomainError::Internal(format!("TOTP check failed: {e}")))
+        Ok(totp.check_current(code).is_some())
     }
 }
 
@@ -251,7 +259,7 @@ mod tests {
         let checker =
             TotpAdapter::build_totp(secret.expose_secret(), None, "alice@example.com".into())
                 .unwrap();
-        let code = checker.generate_current().unwrap();
+        let code = checker.generate_current().to_string();
         assert!(totp.verify_code(&secret, &code).await.unwrap());
         assert!(!totp.verify_code(&secret, "000000").await.unwrap());
     }

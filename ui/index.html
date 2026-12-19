@@ -1598,7 +1598,7 @@
 
   <!-- IdP Modal -->
   <div id="idpModal" class="modal-backdrop">
-    <div class="modal">
+    <div class="modal" style="max-width:680px;width:95vw;">
       <div class="modal-header">
         <h3 id="idpModalTitle">Add External Identity Provider</h3><button class="btn btn-secondary btn-sm"
           onclick="closeModal('idpModal')">✕</button>
@@ -1653,13 +1653,87 @@
           placeholder="https://idp.example.com/slo" />
         <label>IdP Signing Certificate (PEM, optional)</label><textarea id="iSamlCert" rows="3"></textarea>
       </div>
+
+      <div style="margin-top:1rem;padding:0.85rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <div>
+            <div style="font-weight:600;font-size:0.88rem;">Attribute / Claim Mappings</div>
+            <div style="color:var(--muted);font-size:0.78rem;margin-top:0.1rem;">
+              Map upstream OIDC claims or SAML <code>AttributeStatement</code> attributes into
+              <code>user.attributes.&lt;target_attribute&gt;</code>.
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="addIdpClaimMappingRow()">+ Add Claim
+            Mapping</button>
+        </div>
+        <div id="iAttrMappingsEmpty" style="color:var(--muted);font-size:0.8rem;margin-top:0.55rem;">
+          No custom claim mappings configured. Click <strong>+ Add Claim Mapping</strong> to map upstream attributes.
+        </div>
+        <div id="iAttrMappingsContainer" style="display:flex;flex-direction:column;gap:0.45rem;margin-top:0.55rem;">
+        </div>
+      </div>
+
       <label>Tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="iTags" rows="2" placeholder="siteId=site1,site2"></textarea>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="iEnabled" type="checkbox" checked /> Identity
         Provider Enabled</label>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('idpModal')">Cancel</button>
-        <button class="btn" onclick="submitIdp()">Save Identity Provider</button>
+      <div class="modal-footer" style="flex-wrap:wrap;">
+        <button type="button" class="btn btn-secondary" onclick="closeModal('idpModal')">Cancel</button>
+        <button type="button" class="btn btn-secondary" onclick="saveAndDryRunIdp()">Save &amp; Dry Run</button>
+        <button type="button" class="btn" onclick="submitIdp()">Save Identity Provider</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- IdP Dry-Run Diagnostic Modal -->
+  <div id="idpDryRunModal" class="modal-backdrop">
+    <div class="modal" style="max-width:980px;width:95vw;">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+          <h3 id="idpDryRunTitle">IDP Dry-Run Diagnostics</h3>
+          <span id="idpDryRunProtoBadge" class="badge badge-blue">OIDC</span>
+          <span id="idpDryRunStatusBadge" class="badge badge-amber">Pending</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeModal('idpDryRunModal')">✕</button>
+      </div>
+      <p style="color:var(--muted);font-size:0.83rem;margin:0 0 0.85rem;">
+        Runs an interactive upstream login using the standard federation callback/ACS endpoint with <strong>zero side
+          effects</strong> (no user provisioning, lifecycle hooks, or session cookie changes).
+      </p>
+
+      <div id="idpDryRunSessionBar" class="dryrun-section" style="margin-top:0;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:0.75rem;flex-wrap:wrap;">
+          <div style="flex:1;min-width:260px;">
+            <div id="idpDryRunCallbackLabel" class="dryrun-kv-label">Registered Callback / ACS URL</div>
+            <div style="display:flex;align-items:center;gap:0.45rem;margin-top:0.25rem;flex-wrap:wrap;">
+              <code id="idpDryRunCallbackUrl" style="word-break:break-all;">—</code>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyIdpDryRunCallbackUrl()">Copy
+                URL</button>
+            </div>
+            <div id="idpDryRunMetaLine" style="font-size:0.78rem;color:var(--muted);margin-top:0.35rem;"></div>
+          </div>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+            <a id="idpDryRunOpenLink" href="#" target="rciam_idp_dry_run" class="btn btn-secondary btn-sm"
+              style="text-decoration:none;display:none;" onclick="reopenIdpDryRunPopup(event)">Open IDP Login Window</a>
+            <button type="button" id="idpDryRunRerunBtn" class="btn btn-secondary btn-sm"
+              onclick="rerunActiveIdpDryRun()">Run Again</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp;
+              Mappings</button>
+          </div>
+        </div>
+
+        <details id="idpDryRunRequestDetailsWrap" class="dryrun-details" style="margin-top:0.7rem;">
+          <summary>Outbound Request Details</summary>
+          <div id="idpDryRunRequestDetailsBody" style="margin-top:0.5rem;"></div>
+        </details>
+      </div>
+
+      <div id="idpDryRunBody" style="margin-top:0.85rem;"></div>
+
+      <div class="modal-footer" style="flex-wrap:wrap;">
+        <button type="button" class="btn btn-secondary" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+        <button type="button" class="btn btn-secondary" onclick="rerunActiveIdpDryRun()">Run Again</button>
+        <button type="button" class="btn" onclick="closeModal('idpDryRunModal')">Close</button>
       </div>
     </div>
   </div>
@@ -1802,7 +1876,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script src="/app.js?v=20261202"></script>
+  <script src="/app.js?v=20261219"></script>
 </body>
 
 </html>

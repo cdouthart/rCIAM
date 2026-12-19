@@ -46,6 +46,12 @@ const state = {
   editingApiName: null,
   activeHookStage: "pre_auth",
   reauthTenant: null,
+  activeIdpDryRun: null,
+  idpDryRunPollTimer: null,
+  idpDryRunPopup: null,
+  idpDryRunPopupBlocked: false,
+  idpDryRunPollInFlight: false,
+  idpDryRunImmediateRepoll: false,
 };
 
 let toastTimer = null;
@@ -253,6 +259,9 @@ function closeModal(id) {
   if (id === "clientModal") {
     clearGeneratedClientKey();
   }
+  if (id === "idpDryRunModal") {
+    stopIdpDryRunPolling();
+  }
 }
 function openTenantModal(existing = null) {
   document.getElementById("tenantModalTitle").textContent = existing
@@ -383,9 +392,67 @@ function openIdpModal(existing = null) {
   document.getElementById("iSamlSlo").value = saml?.slo_url || "";
   document.getElementById("iSamlCert").value = saml?.idp_certificate_pem || "";
 
+  renderIdpClaimMappings(existing?.attribute_mapping || []);
+
   toggleIdpFields();
   toggleOidcAuthFields();
   openModal("idpModal");
+}
+
+function updateIdpClaimMappingsEmptyHint() {
+  const emptyEl = document.getElementById("iAttrMappingsEmpty");
+  const container = document.getElementById("iAttrMappingsContainer");
+  if (!emptyEl || !container) return;
+  const hasRows = container.querySelectorAll(".idp-claim-map-row").length > 0;
+  emptyEl.style.display = hasRows ? "none" : "block";
+}
+
+function renderIdpClaimMappings(mappings = []) {
+  const container = document.getElementById("iAttrMappingsContainer");
+  if (!container) return;
+  container.innerHTML = "";
+  for (const rule of mappings || []) {
+    addIdpClaimMappingRow(rule);
+  }
+  updateIdpClaimMappingsEmptyHint();
+}
+
+function addIdpClaimMappingRow(rule = null) {
+  const container = document.getElementById("iAttrMappingsContainer");
+  if (!container) return;
+  const row = document.createElement("div");
+  row.className = "idp-claim-map-row";
+  row.innerHTML = `
+    <input type="text" class="idp-map-source" placeholder="Source claim (e.g. department or groups)" value="${esc(rule?.source_claim || "")}" />
+    <span class="idp-claim-map-arrow" aria-hidden="true">→</span>
+    <input type="text" class="idp-map-target" placeholder="Target attribute (e.g. department or idp_groups)" value="${esc(rule?.target_attribute || "")}" />
+    <button type="button" class="btn btn-secondary btn-sm" title="Remove mapping" onclick="removeIdpClaimMappingRow(this)">✕</button>
+  `;
+  container.appendChild(row);
+  updateIdpClaimMappingsEmptyHint();
+}
+
+function removeIdpClaimMappingRow(btn) {
+  btn?.closest(".idp-claim-map-row")?.remove();
+  updateIdpClaimMappingsEmptyHint();
+}
+
+function collectIdpClaimMappings() {
+  const rows = Array.from(document.querySelectorAll("#iAttrMappingsContainer .idp-claim-map-row"));
+  const mappings = [];
+  for (const row of rows) {
+    const source_claim = (row.querySelector(".idp-map-source")?.value || "").trim();
+    const target_attribute = (row.querySelector(".idp-map-target")?.value || "").trim();
+    if (!source_claim && !target_attribute) continue;
+    if (!source_claim || !target_attribute) {
+      return {
+        mappings: [],
+        error: "Each claim mapping row must specify both a source claim and a target user attribute.",
+      };
+    }
+    mappings.push({ source_claim, target_attribute });
+  }
+  return { mappings, error: null };
 }
 
 function editIdp(slug) {
@@ -639,7 +706,7 @@ function renderTagBadges(tags) {
   const entries = Object.entries(tags || {});
   if (!entries.length) return "-";
   return entries
-    .map(([k, vals]) => `<span class="badge badge-blue" style="margin-right:0.25rem;">${k}=${(vals || []).join(",")}</span>`)
+    .map(([k, vals]) => `<span class="badge badge-blue" style="margin-right:0.25rem;">${esc(k)}=${esc((vals || []).join(","))}</span>`)
     .join("");
 }
 
@@ -847,17 +914,33 @@ function renderKeys() {
 }
 
 function renderIdps() {
-  document.getElementById("idpsTable").innerHTML = state.idps.map((i) => `
+  const tbody = document.getElementById("idpsTable");
+  if (!tbody) return;
+  if (!state.idps.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);">No external identity providers configured yet.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = state.idps.map((i) => {
+    const protoPath = i.protocol === "saml2" ? "saml" : "oidc";
+    const mappingCount = (i.attribute_mapping || []).length;
+    const mappingBadge = mappingCount
+      ? ` <span class="badge badge-slate" title="${mappingCount} attribute mapping rule(s)">${mappingCount} map${mappingCount === 1 ? "" : "s"}</span>`
+      : "";
+    return `
     <tr>
-      <td><code>${i.slug}</code></td>
-      <td>${i.display_name}</td>
-      <td><span class="badge badge-blue">${i.protocol.toUpperCase()}</span></td>
+      <td><code>${esc(i.slug)}</code></td>
+      <td>${esc(i.display_name)}${mappingBadge}</td>
+      <td><span class="badge badge-blue">${esc((i.protocol || "").toUpperCase())}</span></td>
       <td>${renderTagBadges(i.tags)}</td>
       <td><span class="badge ${i.enabled ? "badge-green" : "badge-slate"}">${i.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td><code>/t/${state.tenant}/federation/${i.protocol === "saml2" ? "saml" : "oidc"}/${i.slug}/login</code></td>
-      <td><button class="btn btn-secondary btn-sm" onclick="editIdp('${i.slug}')">Edit</button></td>
+      <td><code>/t/${esc(state.tenant)}/federation/${protoPath}/${esc(i.slug)}/login</code></td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-secondary btn-sm" onclick="openIdpDryRun('${esc(i.slug)}')">Dry Run</button>
+        <button class="btn btn-secondary btn-sm" onclick="editIdp('${esc(i.slug)}')">Edit</button>
+      </td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 }
 
 function renderPolicy() {
@@ -1886,6 +1969,22 @@ async function submitUser() {
 }
 
 async function submitIdp() {
+  const slug = document.getElementById("iSlug").value.trim();
+  const displayName = document.getElementById("iName").value.trim();
+  if (!slug) {
+    toast("Identity Provider slug is required.", true);
+    return null;
+  }
+  if (!displayName) {
+    toast("Identity Provider display name is required.", true);
+    return null;
+  }
+  const { mappings: attribute_mapping, error: mappingError } = collectIdpClaimMappings();
+  if (mappingError) {
+    toast(mappingError, true);
+    return null;
+  }
+
   const protocol = document.getElementById("iProto").value;
   const authMethod = document.getElementById("iOidcAuthMethod").value;
   const secret = document.getElementById("iOidcSecret").value || null;
@@ -1893,9 +1992,10 @@ async function submitIdp() {
   const kid = document.getElementById("iOidcKid").value.trim() || null;
 
   const payload = {
-    slug: document.getElementById("iSlug").value.trim(),
-    display_name: document.getElementById("iName").value.trim(),
+    slug,
+    display_name: displayName,
     protocol,
+    attribute_mapping,
     tags: parseTags(document.getElementById("iTags").value),
     enabled: document.getElementById("iEnabled").checked,
     oidc: protocol === "oidc" ? {
@@ -1924,6 +2024,851 @@ async function submitIdp() {
   closeModal("idpModal");
   toast("Identity Provider saved.");
   await refreshAll();
+  return slug;
+}
+
+async function saveAndDryRunIdp() {
+  const slug = await submitIdp();
+  if (slug) {
+    await openIdpDryRun(slug);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Federated IDP Dry-Run Diagnostics
+// ---------------------------------------------------------------------------
+
+function isSafeHttpUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  return /^https?:\/\//i.test(url) || url.startsWith("/");
+}
+
+function formatDryRunValue(val) {
+  if (val === undefined) return "undefined";
+  if (val === null) return "null";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function stopIdpDryRunPolling() {
+  if (state.idpDryRunPollTimer) {
+    clearInterval(state.idpDryRunPollTimer);
+    state.idpDryRunPollTimer = null;
+  }
+  state.idpDryRunImmediateRepoll = false;
+}
+
+function startIdpDryRunPolling() {
+  stopIdpDryRunPolling();
+  state.idpDryRunPollTimer = setInterval(() => {
+    pollIdpDryRunOnce(false);
+  }, 1500);
+}
+
+window.addEventListener("message", (event) => {
+  const data = event?.data;
+  if (!data || typeof data !== "object" || data.type !== "rciam:idp-dry-run-complete") {
+    return;
+  }
+  const active = state.activeIdpDryRun;
+  if (!active) return;
+  const activeId = active.dry_run_id || active.id;
+  if (data.dry_run_id && activeId && data.dry_run_id !== activeId) {
+    return;
+  }
+  const modal = document.getElementById("idpDryRunModal");
+  if (modal && modal.classList.contains("open")) {
+    pollIdpDryRunOnce(true);
+  }
+});
+
+async function pollIdpDryRunOnce(fromMessage = false) {
+  const modal = document.getElementById("idpDryRunModal");
+  const active = state.activeIdpDryRun;
+  if (!modal || !modal.classList.contains("open") || !active) {
+    stopIdpDryRunPolling();
+    return;
+  }
+  const dryRunId = active.dry_run_id || active.id;
+  const slug = active.idp_slug;
+  if (!dryRunId || !slug) {
+    stopIdpDryRunPolling();
+    return;
+  }
+  if (state.idpDryRunPollInFlight) {
+    if (fromMessage) {
+      state.idpDryRunImmediateRepoll = true;
+    }
+    return;
+  }
+  state.idpDryRunPollInFlight = true;
+  try {
+    const updated = await api(
+      `/idps/${encodeURIComponent(slug)}/dry-run/${encodeURIComponent(dryRunId)}`,
+    );
+    if (!updated) return;
+    const currentId = state.activeIdpDryRun?.dry_run_id || state.activeIdpDryRun?.id;
+    if (currentId && (updated.dry_run_id || updated.id) !== currentId) {
+      return;
+    }
+    state.activeIdpDryRun = updated;
+    renderIdpDryRunSession(updated);
+    if (updated.status !== "pending") {
+      stopIdpDryRunPolling();
+    }
+  } catch (err) {
+    stopIdpDryRunPolling();
+    showError(err);
+  } finally {
+    state.idpDryRunPollInFlight = false;
+    if (state.idpDryRunImmediateRepoll && state.activeIdpDryRun?.status === "pending") {
+      state.idpDryRunImmediateRepoll = false;
+      pollIdpDryRunOnce(false);
+    }
+  }
+}
+
+async function openIdpDryRun(slug) {
+  if (!slug) return;
+  stopIdpDryRunPolling();
+  const idp = (state.idps || []).find((i) => i.slug === slug) || null;
+  const proto = (idp?.protocol || "oidc").toLowerCase();
+
+  state.activeIdpDryRun = {
+    dry_run_id: null,
+    idp_slug: slug,
+    protocol: proto,
+    status: "initiating",
+  };
+  state.idpDryRunPopup = null;
+  state.idpDryRunPopupBlocked = false;
+
+  document.getElementById("idpDryRunTitle").textContent = idp
+    ? `IDP Dry-Run: ${idp.display_name} (${slug})`
+    : `IDP Dry-Run: ${slug}`;
+  const protoBadge = document.getElementById("idpDryRunProtoBadge");
+  protoBadge.textContent = proto === "saml2" ? "SAML 2.0" : "OIDC";
+  const statusBadge = document.getElementById("idpDryRunStatusBadge");
+  statusBadge.className = "badge badge-blue";
+  statusBadge.textContent = "Starting…";
+  document.getElementById("idpDryRunCallbackLabel").textContent =
+    proto === "saml2" ? "Registered SAML ACS URL" : "Registered OIDC Redirect URI";
+  document.getElementById("idpDryRunCallbackUrl").textContent = "Initializing dry-run session…";
+  document.getElementById("idpDryRunMetaLine").textContent = "";
+  document.getElementById("idpDryRunOpenLink").style.display = "none";
+  document.getElementById("idpDryRunRequestDetailsBody").innerHTML = "";
+  document.getElementById("idpDryRunRequestDetailsWrap").open = false;
+  document.getElementById("idpDryRunBody").innerHTML = `
+    <div class="dryrun-banner dryrun-banner-pending">
+      <div class="dryrun-banner-title">Preparing dry-run authentication request…</div>
+      <div class="dryrun-banner-sub">Creating short-lived state and generating upstream authorization parameters.</div>
+    </div>
+  `;
+  openModal("idpDryRunModal");
+
+  try {
+    const session = await api(`/idps/${encodeURIComponent(slug)}/dry-run`, {
+      method: "POST",
+    });
+    state.activeIdpDryRun = session;
+    if (isSafeHttpUrl(session?.authorization_url)) {
+      const popup = window.open(
+        session.authorization_url,
+        "rciam_idp_dry_run",
+        "width=640,height=740,noopener=no",
+      );
+      state.idpDryRunPopup = popup || null;
+      state.idpDryRunPopupBlocked = !popup;
+    } else {
+      state.idpDryRunPopup = null;
+      state.idpDryRunPopupBlocked = true;
+    }
+    renderIdpDryRunSession(session);
+    if (session?.status === "pending") {
+      startIdpDryRunPolling();
+    }
+  } catch (err) {
+    statusBadge.className = "badge badge-red";
+    statusBadge.textContent = "Initiation Failed";
+    document.getElementById("idpDryRunCallbackUrl").textContent = "—";
+    document.getElementById("idpDryRunBody").innerHTML = `
+      <div class="dryrun-banner dryrun-banner-error">
+        <div class="dryrun-banner-title">Unable to Initiate IDP Dry Run</div>
+        <div class="dryrun-banner-sub">${esc(err?.message || String(err))}</div>
+      </div>
+    `;
+    showError(err);
+  }
+}
+
+function reopenIdpDryRunPopup(event) {
+  if (event) event.preventDefault();
+  const url = state.activeIdpDryRun?.authorization_url;
+  if (!isSafeHttpUrl(url)) {
+    toast("No valid authorization URL available for this dry-run session.", true);
+    return;
+  }
+  const popup = window.open(
+    url,
+    "rciam_idp_dry_run",
+    "width=640,height=740,noopener=no",
+  );
+  state.idpDryRunPopup = popup || null;
+  state.idpDryRunPopupBlocked = !popup;
+  if (!popup) {
+    toast("Popup was blocked by the browser. Allow popups for this site and try again.", true);
+  }
+  if (state.activeIdpDryRun) {
+    renderIdpDryRunSession(state.activeIdpDryRun);
+  }
+}
+
+async function rerunActiveIdpDryRun() {
+  const slug = state.activeIdpDryRun?.idp_slug;
+  if (!slug) return;
+  await openIdpDryRun(slug);
+}
+
+function editIdpFromDryRun() {
+  const slug = state.activeIdpDryRun?.idp_slug;
+  closeModal("idpDryRunModal");
+  if (slug) {
+    editIdp(slug);
+  }
+}
+
+async function copyIdpDryRunCallbackUrl() {
+  const url = state.activeIdpDryRun?.callback_or_acs_url;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("Callback / ACS URL copied to clipboard.");
+  } catch {
+    toast("Unable to copy URL automatically — select and copy it from the box.", true);
+  }
+}
+
+async function copyActiveDryRunSamlXml() {
+  const xml = state.activeIdpDryRun?.result?.saml?.decoded_xml;
+  if (!xml) return;
+  try {
+    await navigator.clipboard.writeText(xml);
+    toast("Decoded SAML XML copied to clipboard.");
+  } catch {
+    toast("Unable to copy SAML XML automatically.", true);
+  }
+}
+
+function renderCheckPill(ok, label) {
+  return ok
+    ? `<span class="badge badge-green">✓ ${esc(label)}</span>`
+    : `<span class="badge badge-red">✕ ${esc(label)}</span>`;
+}
+
+function renderIdpDryRunSession(session) {
+  if (!session) return;
+  const slug = session.idp_slug || "";
+  const idp = (state.idps || []).find((i) => i.slug === slug) || null;
+  const proto = (session.protocol || idp?.protocol || "oidc").toLowerCase();
+  const isSaml = proto === "saml2";
+  const dryRunId = session.dry_run_id || session.id || "";
+
+  document.getElementById("idpDryRunTitle").textContent = idp
+    ? `IDP Dry-Run: ${idp.display_name} (${slug})`
+    : `IDP Dry-Run: ${slug}`;
+  document.getElementById("idpDryRunProtoBadge").textContent = isSaml ? "SAML 2.0" : "OIDC";
+  document.getElementById("idpDryRunCallbackLabel").textContent = isSaml
+    ? "Registered SAML ACS URL (Reuses Standard Endpoint)"
+    : "Registered OIDC Redirect URI (Reuses Standard Endpoint)";
+  document.getElementById("idpDryRunCallbackUrl").textContent = session.callback_or_acs_url || "—";
+
+  const metaParts = [];
+  if (dryRunId) metaParts.push(`Session: <code>${esc(dryRunId)}</code>`);
+  if (idp && !idp.enabled) {
+    metaParts.push('<span class="badge badge-slate">IDP Currently Disabled (Dry-Run Allowed)</span>');
+  }
+  if (isSaml && session.request_details?.sp_entity_id) {
+    metaParts.push(`SP Entity ID: <code>${esc(session.request_details.sp_entity_id)}</code>`);
+  }
+  if (session.completed_at) {
+    metaParts.push(`Completed: ${formatSessionTs(session.completed_at)}`);
+  } else if (session.expires_at) {
+    metaParts.push(`Expires: ${formatSessionTs(session.expires_at)}`);
+  }
+  document.getElementById("idpDryRunMetaLine").innerHTML = metaParts.join(" &nbsp;·&nbsp; ");
+
+  const openLink = document.getElementById("idpDryRunOpenLink");
+  if (session.status === "pending" && isSafeHttpUrl(session.authorization_url)) {
+    openLink.href = session.authorization_url;
+    openLink.style.display = "inline-block";
+  } else {
+    openLink.style.display = "none";
+  }
+
+  // Outbound Request Details (pretty JSON + SAML AuthnRequest XML if present)
+  const reqDetails = session.request_details || {};
+  const authnXml = typeof reqDetails.authn_request_xml === "string" ? reqDetails.authn_request_xml : null;
+  const reqMetaCopy = { ...reqDetails };
+  if (authnXml) {
+    delete reqMetaCopy.authn_request_xml;
+  }
+  let reqDetailsHtml = `<pre class="dryrun-code-block">${esc(JSON.stringify(reqMetaCopy, null, 2))}</pre>`;
+  if (authnXml) {
+    reqDetailsHtml += `
+      <div class="dryrun-kv-label" style="margin-top:0.65rem;">Outbound SAML &lt;samlp:AuthnRequest&gt; XML</div>
+      <pre class="dryrun-code-block">${esc(authnXml)}</pre>
+    `;
+  }
+  document.getElementById("idpDryRunRequestDetailsBody").innerHTML = reqDetailsHtml;
+
+  const statusBadge = document.getElementById("idpDryRunStatusBadge");
+  const bodyEl = document.getElementById("idpDryRunBody");
+
+  if (session.status === "pending" && !session.result) {
+    statusBadge.className = "badge badge-amber";
+    statusBadge.textContent = "Waiting for IDP…";
+    const popupStatusHtml = state.idpDryRunPopupBlocked
+      ? `<div style="margin-top:0.55rem;padding:0.55rem 0.75rem;border-radius:6px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fde68a;">
+           <strong>Browser blocked the popup window.</strong> Click <strong>Open IDP Login Window</strong> below to continue sign-in on the upstream IDP.
+         </div>`
+      : `<div style="margin-top:0.35rem;color:var(--muted);">
+           Popup window opened. If you closed it or don't see it, click <strong>Open IDP Login Window</strong> below.
+         </div>`;
+    const launchBtnHtml = isSafeHttpUrl(session.authorization_url)
+      ? `<div style="margin-top:0.7rem;">
+           <button type="button" class="btn btn-sm" onclick="reopenIdpDryRunPopup()">Open IDP Login Window</button>
+         </div>`
+      : "";
+    bodyEl.innerHTML = `
+      <div class="dryrun-banner dryrun-banner-pending">
+        <div class="dryrun-banner-title">
+          <span>Waiting for upstream IDP authentication response…</span>
+          <span class="badge badge-blue">Polling Live</span>
+        </div>
+        <div class="dryrun-banner-sub">
+          Complete authentication at your Identity Provider. As soon as the callback/ACS response reaches rCIAM, full token/assertion diagnostics will appear here automatically.
+          ${popupStatusHtml}
+          ${launchBtnHtml}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const r = session.result;
+  if (!r) {
+    statusBadge.className = "badge badge-red";
+    statusBadge.textContent = session.status === "failed" ? "Failed" : esc(session.status || "Unknown");
+    bodyEl.innerHTML = `
+      <div class="dryrun-banner dryrun-banner-error">
+        <div class="dryrun-banner-title">Dry-Run Session Ended Without Diagnostic Payload</div>
+        <div class="dryrun-banner-sub">The dry-run session may have expired before a callback was received. Click <strong>Run Again</strong> to start a new session.</div>
+      </div>
+    `;
+    return;
+  }
+
+  const claimMappings = Array.isArray(r.claim_mappings) ? r.claim_mappings : [];
+  const missingMappings = claimMappings.filter((m) => !m.present);
+  const warnings = Array.isArray(r.warnings) ? r.warnings : [];
+  const advice = Array.isArray(r.advice) ? r.advice : [];
+  const hasWarningsOrMissing = missingMappings.length > 0 || warnings.length > 0;
+
+  // 1. Outcome Banner
+  let outcomeBannerHtml = "";
+  if (r.success && !hasWarningsOrMissing) {
+    statusBadge.className = "badge badge-green";
+    statusBadge.textContent = "Passed";
+    outcomeBannerHtml = `
+      <div class="dryrun-banner dryrun-banner-success">
+        <div class="dryrun-banner-title">
+          <span>✓ Authentication &amp; Verification Succeeded</span>
+          <span class="badge badge-green">Zero Side Effects</span>
+        </div>
+        <div class="dryrun-banner-sub">
+          Upstream ${isSaml ? "SAML 2.0 assertion" : "OIDC token exchange & ID token"} verified cleanly${claimMappings.length ? ` and all ${claimMappings.length} configured claim mapping(s) matched` : ""}. No user records or browser sessions were modified.
+        </div>
+      </div>
+    `;
+  } else if (r.success && hasWarningsOrMissing) {
+    statusBadge.className = "badge badge-amber";
+    statusBadge.textContent = "Succeeded with Warnings";
+    const summaryBits = [];
+    if (missingMappings.length) {
+      summaryBits.push(`${missingMappings.length} of ${claimMappings.length} mapped claim(s) missing`);
+    }
+    if (warnings.length) {
+      summaryBits.push(`${warnings.length} warning(s)`);
+    }
+    outcomeBannerHtml = `
+      <div class="dryrun-banner dryrun-banner-warning">
+        <div class="dryrun-banner-title">
+          <span>⚠ Authentication Succeeded — Review Missing Claims / Warnings</span>
+          <span class="badge badge-amber">${esc(summaryBits.join(" · "))}</span>
+        </div>
+        <div class="dryrun-banner-sub">
+          Protocol handshake succeeded, but one or more configured attribute mappings or recommended federation claims need attention below.
+        </div>
+      </div>
+    `;
+  } else {
+    statusBadge.className = "badge badge-red";
+    statusBadge.textContent = "Failed";
+    const err = r.error || {};
+    const errBadges = [];
+    if (r.error_stage) errBadges.push(`<span class="badge badge-red">Stage: ${esc(r.error_stage)}</span>`);
+    if (err.code) errBadges.push(`<span class="badge badge-amber">Code: ${esc(err.code)}</span>`);
+    if (err.http_status != null) errBadges.push(`<span class="badge badge-slate">HTTP ${esc(err.http_status)}</span>`);
+    const errUriHtml = err.error_uri
+      ? (isSafeHttpUrl(err.error_uri)
+        ? `<div style="margin-top:0.35rem;font-size:0.8rem;">Error URI: <a href="${esc(err.error_uri)}" target="_blank" rel="noopener" style="color:#93c5fd;">${esc(err.error_uri)}</a></div>`
+        : `<div style="margin-top:0.35rem;font-size:0.8rem;">Error URI: <code>${esc(err.error_uri)}</code></div>`)
+      : "";
+    const rawRespHtml = err.raw_response
+      ? `<details class="dryrun-details" style="margin-top:0.6rem;">
+           <summary>Upstream Raw Error Response</summary>
+           <pre class="dryrun-code-block">${esc(err.raw_response)}</pre>
+         </details>`
+      : "";
+    outcomeBannerHtml = `
+      <div class="dryrun-banner dryrun-banner-error">
+        <div class="dryrun-banner-title">
+          <span>✕ Dry-Run Authentication Failed</span>
+          <div class="dryrun-checks-row">${errBadges.join("")}</div>
+        </div>
+        <div class="dryrun-banner-sub">
+          <div>${esc(err.description || "Upstream Identity Provider authentication or verification failed.")}</div>
+          ${errUriHtml}
+          ${rawRespHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  // 2. Actionable Advice & Warnings Card
+  let adviceSectionHtml = "";
+  if (advice.length || warnings.length) {
+    const itemsHtml = [
+      ...warnings.map(
+        (w) => `<li><span class="badge badge-amber" style="margin-right:0.4rem;">Warning</span>${esc(w)}</li>`,
+      ),
+      ...advice.map(
+        (a) => `<li><span class="badge badge-blue" style="margin-right:0.4rem;">Advice</span>${esc(a)}</li>`,
+      ),
+    ].join("");
+    adviceSectionHtml = `
+      <div class="dryrun-section">
+        <div class="dryrun-section-head">
+          <h4 class="dryrun-section-title">Actionable Advice &amp; Warnings</h4>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+        </div>
+        <ul class="dryrun-advice-list">${itemsHtml}</ul>
+      </div>
+    `;
+  }
+
+  // 3. Resolved Identity & Claim / Assertion Mapping Evaluation
+  const ident = r.resolved_identity;
+  let identityHtml = "";
+  if (ident) {
+    let emailHtml = '<span style="color:var(--muted);">Not provided</span>';
+    if (ident.email) {
+      emailHtml = `<code>${esc(ident.email)}</code>`;
+    } else if (ident.synthesized_fallback_email) {
+      emailHtml = `<span class="badge badge-amber">Fallback Synthesized</span> <code>${esc(ident.synthesized_fallback_email)}</code>`;
+    }
+    const mappedAttrs = ident.mapped_user_attributes && typeof ident.mapped_user_attributes === "object"
+      ? ident.mapped_user_attributes
+      : {};
+    const mappedAttrsKeys = Object.keys(mappedAttrs);
+    const mappedAttrsHtml = mappedAttrsKeys.length
+      ? `<div style="margin-top:0.65rem;">
+           <div class="dryrun-kv-label">Mapped User Attributes (<code>user.attributes</code>)</div>
+           <pre class="dryrun-code-block">${esc(JSON.stringify(mappedAttrs, null, 2))}</pre>
+         </div>`
+      : `<div style="margin-top:0.55rem;font-size:0.8rem;color:var(--muted);">Mapped <code>user.attributes</code>: <code>{}</code> (no attributes populated)</div>`;
+
+    identityHtml = `
+      <div class="dryrun-kv-grid">
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Subject / NameID</div>
+          <div class="dryrun-kv-val"><code>${esc(ident.subject || "—")}</code></div>
+        </div>
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Email</div>
+          <div class="dryrun-kv-val">${emailHtml}</div>
+        </div>
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Email Verified</div>
+          <div class="dryrun-kv-val">
+            <span class="badge ${ident.email_verified ? "badge-green" : "badge-slate"}">${ident.email_verified ? "true" : "false"}</span>
+          </div>
+        </div>
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Display Name</div>
+          <div class="dryrun-kv-val">${ident.display_name ? esc(ident.display_name) : '<span style="color:var(--muted);">Not provided</span>'}</div>
+        </div>
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Session Index / sid</div>
+          <div class="dryrun-kv-val">${ident.session_index ? `<code>${esc(ident.session_index)}</code>` : '<span style="color:var(--muted);">Not provided</span>'}</div>
+        </div>
+      </div>
+      ${mappedAttrsHtml}
+    `;
+  } else {
+    identityHtml = `<div style="font-size:0.83rem;color:var(--muted);">No federated identity could be resolved from this response.</div>`;
+  }
+
+  let claimMappingsHtml = "";
+  if (claimMappings.length) {
+    const rowsHtml = claimMappings.map((m) => {
+      const statusPill = m.present
+        ? '<span class="badge badge-green">Present</span>'
+        : '<span class="badge badge-red">Missing</span>';
+      const suggestions = Array.isArray(m.suggested_source_claims) ? m.suggested_source_claims : [];
+      const suggestionsHtml = suggestions.length
+        ? `<div style="margin-top:0.3rem;font-size:0.79rem;color:var(--muted);">
+             Candidate claims in response: ${suggestions.map((s) => `<code>${esc(s)}</code>`).join(" ")}
+           </div>`
+        : "";
+      const adviceHtml = m.advice
+        ? `<div style="margin-top:${m.present ? "0.25rem" : "0"};font-size:0.81rem;color:${m.present ? "var(--muted)" : "#fde68a"};">${esc(m.advice)}</div>`
+        : (!m.present ? `<div style="font-size:0.81rem;color:#fde68a;">Claim/attribute was not returned by the upstream IDP.</div>` : "");
+      const valueHtml = m.present
+        ? `<code>${esc(formatDryRunValue(m.value))}</code>`
+        : "";
+      return `
+        <tr>
+          <td><code>${esc(m.source_claim)}</code></td>
+          <td><code>user.attributes.${esc(m.target_attribute)}</code></td>
+          <td>${statusPill}</td>
+          <td>${valueHtml}${adviceHtml}${suggestionsHtml}</td>
+        </tr>
+      `;
+    }).join("");
+    claimMappingsHtml = `
+      <div class="table-wrap" style="margin-top:0.75rem;">
+        <table>
+          <thead>
+            <tr>
+              <th>Source Claim / Assertion</th>
+              <th>Target User Attribute</th>
+              <th>Status</th>
+              <th>Extracted Value / Advice</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  } else {
+    claimMappingsHtml = `
+      <div style="margin-top:0.75rem;padding:0.65rem 0.8rem;border:1px dashed var(--border);border-radius:6px;font-size:0.82rem;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+        <span>No custom Attribute / Claim Mappings are configured for this Identity Provider.</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Configure Claim Mappings</button>
+      </div>
+    `;
+  }
+
+  const identityAndMappingsSectionHtml = `
+    <div class="dryrun-section">
+      <div class="dryrun-section-head">
+        <h4 class="dryrun-section-title">Resolved Identity &amp; Claim Mapping Evaluation</h4>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+      </div>
+      ${identityHtml}
+      ${claimMappingsHtml}
+    </div>
+  `;
+
+  // 4. OIDC Response & Decoded Token Payloads
+  let oidcSectionHtml = "";
+  if (r.oidc) {
+    const oidc = r.oidc;
+    const tok = oidc.oauth_token_response;
+    const idt = oidc.id_token;
+    const at = oidc.access_token;
+
+    const httpStatus = oidc.token_endpoint_http_status;
+    const httpBadge = httpStatus != null
+      ? `<span class="badge ${httpStatus >= 200 && httpStatus < 300 ? "badge-green" : "badge-red"}">HTTP ${esc(httpStatus)}</span>`
+      : '<span class="badge badge-slate">Not called</span>';
+
+    const cbParamsEntries = Object.entries(oidc.callback_params || {});
+    const cbParamsHtml = cbParamsEntries.length
+      ? cbParamsEntries.map(([k, v]) => `<code>${esc(k)}=${esc(v)}</code>`).join(" ")
+      : '<span style="color:var(--muted);">None</span>';
+
+    let tokenMetaHtml = "";
+    if (tok) {
+      const extraFields = tok.additional_fields && typeof tok.additional_fields === "object"
+        ? tok.additional_fields
+        : {};
+      const extraHtml = Object.keys(extraFields).length
+        ? `<details class="dryrun-details" style="margin-top:0.6rem;">
+             <summary>Additional OAuth Token Response Fields</summary>
+             <pre class="dryrun-code-block">${esc(JSON.stringify(extraFields, null, 2))}</pre>
+           </details>`
+        : "";
+      tokenMetaHtml = `
+        <div class="dryrun-kv-grid" style="margin-top:0.65rem;">
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Token Type</div>
+            <div class="dryrun-kv-val"><code>${esc(tok.token_type || "—")}</code></div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Expires In</div>
+            <div class="dryrun-kv-val">${tok.expires_in != null ? `${esc(tok.expires_in)}s` : "—"}</div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Granted Scope</div>
+            <div class="dryrun-kv-val"><code>${esc(tok.scope || "—")}</code></div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Tokens Returned</div>
+            <div class="dryrun-kv-val dryrun-checks-row">
+              <span class="badge ${tok.id_token_present ? "badge-green" : "badge-red"}">id_token: ${tok.id_token_present ? "yes" : "no"}</span>
+              <span class="badge ${tok.access_token_present ? "badge-green" : "badge-slate"}">access_token: ${tok.access_token_present ? "yes" : "no"}</span>
+              <span class="badge ${tok.refresh_token_present ? "badge-blue" : "badge-slate"}">refresh_token: ${tok.refresh_token_present ? "yes" : "no"}</span>
+            </div>
+          </div>
+        </div>
+        ${extraHtml}
+      `;
+    }
+
+    let idTokenHtml = "";
+    if (idt) {
+      const checks = [
+        renderCheckPill(Boolean(idt.signature_verified), "Signature"),
+        renderCheckPill(Boolean(idt.issuer_matched), "Issuer (iss)"),
+        renderCheckPill(Boolean(idt.audience_matched), "Audience (aud)"),
+        renderCheckPill(Boolean(idt.nonce_matched), "Nonce"),
+        renderCheckPill(Boolean(idt.not_expired), "Not Expired"),
+      ];
+      if (idt.was_encrypted) {
+        checks.push('<span class="badge badge-blue">JWE Decrypted</span>');
+      }
+      const verifErrHtml = idt.verification_error
+        ? `<div style="margin-top:0.55rem;padding:0.55rem 0.75rem;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);color:#fca5a5;font-size:0.82rem;">
+             <strong>Verification Error:</strong> ${esc(idt.verification_error)}
+           </div>`
+        : "";
+      idTokenHtml = `
+        <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.45rem;">
+            <strong style="font-size:0.88rem;">ID Token Verification &amp; Decoded JWT</strong>
+            <div class="dryrun-checks-row">${checks.join("")}</div>
+          </div>
+          ${verifErrHtml}
+          <div class="row-2" style="margin-top:0.55rem;">
+            <div>
+              <div class="dryrun-kv-label">Decoded <code>id_token</code> Header</div>
+              <pre class="dryrun-code-block">${esc(idt.header ? JSON.stringify(idt.header, null, 2) : "null")}</pre>
+            </div>
+            <div>
+              <div class="dryrun-kv-label">Decoded <code>id_token</code> Payload (Claims)</div>
+              <pre class="dryrun-code-block">${esc(idt.payload ? JSON.stringify(idt.payload, null, 2) : "null")}</pre>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    let accessTokenHtml = "";
+    if (at) {
+      const isJwt = at.format === "jwt" || Boolean(at.header || at.payload);
+      accessTokenHtml = `
+        <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+            <strong style="font-size:0.88rem;">Access Token Inspection</strong>
+            <span class="badge ${isJwt ? "badge-blue" : "badge-slate"}">${isJwt ? "JWT Access Token" : "Opaque access token (non-JWT)"}</span>
+          </div>
+          ${isJwt
+            ? `<div class="row-2" style="margin-top:0.55rem;">
+                 <div>
+                   <div class="dryrun-kv-label">Decoded <code>access_token</code> Header</div>
+                   <pre class="dryrun-code-block">${esc(at.header ? JSON.stringify(at.header, null, 2) : "null")}</pre>
+                 </div>
+                 <div>
+                   <div class="dryrun-kv-label">Decoded <code>access_token</code> Payload</div>
+                   <pre class="dryrun-code-block">${esc(at.payload ? JSON.stringify(at.payload, null, 2) : "null")}</pre>
+                 </div>
+               </div>`
+            : `<div style="margin-top:0.4rem;font-size:0.82rem;color:var(--muted);">
+                 The upstream IDP returned an opaque access token (non-JWT). Raw token values are never stored or displayed.
+               </div>`
+          }
+        </div>
+      `;
+    }
+
+    oidcSectionHtml = `
+      <div class="dryrun-section">
+        <div class="dryrun-section-head">
+          <h4 class="dryrun-section-title">OIDC / OAuth 2.0 Response &amp; Decoded Tokens</h4>
+          <div class="dryrun-checks-row">
+            <span class="badge ${oidc.code_received ? "badge-green" : "badge-red"}">Auth Code: ${oidc.code_received ? "Received" : "Missing"}</span>
+            ${httpBadge}
+          </div>
+        </div>
+        <div class="dryrun-kv-item">
+          <div class="dryrun-kv-label">Authorization Callback Query Parameters</div>
+          <div class="dryrun-kv-val" style="display:flex;flex-wrap:wrap;gap:0.35rem;">${cbParamsHtml}</div>
+        </div>
+        ${tokenMetaHtml}
+        ${idTokenHtml}
+        ${accessTokenHtml}
+      </div>
+    `;
+  }
+
+  // 5. SAML 2.0 Response & Decoded Assertion
+  let samlSectionHtml = "";
+  if (r.saml) {
+    const saml = r.saml;
+    const asrt = saml.assertion;
+    const isSuccessStatus = typeof saml.status_code === "string" && saml.status_code.endsWith(":Success");
+    const statusCodeBadge = saml.status_code
+      ? `<span class="badge ${isSuccessStatus ? "badge-green" : "badge-red"}">${esc(saml.status_code)}</span>`
+      : '<span class="badge badge-slate">No StatusCode</span>';
+
+    let assertionHtml = "";
+    if (asrt) {
+      const sigBadge = asrt.signature_present
+        ? '<span class="badge badge-green">✓ XML Signature Present</span>'
+        : '<span class="badge badge-amber">⚠ Unsigned Assertion / Response</span>';
+      let certBadge = '<span class="badge badge-slate">Certificate: Not Configured</span>';
+      if (asrt.certificate_matches_config === true) {
+        certBadge = '<span class="badge badge-green">✓ Certificate Matches Config</span>';
+      } else if (asrt.certificate_matches_config === false) {
+        certBadge = '<span class="badge badge-red">✕ Certificate Mismatch</span>';
+      }
+
+      const audiencesHtml = Array.isArray(asrt.audiences) && asrt.audiences.length
+        ? asrt.audiences.map((a) => `<code>${esc(a)}</code>`).join(" ")
+        : '<span style="color:var(--muted);">None</span>';
+
+      const attrEntries = Object.entries(asrt.attributes || {});
+      const attrsHtml = attrEntries.length
+        ? `<div class="table-wrap" style="margin-top:0.75rem;">
+             <table>
+               <thead>
+                 <tr>
+                   <th>SAML Attribute Name</th>
+                   <th>Extracted Value(s)</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 ${attrEntries.map(([k, v]) => `
+                   <tr>
+                     <td><code>${esc(k)}</code></td>
+                     <td><code>${esc(formatDryRunValue(v))}</code></td>
+                   </tr>
+                 `).join("")}
+               </tbody>
+             </table>
+           </div>`
+        : `<div style="margin-top:0.65rem;font-size:0.82rem;color:var(--muted);">No <code>&lt;saml:AttributeStatement&gt;</code> attributes found in this assertion.</div>`;
+
+      assertionHtml = `
+        <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.55rem;">
+            <strong style="font-size:0.88rem;">Parsed &lt;saml:Assertion&gt;</strong>
+            <div class="dryrun-checks-row">${sigBadge}${certBadge}</div>
+          </div>
+          <div class="dryrun-kv-grid">
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">Assertion Issuer</div>
+              <div class="dryrun-kv-val"><code>${esc(asrt.issuer || "—")}</code></div>
+            </div>
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">Subject NameID</div>
+              <div class="dryrun-kv-val">
+                <code>${esc(asrt.subject_name_id || "—")}</code>
+                ${asrt.name_id_format ? `<div style="font-size:0.74rem;color:var(--muted);margin-top:0.15rem;">Format: ${esc(asrt.name_id_format)}</div>` : ""}
+              </div>
+            </div>
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">SessionIndex</div>
+              <div class="dryrun-kv-val"><code>${esc(asrt.session_index || "—")}</code></div>
+            </div>
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">AuthnInstant &amp; Context</div>
+              <div class="dryrun-kv-val">
+                <div>${esc(asrt.authn_instant || "—")}</div>
+                ${asrt.authn_context_class_ref ? `<div style="font-size:0.74rem;color:var(--muted);margin-top:0.15rem;">${esc(asrt.authn_context_class_ref)}</div>` : ""}
+              </div>
+            </div>
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">Conditions (NotBefore / NotOnOrAfter)</div>
+              <div class="dryrun-kv-val">
+                <div>NotBefore: <code>${esc(asrt.not_before || "—")}</code></div>
+                <div style="margin-top:0.15rem;">NotOnOrAfter: <code>${esc(asrt.not_on_or_after || "—")}</code></div>
+              </div>
+            </div>
+            <div class="dryrun-kv-item">
+              <div class="dryrun-kv-label">Audience Restriction</div>
+              <div class="dryrun-kv-val">${audiencesHtml}</div>
+            </div>
+          </div>
+          ${attrsHtml}
+        </div>
+      `;
+    }
+
+    const xmlHtml = saml.decoded_xml
+      ? `<div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+           <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+             <div class="dryrun-kv-label">Decoded &lt;samlp:Response&gt; XML</div>
+             <button type="button" class="btn btn-secondary btn-sm" onclick="copyActiveDryRunSamlXml()">Copy XML</button>
+           </div>
+           <pre class="dryrun-code-block">${esc(saml.decoded_xml)}</pre>
+         </div>`
+      : "";
+
+    samlSectionHtml = `
+      <div class="dryrun-section">
+        <div class="dryrun-section-head">
+          <h4 class="dryrun-section-title">SAML 2.0 Response &amp; Decoded Assertion</h4>
+          ${statusCodeBadge}
+        </div>
+        <div class="dryrun-kv-grid">
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Response Issuer</div>
+            <div class="dryrun-kv-val"><code>${esc(saml.issuer || "—")}</code></div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Destination</div>
+            <div class="dryrun-kv-val"><code>${esc(saml.destination || "—")}</code></div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">Response ID / InResponseTo</div>
+            <div class="dryrun-kv-val">
+              <div>ID: <code>${esc(saml.response_id || "—")}</code></div>
+              <div style="margin-top:0.15rem;">InResponseTo: <code>${esc(saml.in_response_to || "—")}</code></div>
+            </div>
+          </div>
+          <div class="dryrun-kv-item">
+            <div class="dryrun-kv-label">IssueInstant &amp; StatusMessage</div>
+            <div class="dryrun-kv-val">
+              <div>${esc(saml.issue_instant || "—")}</div>
+              ${saml.status_message ? `<div style="font-size:0.78rem;color:#fde68a;margin-top:0.15rem;">${esc(saml.status_message)}</div>` : ""}
+            </div>
+          </div>
+        </div>
+        ${assertionHtml}
+        ${xmlHtml}
+      </div>
+    `;
+  }
+
+  bodyEl.innerHTML = `${outcomeBannerHtml}${adviceSectionHtml}${identityAndMappingsSectionHtml}${oidcSectionHtml}${samlSectionHtml}`;
 }
 
 async function saveTenantPolicy(successMessage = "Token policy updated.") {

@@ -155,6 +155,7 @@ code { background: var(--surface-2); padding: 0.15rem 0.4rem; border-radius: 4px
 .badge-green { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
 .badge-amber { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
 .badge-blue { background: rgba(59, 130, 246, 0.16); color: #60a5fa; }
+.badge-red { background: rgba(239, 68, 68, 0.16); color: #f87171; }
 .badge-slate { background: var(--surface-2); color: var(--muted); }
 
 /* Forms & Modals */
@@ -675,5 +676,167 @@ input[type="text"], input[type="email"], input[type="password"], input[type="num
   font-size: 0.75rem;
   text-align: center;
   display: none;
+}
+
+/* IDP Attribute Mappings & Dry-Run Diagnostics */
+.idp-claim-map-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  gap: 0.45rem;
+  align-items: center;
+}
+.idp-claim-map-row input[type="text"] {
+  margin-top: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.83rem;
+}
+.idp-claim-map-arrow {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 0 0.1rem;
+}
+@media (max-width: 640px) {
+  .idp-claim-map-row {
+    grid-template-columns: 1fr;
+    padding: 0.55rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  .idp-claim-map-arrow {
+    display: none;
+  }
+}
+
+.dryrun-banner {
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.86rem;
+}
+.dryrun-banner-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.dryrun-banner-sub {
+  margin-top: 0.35rem;
+  color: var(--text);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+.dryrun-banner-pending {
+  background: rgba(59, 130, 246, 0.1);
+  border-color: rgba(59, 130, 246, 0.4);
+}
+.dryrun-banner-pending .dryrun-banner-title { color: #93c5fd; }
+.dryrun-banner-success {
+  background: rgba(34, 197, 94, 0.11);
+  border-color: rgba(34, 197, 94, 0.42);
+}
+.dryrun-banner-success .dryrun-banner-title { color: #4ade80; }
+.dryrun-banner-warning {
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.dryrun-banner-warning .dryrun-banner-title { color: #fbbf24; }
+.dryrun-banner-error {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.48);
+}
+.dryrun-banner-error .dryrun-banner-title { color: #fca5a5; }
+
+.dryrun-section {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.95rem 1.05rem;
+  margin-top: 0.85rem;
+}
+.dryrun-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.65rem;
+}
+.dryrun-section-title {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 700;
+}
+.dryrun-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 0.6rem;
+}
+.dryrun-kv-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 0.7rem;
+  min-width: 0;
+}
+.dryrun-kv-label {
+  font-size: 0.73rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+.dryrun-kv-val {
+  font-size: 0.84rem;
+  margin-top: 0.2rem;
+  word-break: break-word;
+}
+.dryrun-checks-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.dryrun-code-block {
+  margin: 0.35rem 0 0;
+  padding: 0.7rem 0.8rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.79rem;
+  line-height: 1.45;
+  max-height: 270px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dryrun-advice-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+.dryrun-details {
+  border-top: 1px solid var(--border);
+  padding-top: 0.6rem;
+}
+.dryrun-details summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+.dryrun-details summary:hover {
+  color: var(--text);
 }
 

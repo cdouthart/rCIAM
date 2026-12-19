@@ -23,7 +23,7 @@ Navigate to **Security & Federation → Identity Providers** to configure extern
 
 ![External Identity Providers List](assets/05-idps-list.png)
 
-Each row displays the IdP's **Slug**, **Display Name**, **Protocol** (`OIDC` / `SAML2`), **Tags**, **Status**, and generated **Login / ACS** endpoint (`/t/{tenant}/federation/{protocol}/{slug}/login`).
+Each row displays the IdP's **Slug**, **Display Name** (with a count badge when claim mappings are configured), **Protocol** (`OIDC` / `SAML2`), **Tags**, **Status**, generated **Login / ACS** endpoint (`/t/{tenant}/federation/{protocol}/{slug}/login`), and **Dry Run** / **Edit** actions.
 
 ### Adding or Editing an OIDC Identity Provider
 Click **+ Add Identity Provider** (or **Edit** on a row) and select **OIDC (Relying Party)**:
@@ -34,7 +34,7 @@ Click **+ Add Identity Provider** (or **Edit** on a row) and select **OIDC (Rely
 - **Client ID** & **Remote Client Auth Method**: `client_secret_post`, `client_secret_basic`, or `private_key_jwt` (with optional `kid` and PKCS#8 PEM private key).
 - **Endpoints**: Authorization Endpoint, Token Endpoint, JWKS URI, and optional End Session Endpoint (RP-initiated logout).
 - **Logout Capabilities**: `Front-Channel Logout Supported`, `Back-Channel Logout Supported`.
-- **Scopes**, **Tags** (`key=val1,val2`), and **Identity Provider Enabled**.
+- **Scopes**, **Attribute / Claim Mappings**, **Tags** (`key=val1,val2`), and **Identity Provider Enabled**.
 
 ### Adding or Editing a SAML 2.0 Identity Provider
 Switch **Protocol** to **SAML 2.0 (Service Provider)**:
@@ -42,4 +42,25 @@ Switch **Protocol** to **SAML 2.0 (Service Provider)**:
 ![SAML 2.0 Identity Provider Modal](assets/05-idp-modal-saml.png)
 
 - **IdP Entity ID**, **IdP SSO URL**, optional **IdP Single Logout (SLO) URL**, and **IdP Signing Certificate (PEM)**.
-- **Tags** and **Identity Provider Enabled**.
+- **Attribute / Claim Mappings**, **Tags**, and **Identity Provider Enabled**.
+
+### Configuring Attribute / Claim Mappings
+In the **Attribute / Claim Mappings** section of the Identity Provider modal, click **+ Add Claim Mapping** to map upstream OIDC claims or SAML `<saml:AttributeStatement>` attributes onto local JIT user attributes:
+
+- **Source Claim / Attribute** (`source_claim`): Exact claim key in the upstream OIDC `id_token` (e.g. `department`, `groups`) or SAML `<saml:Attribute Name="...">` identifier (e.g. `Department` or `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/department`).
+- **Target User Attribute** (`target_attribute`): Destination key written to `user.attributes.<target_attribute>` during federated sign-in (e.g. `department`, `idp_groups`), making it directly available to **Token Contracts** (`user.attributes.<target_attribute>`) and **JS Lifecycle Hooks** (`ctx.user.attributes`).
+
+### Running IDP Dry-Run Diagnostics
+Before (or after) enabling an external Identity Provider for end users, you can execute a live end-to-end **Dry Run** to verify upstream credentials, certificates, redirect/ACS registration, and attribute mappings:
+
+1. Click **Dry Run** on any row in **Security & Federation → Identity Providers**, or click **Save & Dry Run** directly inside the Identity Provider modal.
+   - Dry runs work even when **Identity Provider Enabled** is unchecked, allowing you to validate a new IdP before exposing it on tenant login screens.
+2. **Standard Callback / ACS Reuse & Zero Side Effects**:
+   - Dry runs reuse the tenant's standard registered OIDC Redirect URI (`/t/{tenant}/federation/oidc/{slug}/callback`) or SAML Assertion Consumer Service URL (`/t/{tenant}/federation/saml/{slug}/acs`), routed via short-lived `state` / `RelayState` — no extra callback URLs need to be registered at the upstream IdP.
+   - Completing authentication in the popup window performs **zero user or session side effects**: no JIT user records are created or updated, no `post_auth` hooks run, and your active Admin Console session cookie (`rciam_sid`) is never overwritten.
+   - If the browser blocks the popup window, click **Open IDP Login Window** in the diagnostic modal.
+3. **Inspecting the Diagnostic Report**:
+   - **Outcome & Upstream Errors**: Displays whether authentication succeeded cleanly, succeeded with missing claims/warnings, or failed — surfacing the exact failure stage (`authorization_callback`, `token_exchange`, `id_token_verification`, `saml_response_validation`), OAuth/SAML error code, HTTP status, error description, and collapsible raw upstream response.
+   - **OIDC / OAuth 2.0 Payloads**: Shows authorization callback parameters, token endpoint HTTP status and OAuth metadata (`token_type`, `expires_in`, `scope`, token presence flags), granular `id_token` verification badges (`Signature`, `Issuer`, `Audience`, `Nonce`, `Not Expired`), decoded `id_token` JWT header & payload JSON (even when signature, `iss`, or `aud` verification fails), and decoded JWT `access_token` header & payload (or an opaque token indicator). Raw secret tokens are never persisted or rendered.
+   - **SAML 2.0 Assertions & XML**: Shows `<samlp:Status>` (`StatusCode` and `StatusMessage`), `<saml:Assertion>` metadata (`Issuer`, `NameID` & format, `SessionIndex`, `AuthnInstant`, `NotBefore`/`NotOnOrAfter` conditions, `<saml:Audience>` restrictions), XML signature & X.509 certificate match status against the configured PEM, extracted `<saml:AttributeStatement>` attributes, and the decoded `<samlp:Response>` XML.
+   - **Claim Mapping Evaluation & Actionable Advice**: Evaluates every configured `source_claim → target_attribute` rule alongside core identity and logout claims (`sub`/`NameID`, `email`, `display_name`, `sid`/`SessionIndex`). When a mapped claim is missing, rCIAM highlights candidate claim names actually present in the upstream response (such as case-insensitive or URI-prefixed matches), flags missing OIDC scopes (e.g. `email` or `profile`), and lets you click **Edit IDP & Mappings** to adjust mappings and **Save & Dry Run** again immediately.

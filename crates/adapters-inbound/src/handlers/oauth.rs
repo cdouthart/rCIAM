@@ -10,6 +10,7 @@ use axum_extra::extract::CookieJar;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use minijinja::context;
+use minijinja::value::Serde;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -688,7 +689,7 @@ async fn authorize_inner(
                     client_name => &prompt.client_name,
                     redirect_uri => prompt.redirect_uri.as_str(),
                     scope => prompt.requested_scopes.to_space_delimited(),
-                    scopes => scope_items,
+                    scopes => Serde(scope_items),
                     state => prompt.state,
                     nonce => prompt.nonce,
                     code_challenge => prompt.code_challenge.map(|c| c.as_str().to_owned()),

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use minijinja::value::Serde;
 use minijinja::{Environment, Value};
 
 use rciam_domain::error::DomainError;
@@ -1356,7 +1357,7 @@ impl TemplateEngine {
             }
         });
         if let Some(b) = branding {
-            env.add_global("branding", Value::from_serialize(b));
+            env.add_global("branding", Value::from(Serde(b)));
         }
 
         let builtins = [

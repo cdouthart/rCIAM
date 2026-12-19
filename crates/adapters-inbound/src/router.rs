@@ -7350,8 +7350,8 @@ tenants:
     }
 
     fn generate_totp_from_uri(otpauth_uri: &str) -> String {
-        let totp = totp_rs::TOTP::from_url(otpauth_uri).unwrap();
-        totp.generate_current().unwrap()
+        let totp = totp_rs::Totp::from_url(otpauth_uri).unwrap();
+        totp.generate_current().to_string()
     }
 
     #[tokio::test]

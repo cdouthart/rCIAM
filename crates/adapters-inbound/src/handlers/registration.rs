@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Form, Json};
 use minijinja::context;
+use minijinja::value::Serde;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -202,7 +203,7 @@ fn render_register_html(
             tenant_name => &tenant.display_name,
             return_to => return_to,
             return_to_encoded => return_to_encoded,
-            password_policy => &tenant.settings.password_policy,
+            password_policy => Serde(&tenant.settings.password_policy),
             form_token => challenge.form_token,
             captcha_enabled => cap.enabled,
             captcha_provider => captcha_provider_str(cap.provider),

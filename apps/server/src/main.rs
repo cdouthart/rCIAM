@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-use rciam_adapters_inbound::build_router;
+use rciam_adapters_inbound::{build_router, openapi_json_pretty};
 use rciam_adapters_outbound::{
     InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
     ValkeyStreamsConfig, ValkeyStreamsTransport,
@@ -33,6 +33,12 @@ use crate::workers::AuditWorkerConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().skip(1).any(|arg| arg == "--print-openapi") {
+        let doc = openapi_json_pretty().context("failed to serialize OpenAPI 3.1 document")?;
+        println!("{doc}");
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

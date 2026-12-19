@@ -1,0 +1,122 @@
+name: Security
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Twice-weekly vulnerability & SAST sweep (Mondays & Thursdays at 05:15 UTC)
+    - cron: "15 5 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: rust
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  advisory-sweep:
+    name: RustSec & Trivy Misconfiguration Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Run RustSec cargo-audit
+        run: |
+          # cargo-audit scans all lockfile entries, including disabled SQLx backends.
+          # Fail if the crates covered by the inactive-backend exceptions are enabled.
+          cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}' > "$RUNNER_TEMP/cargo-tree.txt"
+          if grep -E '^(rsa v0\.9\.|libsqlite3-sys v)' "$RUNNER_TEMP/cargo-tree.txt"; then
+            echo "::error::An inactive-backend advisory exception now affects the dependency graph."
+            exit 1
+          fi
+          # chrono and unsafe-libyaml are unmaintained; replacing them requires
+          # a broader migration. Neither has a maintained compatible release.
+          cargo audit --deny warnings \
+            --ignore RUSTSEC-2023-0071 \
+            --ignore RUSTSEC-2026-0459 \
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2024-0449
+
+      - name: Run cargo-deny policy check
+        if: ${{ !cancelled() }}
+        run: cargo deny check
+
+      - name: Install Trivy
+        id: trivy-install
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          gh release download v0.70.0 --repo aquasecurity/trivy --pattern 'trivy_0.70.0_Linux-64bit.tar.gz' --dir "$RUNNER_TEMP/trivy-bin"
+          echo "8b4376d5d6befe5c24d503f10ff136d9e0c49f9127a4279fd110b727929a5aa9  $RUNNER_TEMP/trivy-bin/trivy_0.70.0_Linux-64bit.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/trivy-bin/trivy_0.70.0_Linux-64bit.tar.gz" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+
+      - name: Run Trivy filesystem & IaC misconfiguration scan
+        id: trivy
+        if: ${{ !cancelled() && steps.trivy-install.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: sarif
+          output: trivy-fs-results.sarif
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Upload Trivy SARIF report to GitHub Security
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-fs-results.sarif
+          category: trivy-filesystem

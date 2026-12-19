@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-rciam-domain = { path = "../domain" }
+rciam-domain = { path = "../domain", version = "0.1.0" }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true

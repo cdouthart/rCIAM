@@ -116,7 +116,7 @@ Then open:
 - Tenant OIDC discovery: <http://localhost:8080/t/dev/.well-known/openid-configuration>
 - Mailpit (local email inbox): <http://localhost:8025>
 
-Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded from `/app/config/bootstrap.d/01-admin-bootstrap.yaml`, copied from `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only**. Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
+Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded from `/app/config/bootstrap.d/01-admin-bootstrap.yaml`, mounted from `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only** (and are excluded from the container image itself). Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
 
 ```sh
 docker compose down -v
@@ -206,9 +206,23 @@ cargo fmt --all -- --check
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run --bin rciam-server -- --print-openapi > /tmp/openapi.json
 ```
 
-The SQLx queries use runtime checking, so these checks do not require a live PostgreSQL server. Integration and manual flow testing may require PostgreSQL and the local stack.
+The SQLx queries use runtime checking, so these checks do not require a live PostgreSQL server. Integration and manual flow testing may require PostgreSQL and the local stack (`tests/functional/run.sh`).
+
+### CI/CD (GitHub Actions)
+
+The repository defines four workflows under `.github/workflows/`:
+
+- **`ci.yml`:** Pull request and `main` verification (`rustfmt`, `clippy`, `hadolint`, `actionlint`, `shellcheck`, MSRV `1.88` check, unit/integration/doctests + PostgreSQL/Valkey service tests, `cargo-deny` + Dependency Review, Docker Buildx + Trivy vulnerability scans, Playwright functional E2E suites, and a single `ci-gate` required status check).
+- **`conformance.yml`:** Weekly, manual (`workflow_dispatch`), and `run-conformance` PR-label runs of the OpenID Foundation conformance plans in `tests/conformance/`.
+- **`security.yml`:** CodeQL static analysis (`rust` and `javascript-typescript`) plus twice-weekly `cargo-audit`, `cargo-deny`, and Trivy misconfiguration/secret scans.
+- **`release.yml`:** Semantic version tag (`v*.*.*`) pipeline that natively builds `linux/amd64` and `linux/arm64` images (`ghcr.io/<owner>/rciam-{server,bff,ui}`), signs multi-arch OCI manifests keylessly with Sigstore Cosign, publishes SLSA build provenance & SBOMs, and attaches Linux binary tarballs, `openapi.json`, and `SHA256SUMS` to a GitHub Release.
+
+The standalone UI image runs as a non-root user and listens on container port `8080`; map your desired host port to `8080`.
+
+The RustSec workflow temporarily excludes the unmaintained `chrono` and `unsafe-libyaml` advisories pending dependency migration. It also excludes advisories for RSA 0.9 and SQLite in unused SQLx backends; a dependency-graph check fails if either becomes active. Local `cargo audit` reports these advisories without exceptions.
 
 For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contributions should preserve tenant isolation, follow the domain/application/adapter boundaries, and include focused tests for behavior changes.
 

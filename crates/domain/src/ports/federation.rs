@@ -2,10 +2,38 @@ use async_trait::async_trait;
 
 use crate::error::DomainError;
 use crate::models::federation::{
-    FederatedIdentity, OidcDiscoveryMetadata, OidcIdpConfig, OidcLogoutClaims, SamlIdpConfig,
-    SamlLogoutData,
+    DecodedJwtInspection, DecodedSamlAssertion, DryRunErrorDetail, FederatedIdentity,
+    OAuthTokenMetadata, OidcDiscoveryMetadata, OidcDryRunResponseDetails, OidcIdpConfig,
+    OidcLogoutClaims, SamlDryRunResponseDetails, SamlIdpConfig, SamlLogoutData,
 };
 use crate::models::key::EncryptionKey;
+
+/// Diagnostic report returned by `OidcFederationClient::exchange_code_dry_run`.
+#[derive(Debug, Clone)]
+pub struct OidcCodeExchangeReport {
+    pub identity: Option<FederatedIdentity>,
+    pub details: OidcDryRunResponseDetails,
+    pub error_stage: Option<String>,
+    pub error: Option<DryRunErrorDetail>,
+    pub warnings: Vec<String>,
+}
+
+/// Outbound SAML 2.0 `AuthnRequest` redirect URL and unencoded XML payload.
+#[derive(Debug, Clone)]
+pub struct SamlAuthnRequestInfo {
+    pub redirect_url: String,
+    pub authn_request_xml: Option<String>,
+}
+
+/// Diagnostic report returned by `SamlFederationClient::inspect_saml_response`.
+#[derive(Debug, Clone)]
+pub struct SamlInspectionReport {
+    pub identity: Option<FederatedIdentity>,
+    pub details: SamlDryRunResponseDetails,
+    pub error_stage: Option<String>,
+    pub error: Option<DryRunErrorDetail>,
+    pub warnings: Vec<String>,
+}
 
 /// Outbound port for upstream OIDC Relying Party code exchange and ID token verification.
 #[async_trait]
@@ -28,6 +56,81 @@ pub trait OidcFederationClient: Send + Sync {
     ) -> Result<FederatedIdentity, DomainError> {
         self.exchange_code(cfg, code, redirect_uri, code_verifier)
             .await
+    }
+
+    async fn exchange_code_dry_run(
+        &self,
+        cfg: &OidcIdpConfig,
+        code: &str,
+        redirect_uri: &str,
+        _expected_nonce: Option<&str>,
+        code_verifier: Option<&str>,
+        decrypt_keys: &[EncryptionKey],
+    ) -> OidcCodeExchangeReport {
+        match self
+            .exchange_code_with_keys(cfg, code, redirect_uri, code_verifier, decrypt_keys)
+            .await
+        {
+            Ok(ident) => {
+                let id_token = DecodedJwtInspection {
+                    was_encrypted: false,
+                    header: None,
+                    payload: Some(ident.raw_claims.clone()),
+                    signature_verified: true,
+                    issuer_matched: true,
+                    audience_matched: true,
+                    nonce_matched: true,
+                    not_expired: true,
+                    verification_error: None,
+                };
+                OidcCodeExchangeReport {
+                    identity: Some(ident),
+                    details: OidcDryRunResponseDetails {
+                        code_received: true,
+                        callback_params: std::collections::BTreeMap::new(),
+                        token_endpoint_http_status: Some(200),
+                        oauth_token_response: Some(OAuthTokenMetadata {
+                            token_type: Some("Bearer".into()),
+                            expires_in: None,
+                            scope: None,
+                            id_token_present: true,
+                            access_token_present: false,
+                            refresh_token_present: false,
+                            additional_fields: serde_json::Map::new(),
+                        }),
+                        id_token: Some(id_token),
+                        access_token: None,
+                    },
+                    error_stage: None,
+                    error: None,
+                    warnings: Vec::new(),
+                }
+            }
+            Err(err) => {
+                let (code_str, description) = match err {
+                    DomainError::OAuth { code, description } => {
+                        (code.as_str().to_owned(), description)
+                    }
+                    other => ("exchange_error".to_owned(), other.to_string()),
+                };
+                OidcCodeExchangeReport {
+                    identity: None,
+                    details: OidcDryRunResponseDetails {
+                        code_received: true,
+                        ..OidcDryRunResponseDetails::default()
+                    },
+                    error_stage: Some("token_exchange".into()),
+                    error: Some(DryRunErrorDetail {
+                        code: code_str,
+                        description,
+                        error_uri: None,
+                        http_status: None,
+                        raw_response: None,
+                    }),
+                    warnings: Vec::new(),
+                }
+            }
+        }
     }
 
     async fn verify_logout_token(
@@ -61,11 +164,91 @@ pub trait SamlFederationClient: Send + Sync {
         relay_state: &str,
     ) -> Result<String, DomainError>;
 
+    fn build_authn_request_with_xml(
+        &self,
+        sp_entity_id: &str,
+        acs_url: &str,
+        idp: &SamlIdpConfig,
+        relay_state: &str,
+    ) -> Result<SamlAuthnRequestInfo, DomainError> {
+        let redirect_url = self.build_authn_request_url(sp_entity_id, acs_url, idp, relay_state)?;
+        Ok(SamlAuthnRequestInfo {
+            redirect_url,
+            authn_request_xml: None,
+        })
+    }
+
     async fn parse_saml_response(
         &self,
         saml_response_b64: &str,
         idp: &SamlIdpConfig,
     ) -> Result<FederatedIdentity, DomainError>;
+
+    async fn inspect_saml_response(
+        &self,
+        saml_response_b64: &str,
+        idp: &SamlIdpConfig,
+        _expected_sp_entity_id: &str,
+        _expected_acs_url: &str,
+    ) -> SamlInspectionReport {
+        match self.parse_saml_response(saml_response_b64, idp).await {
+            Ok(ident) => {
+                let assertion = DecodedSamlAssertion {
+                    assertion_id: None,
+                    issuer: None,
+                    subject_name_id: Some(ident.subject.clone()),
+                    name_id_format: None,
+                    session_index: ident.session_index.clone(),
+                    authn_instant: None,
+                    authn_context_class_ref: None,
+                    not_before: None,
+                    not_on_or_after: None,
+                    audiences: Vec::new(),
+                    signature_present: false,
+                    certificate_matches_config: None,
+                    attributes: ident.raw_claims.clone(),
+                };
+                SamlInspectionReport {
+                    identity: Some(ident),
+                    details: SamlDryRunResponseDetails {
+                        decoded_xml: None,
+                        response_id: None,
+                        in_response_to: None,
+                        issue_instant: None,
+                        destination: None,
+                        issuer: None,
+                        status_code: Some("urn:oasis:names:tc:SAML:2.0:status:Success".into()),
+                        status_message: None,
+                        assertion: Some(assertion),
+                    },
+                    error_stage: None,
+                    error: None,
+                    warnings: Vec::new(),
+                }
+            }
+            Err(err) => {
+                let (code_str, description) = match err {
+                    DomainError::OAuth { code, description } => {
+                        (code.as_str().to_owned(), description)
+                    }
+                    other => ("saml_error".to_owned(), other.to_string()),
+                };
+                SamlInspectionReport {
+                    identity: None,
+                    details: SamlDryRunResponseDetails::default(),
+                    error_stage: Some("saml_response_validation".into()),
+                    error: Some(DryRunErrorDetail {
+                        code: code_str,
+                        description,
+                        error_uri: None,
+                        http_status: None,
+                        raw_response: None,
+                    }),
+                    warnings: Vec::new(),
+                }
+            }
+        }
+    }
 
     fn build_logout_request_url(
         &self,

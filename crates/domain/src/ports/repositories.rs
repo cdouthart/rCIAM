@@ -10,7 +10,10 @@ use crate::error::DomainError;
 use crate::models::auth_flow::{AuthFlow, AuthFlowSession};
 use crate::models::client::Client;
 use crate::models::consent::UserConsent;
-use crate::models::federation::{FederationAuthState, IdentityProvider};
+use crate::models::federation::{
+    FederationAuthState, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
+    IdentityProvider,
+};
 use crate::models::key::{EncryptionKey, KeyStatus, SigningKey};
 use crate::models::mfa::{
     EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment, WebAuthnCeremonyState,
@@ -386,6 +389,35 @@ pub trait FederationRepository: Send + Sync {
         tenant_id: TenantId,
         state: &str,
     ) -> Result<Option<FederationAuthState>, DomainError>;
+
+    async fn save_dry_run(&self, _session: &FederationDryRunSession) -> Result<(), DomainError> {
+        Err(DomainError::Internal(
+            "save_dry_run not implemented for FederationRepository".into(),
+        ))
+    }
+
+    async fn find_dry_run(
+        &self,
+        _tenant_id: TenantId,
+        _dry_run_id: Uuid,
+    ) -> Result<Option<FederationDryRunSession>, DomainError> {
+        Err(DomainError::Internal(
+            "find_dry_run not implemented for FederationRepository".into(),
+        ))
+    }
+
+    async fn complete_dry_run(
+        &self,
+        _tenant_id: TenantId,
+        _dry_run_id: Uuid,
+        _status: FederationDryRunStatus,
+        _result: &FederationDryRunResult,
+        _completed_at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::Internal(
+            "complete_dry_run not implemented for FederationRepository".into(),
+        ))
+    }
 }
 
 /// Outbound port for broadcasting distributed cache invalidation events across cluster nodes.

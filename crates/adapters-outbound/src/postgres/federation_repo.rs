@@ -7,8 +7,8 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
 use rciam_domain::models::federation::{
-    AttributeMappingRule, FederationAuthState, FederationProtocol, IdentityProvider, OidcIdpConfig,
-    SamlIdpConfig,
+    AttributeMappingRule, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
+    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::ports::repositories::FederationRepository;
 use rciam_domain::values::ids::TenantId;
@@ -84,6 +84,7 @@ struct StateRow {
     code_verifier: Option<String>,
     return_to: Option<String>,
     flow_session_id: Option<Uuid>,
+    dry_run_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -98,9 +99,59 @@ impl From<StateRow> for FederationAuthState {
             code_verifier: r.code_verifier,
             return_to: r.return_to,
             flow_session_id: r.flow_session_id,
+            dry_run_id: r.dry_run_id,
             expires_at: r.expires_at,
             created_at: r.created_at,
         }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct DryRunRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    idp_slug: String,
+    protocol: String,
+    status: String,
+    authorization_url: String,
+    callback_or_acs_url: String,
+    request_details: serde_json::Value,
+    result_json: Option<serde_json::Value>,
+    expires_at: DateTime<Utc>,
+    completed_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
+
+impl TryFrom<DryRunRow> for FederationDryRunSession {
+    type Error = DomainError;
+
+    fn try_from(row: DryRunRow) -> Result<Self, Self::Error> {
+        let protocol: FederationProtocol =
+            serde_json::from_value(serde_json::Value::String(row.protocol))
+                .map_err(|e| DomainError::Internal(format!("corrupt dry_run protocol: {e}")))?;
+        let status: FederationDryRunStatus =
+            serde_json::from_value(serde_json::Value::String(row.status))
+                .map_err(|e| DomainError::Internal(format!("corrupt dry_run status: {e}")))?;
+        let result: Option<FederationDryRunResult> = row
+            .result_json
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("corrupt dry_run result_json: {e}")))?;
+
+        Ok(Self {
+            id: row.id,
+            tenant_id: TenantId::from_uuid(row.tenant_id),
+            idp_slug: row.idp_slug,
+            protocol,
+            status,
+            authorization_url: row.authorization_url,
+            callback_or_acs_url: row.callback_or_acs_url,
+            request_details: row.request_details,
+            result,
+            expires_at: row.expires_at,
+            completed_at: row.completed_at,
+            created_at: row.created_at,
+        })
     }
 }
 
@@ -218,8 +269,8 @@ impl FederationRepository for PostgresFederationRepository {
     async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO federation_auth_states \
-             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&state.state)
         .bind(state.tenant_id.as_uuid())
@@ -228,6 +279,7 @@ impl FederationRepository for PostgresFederationRepository {
         .bind(&state.code_verifier)
         .bind(&state.return_to)
         .bind(state.flow_session_id)
+        .bind(state.dry_run_id)
         .bind(state.expires_at)
         .bind(state.created_at)
         .execute(&self.pool)
@@ -245,7 +297,7 @@ impl FederationRepository for PostgresFederationRepository {
         let row: Option<StateRow> = sqlx::query_as(
             "DELETE FROM federation_auth_states \
              WHERE tenant_id = $1 AND state = $2 AND expires_at > NOW() \
-             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, expires_at, created_at",
+             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, expires_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(state)
@@ -254,5 +306,90 @@ impl FederationRepository for PostgresFederationRepository {
         .map_err(db_err)?;
 
         Ok(row.map(FederationAuthState::from))
+    }
+
+    async fn save_dry_run(&self, session: &FederationDryRunSession) -> Result<(), DomainError> {
+        let protocol = match session.protocol {
+            FederationProtocol::Oidc => "oidc",
+            FederationProtocol::Saml2 => "saml2",
+        };
+        let result_json = session
+            .result
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("serialize dry_run result: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO federation_dry_runs \
+             (id, tenant_id, idp_slug, protocol, status, authorization_url, callback_or_acs_url, \
+              request_details, result_json, expires_at, completed_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(session.id)
+        .bind(session.tenant_id.as_uuid())
+        .bind(&session.idp_slug)
+        .bind(protocol)
+        .bind(session.status.as_str())
+        .bind(&session.authorization_url)
+        .bind(&session.callback_or_acs_url)
+        .bind(&session.request_details)
+        .bind(result_json)
+        .bind(session.expires_at)
+        .bind(session.completed_at)
+        .bind(session.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(())
+    }
+
+    async fn find_dry_run(
+        &self,
+        tenant_id: TenantId,
+        dry_run_id: Uuid,
+    ) -> Result<Option<FederationDryRunSession>, DomainError> {
+        let row: Option<DryRunRow> = sqlx::query_as(
+            "SELECT id, tenant_id, idp_slug, protocol, status, authorization_url, callback_or_acs_url, \
+                    request_details, result_json, expires_at, completed_at, created_at \
+             FROM federation_dry_runs \
+             WHERE tenant_id = $1 AND id = $2 AND expires_at > NOW()",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(dry_run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        row.map(FederationDryRunSession::try_from).transpose()
+    }
+
+    async fn complete_dry_run(
+        &self,
+        tenant_id: TenantId,
+        dry_run_id: Uuid,
+        status: FederationDryRunStatus,
+        result: &FederationDryRunResult,
+        completed_at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        let result_json = serde_json::to_value(result)
+            .map_err(|e| DomainError::Internal(format!("serialize dry_run result: {e}")))?;
+
+        sqlx::query(
+            "UPDATE federation_dry_runs \
+             SET status = $3, result_json = $4, completed_at = $5 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(dry_run_id)
+        .bind(status.as_str())
+        .bind(result_json)
+        .bind(completed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(())
     }
 }

@@ -9,6 +9,9 @@ Navigate to **Identity & Access → Applications / Clients** to manage OAuth 2.0
 ### Registering or Editing a Client
 
 Click **+ New Client** (or **Edit** on an existing client) to open the **Register / Update OAuth Client** modal.
+Enter the core application settings first. Open **Advanced OAuth, resource, and agentic settings** only when the
+client needs protocol-specific resources, contracts, grants, DPoP, or On-Behalf-Of controls. Existing fields remain
+available and unchanged in Edit mode.
 
 ![Client Modal Basic Settings](assets/03-client-modal-basic.png)
 

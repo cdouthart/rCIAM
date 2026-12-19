@@ -9,7 +9,7 @@ Navigate to **Security & Federation → Signing Keys (JWKS)** to manage the acti
 ### Tenant Token Signing Keys (Published JWKS)
 These keys sign Access and ID tokens for the tenant and are published at `/.well-known/jwks.json`.
 - **+ Generate Active Key**: Creates a new active signing key.
-- **Rotate All Keys**: Rotates active keys while keeping previous keys in a grace period (configured in **Token Policy → Deactivated Key JWKS Grace**).
+- **Rotate All Keys**: Opens a confirmation showing the selected tenant and the configured deactivated-key JWKS grace period. Confirming deactivates the tenant's active signing keys, generates a replacement using the tenant's configured signing algorithm, and retains the previous keys in JWKS until the grace period expires. Cancel, Escape, or closing the confirmation makes no change.
 - **Deactivate**: Moves an `active` key into its retirement grace period.
 
 ### Client Credential Public Keys (`private_key_jwt`)

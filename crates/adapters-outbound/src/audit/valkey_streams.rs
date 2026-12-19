@@ -8,7 +8,7 @@ use rciam_domain::ports::audit::{
     AuditEventHandler, AuditTransportConsumer, AuditTransportPublisher, ShutdownSignal,
 };
 use redis::Value;
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 const DEFAULT_STREAM_KEY: &str = "rciam:audit:events";
 const DEFAULT_MAX_LEN: usize = 100_000;
@@ -49,6 +49,7 @@ impl Default for ValkeyStreamsConfig {
 #[derive(Clone)]
 pub struct ValkeyStreamsTransport {
     conn: ConnectionManager,
+    read_conn: Option<ConnectionManager>,
     config: ValkeyStreamsConfig,
 }
 
@@ -61,23 +62,47 @@ impl std::fmt::Debug for ValkeyStreamsTransport {
 }
 
 impl ValkeyStreamsTransport {
-    /// Connects to Valkey/Redis at `url` and creates a multiplexed [`ConnectionManager`].
+    /// Connects to Valkey/Redis using separate connections for blocking reads and other commands.
     ///
     /// # Errors
     /// Returns [`DomainError::Internal`] if the URL is invalid or the connection fails.
     pub async fn connect(url: &str, config: ValkeyStreamsConfig) -> Result<Self, DomainError> {
         let client = redis::Client::open(url)
             .map_err(|err| DomainError::Internal(format!("invalid valkey url: {err}")))?;
-        let conn = ConnectionManager::new(client)
+        let conn = ConnectionManager::new(client.clone())
             .await
             .map_err(|err| DomainError::Internal(format!("valkey connection failed: {err}")))?;
-        Ok(Self { conn, config })
+        let response_timeout = if config.block_ms == 0 {
+            None
+        } else {
+            Some(
+                Duration::from_millis(u64::try_from(config.block_ms).unwrap_or(u64::MAX))
+                    .saturating_add(Duration::from_secs(5)),
+            )
+        };
+        let read_config = ConnectionManagerConfig::new().set_response_timeout(response_timeout);
+        let read_conn = ConnectionManager::new_with_config(client, read_config)
+            .await
+            .map_err(|err| {
+                DomainError::Internal(format!("valkey read connection failed: {err}"))
+            })?;
+        Ok(Self {
+            conn,
+            read_conn: Some(read_conn),
+            config,
+        })
     }
 
     /// Creates a transport from an existing [`ConnectionManager`].
+    ///
+    /// Reads poll without blocking so the shared connection remains available for publishing.
     #[must_use]
     pub fn from_connection_manager(conn: ConnectionManager, config: ValkeyStreamsConfig) -> Self {
-        Self { conn, config }
+        Self {
+            conn,
+            read_conn: None,
+            config,
+        }
     }
 
     async fn ensure_consumer_group(&self, group: &str) -> Result<(), DomainError> {
@@ -188,15 +213,17 @@ impl ValkeyStreamsTransport {
         group: &str,
         consumer_name: &str,
     ) -> Result<Vec<StreamEntry>, DomainError> {
-        let mut conn = self.conn.clone();
-        let raw: Value = redis::cmd("XREADGROUP")
-            .arg("GROUP")
+        let mut conn = self.read_conn.as_ref().unwrap_or(&self.conn).clone();
+        let mut cmd = redis::cmd("XREADGROUP");
+        cmd.arg("GROUP")
             .arg(group)
             .arg(consumer_name)
             .arg("COUNT")
-            .arg(self.config.read_batch_size)
-            .arg("BLOCK")
-            .arg(self.config.block_ms)
+            .arg(self.config.read_batch_size);
+        if self.read_conn.is_some() {
+            cmd.arg("BLOCK").arg(self.config.block_ms);
+        }
+        let raw: Value = cmd
             .arg("STREAMS")
             .arg(&self.config.stream_key)
             .arg(">")
@@ -273,16 +300,26 @@ impl AuditTransportConsumer for ValkeyStreamsTransport {
         claim_interval.tick().await;
 
         loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => return Ok(()),
-                _ = claim_interval.tick() => {
-                    self.recover_pending(group, consumer_name, handler.as_ref()).await?;
-                }
-                read_result = self.read_group_batch(group, consumer_name) => {
-                    let entries = read_result?;
-                    if !entries.is_empty() {
-                        self.process_entries(group, entries, handler.as_ref()).await?;
+            let read = self.read_group_batch(group, consumer_name);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return Ok(()),
+                    _ = claim_interval.tick() => {
+                        self.recover_pending(group, consumer_name, handler.as_ref()).await?;
+                    }
+                    read_result = &mut read => {
+                        let entries = read_result?;
+                        if !entries.is_empty() {
+                            self.process_entries(group, entries, handler.as_ref()).await?;
+                        } else if self.read_conn.is_none() {
+                            tokio::select! {
+                                () = &mut shutdown => return Ok(()),
+                                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                        }
+                        break;
                     }
                 }
             }
@@ -509,16 +546,34 @@ mod tests {
     #[ignore = "requires live Valkey instance (set VALKEY_URL)"]
     async fn valkey_streams_publish_consume_and_ack_roundtrip()
     -> Result<(), Box<dyn std::error::Error>> {
+        valkey_streams_roundtrip(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Valkey instance (set VALKEY_URL)"]
+    async fn valkey_streams_shared_connection_polling_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        valkey_streams_roundtrip(true).await
+    }
+
+    async fn valkey_streams_roundtrip(
+        use_existing_connection: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let url = std::env::var("VALKEY_URL")?;
         let stream_key = format!("rciam:audit:test:{}", Uuid::now_v7());
         let config = ValkeyStreamsConfig {
             stream_key,
-            block_ms: 200,
-            claim_interval: Duration::from_secs(5),
+            claim_interval: Duration::from_millis(100),
             ..ValkeyStreamsConfig::default()
         };
 
-        let transport = ValkeyStreamsTransport::connect(&url, config).await?;
+        let transport = if use_existing_connection {
+            let client = redis::Client::open(url.as_str())?;
+            let conn = redis::aio::ConnectionManager::new(client).await?;
+            ValkeyStreamsTransport::from_connection_manager(conn, config)
+        } else {
+            ValkeyStreamsTransport::connect(&url, config).await?
+        };
         transport.health_check().await?;
 
         let done = Arc::new(Notify::new());
@@ -543,8 +598,9 @@ mod tests {
                 .await
         });
 
-        // Give XGROUP CREATE a moment to register `$` before publishing.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Let an idle blocking read exceed both the default client timeout and BLOCK duration.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert!(!handle.is_finished(), "idle consumer exited unexpectedly");
 
         let user_id = UserId::from_uuid(Uuid::nil());
         let events: Vec<AuditEvent> = (1..=3)
@@ -569,8 +625,9 @@ mod tests {
             })
             .collect();
 
-        transport.publish_batch(&events).await?;
-        done.notified().await;
+        tokio::time::timeout(Duration::from_millis(500), transport.publish_batch(&events))
+            .await??;
+        tokio::time::timeout(Duration::from_secs(2), done.notified()).await?;
         cancel.cancel();
         handle.await??;
 

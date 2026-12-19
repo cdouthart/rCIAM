@@ -17,6 +17,7 @@ const state = {
   clients: [],
   resources: [],
   users: [],
+  selectedUserIds: new Set(),
   sessions: [],
   groups: [],
   editingUserGroupsId: null,
@@ -55,6 +56,10 @@ const state = {
 };
 
 let toastTimer = null;
+const modalState = {
+  opener: null,
+  keydownHandler: null,
+};
 
 class ApiError extends Error {
   constructor(message, { status = 0, code = null, reauthRequired = false, tenant = null } = {}) {
@@ -78,14 +83,14 @@ function detectConsoleContext() {
     state.routeTenant = decodeURIComponent(m[1]);
     state.tenant = state.routeTenant;
     if (titleEl) titleEl.textContent = `Tenant Admin Console — ${state.routeTenant}`;
-    if (subEl) subEl.textContent = `Sign in as an administrator for tenant "${state.routeTenant}" via OIDC PKCE.`;
-    if (btnEl) btnEl.textContent = `Sign in to ${state.routeTenant}`;
+    if (subEl) subEl.textContent = `Sign in to manage users, applications, and security settings for tenant "${state.routeTenant}".`;
+    if (btnEl) btnEl.textContent = `Sign in to administer ${state.routeTenant}`;
   } else {
     state.consoleMode = "global";
     state.routeTenant = null;
     if (titleEl) titleEl.textContent = "Global Admin Console";
-    if (subEl) subEl.textContent = "Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 + HttpOnly session).";
-    if (btnEl) btnEl.textContent = "Sign in as Global Admin";
+    if (subEl) subEl.textContent = "Sign in to manage tenants and platform-wide identity settings.";
+    if (btnEl) btnEl.textContent = "Sign in to administer rCIAM";
   }
 }
 
@@ -251,16 +256,102 @@ function switchView(name) {
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === name);
   });
+  closeMobileNavigation();
 }
 
-function openModal(id) { document.getElementById(id).classList.add("open"); }
+function toggleMobileNavigation() {
+  const sidebar = document.getElementById("adminSidebar");
+  const toggle = document.getElementById("mobileNavToggle");
+  if (!sidebar || !toggle) return;
+  const open = sidebar.classList.toggle("open");
+  toggle.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function closeMobileNavigation() {
+  const sidebar = document.getElementById("adminSidebar");
+  const toggle = document.getElementById("mobileNavToggle");
+  sidebar?.classList.remove("open");
+  toggle?.setAttribute("aria-expanded", "false");
+}
+
+function openModal(id) {
+  const backdrop = document.getElementById(id);
+  if (!backdrop) return;
+  modalState.opener = document.activeElement;
+  backdrop.classList.add("open");
+  backdrop.setAttribute("role", "presentation");
+  const modal = backdrop.querySelector(".modal");
+  if (modal) {
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    const heading = modal.querySelector("h3");
+    if (heading) {
+      if (!heading.id) heading.id = `${id}Title`;
+      modal.setAttribute("aria-labelledby", heading.id);
+    }
+  }
+
+  backdrop.querySelectorAll("label").forEach((label) => {
+    if (label.htmlFor) return;
+    const control = label.nextElementSibling;
+    const nestedControl = label.parentElement?.querySelector("input, select, textarea");
+    const target = control && /^(INPUT|SELECT|TEXTAREA)$/.test(control.tagName)
+      ? control
+      : nestedControl;
+    if (target?.id) {
+      label.htmlFor = target.id;
+    }
+  });
+
+  if (modalState.keydownHandler) {
+    document.removeEventListener("keydown", modalState.keydownHandler);
+  }
+  modalState.keydownHandler = (event) => {
+    if (!backdrop.classList.contains("open")) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeModal(id);
+      return;
+    }
+    if (event.key !== "Tab" || !modal) return;
+    const focusable = Array.from(modal.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    )).filter((element) => element.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener("keydown", modalState.keydownHandler);
+  requestAnimationFrame(() => {
+    const initial = modal?.querySelector(
+      '[autofocus], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])',
+    );
+    initial?.focus();
+  });
+}
 function closeModal(id) {
-  document.getElementById(id).classList.remove("open");
+  const backdrop = document.getElementById(id);
+  if (!backdrop) return;
+  backdrop.classList.remove("open");
   if (id === "clientModal") {
     clearGeneratedClientKey();
   }
   if (id === "idpDryRunModal") {
     stopIdpDryRunPolling();
+  }
+  if (modalState.keydownHandler) {
+    document.removeEventListener("keydown", modalState.keydownHandler);
+    modalState.keydownHandler = null;
+  }
+  if (modalState.opener && typeof modalState.opener.focus === "function") {
+    modalState.opener.focus();
   }
 }
 function openTenantModal(existing = null) {
@@ -273,6 +364,7 @@ function openTenantModal(existing = null) {
   document.getElementById("tName").value = existing ? existing.display_name : "";
   document.getElementById("tIssuer").value = existing ? existing.issuer : "";
   document.getElementById("tAttributes").value = JSON.stringify(existing?.settings?.attributes || {}, null, 2);
+  clearTenantAttributesError("tAttributes", "tAttributesError");
   document.getElementById("tEnabled").checked = existing ? existing.enabled : true;
   openModal("tenantModal");
 }
@@ -597,6 +689,15 @@ async function refreshAll() {
 }
 
 function renderDashboard() {
+  const tenantCard = document.getElementById("kpiTenantsCard");
+  const dashboardTitle = document.getElementById("dashboardTitle");
+  if (state.consoleMode === "tenant") {
+    tenantCard.style.display = "none";
+    dashboardTitle.textContent = `Tenant Overview — ${state.tenant || state.routeTenant || ""}`;
+  } else {
+    tenantCard.style.display = "";
+    dashboardTitle.textContent = "Platform Overview";
+  }
   document.getElementById("kpiTenants").textContent = state.tenants.length;
   document.getElementById("kpiClients").textContent = state.clients.length;
   document.getElementById("kpiUsers").textContent = state.users.length;
@@ -715,6 +816,9 @@ function renderUsers() {
   const rows = state.users.filter((u) => u.email.toLowerCase().includes(q) || (u.display_name || "").toLowerCase().includes(q));
   document.getElementById("usersTable").innerHTML = rows.map((u) => `
     <tr>
+      <td><input type="checkbox" aria-label="Select ${esc(u.email)}"
+        ${state.selectedUserIds.has(u.id) ? "checked" : ""}
+        onchange="toggleSelectedUser('${u.id}', this.checked)" /></td>
       <td>${u.email}</td>
       <td>${u.display_name || "-"}</td>
       <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${g}</span>`).join("") || "-"}</td>
@@ -728,6 +832,50 @@ function renderUsers() {
       </td>
     </tr>
   `).join("");
+}
+
+function toggleSelectedUser(userId, selected) {
+  if (selected) state.selectedUserIds.add(userId);
+  else state.selectedUserIds.delete(userId);
+}
+
+function openBatchUserTagsModal() {
+  const count = state.selectedUserIds.size;
+  document.getElementById("batchUserTagsCount").textContent =
+    count ? `${count} user${count === 1 ? "" : "s"} selected. Applying tags replaces each selected user's current tags.` :
+      "No users selected.";
+  document.getElementById("batchUserTagsInput").value = "";
+  openModal("batchUserTagsModal");
+}
+
+async function applyBatchUserTags() {
+  const ids = Array.from(state.selectedUserIds);
+  if (!ids.length) {
+    toast("Select at least one user first.", true);
+    return;
+  }
+  const tags = parseTags(document.getElementById("batchUserTagsInput").value);
+  const outcomes = [];
+  for (const userId of ids) {
+    try {
+      await api(`/users/${encodeURIComponent(userId)}/tags`, {
+        method: "PUT",
+        body: JSON.stringify({ tags }),
+      });
+      outcomes.push({ userId, ok: true });
+    } catch (error) {
+      outcomes.push({ userId, ok: false, error });
+    }
+  }
+  const failures = outcomes.filter((outcome) => !outcome.ok);
+  state.selectedUserIds.clear();
+  closeModal("batchUserTagsModal");
+  await refreshAll();
+  if (failures.length) {
+    toast(`${outcomes.length - failures.length} updated; ${failures.length} failed.`, true);
+  } else {
+    toast(`${outcomes.length} user${outcomes.length === 1 ? "" : "s"} updated.`);
+  }
 }
 
 function openUserTagsModal(userId) {
@@ -1520,9 +1668,65 @@ async function deactivateKey(keyId) {
 }
 
 async function rotateActiveKey() {
-  await api("/keys/rotate", { method: "POST" });
-  toast("All active keys rotated with grace period.");
-  await refreshAll();
+  const tenant = state.tenant || state.routeTenant || state.tenants[0]?.slug || "the active tenant";
+  const graceSecs = state.settings?.key_grace_period_secs;
+  document.getElementById("keyRotationTenant").textContent =
+    `Tenant: ${tenant}`;
+  document.getElementById("keyRotationGrace").textContent =
+    Number.isFinite(graceSecs)
+      ? `Existing signing keys remain published in JWKS for ${formatDuration(graceSecs)} after rotation.`
+      : "Existing signing keys remain published in JWKS for the tenant's configured grace period.";
+  const confirmButton = document.getElementById("confirmKeyRotationBtn");
+  confirmButton.disabled = false;
+  confirmButton.textContent = "Rotate Signing Keys";
+  openModal("keyRotationModal");
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "the configured grace period";
+  if (seconds < 60) return `${seconds} seconds`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} minutes`;
+  if (seconds % 86400 === 0) return `${seconds / 86400} days`;
+  return `${Math.floor(seconds / 3600)} hours`;
+}
+
+async function confirmKeyRotation() {
+  const confirmButton = document.getElementById("confirmKeyRotationBtn");
+  confirmButton.disabled = true;
+  confirmButton.textContent = "Rotating...";
+  try {
+    await api("/keys/rotate", { method: "POST" });
+    closeModal("keyRotationModal");
+    toast("Signing keys rotated. Previous keys remain available during the configured grace period.");
+    await refreshAll();
+  } catch (error) {
+    confirmButton.disabled = false;
+    confirmButton.textContent = "Rotate Signing Keys";
+    showError(error);
+  }
+}
+
+function showTenantAttributesError(fieldId, errorId, message) {
+  const field = document.getElementById(fieldId);
+  const error = document.getElementById(errorId);
+  if (error) {
+    error.textContent = message;
+    error.style.display = "block";
+  }
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  }
+}
+
+function clearTenantAttributesError(fieldId, errorId) {
+  const field = document.getElementById(fieldId);
+  const error = document.getElementById(errorId);
+  if (error) {
+    error.textContent = "";
+    error.style.display = "none";
+  }
+  if (field) field.removeAttribute("aria-invalid");
 }
 
 async function submitTenant() {
@@ -1534,11 +1738,19 @@ async function submitTenant() {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         attributes = parsed;
       } else {
-        toast("Tenant attributes must be a JSON object.");
+        showTenantAttributesError(
+          "tAttributes",
+          "tAttributesError",
+          "Tenant attributes must be a JSON object.",
+        );
         return;
       }
     } catch (e) {
-      toast(`Invalid Tenant Attributes JSON: ${e.message}`);
+      showTenantAttributesError(
+        "tAttributes",
+        "tAttributesError",
+        `Invalid JSON: ${e.message}`,
+      );
       return;
     }
   }
@@ -2871,6 +3083,62 @@ function renderIdpDryRunSession(session) {
   bodyEl.innerHTML = `${outcomeBannerHtml}${adviceSectionHtml}${identityAndMappingsSectionHtml}${oidcSectionHtml}${samlSectionHtml}`;
 }
 
+function openTokenPolicyReview() {
+  const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
+  if (rawAttrs) {
+    try {
+      const parsed = JSON.parse(rawAttrs);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        showTenantAttributesError(
+          "polTenantAttrs",
+          "polTenantAttrsError",
+          "Tenant attributes must be a JSON object.",
+        );
+        return;
+      }
+    } catch (error) {
+      showTenantAttributesError(
+        "polTenantAttrs",
+        "polTenantAttrsError",
+        `Invalid JSON: ${error.message}`,
+      );
+      return;
+    }
+  }
+
+  const summary = [
+    ["Access token TTL", `${document.getElementById("polAccessTtl").value || "0"} seconds`],
+    ["ID token TTL", `${document.getElementById("polIdTtl").value || "0"} seconds`],
+    ["Refresh token TTL", `${document.getElementById("polRefreshTtl").value || "0"} seconds`],
+    ["Signing key JWKS grace", `${document.getElementById("polKeyGrace").value || "0"} seconds`],
+    ["PKCE for public clients", document.getElementById("polRequirePkce").checked ? "Required" : "Not required"],
+    ["Groups in access tokens", document.getElementById("polGroupsAccess").checked ? "Included" : "Not included"],
+    ["Groups in ID tokens", document.getElementById("polGroupsId").checked ? "Included" : "Not included"],
+  ];
+  document.getElementById("tokenPolicyReviewSummary").innerHTML =
+    '<dl class="review-list">' +
+    summary.map(([label, value]) =>
+      `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`,
+    ).join("") +
+    "</dl>";
+  openModal("tokenPolicyReviewModal");
+}
+
+async function confirmTenantPolicyReview() {
+  const button = document.getElementById("confirmTokenPolicyBtn");
+  button.disabled = true;
+  button.textContent = "Applying...";
+  try {
+    const saved = await saveTenantPolicy("Token policy updated.");
+    if (saved) closeModal("tokenPolicyReviewModal");
+  } catch (error) {
+    showError(error);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Apply Changes";
+  }
+}
+
 async function saveTenantPolicy(successMessage = "Token policy updated.") {
   let attributes = {};
   const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
@@ -2880,11 +3148,19 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         attributes = parsed;
       } else {
-        toast("Tenant attributes must be a JSON object.");
+        showTenantAttributesError(
+          "polTenantAttrs",
+          "polTenantAttrsError",
+          "Tenant attributes must be a JSON object.",
+        );
         return;
       }
     } catch (e) {
-      toast(`Invalid Tenant Attributes JSON: ${e.message}`);
+      showTenantAttributesError(
+        "polTenantAttrs",
+        "polTenantAttrsError",
+        `Invalid JSON: ${e.message}`,
+      );
       return;
     }
   }

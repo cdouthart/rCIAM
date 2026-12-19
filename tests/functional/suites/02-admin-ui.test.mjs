@@ -142,6 +142,9 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
         await cb.uncheck();
       }
     }
+    await page.locator("#clientModal details.advanced-settings").evaluate((details) => {
+      details.open = true;
+    });
     await page.uncheck("#cConsentRequired");
 
     await page.click('#clientModal button:has-text("Save Client")');
@@ -161,6 +164,8 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
 
     await page.fill("#polAccessTtl", "960");
     await page.click('#view-policies button:has-text("Save Token Policy")');
+    await page.waitForSelector("#tokenPolicyReviewModal.open");
+    await page.click("#confirmTokenPolicyBtn");
     await page.waitForFunction(
       () =>
         document
@@ -173,6 +178,23 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
     await switchAdminTenant(page, TENANTS.primary);
     await switchConsoleView(page, "policies");
     assert.equal(await page.inputValue("#polAccessTtl"), "960");
+  });
+
+  it("cancels signing key rotation without sending a rotation request", async () => {
+    await switchConsoleView(page, "keys");
+    let rotationRequests = 0;
+    const handler = async (route) => {
+      rotationRequests += 1;
+      await route.continue();
+    };
+    await page.route("**/bff/api/**/keys/rotate", handler);
+    await page.click('#view-keys button:has-text("Rotate All Keys")');
+    await page.waitForSelector("#keyRotationModal.open");
+    assert.ok((await page.textContent("#keyRotationTenant")).includes(TENANTS.primary));
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#keyRotationModal.open", { state: "hidden" });
+    assert.equal(rotationRequests, 0);
+    await page.unroute("**/bff/api/**/keys/rotate", handler);
   });
 
   it("creates custom Email OTP authentication flow ft-email-otp-flow via Raw JSON", async () => {

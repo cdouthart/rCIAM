@@ -14,14 +14,14 @@
       <div class="brand-badge">r</div>
       <div id="loginGateTitle" class="brand-title">Global Admin Console</div>
     </div>
-    <p id="loginGateSubtitle" style="color:var(--muted);font-size:0.9rem;">Sign in via the confidential OIDC Backend-for-Frontend (PKCE S256 +
-      HttpOnly session).</p>
+    <p id="loginGateSubtitle" style="color:var(--muted);font-size:0.9rem;">Sign in to manage this platform and its
+      identity settings.</p>
     <div id="loginError" class="login-error" style="display:none;" role="alert"></div>
-    <button id="loginGateBtn" class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in as Global Admin</button>
+    <button id="loginGateBtn" class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in to administer rCIAM</button>
   </div>
 
   <div id="appShell" class="layout" style="display:none;">
-    <aside class="sidebar">
+    <aside id="adminSidebar" class="sidebar">
       <div class="brand">
         <div class="brand-badge">r</div>
         <div class="brand-title">rCIAM Admin</div>
@@ -57,6 +57,8 @@
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
+          <button id="mobileNavToggle" type="button" class="btn btn-secondary btn-sm mobile-nav-toggle"
+            aria-controls="adminSidebar" aria-expanded="false" onclick="toggleMobileNavigation()">Menu</button>
           <span style="color:var(--muted);font-size:0.85rem;">Active Tenant:</span>
           <span id="activeTenantBadge" class="badge badge-blue">dev</span>
           <select id="tenantSwitcher" onchange="switchActiveTenant(this.value)" style="display:none;width:auto;margin-top:0;padding:0.3rem 0.6rem;font-size:0.85rem;"></select>
@@ -88,10 +90,10 @@
         <!-- Dashboard -->
         <section id="view-dashboard" class="view">
           <div class="view-header">
-            <h2>Platform Overview</h2>
+            <h2 id="dashboardTitle">Platform Overview</h2>
           </div>
           <div class="kpi-grid">
-            <div class="card">
+            <div id="kpiTenantsCard" class="card">
               <div class="kpi-label">Tenants</div>
               <div id="kpiTenants" class="kpi-value">0</div>
             </div>
@@ -327,6 +329,7 @@
             <div class="toolbar">
               <input id="userSearch" class="search-input" type="text" placeholder="Search email or name..."
                 oninput="renderUsers()" />
+              <button class="btn btn-secondary" onclick="openBatchUserTagsModal()">Apply Tags to Selected</button>
               <button class="btn" onclick="openUserModal()">+ Create User</button>
             </div>
           </div>
@@ -334,6 +337,7 @@
             <table>
               <thead>
                 <tr>
+                  <th><span class="sr-only">Select</span></th>
                   <th>Email</th>
                   <th>Display Name</th>
                   <th>Groups</th>
@@ -933,11 +937,14 @@
             <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Custom key-value attributes (e.g.
               <code>customerId</code>) exposed as <code>ctx.tenant.attributes</code> in all lifecycle hooks.
             </p>
+            <label for="polTenantAttrs">Tenant Attributes (JSON)</label>
             <textarea id="polTenantAttrs" rows="4" style="font-family:monospace;"
-              placeholder='{"customerId": "cust-123"}'></textarea>
+              placeholder='{"customerId": "cust-123"}' aria-describedby="polTenantAttrsError"
+              oninput="clearTenantAttributesError('polTenantAttrs','polTenantAttrsError')"></textarea>
+            <div id="polTenantAttrsError" class="field-error" role="alert" style="display:none;"></div>
 
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="saveTenantPolicy('Token policy updated.')">Save Token Policy</button>
+              <button class="btn" onclick="openTokenPolicyReview()">Save Token Policy</button>
             </div>
           </div>
         </section>
@@ -1196,6 +1203,44 @@
     </div>
   </div>
 
+  <!-- Signing Key Rotation Confirmation -->
+  <div id="keyRotationModal" class="modal-backdrop">
+    <div class="modal" role="document">
+      <div class="modal-header">
+        <h3 id="keyRotationModalTitle">Rotate Signing Keys</h3>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close signing key confirmation"
+          onclick="closeModal('keyRotationModal')">X</button>
+      </div>
+
+      <p id="keyRotationTenant" style="margin-top:0;"></p>
+      <p>This will deactivate the tenant's active signing keys and generate a new signing key using the tenant's
+        configured algorithm.</p>
+      <p id="keyRotationGrace">Existing keys remain in the tenant JWKS for the configured grace period.</p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeModal('keyRotationModal')">Cancel</button>
+        <button type="button" id="confirmKeyRotationBtn" class="btn" onclick="confirmKeyRotation()">Rotate Signing Keys</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Token Policy Review -->
+    <div id="tokenPolicyReviewModal" class="modal-backdrop">
+      <div class="modal" role="document">
+        <div class="modal-header">
+          <h3 id="tokenPolicyReviewTitle">Review Token Policy Changes</h3>
+          <button type="button" class="btn btn-secondary btn-sm" aria-label="Close token policy review"
+            onclick="closeModal('tokenPolicyReviewModal')">X</button>
+        </div>
+        <p style="margin-top:0;color:var(--muted);">Confirm the effects of the settings you changed.</p>
+        <div id="tokenPolicyReviewSummary"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('tokenPolicyReviewModal')">Cancel</button>
+          <button type="button" id="confirmTokenPolicyBtn" class="btn"
+            onclick="confirmTenantPolicyReview()">Apply Changes</button>
+        </div>
+      </div>
+  </div>
+
   <!-- Tenant Modal -->
   <div id="tenantModal" class="modal-backdrop">
     <div class="modal">
@@ -1206,8 +1251,11 @@
       <label>Slug</label><input id="tSlug" type="text" placeholder="acme-corp" />
       <label>Display Name</label><input id="tName" type="text" placeholder="Acme Corp" />
       <label>Issuer URL</label><input id="tIssuer" type="text" placeholder="http://localhost:8080/t/acme-corp" />
-      <label>Tenant Attributes (JSON)</label><textarea id="tAttributes" rows="3" style="font-family:monospace;"
-        placeholder='{"customerId": "cust-123"}'></textarea>
+      <label for="tAttributes">Tenant Attributes (JSON)</label>
+      <textarea id="tAttributes" rows="3" style="font-family:monospace;"
+        placeholder='{"customerId": "cust-123"}' aria-describedby="tAttributesError"
+        oninput="clearTenantAttributesError('tAttributes','tAttributesError')"></textarea>
+      <div id="tAttributesError" class="field-error" role="alert" style="display:none;"></div>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="tEnabled" type="checkbox" checked /> Tenant
         Enabled</label>
       <div class="modal-footer">
@@ -1298,6 +1346,8 @@
       </div>
       <label>Client ID</label><input id="cId" type="text" placeholder="my-web-app" />
       <label>Client Name</label><input id="cName" type="text" placeholder="My Web App" />
+      <p style="margin:0.45rem 0 0;color:var(--muted);font-size:0.82rem;">Start with the application type and
+        redirect URL. Advanced protocol settings can be left at their existing defaults.</p>
       <label>Client Type</label>
       <select id="cKind">
         <option value="public">public</option>
@@ -1395,6 +1445,9 @@
         placeholder="http://localhost:3000/callback"></textarea>
       <label>Allowed Scopes (space-delimited)</label><input id="cScopes" type="text"
         value="openid profile email offline_access" />
+      <details class="advanced-settings" style="margin-top:1rem;">
+        <summary>Advanced OAuth, resource, and agentic settings</summary>
+        <div class="advanced-settings-body">
       <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;" />
       <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.35rem;">Resource Access Policy (RFC 8707)</div>
       <label>Access Mode</label>
@@ -1452,6 +1505,8 @@
           </select>
         </div>
       </div>
+      </div>
+      </details>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('clientModal')">Cancel</button>
         <button class="btn" onclick="submitClient()">Save Client</button>
@@ -1530,6 +1585,24 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('userTagsModal')">Cancel</button>
         <button class="btn" onclick="submitUserTags()">Save Tags</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Batch Apply User Tags Modal -->
+  <div id="batchUserTagsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Apply Tags to Selected Users</h3>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close batch tag action"
+          onclick="closeModal('batchUserTagsModal')">X</button>
+      </div>
+      <p id="batchUserTagsCount" style="margin-top:0;color:var(--muted);">No users selected.</p>
+      <label for="batchUserTagsInput">Replacement tags (<code>key=val1,val2</code> per line)</label>
+      <textarea id="batchUserTagsInput" rows="4" placeholder="siteId=site1,site2"></textarea>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeModal('batchUserTagsModal')">Cancel</button>
+        <button type="button" class="btn" onclick="applyBatchUserTags()">Apply Tags</button>
       </div>
     </div>
   </div>

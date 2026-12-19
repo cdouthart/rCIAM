@@ -35,6 +35,7 @@ RUN mkdir -p \
     && cargo build --release --locked --bin rciam-server \
     && rm -rf crates apps \
       target/release/.fingerprint/rciam-* \
+      target/release/build/rciam-* \
       target/release/deps/librciam_* \
       target/release/deps/rciam_* \
       target/release/rciam-*

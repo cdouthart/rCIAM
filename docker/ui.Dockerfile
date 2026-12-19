@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
-FROM nginx:1.27-alpine
+FROM nginx/nginx-unprivileged:1.30-alpine
+USER root
+RUN apk upgrade --no-cache
 COPY ui /usr/share/nginx/html
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80
+USER 101:101
+EXPOSE 8080

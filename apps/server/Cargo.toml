@@ -9,10 +9,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-rciam-adapters-inbound = { path = "../../crates/adapters-inbound" }
-rciam-adapters-outbound = { path = "../../crates/adapters-outbound" }
-rciam-application = { path = "../../crates/application" }
-rciam-domain = { path = "../../crates/domain" }
+rciam-adapters-inbound = { path = "../../crates/adapters-inbound", version = "0.1.0" }
+rciam-adapters-outbound = { path = "../../crates/adapters-outbound", version = "0.1.0" }
+rciam-application = { path = "../../crates/application", version = "0.1.0" }
+rciam-domain = { path = "../../crates/domain", version = "0.1.0" }
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true

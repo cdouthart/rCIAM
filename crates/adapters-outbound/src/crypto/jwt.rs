@@ -19,11 +19,11 @@ use p256::ecdsa::{
     Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
 };
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1v15::{
     Signature as RsaSignature, SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey,
 };
-use rsa::pkcs8::DecodePrivateKey as RsaDecodePrivateKey;
+use rsa::sha2::Sha256 as RsaSha256;
 use rsa::signature::SignatureEncoding as RsaSignatureEncoding;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -94,7 +94,7 @@ pub struct JwtHeader {
 #[derive(Clone)]
 pub enum ParsedEncodingKey {
     EdDSA(EdSigningKey),
-    RS256(Box<RsaSigningKey<Sha256>>),
+    RS256(Box<RsaSigningKey<RsaSha256>>),
     ES256(P256SigningKey),
     MlDsa44(Box<MlDsaSigningKey<MlDsa44>>),
     MlDsa65(Box<MlDsaSigningKey<MlDsa65>>),
@@ -112,7 +112,9 @@ impl ParsedEncodingKey {
             SigningAlgorithm::RS256 => {
                 let rsa_key = RsaPrivateKey::from_pkcs8_pem(pem)
                     .map_err(|e| DomainError::Internal(format!("invalid RS256 PKCS#8 PEM: {e}")))?;
-                Ok(Self::RS256(Box::new(RsaSigningKey::<Sha256>::new(rsa_key))))
+                Ok(Self::RS256(Box::new(RsaSigningKey::<RsaSha256>::new(
+                    rsa_key,
+                ))))
             }
             SigningAlgorithm::ES256 => {
                 let ec_key = P256SigningKey::from_pkcs8_pem(pem)
@@ -210,7 +212,7 @@ impl ParsedEncodingKey {
 #[derive(Clone)]
 pub enum ParsedDecodingKey {
     EdDSA(EdVerifyingKey),
-    RS256(Box<RsaVerifyingKey<Sha256>>),
+    RS256(Box<RsaVerifyingKey<RsaSha256>>),
     ES256(P256VerifyingKey),
     MlDsa44(Box<MlDsaVerifyingKey<MlDsa44>>),
     MlDsa65(Box<MlDsaVerifyingKey<MlDsa65>>),
@@ -296,12 +298,13 @@ impl ParsedDecodingKey {
                 let eb = URL_SAFE_NO_PAD
                     .decode(e)
                     .map_err(|err| format!("invalid RSA 'e': {err}"))?;
-                let pub_key = rsa::RsaPublicKey::new(
-                    rsa::BigUint::from_bytes_be(&nb),
-                    rsa::BigUint::from_bytes_be(&eb),
+                let pub_key = rsa::PublicKey::new_with_size_limits(
+                    rsa::BoxedUint::from_be_slice_vartime(&nb),
+                    rsa::BoxedUint::from_be_slice_vartime(&eb),
+                    0..=4096,
                 )
                 .map_err(|err| format!("invalid RSA public key: {err}"))?;
-                Ok(Self::RS256(Box::new(RsaVerifyingKey::<Sha256>::new(
+                Ok(Self::RS256(Box::new(RsaVerifyingKey::<RsaSha256>::new(
                     pub_key,
                 ))))
             }

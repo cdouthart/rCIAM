@@ -9,8 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-rciam-adapters-outbound = { path = "../../crates/adapters-outbound" }
-rciam-domain = { path = "../../crates/domain" }
+rciam-adapters-outbound = { path = "../../crates/adapters-outbound", version = "0.1.0" }
+rciam-domain = { path = "../../crates/domain", version = "0.1.0" }
 axum.workspace = true
 axum-extra.workspace = true
 base64.workspace = true

@@ -8,7 +8,9 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    # Add temporary RustSec advisory IDs here with a justification and tracking issue if ever needed.
+    # No maintained chrono release exists; replacing it requires migration across
+    # the workspace and its SQLx/serialization dependencies.
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained release" },
 ]
 
 [licenses]

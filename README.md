@@ -220,6 +220,10 @@ The repository defines four workflows under `.github/workflows/`:
 - **`security.yml`:** CodeQL static analysis (`rust` and `javascript-typescript`) plus twice-weekly `cargo-audit`, `cargo-deny`, and Trivy misconfiguration/secret scans.
 - **`release.yml`:** Semantic version tag (`v*.*.*`) pipeline that natively builds `linux/amd64` and `linux/arm64` images (`ghcr.io/<owner>/rciam-{server,bff,ui}`), signs multi-arch OCI manifests keylessly with Sigstore Cosign, publishes SLSA build provenance & SBOMs, and attaches Linux binary tarballs, `openapi.json`, and `SHA256SUMS` to a GitHub Release.
 
+The standalone UI image runs as a non-root user and listens on container port `8080`; map your desired host port to `8080`.
+
+The RustSec workflow temporarily excludes the unmaintained `chrono` and `unsafe-libyaml` advisories pending dependency migration. It also excludes advisories for RSA 0.9 and SQLite in unused SQLx backends; a dependency-graph check fails if either becomes active. Local `cargo audit` reports these advisories without exceptions.
+
 For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contributions should preserve tenant isolation, follow the domain/application/adapter boundaries, and include focused tests for behavior changes.
 
 ## Project status and security

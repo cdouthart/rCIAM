@@ -17,8 +17,7 @@ use ml_dsa::{
 };
 use p256::ecdsa::SigningKey as P256SigningKey;
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
-use rsa::RsaPrivateKey;
-use rsa::pkcs8::EncodePrivateKey as RsaEncodePrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
@@ -276,7 +275,7 @@ impl TokenSigner for CryptoProvider {
             }
             SigningAlgorithm::RS256 => {
                 let sk = tokio::task::spawn_blocking(|| {
-                    let mut rng = OsRng;
+                    let mut rng = getrandom::SysRng;
                     RsaPrivateKey::new(&mut rng, 2048)
                 })
                 .await
@@ -288,8 +287,8 @@ impl TokenSigner for CryptoProvider {
                     "use": "sig",
                     "alg": "RS256",
                     "kid": key_id.as_str(),
-                    "n": URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be()),
-                    "e": URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be()),
+                    "n": URL_SAFE_NO_PAD.encode(pub_key.n_bytes()),
+                    "e": URL_SAFE_NO_PAD.encode(pub_key.e_bytes()),
                 });
                 let pem = sk
                     .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
@@ -864,6 +863,36 @@ mod tests {
         let jwt = crypto.sign_jwt(&key, &claims).await.unwrap();
         let jwks = serde_json::json!({ "keys": [key.public_jwk] });
 
+        crypto
+            .verify_private_key_jwt(&jwks, &jwt, &client_id, &[aud])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rs256_keygen_sign_and_private_key_jwt_roundtrip() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("rsa-key").unwrap(),
+                SigningAlgorithm::RS256,
+            )
+            .await
+            .unwrap();
+        let client_id = ClientId::parse("svc-client").unwrap();
+        let aud = "https://auth.example.com/token".to_owned();
+        let now = Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": client_id.as_str(),
+            "sub": client_id.as_str(),
+            "aud": aud,
+            "iat": now,
+            "exp": now + 60,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        });
+        let jwt = crypto.sign_jwt(&key, &claims).await.unwrap();
+        let jwks = serde_json::json!({ "keys": [key.public_jwk] });
         crypto
             .verify_private_key_jwt(&jwks, &jwt, &client_id, &[aud])
             .await

@@ -1,134 +1,76 @@
 # rCIAM
 
-**rCIAM is an opinionated, open-source, multi-tenant Customer Identity and Access Management (CIAM) service written in Rust.** It is an API-first OAuth 2.0 Authorization Server and OpenID Connect Provider, with local identity, upstream federation, and a decoupled management console.
+[![CI](https://github.com/cdouthart/rCIAM/actions/workflows/ci.yml/badge.svg)](https://github.com/cdouthart/rCIAM/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 
-The project is under active development and is also a learning project. Its documented milestones cover the main protocol and platform building blocks, but rCIAM has not yet had the independent security review, operational hardening, or production validation expected of a production identity provider. Do not use it to protect production accounts or data without a thorough review and your own security testing.
+rCIAM is an open-source, multi-tenant Customer Identity and Access Management platform written in Rust. It provides OAuth 2.0 and OpenID Connect services, local authentication, external identity federation, and a browser-based management console.
 
-## What it does
+> [!WARNING]
+> rCIAM is experimental and under active development. It has not received independent security certification or the operational validation required for a production identity provider. Review and test it thoroughly before using it with sensitive accounts or data.
 
-- **OAuth 2.0 and OpenID Connect:** Authorization Code with PKCE, Pushed Authorization Requests (PAR, RFC 9126), Client Credentials, Device Authorization, Token Exchange (with agentic On-Behalf-Of policies; see [docs/agentic-flows.md](docs/agentic-flows.md)), JWT Bearer and SAML 2.0 Bearer assertion grants; OIDC ID tokens, UserInfo, discovery, token introspection (RFC 7662), and token revocation.
-- **Client authentication and registration:** Public and confidential clients, client secret and `private_key_jwt` authentication, Dynamic Client Registration (RFC 7591), and OAuth Client ID Metadata Documents (CIMD).
-- **Token binding & resource scoping:** Demonstrating Proof-of-Possession (DPoP, RFC 9449) and Resource Indicators (RFC 8707).
-- **Tenant-scoped identity:** Tenant-specific issuer URLs, clients, users, sessions, signing/encryption keys, and JWKS. Tenant selection supports path-based routing (`/t/{tenant_slug}/...`) and host-based routing.
-- **Local sign-in, registration & flows:** Password-based login, self-service registration with email verification and CAPTCHA, server-side session management, password self-service, TOTP and email OTP MFA, WebAuthn passkeys, and a customizable **Authentication Flow Engine**.
-- **Federation:** Upstream OIDC and SAML 2.0 identity providers, just-in-time user provisioning, attribute mapping, and federated logout (OIDC back-channel/front-channel logout and SAML SLO).
-- **Token customization & contracts:** Global and tenant-scoped **Token Contracts** with single-level inheritance (`extends`), fast native `path`/`static` claim mapping, and save-time type-checked **CEL** expressions evaluated from a cached AST across all grant types—plus optional JavaScript (`rquickjs`) and REST lifecycle hooks.
-- **Key and token lifecycle:** Per-tenant classical (`RS256`, `ES256`, `EdDSA`) and post-quantum (NIST FIPS 204 `ML-DSA` signing, NIST FIPS 203 `ML-KEM` JWE encryption) keys and JWKS, zero-downtime key rotation, refresh-token rotation, and refresh-token replay detection.
-- **Management API and UI:** Bearer-protected REST management endpoints and a separate SPA. The development BFF uses OIDC Authorization Code with PKCE and keeps OAuth tokens server-side.
-- **Horizontal scaling foundations:** PostgreSQL-backed persistence, database notifications for cache invalidation, and a PostgreSQL-backed background job worker.
+## What you can build with rCIAM
 
-Protocol behavior and endpoint details are available from the server's OpenAPI document at `/openapi.json`. OAuth and OIDC discovery documents and JWKS are published per tenant.
+- **OAuth 2.0 and OpenID Connect**
+  - Authorization Code with PKCE, Pushed Authorization Requests, Client Credentials, Device Authorization, Refresh Token, Token Exchange, JWT Bearer, and SAML 2.0 Bearer grants
+  - Discovery, JWKS, ID tokens, UserInfo, introspection, revocation, DPoP, and resource indicators
+- **Identity**
+  - Tenant-scoped users, groups, sessions, registration, password reset, TOTP, email OTP, and WebAuthn passkeys
+  - Configurable server-side authentication flows
+  - OIDC and SAML 2.0 federation with just-in-time provisioning and attribute mapping
+- **Multi-tenancy**
+  - Separate issuer URLs, clients, users, keys, sessions, and OAuth configuration per tenant
+  - Path-based routing and host-based tenant resolution
+- **Management**
+  - Bearer-protected REST management API
+  - Separate management SPA and OIDC-secured Backend-for-Frontend
+- **Token customization**
+  - Native claim mapping, CEL expressions, inheritance, JavaScript hooks, and REST lifecycle hooks
+- **Operations**
+  - PostgreSQL persistence, background workers, cache invalidation, durable Valkey audit streams, structured audit logging, and Docker Compose for local development
 
-## Architecture and design
+For a protocol reference and endpoint examples, see [OAuth and OIDC support](docs/oauth.md). The full admin workflow is documented in the [Admin Console user guide](docs/user-guide/README.md).
 
-rCIAM uses a Cargo workspace organized around **Hexagonal Architecture (Ports & Adapters)**. Domain and application logic depend on port traits rather than HTTP, database, or cryptography implementations. Adapters connect those ports to frameworks and infrastructure.
+## Quick start
 
-```text
-                  OAuth/OIDC clients, browsers, upstream IdPs
-                                     |
-                       +-------------v-------------+
-                       | Inbound adapter           |
-                       | Axum routes, HTTP DTOs,   |
-                       | tenant context, OpenAPI   |
-                       +-------------+-------------+
-                                     |
-                       +-------------v-------------+
-                       | Application                |
-                       | Auth flows, grant handlers,|
-                       | federation, management     |
-                       +-------------+-------------+
-                                     |
-                       +-------------v-------------+
-                       | Domain                     |
-                       | Identity models, value     |
-                       | types, errors, port traits |
-                       +-------------+-------------+
-                                     |
-             +-----------------------+-----------------------+
-             |                                               |
-   +---------v----------+                         +----------v----------+
-   | Outbound adapters  |                         | Server application |
-   | PostgreSQL, crypto,|                         | Config, wiring,    |
-   | CIMD, federation   |                         | migrations, workers|
-   +--------------------+                         +--------------------+
-             |
-       PostgreSQL
-```
+The fastest way to run rCIAM locally is Docker Compose. Docker Compose starts PostgreSQL, Valkey, Mailpit, the server, and the management console.
 
-The server is built with Axum and Tokio. The workspace separates:
+Prerequisites:
 
-- `crates/domain` — domain models, validated value types, errors, and ports.
-- `crates/application` — use cases and authentication, grant, federation, and management orchestration.
-- `crates/adapters-inbound` — HTTP routes and handlers, request/response types, and OpenAPI generation.
-- `crates/adapters-outbound` — PostgreSQL repositories, cryptographic operations, CIMD resolution, and federation clients.
-- `apps/server` — executable, configuration loading, dependency wiring, migrations, and background workers.
-- `apps/bff` — optional Backend-for-Frontend for the management SPA.
+- Docker with Docker Compose
+- Ports `3000`, `5432`, `6379`, `8025`, `8080`, and `1025` available
 
-API contracts are exposed as OpenAPI JSON and OAuth/OIDC discovery metadata. The system uses PostgreSQL as its shared persistence and coordination layer; tenant-scoped data and keys are resolved through the tenant context rather than shared across tenants.
-
-### Token Contracts & Attribute Mapping
-
-Token claim generation follows a two-stage pipeline so that local users, federated OIDC/SAML users, and M2M `client_credentials` flows share a single contract model:
-
-1. **Identity Normalization → `AuthContext`:** Local user records (`user.*`, `groups`), federated IdP `attribute_mapping` + `upstream_claims`, `tenant.*`, `client.*`, and `request.*` are normalized into a unified `AuthContext`.
-2. **Contract Resolution & Evaluation:**
-   - **Scope & Inheritance:** Contracts can be **global** (`global:<slug>`, `tenant_id IS NULL`) or **tenant-scoped** (`tenant:<slug>`). A tenant contract may inherit from a global contract (`extends: "global:default-access-token"`) and override or add claims.
-   - **Client Binding:** Clients select a contract via `client.token_contract`, falling back to `tenant.settings.default_token_contract`, then `global:default-access-token` (or `global:m2m-service` for client-only grants).
-   - **Native Fast-Path & Pre-Compiled CEL:** Each rule targets `access_token`, `id_token`, or `both`, with optional `required_scope` gating and `required` enforcement. `path` and `static` rules resolve directly without a scripting VM; `cel` rules are parsed and statically type-checked against `AuthContext` at save time, cached in memory (invalidated via `pg_notify`), and evaluated from the compiled AST. Reserved OAuth/OIDC claims (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `azp`, `cnf`, `act`) cannot be overridden.
-   - **Admin UI & Dry-Run Testing:** The Admin Console (`Customization → Token Contracts`) includes an **Attribute Mapping Assistant** that discovers attributes from the local user store (`user.attributes.*`), federated IdPs (`attribute_mapping` & `upstream_claims.*`), tenant, client, and request metadata, plus a dry-run tester (`POST /admin/contracts/{slug}/test`).
-
-### Granular Audit Events & SIEM Integration
-
-All meaningful identity, authentication, MFA, session, token, client, federation, and administrative interactions emit strongly typed, PII-free audit events asynchronously (`AsyncAuditPublisher` over a bounded `mpsc` channel) without blocking request handlers:
-
-- **Correlation & Ordering:** `correlation_middleware` propagates `x-request-id`, W3C `traceparent` `trace_id`, `flow_id`, `session_id`, and `client_id` via `tokio::task_local!`, and events carry monotonic `sequence` numbers.
-- **Transport Abstraction:** `AuditTransportPublisher` and `AuditTransportConsumer` decouple event delivery from storage/brokers (`InMemoryAuditTransport` for tests, `ValkeyStreamsTransport` as the default durable provider).
-- **Built-in & External Consumers:** `StructuredAuditLogConsumer` logs ordered events to the `rciam::audit` tracing target, while external SIEM integrations can attach independent Valkey consumer groups. See [docs/audit-events.md](docs/audit-events.md) and [examples/audit-consumers/](examples/audit-consumers/) for details and runnable consumer examples.
-
-## Technology
-
-- Rust 2024 edition (minimum Rust 1.88)
-- Tokio, Axum, Tower
-- PostgreSQL with SQLx migrations and connection pooling
-- Valkey Streams (`redis` client) for durable, ordered audit event streaming
-- Serde and Figment for serialization and layered configuration
-- `utoipa` for OpenAPI 3.1
-- RustCrypto (`ed25519-dalek`, `p256`, `rsa`, `ml-dsa`, `ml-kem`, `aes-gcm`, `argon2`, `sha2`, `hmac`, `hkdf`) for classical and post-quantum cryptography and password hashing
-- `minijinja`, `totp-rs`, `webauthn-rs`, and `lettre` for server-rendered auth/registration UI, MFA, passkeys, and SMTP email
-- `rquickjs` for optional embedded JavaScript hooks
-- `tracing` for structured diagnostics
-
-## Run locally
-
-### Docker Compose
-
-The quickest way to try the server and management console is:
-
-```sh
+```bash
 docker compose up --build
 ```
 
-Then open:
+Open:
 
-- Management console: <http://localhost:3000>
-- Server health: <http://localhost:8080/healthz>
-- OpenAPI document: <http://localhost:8080/openapi.json>
-- Tenant OIDC discovery: <http://localhost:8080/t/dev/.well-known/openid-configuration>
-- Mailpit (local email inbox): <http://localhost:8025>
+- [Management console](http://localhost:3000)
+- [Server health](http://localhost:8080/healthz)
+- [OpenAPI 3.1](http://localhost:8080/openapi.json)
+- [Development tenant discovery](http://localhost:8080/t/admin/.well-known/openid-configuration)
+- [Mailpit](http://localhost:8025)
 
-Docker Compose starts PostgreSQL, Valkey (for durable audit event streams), Mailpit, `rciam-server` (seeded from `/app/config/bootstrap.d/01-admin-bootstrap.yaml`, mounted from `config/admin-bootstrap.yaml`), and `rciam-bff`. The development bootstrap data and Compose credentials are **for local development only** (and are excluded from the container image itself). Never expose this stack publicly or reuse these credentials. To remove the local volumes and their data:
+The development bootstrap creates a local tenant and example users and clients. Its credentials are for local development only. Do not expose or reuse this stack and do not use the example secrets outside an isolated development environment.
 
-```sh
+Stop the stack and remove local volumes:
+
+```bash
 docker compose down -v
 ```
 
-### Run the server with local PostgreSQL
+## Run without Compose
 
-Prerequisites: Rust 1.88 or later, Cargo, and PostgreSQL 15 or later.
+Prerequisites:
 
-Start a local PostgreSQL instance if needed:
+- Rust 1.88 or later
+- Cargo
+- PostgreSQL 15 or later
 
-```sh
+Start PostgreSQL:
+
+```bash
 docker run --name rciam-pg \
   -e POSTGRES_USER=postgres \
   -e POSTGRES_PASSWORD=postgres \
@@ -137,88 +79,117 @@ docker run --name rciam-pg \
   -d postgres:16-alpine
 ```
 
-The server loads settings in this order, with later sources taking precedence:
+Prepare a local bootstrap directory from the development manifest:
 
-1. `config/default.toml`
-2. `config/local.toml` (optional local overrides)
-3. Environment variables prefixed with `RCIAM_`; use `__` for nested fields.
+```bash
+mkdir -p config/bootstrap.d
+cp config/admin-bootstrap.yaml config/bootstrap.d/01-admin-bootstrap.yaml
+```
 
-For example:
+Run the server:
 
-```sh
-export RCIAM_SERVER__BIND_ADDR=0.0.0.0:8080
-export RCIAM_DATABASE__URL=postgres://postgres:postgres@localhost:5432/rciam
-export RCIAM_BOOTSTRAP__DIR=config/bootstrap.d
+```bash
+export RCIAM_DATABASE__URL='postgres://postgres:postgres@localhost:5432/rciam'
+export RCIAM_SERVER__BIND_ADDR='127.0.0.1:8080'
+export RCIAM_BOOTSTRAP__DIR='config/bootstrap.d'
+
 cargo run --bin rciam-server
 ```
 
-At startup the server applies SQLx migrations. If `bootstrap.enabled` is `true` (default) and the configured `bootstrap.dir` directory exists, it loads all non-hidden `.yaml`/`.yml` files in that directory in strict lexicographic order by file name (e.g. `01-XYz.yaml` before `02-ABC.yaml`, similar to systemd drop-in directories) and applies them sequentially to seed:
+Configuration is loaded in this order:
 
-- `tenants` (including optional `settings`: token TTLs, `allowed_grants`, `supported_scopes`, `cimd`, `hooks`, `external_apis`)
-- `groups`
-- `clients` and/or `applications` (with `kind`, `auth_method`, `secret`, `jwks`/`jwks_uri`, `redirect_uris`, `allowed_grants`, `allowed_scopes`)
-- `users` (including `password`, `attributes`, and `groups` membership)
-- `identity_providers` (OIDC and SAML 2.0)
+1. `config/default.toml`
+2. `config/local.toml`, if present
+3. Environment variables prefixed with `RCIAM_`
 
-By default (`overwrite: false`), existing records are preserved on restart and only missing entities are created. Set `overwrite: true` in a YAML manifest to update matching records on startup, or set `RCIAM_BOOTSTRAP__ENABLED=false` to disable seeding. See [config/bootstrap.example.yaml](config/bootstrap.example.yaml) for a full template. The supplied `config/admin-bootstrap.yaml` contains development credentials; use a separate, securely managed bootstrap directory—or disable bootstrap—for non-development environments.
+Use `__` for nested keys, for example `RCIAM_DATABASE__MAX_CONNECTIONS=30`.
 
-Example requests:
+At startup, rCIAM applies SQL migrations and, when bootstrap is enabled, loads YAML manifests from `RCIAM_BOOTSTRAP__DIR`. See [the bootstrap example](config/bootstrap.example.yaml) for tenants, clients, users, groups, and identity providers.
 
-```sh
+## Try an endpoint
+
+Check server health:
+
+```bash
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
-curl http://127.0.0.1:8080/t/dev/.well-known/openid-configuration
-curl http://127.0.0.1:8080/t/dev/.well-known/jwks.json
+```
 
-curl -X POST http://127.0.0.1:8080/t/dev/oauth/token \
-  -u 'dev-confidential:dev-secret' \
+Read tenant discovery and JWKS metadata:
+
+```bash
+curl http://127.0.0.1:8080/t/admin/.well-known/openid-configuration
+curl http://127.0.0.1:8080/t/admin/.well-known/jwks.json
+```
+
+Request a client-credentials token from the development tenant:
+
+```bash
+curl -X POST http://127.0.0.1:8080/t/admin/oauth/token \
+  -u 'admin-confidential:dev-secret' \
   -d 'grant_type=client_credentials&scope=read:users'
 ```
 
-## Deployment models
+## Architecture
 
-Choose a deployment model based on the environment. The included Compose setup is for local development and evaluation, not a production deployment.
+rCIAM uses Hexagonal Architecture with a Cargo workspace:
 
-### 1. Local development
+```text
+HTTP clients and browsers
+        |
+        v
+adapters-inbound       Axum routes, handlers, DTOs, OpenAPI
+        |
+        v
+application            Authentication, grant, federation, and admin use cases
+        |
+        v
+domain                 Models, value types, errors, and port traits
+        ^
+        |
+adapters-outbound      PostgreSQL, crypto, federation, scripting, audit
+        |
+        v
+PostgreSQL + Valkey
+```
 
-Run PostgreSQL, `rciam-server`, and the optional management BFF together with Docker Compose. Compose uses a development bootstrap manifest, default credentials, and local HTTP URLs. Keep it bound to a trusted development environment.
+Workspace members:
 
-### 2. Single server with managed PostgreSQL
-
-Run the `rciam-server` binary or its container as one service and connect it to a separately managed PostgreSQL database. Supply configuration through environment variables or a mounted configuration file. Terminate TLS at a trusted reverse proxy or load balancer, configure the public issuer URLs consistently, and store database credentials and other secrets in a secret manager—not in the image or source tree.
-
-The management BFF is optional if the management API is used directly. If deploying the SPA, serve it through the BFF or another appropriately secured frontend integration.
-
-### 3. Horizontally scaled server
-
-Run multiple `rciam-server` replicas behind a load balancer and use the same PostgreSQL service and configuration for every replica. PostgreSQL provides shared persistence, notification-based cache invalidation, and job coordination. Configure health checks with `/healthz` and `/readyz`; use a durable, backed-up database and consistent external issuer URLs.
-
-This describes the intended server topology, not a certified production deployment. In particular, validate database sizing and availability, proxy and cookie settings, key backup and rotation, rate limits, monitoring, and failure recovery before operating multiple replicas. The current BFF keeps sessions in process memory, so do not horizontally scale BFF instances without adding a shared session store or suitable session affinity.
-
-Kubernetes is one way to run the containerized server using a `Deployment`, `Service`, and ingress controller. Inject non-sensitive settings through a `ConfigMap` and credentials through Kubernetes `Secrets` or an external secret manager. The repository does not currently provide a maintained Helm chart or production-ready Kubernetes manifests.
+| Path | Responsibility |
+| --- | --- |
+| `crates/domain` | Domain entities, value types, errors, and port traits |
+| `crates/application` | Application use cases and protocol orchestration |
+| `crates/adapters-inbound` | HTTP routes, middleware, handlers, and API contracts |
+| `crates/adapters-outbound` | PostgreSQL, cryptography, federation, scripting, and audit transports |
+| `apps/server` | Server executable, configuration, wiring, migrations, and workers |
+| `apps/bff` | OIDC Backend-for-Frontend for the management SPA |
+| `ui` | Browser-based management console assets |
+| `tests/functional` | Docker-based functional test suites |
+| `tests/conformance` | OpenID Foundation conformance test setup |
 
 ## Development
 
-Run the workspace checks from the repository root:
+Format and verify the workspace:
 
-```sh
+```bash
 cargo fmt --all -- --check
 cargo check --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --bin rciam-server -- --print-openapi > /tmp/openapi.json
 ```
 
-The SQLx queries use runtime checking, so these checks do not require a live PostgreSQL server. Integration and manual flow testing may require PostgreSQL and the local stack (`tests/functional/run.sh`).
+Print the server OpenAPI document:
 
-### CI/CD (GitHub Actions)
+```bash
+cargo run --bin rciam-server -- --print-openapi > openapi.json
+```
 
-The repository defines four workflows under `.github/workflows/`:
+The repository includes functional and conformance test infrastructure:
 
-- **`ci.yml`:** Pull request and `main` verification (`rustfmt`, `clippy`, `hadolint`, `actionlint`, `shellcheck`, MSRV `1.88` check, unit/integration/doctests + PostgreSQL/Valkey service tests, `cargo-deny` + Dependency Review, Docker Buildx + Trivy vulnerability scans, Playwright functional E2E suites, and a single `ci-gate` required status check).
-- **`conformance.yml`:** Weekly, manual (`workflow_dispatch`), and `run-conformance` PR-label runs of the OpenID Foundation conformance plans in `tests/conformance/`.
-- **`security.yml`:** CodeQL static analysis (`rust` and `javascript-typescript`) plus twice-weekly `cargo-audit`, `cargo-deny`, and Trivy misconfiguration/secret scans.
-- **`release.yml`:** Semantic version tag (`v*.*.*`) pipeline that natively builds `linux/amd64` and `linux/arm64` images (`ghcr.io/<owner>/rciam-{server,bff,ui}`), signs multi-arch OCI manifests keylessly with Sigstore Cosign, publishes SLSA build provenance & SBOMs, and attaches Linux binary tarballs, `openapi.json`, and `SHA256SUMS` to a GitHub Release.
+```bash
+tests/functional/run.sh
+tests/conformance/run.sh
+```
 
 The standalone UI image runs as a non-root user and listens on container port `8080`; map your desired host port to `8080`.
 
@@ -226,12 +197,33 @@ The RustSec workflow temporarily excludes the unmaintained `chrono` and `unsafe-
 
 For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contributions should preserve tenant isolation, follow the domain/application/adapter boundaries, and include focused tests for behavior changes.
 
-## Project status and security
+## Documentation and support
 
-rCIAM is an experimental project under active development. Feature implementation does not imply protocol certification or production readiness. Authentication and authorization software requires careful threat modeling and ongoing maintenance. Before any real deployment, review the implementation and dependencies, run protocol and security tests, configure TLS and secure secrets, and establish monitoring, backup, incident response, and patching processes.
+- [OAuth 2.0 and OIDC implementation guide](docs/oauth.md)
+- [Admin Console user guide](docs/user-guide/README.md)
+- [Architecture and security notes](docs/security.md)
+- [Agentic authorization flows](docs/agentic-flows.md)
+- [Audit event design](docs/audit-events.md)
+- [GitHub Discussions](https://github.com/cdouthart/rCIAM/discussions)
+- [GitHub Issues](https://github.com/cdouthart/rCIAM/issues)
 
-Please do not publish exploit details in public issues. Use GitHub's private vulnerability reporting feature if it is enabled for this repository.
+For security reports, use GitHub's private vulnerability reporting feature if it is enabled for the repository. Avoid publishing unreviewed exploit details in public issues.
+
+## Contributing
+
+Contributions are welcome. Before submitting a change:
+
+1. Follow the existing Hexagonal Architecture and tenant-isolation boundaries.
+2. Add focused tests for behavior changes.
+3. Run formatting, checks, Clippy, and workspace tests.
+4. Update directly related documentation.
+
+Project conventions and AI-agent guidance are collected in [AGENTS.md](AGENTS.md). Review [PROGRESS.md](PROGRESS.md) for the implementation roadmap before starting large features.
+
+## Maintainers
+
+rCIAM is maintained by [cdouthart](https://github.com/cdouthart) with community contributions.
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).
+rCIAM is licensed under the [MIT License](LICENSE).

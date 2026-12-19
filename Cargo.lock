@@ -2397,7 +2397,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.4.4",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "rciam-domain",
  "secrecy",
  "serde",

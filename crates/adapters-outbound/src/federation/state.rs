@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Acquire, PgConnection, PgPool};
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::federation::FederationAuthState;
@@ -83,6 +83,71 @@ impl ValkeyFederationStateRepository {
     fn key(tenant_id: TenantId, hash: &str) -> String {
         format!("rciam:federation:state:{}:{hash}", tenant_id.as_uuid())
     }
+
+    fn required_synchronous_standbys(setting: &str) -> Result<i64, DomainError> {
+        let setting = setting.trim();
+        if setting.is_empty() {
+            return Err(DomainError::Internal(
+                "federation state requires synchronous PostgreSQL replication".into(),
+            ));
+        }
+        let mut words = setting.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        let count = if first.eq_ignore_ascii_case("FIRST") || first.eq_ignore_ascii_case("ANY") {
+            words.next()
+        } else if first.bytes().all(|byte| byte.is_ascii_digit()) {
+            Some(first)
+        } else {
+            None
+        };
+        match count {
+            Some(count) => count
+                .parse::<i64>()
+                .ok()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| {
+                    DomainError::Internal("invalid synchronous PostgreSQL standby count".into())
+                }),
+            None => Ok(1),
+        }
+    }
+
+    async fn confirm_fence_replication(
+        conn: &mut PgConnection,
+        setting: &str,
+        required: i64,
+    ) -> Result<(), DomainError> {
+        // A canceled synchronous wait can still report COMMIT success; verify the WAL position.
+        let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_flush_lsn()::text")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| DomainError::Internal(format!("state fence WAL check failed: {e}")))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (unchanged, replicated): (bool, i64) = sqlx::query_as(
+                    "SELECT current_setting('synchronous_standby_names') = $1, \
+                     (SELECT COUNT(*) FROM pg_stat_replication \
+                      WHERE sync_state IN ('sync', 'quorum') AND flush_lsn >= ($2::text)::pg_lsn)",
+                )
+                .bind(setting)
+                .bind(&lsn)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| DomainError::Internal(format!("state fence replication check failed: {e}")))?;
+                if !unchanged {
+                    return Err(DomainError::Internal(
+                        "synchronous PostgreSQL standby configuration changed during state consumption".into(),
+                    ));
+                }
+                if replicated >= required {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| DomainError::Internal("state fence replication confirmation timed out".into()))?
+    }
 }
 
 #[async_trait]
@@ -132,10 +197,14 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
             return Ok(None);
         }
 
-        let mut tx =
-            self.pool.begin().await.map_err(|e| {
-                DomainError::Internal(format!("state fence transaction failed: {e}"))
+        let mut conn =
+            self.pool.acquire().await.map_err(|e| {
+                DomainError::Internal(format!("state fence connection failed: {e}"))
             })?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("state fence transaction failed: {e}")))?;
         sqlx::query("SET LOCAL synchronous_commit = 'on'")
             .execute(&mut *tx)
             .await
@@ -149,11 +218,7 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| DomainError::Internal(format!("state fence check failed: {e}")))?;
-        if synchronous_standbys.trim().is_empty() {
-            return Err(DomainError::Internal(
-                "federation state requires synchronous PostgreSQL replication".into(),
-            ));
-        }
+        let required = Self::required_synchronous_standbys(&synchronous_standbys)?;
         let result = sqlx::query(
             "INSERT INTO federation_state_fences (tenant_id, state_hash, expires_at) \
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -171,6 +236,7 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
             .await
             .map_err(|_| DomainError::Internal("state fence commit timed out".into()))?
             .map_err(|e| DomainError::Internal(format!("state fence commit failed: {e}")))?;
+        Self::confirm_fence_replication(&mut conn, &synchronous_standbys, required).await?;
         Ok((record.expires_at > Utc::now()).then_some(record))
     }
 }
@@ -180,6 +246,26 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn synchronous_standby_count_handles_priority_and_quorum_settings() {
+        for (setting, expected) in [
+            ("standby1", 1),
+            ("standby1, standby2", 1),
+            ("FIRST 2 (standby1, standby2)", 2),
+            ("ANY 3 (standby1, standby2, standby3)", 3),
+            ("2 (standby1, standby2)", 2),
+        ] {
+            assert_eq!(
+                ValkeyFederationStateRepository::required_synchronous_standbys(setting).unwrap(),
+                expected
+            );
+        }
+        assert!(ValkeyFederationStateRepository::required_synchronous_standbys("").is_err());
+        assert!(
+            ValkeyFederationStateRepository::required_synchronous_standbys("ANY 0 (a)").is_err()
+        );
+    }
 
     async fn fixture() -> (ValkeyFederationStateRepository, FederationAuthState) {
         let database_url = std::env::var("RCIAM_TEST_DATABASE_URL").unwrap();
@@ -236,6 +322,45 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated PostgreSQL configured with an unavailable synchronous standby and Valkey"]
+    async fn canceled_synchronous_commit_does_not_return_state() {
+        let (repo, record) = fixture().await;
+        repo.save(&record).await.unwrap();
+        let pool = repo.pool.clone();
+        let tenant_id = record.tenant_id;
+        let state = record.state.clone();
+        let consume = tokio::spawn(async move { repo.consume(tenant_id, &state).await });
+        let pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let pid: Option<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event = 'SyncRep' AND query = 'COMMIT' \
+                     AND pid <> pg_backend_pid() LIMIT 1",
+                )
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+                if let Some(pid) = pid {
+                    break pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let canceled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(canceled);
+        assert!(
+            matches!(consume.await.unwrap(), Err(DomainError::Internal(message))
+                if message == "state fence replication confirmation timed out")
         );
     }
 

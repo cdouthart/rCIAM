@@ -167,7 +167,7 @@ jobs:
           RCIAM_TEST_VALKEY_URL: redis://127.0.0.1:6379
         run: >-
           cargo nextest run --workspace --locked --run-ignored only --no-fail-fast
-          -E 'not (test(fence_rejects_restored_or_concurrently_consumed_state) | test(fence_rejects_restored_state_after_valkey_promotion) | test(acknowledged_fence_survives_postgres_promotion))'
+          -E 'not (test(canceled_synchronous_commit_does_not_return_state) | test(fence_rejects_restored_or_concurrently_consumed_state) | test(fence_rejects_restored_state_after_valkey_promotion) | test(acknowledged_fence_survives_postgres_promotion))'
 
       - name: Run Rust documentation tests
         run: cargo test --doc --workspace --locked

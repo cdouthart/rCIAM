@@ -235,6 +235,7 @@ impl TokenContractService {
             return Ok(Some(cached));
         }
 
+        let generation = self.cache.generation();
         let Some(contract) = self
             .repo
             .find_by_slug(scope_tenant, &contract_ref.slug)
@@ -270,7 +271,8 @@ impl TokenContractService {
         };
 
         let compiled = Self::validate_and_compile(&contract, parent.as_ref())?;
-        self.cache.insert(cache_key, compiled.clone());
+        self.cache
+            .insert_if_current(cache_key, compiled.clone(), generation);
         Ok(Some(compiled))
     }
 

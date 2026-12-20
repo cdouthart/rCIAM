@@ -18,6 +18,7 @@ use rciam_domain::models::tenant::{
     SelfRegistrationPolicy, Tenant, TenantSettings, TokenExchangePolicy,
 };
 use rciam_domain::models::user::User;
+use rciam_domain::ports::repositories::CacheTopic;
 use rciam_domain::values::ids::{ClientId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
@@ -474,7 +475,9 @@ impl AdminService {
                     updated_at: now,
                 };
                 self.clients.upsert(&client).await?;
-                self.invalidator.notify("clients", tenant.id).await?;
+                self.invalidator
+                    .notify(CacheTopic::Clients, tenant.id)
+                    .await?;
                 summary.clients += 1;
             }
 
@@ -1125,7 +1128,7 @@ mod tests {
     struct NoopInvalidator;
     #[async_trait]
     impl CacheInvalidator for NoopInvalidator {
-        async fn notify(&self, _: &str, _: TenantId) -> Result<(), DomainError> {
+        async fn notify(&self, _: CacheTopic, _: TenantId) -> Result<(), DomainError> {
             Ok(())
         }
     }

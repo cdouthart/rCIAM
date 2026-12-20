@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 use rciam_adapters_inbound::{build_router, openapi_json_pretty};
 use rciam_adapters_outbound::{
     InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
-    ValkeyStreamsConfig, ValkeyStreamsTransport,
+    ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
@@ -25,7 +25,7 @@ use rciam_domain::ports::mfa::EmailSender;
 use secrecy::SecretString;
 
 use crate::config::{
-    AppConfig, AuditTransportKind, EmailTransportKind, SmtpTlsModeConfig,
+    AppConfig, AuditTransportKind, EmailTransportKind, FederationStateBackend, SmtpTlsModeConfig,
     load_bootstrap_manifests_from_spec,
 };
 use crate::state::AppState;
@@ -58,7 +58,30 @@ async fn main() -> anyhow::Result<()> {
 
     let worker_handles = workers::spawn_workers(pool.clone(), audit_workers, shutdown.clone());
     let email_sender = build_email_sender(&cfg)?;
-    let state = AppState::new_with_audit_and_email(pool, audit_publisher, pii_hasher, email_sender);
+    let write_valkey_state = cfg.federation_state.backend == FederationStateBackend::Valkey;
+    let federation_state = match &cfg.federation_state.valkey_url {
+        Some(url) => Some(Arc::new(
+            ValkeyFederationStateRepository::connect(
+                url,
+                cfg.federation_state.valkey_cluster,
+                pool.clone(),
+            )
+            .await
+            .context("failed to initialize federation state store")?,
+        )
+            as Arc<dyn rciam_domain::ports::repositories::FederationStateRepository>),
+        None if write_valkey_state => {
+            anyhow::bail!("federation_state.valkey_url is required for the valkey backend")
+        }
+        None => None,
+    };
+    let state = AppState::new_with_federation_state(
+        pool,
+        audit_publisher,
+        pii_hasher,
+        email_sender,
+        federation_state.map(|store| (store, write_valkey_state)),
+    );
 
     if let Some(bootstrap) = &cfg.bootstrap
         && bootstrap.enabled

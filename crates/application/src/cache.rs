@@ -9,10 +9,16 @@ struct CacheEntry<V> {
     expires_at: Instant,
 }
 
+#[derive(Debug)]
+struct CacheState<K, V> {
+    entries: HashMap<K, CacheEntry<V>>,
+    generation: u64,
+}
+
 /// Thread-safe in-memory cache with per-entry TTL and bounded capacity.
 #[derive(Debug, Clone)]
 pub struct TtlCache<K, V> {
-    entries: Arc<RwLock<HashMap<K, CacheEntry<V>>>>,
+    state: Arc<RwLock<CacheState<K, V>>>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -22,7 +28,10 @@ impl<K, V> TtlCache<K, V> {
     #[must_use]
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            entries: Arc::new(RwLock::new(HashMap::new())),
+            state: Arc::new(RwLock::new(CacheState {
+                entries: HashMap::new(),
+                generation: 0,
+            })),
             ttl,
             max_entries,
         }
@@ -30,8 +39,18 @@ impl<K, V> TtlCache<K, V> {
 
     /// Removes all entries from the cache.
     pub fn clear(&self) {
-        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        map.clear();
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+    }
+
+    /// Captures the current invalidation generation before loading a cache miss.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 }
 
@@ -44,19 +63,38 @@ where
     #[must_use]
     pub fn get(&self, key: &K) -> Option<V> {
         let now = Instant::now();
-        let map = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        map.get(key)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let value = state
+            .entries
+            .get(key)
             .filter(|entry| entry.expires_at > now)
-            .map(|entry| entry.value.clone())
+            .map(|entry| entry.value.clone());
+        drop(state);
+        tracing::debug!(
+            cache = std::any::type_name::<V>(),
+            hit = value.is_some(),
+            "cache lookup"
+        );
+        value
     }
 
     /// Inserts or updates `key` with `value`, evicting expired or oldest entries if at capacity.
     pub fn insert(&self, key: K, value: V) {
+        let generation = self.generation();
+        self.insert_if_current(key, value, generation);
+    }
+
+    /// Inserts only if no invalidation occurred since the load began.
+    pub fn insert_if_current(&self, key: K, value: V, generation: u64) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
         let now = Instant::now();
-        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation {
+            return;
+        }
+        let map = &mut state.entries;
         if map.len() >= self.max_entries && !map.contains_key(&key) {
             map.retain(|_, entry| entry.expires_at > now);
             if map.len() >= self.max_entries
@@ -79,8 +117,9 @@ where
 
     /// Removes a single `key` from the cache if present.
     pub fn invalidate(&self, key: &K) {
-        let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        map.remove(key);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.remove(key);
     }
 }
 
@@ -156,5 +195,19 @@ mod tests {
         let cache = TtlCache::new(Duration::from_secs(30), 0);
         cache.insert("k1", 1);
         assert_eq!(cache.get(&"k1"), None);
+    }
+
+    #[test]
+    fn invalidation_rejects_an_in_flight_fill() {
+        let cache = TtlCache::new(Duration::from_secs(30), 2);
+        let generation = cache.generation();
+        cache.invalidate(&"key");
+        cache.insert_if_current("key", 1, generation);
+        assert_eq!(cache.get(&"key"), None);
+
+        let generation = cache.generation();
+        cache.clear();
+        cache.insert_if_current("key", 2, generation);
+        assert_eq!(cache.get(&"key"), None);
     }
 }

@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub audit: AuditConfig,
     #[serde(default)]
     pub email: EmailConfig,
+    #[serde(default)]
+    pub federation_state: FederationStateConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,6 +30,22 @@ pub struct ServerConfig {
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationStateBackend {
+    #[default]
+    Postgres,
+    Valkey,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct FederationStateConfig {
+    pub backend: FederationStateBackend,
+    pub valkey_url: Option<String>,
+    pub valkey_cluster: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

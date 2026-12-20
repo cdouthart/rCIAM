@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rciam-server
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: rciam-server
+  template:
+    metadata:
+      labels:
+        app: rciam-server
+    spec:
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: rciam-server
+      containers:
+        - name: server
+          image: rciam-server:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: RCIAM_SERVER__BIND_ADDR
+              value: 0.0.0.0:8080
+            - name: RCIAM_DATABASE__URL
+              valueFrom:
+                secretKeyRef:
+                  name: rciam-runtime
+                  key: database-url
+            - name: RCIAM_DATABASE__MAX_CONNECTIONS
+              value: "20"
+            - name: RCIAM_BOOTSTRAP__ENABLED
+              value: "false"
+            - name: RCIAM_FEDERATION_STATE__VALKEY_CLUSTER
+              value: "true"
+            - name: RCIAM_FEDERATION_STATE__VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rciam-runtime
+                  key: state-valkey-url
+            - name: RCIAM_AUDIT__VALKEY__URL
+              valueFrom:
+                secretKeyRef:
+                  name: rciam-runtime
+                  key: audit-valkey-url
+            - name: RCIAM_AUDIT__PII_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: rciam-runtime
+                  key: audit-hmac-secret
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rciam-server
+spec:
+  selector:
+    app: rciam-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rciam-server
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: rciam-server
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: rciam-server
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: rciam-server
+  minReplicas: 3
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

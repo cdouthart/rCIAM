@@ -1,10 +1,9 @@
 use async_trait::async_trait;
-use sqlx::postgres::PgListener;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::ports::repositories::CacheInvalidator;
+use rciam_domain::ports::repositories::{CacheInvalidator, CacheTopic};
 use rciam_domain::values::ids::TenantId;
 
 const CHANNEL: &str = "rciam_cache_invalidation";
@@ -24,10 +23,11 @@ impl PostgresCacheInvalidator {
 
 #[async_trait]
 impl CacheInvalidator for PostgresCacheInvalidator {
-    async fn notify(&self, topic: &str, tenant_id: TenantId) -> Result<(), DomainError> {
+    async fn notify(&self, topic: CacheTopic, tenant_id: TenantId) -> Result<(), DomainError> {
         let payload = serde_json::json!({
-            "topic": topic,
+            "topic": topic.as_str(),
             "tenant_id": tenant_id.as_uuid(),
+            "published_at_ms": chrono::Utc::now().timestamp_millis(),
         })
         .to_string();
 
@@ -83,8 +83,29 @@ pub async fn mark_job_done(pool: &PgPool, id: Uuid) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// Deletes expired ephemeral records (auth codes, sessions, device codes, MFA challenges).
+/// Deletes bounded batches of expired ephemeral records on one replica at a time.
 pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DomainError::Internal(format!("cleanup transaction failed: {e}")))?;
+    for statement in [
+        "SET LOCAL lock_timeout = '2s'",
+        "SET LOCAL statement_timeout = '5s'",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("cleanup timeout setup failed: {e}")))?;
+    }
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(0x5243_4941_4d47_4301_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("cleanup lock failed: {e}")))?;
+    if !acquired {
+        return Ok(());
+    }
     let tables = [
         "DELETE FROM authorization_codes WHERE ctid IN (SELECT ctid FROM authorization_codes WHERE expires_at < NOW() - INTERVAL '1 hour' LIMIT 1000)",
         "DELETE FROM device_codes WHERE ctid IN (SELECT ctid FROM device_codes WHERE expires_at < NOW() - INTERVAL '1 hour' LIMIT 1000)",
@@ -93,41 +114,23 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
         "DELETE FROM federation_auth_states WHERE ctid IN (SELECT ctid FROM federation_auth_states WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM federation_dry_runs WHERE ctid IN (SELECT ctid FROM federation_dry_runs WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM pushed_authorization_requests WHERE ctid IN (SELECT ctid FROM pushed_authorization_requests WHERE expires_at < NOW() OR consumed_at IS NOT NULL LIMIT 1000)",
+        "DELETE FROM auth_flow_sessions WHERE ctid IN (SELECT s.ctid FROM auth_flow_sessions s WHERE s.expires_at < NOW() AND NOT EXISTS (SELECT 1 FROM federation_auth_states f WHERE f.flow_session_id = s.id) LIMIT 1000)",
+        "DELETE FROM dpop_jti_replay WHERE ctid IN (SELECT ctid FROM dpop_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
+        "DELETE FROM federation_state_fences WHERE ctid IN (SELECT ctid FROM federation_state_fences WHERE expires_at < NOW() LIMIT 1000)",
     ];
     for sql in tables {
-        loop {
+        for _ in 0..4 {
             let result = sqlx::query(sql)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| DomainError::Internal(format!("cleanup failed: {e}")))?;
-            if result.rows_affected() == 0 {
+            if result.rows_affected() < 1000 {
                 break;
             }
         }
     }
+    tx.commit()
+        .await
+        .map_err(|e| DomainError::Internal(format!("cleanup commit failed: {e}")))?;
     Ok(())
-}
-
-/// Spawns a background Postgres `LISTEN` loop that logs and handles cluster cache invalidations.
-pub fn spawn_cache_invalidation_listener(pool: PgPool) {
-    tokio::spawn(async move {
-        let Ok(mut listener) = PgListener::connect_with(&pool).await else {
-            tracing::warn!("failed to start PgListener for cache invalidation");
-            return;
-        };
-        if let Err(e) = listener.listen(CHANNEL).await {
-            tracing::warn!(error = %e, "failed to LISTEN on cache invalidation channel");
-            return;
-        }
-        tracing::info!(
-            channel = CHANNEL,
-            "listening for distributed cache invalidations"
-        );
-        while let Ok(notif) = listener.recv().await {
-            tracing::info!(
-                payload = notif.payload(),
-                "received cluster cache invalidation"
-            );
-        }
-    });
 }

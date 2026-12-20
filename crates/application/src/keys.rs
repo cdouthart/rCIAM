@@ -47,8 +47,10 @@ impl KeyManagerService {
         if let Some(active) = self.active_key_cache.get(&tenant_id) {
             return Ok(active);
         }
+        let generation = self.active_key_cache.generation();
         if let Some(active) = self.keys.get_active(tenant_id).await? {
-            self.active_key_cache.insert(tenant_id, active.clone());
+            self.active_key_cache
+                .insert_if_current(tenant_id, active.clone(), generation);
             return Ok(active);
         }
         self.generate_active_key(tenant_id).await
@@ -63,8 +65,10 @@ impl KeyManagerService {
         if let Some(active) = self.active_key_cache.get(&tenant.id) {
             return Ok(active);
         }
+        let generation = self.active_key_cache.generation();
         if let Some(active) = self.keys.get_active(tenant.id).await? {
-            self.active_key_cache.insert(tenant.id, active.clone());
+            self.active_key_cache
+                .insert_if_current(tenant.id, active.clone(), generation);
             return Ok(active);
         }
         self.generate_active_key_with_algorithm(
@@ -206,13 +210,15 @@ impl KeyManagerService {
         if let Some(cached) = self.jwks_cache.get(&tenant_id) {
             return Ok(cached);
         }
+        let generation = self.jwks_cache.generation();
         let valid_sig = self.keys.list_valid(tenant_id).await?;
         let valid_enc = self.keys.list_valid_encryption_keys(tenant_id).await?;
         let mut keys: Vec<serde_json::Value> =
             valid_sig.into_iter().map(|k| k.public_jwk).collect();
         keys.extend(valid_enc.into_iter().map(|k| k.public_jwk));
         let doc = JwksDocument { keys };
-        self.jwks_cache.insert(tenant_id, doc.clone());
+        self.jwks_cache
+            .insert_if_current(tenant_id, doc.clone(), generation);
         Ok(doc)
     }
 
@@ -220,5 +226,11 @@ impl KeyManagerService {
     pub fn invalidate_tenant(&self, tenant_id: TenantId) {
         self.active_key_cache.invalidate(&tenant_id);
         self.jwks_cache.invalidate(&tenant_id);
+    }
+
+    /// Invalidates all cached keys after a listener disconnect.
+    pub fn invalidate_all(&self) {
+        self.active_key_cache.clear();
+        self.jwks_cache.clear();
     }
 }

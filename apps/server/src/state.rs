@@ -29,7 +29,9 @@ use rciam_application::{
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::mfa::EmailSender;
-use rciam_domain::ports::repositories::{ClientRepository, UserRepository};
+use rciam_domain::ports::repositories::{
+    CacheTopic, ClientRepository, FederationStateRepository, UserRepository,
+};
 
 /// Application dependency-injection container shared across Axum handlers.
 #[derive(Clone, FromRef)]
@@ -82,6 +84,17 @@ impl AppState {
         audit_publisher: Arc<dyn AuditPublisher>,
         pii_hasher: Arc<dyn PiiHasher>,
         email_sender: Arc<dyn EmailSender>,
+    ) -> Self {
+        Self::new_with_federation_state(pool, audit_publisher, pii_hasher, email_sender, None)
+    }
+
+    #[must_use]
+    pub fn new_with_federation_state(
+        pool: PgPool,
+        audit_publisher: Arc<dyn AuditPublisher>,
+        pii_hasher: Arc<dyn PiiHasher>,
+        email_sender: Arc<dyn EmailSender>,
+        federation_state: Option<(Arc<dyn FederationStateRepository>, bool)>,
     ) -> Self {
         let tenant_repo = Arc::new(PostgresTenantRepository::new(pool.clone()));
         let global_scope_repo = Arc::new(PostgresGlobalScopeRepository::new(pool.clone()));
@@ -225,7 +238,7 @@ impl AppState {
         .with_audit_publisher(audit_publisher.clone());
 
         let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
-        let federation_service = FederationService::new(
+        let mut federation_service = FederationService::new(
             fed_repo.clone(),
             user_repo.clone(),
             session_repo.clone(),
@@ -236,6 +249,9 @@ impl AppState {
         .with_key_manager(key_manager.clone())
         .with_tokens(token_repo.clone())
         .with_audit_publisher(audit_publisher.clone());
+        if let Some((store, write_valkey_state)) = federation_state {
+            federation_service = federation_service.with_state_store(store, write_valkey_state);
+        }
 
         let auth_flow_engine = AuthFlowEngine::new(
             auth_flow_repo.clone(),
@@ -292,6 +308,7 @@ impl AppState {
             tenant_service.clone(),
             key_manager.clone(),
             token_contract_service.clone(),
+            admin_service.clone(),
         );
 
         Self {
@@ -319,6 +336,7 @@ impl AppState {
 struct CacheInvalidationPayload {
     topic: String,
     tenant_id: rciam_domain::values::ids::TenantId,
+    published_at_ms: Option<i64>,
 }
 
 fn spawn_state_cache_invalidation_listener(
@@ -326,45 +344,261 @@ fn spawn_state_cache_invalidation_listener(
     tenant_service: TenantService,
     key_manager: KeyManagerService,
     token_contract_service: TokenContractService,
+    admin_service: AdminService,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
 
     handle.spawn(async move {
-        let Ok(mut listener) = sqlx::postgres::PgListener::connect_with(&pool).await else {
-            tracing::warn!("failed to start PgListener for state cache invalidation");
-            return;
-        };
-        if let Err(e) = listener.listen("rciam_cache_invalidation").await {
-            tracing::warn!(error = %e, "failed to LISTEN on rciam_cache_invalidation channel");
-            return;
-        }
-        tracing::info!("listening for cluster cache invalidation events");
-
-        while let Ok(notif) = listener.recv().await {
-            match serde_json::from_str::<CacheInvalidationPayload>(notif.payload()) {
-                Ok(payload) => match payload.topic.as_str() {
-                    "tenant" => {
-                        tenant_service.invalidate_all();
-                        tracing::debug!(tenant_id = %payload.tenant_id, "invalidated tenant cache");
-                    }
-                    "keys" => {
-                        key_manager.invalidate_tenant(payload.tenant_id);
-                        tracing::debug!(tenant_id = %payload.tenant_id, "invalidated key manager cache");
-                    }
-                    "token_contracts" => {
-                        token_contract_service.invalidate_all();
-                        tracing::debug!(tenant_id = %payload.tenant_id, "invalidated token contract cache");
-                    }
-                    other => {
-                        tracing::debug!(topic = other, "ignored cache invalidation topic");
-                    }
-                },
+        loop {
+            tenant_service.invalidate_all();
+            key_manager.invalidate_all();
+            token_contract_service.invalidate_all();
+            admin_service.invalidate_discovery();
+            let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
+                Ok(listener) => listener,
                 Err(e) => {
-                    tracing::warn!(error = %e, payload = notif.payload(), "invalid cache invalidation payload");
+                    tracing::warn!(error = %e, "failed to connect cache invalidation listener");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+            listener.eager_reconnect(false);
+            if let Err(e) = listener.listen("rciam_cache_invalidation").await {
+                tracing::warn!(error = %e, "failed to LISTEN on cache invalidation channel");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            tenant_service.invalidate_all();
+            key_manager.invalidate_all();
+            token_contract_service.invalidate_all();
+            admin_service.invalidate_discovery();
+            tracing::info!("listening for cluster cache invalidation events");
+
+            loop {
+                let notif = match listener.try_recv().await {
+                    Ok(Some(notif)) => notif,
+                    Ok(None) => {
+                        tracing::warn!("cache invalidation listener disconnected");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cache invalidation listener failed");
+                        break;
+                    }
+                };
+                match serde_json::from_str::<CacheInvalidationPayload>(notif.payload()) {
+                    Ok(payload) => {
+                      match CacheTopic::from_wire(&payload.topic) {
+                        Some(CacheTopic::Tenant) => {
+                            tenant_service.invalidate_all();
+                            admin_service.invalidate_discovery();
+                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated tenant cache");
+                        }
+                        Some(CacheTopic::Jwks) => {
+                            key_manager.invalidate_tenant(payload.tenant_id);
+                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated key manager cache");
+                        }
+                        Some(CacheTopic::TokenContracts) => {
+                            token_contract_service.invalidate_all();
+                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated token contract cache");
+                        }
+                        Some(CacheTopic::AuthFlows | CacheTopic::GlobalScopes) => {
+                            admin_service.invalidate_discovery();
+                        }
+                        _ => {
+                            tracing::debug!(topic = payload.topic, "ignored cache invalidation topic");
+                        }
+                      }
+                      if let Some(delay_ms) = payload.published_at_ms.and_then(|published|
+                          chrono::Utc::now().timestamp_millis().checked_sub(published)) {
+                          tracing::debug!(delay_ms, "cache invalidation applied");
+                      }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, payload = notif.payload(), "invalid cache invalidation payload");
+                    }
                 }
             }
+            tenant_service.invalidate_all();
+            key_manager.invalidate_all();
+            token_contract_service.invalidate_all();
+            admin_service.invalidate_discovery();
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::str::FromStr;
+
+    use rciam_domain::models::tenant::{Tenant, TenantSettings};
+    use rciam_domain::values::ids::TenantId;
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    use super::*;
+
+    #[test]
+    fn invalidation_payload_accepts_old_and_timestamped_messages() {
+        let tenant_id = "00000000-0000-4000-8000-000000000001";
+        let old = serde_json::json!({"topic": "tenant", "tenant_id": tenant_id});
+        let new =
+            serde_json::json!({"topic": "tenant", "tenant_id": tenant_id, "published_at_ms": 123});
+        assert_eq!(
+            serde_json::from_value::<CacheInvalidationPayload>(old)
+                .unwrap()
+                .published_at_ms,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<CacheInvalidationPayload>(new)
+                .unwrap()
+                .published_at_ms,
+            Some(123)
+        );
+        assert_eq!(CacheTopic::from_wire("keys"), Some(CacheTopic::Jwks));
+        assert_eq!(
+            CacheTopic::from_wire(CacheTopic::Jwks.as_str()),
+            Some(CacheTopic::Jwks)
+        );
+        assert_eq!(CacheTopic::from_wire("unknown"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated PostgreSQL database with permission to terminate its own connections"]
+    async fn discovery_invalidation_reaches_replicas_and_recovers_after_disconnect() {
+        let url = std::env::var("RCIAM_TEST_DATABASE_URL").unwrap();
+        let tenant_id = TenantId::new();
+        let app_a = format!("rciam-invalidation-a-{tenant_id}");
+        let app_b = format!("rciam-invalidation-b-{tenant_id}");
+        let pool_a = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(
+                PgConnectOptions::from_str(&url)
+                    .unwrap()
+                    .application_name(&app_a),
+            )
+            .await
+            .unwrap();
+        let pool_b = PgPoolOptions::new()
+            .max_connections(8)
+            .connect_with(
+                PgConnectOptions::from_str(&url)
+                    .unwrap()
+                    .application_name(&app_b),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("../../migrations")
+            .run(&pool_a)
+            .await
+            .unwrap();
+        let first = AppState::new(pool_a.clone());
+        let second = AppState::new(pool_b.clone());
+
+        async fn listener_pid(pool: &PgPool, name: &str, previous: Option<i32>) -> i32 {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let pid: Option<i32> = sqlx::query_scalar(
+                        "SELECT pid FROM pg_stat_activity WHERE application_name = $1 \
+                         AND state = 'idle' AND query LIKE 'LISTEN%rciam_cache_invalidation%'",
+                    )
+                    .bind(name)
+                    .fetch_optional(pool)
+                    .await
+                    .unwrap();
+                    if let Some(pid) = pid
+                        && Some(pid) != previous
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        listener_pid(&pool_a, &app_a, None).await;
+        let old_pid = listener_pid(&pool_a, &app_b, None).await;
+        let now = chrono::Utc::now();
+        let tenant = Tenant {
+            id: tenant_id,
+            slug: TenantSlug::parse("invalidation-test").unwrap(),
+            display_name: "invalidation test".into(),
+            issuer: IssuerUrl::parse("https://test.invalid/t/invalidation-test").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let scope = format!("invalidation-{}", tenant_id.as_uuid());
+        let missed_scope = format!("missed-{}", tenant_id.as_uuid());
+        assert!(
+            !second
+                .admin_service
+                .discovery_document(&tenant)
+                .await
+                .unwrap()
+                .scopes_supported
+                .contains(&scope)
+        );
+        first
+            .admin_service
+            .upsert_global_scope(scope.clone(), String::new())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if second
+                    .admin_service
+                    .discovery_document(&tenant)
+                    .await
+                    .unwrap()
+                    .scopes_supported
+                    .contains(&scope)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(old_pid)
+            .execute(&pool_a)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO global_scopes (name, description) VALUES ($1, '')")
+            .bind(&missed_scope)
+            .execute(&pool_a)
+            .await
+            .unwrap();
+        listener_pid(&pool_a, &app_b, Some(old_pid)).await;
+        assert!(
+            second
+                .admin_service
+                .discovery_document(&tenant)
+                .await
+                .unwrap()
+                .scopes_supported
+                .contains(&missed_scope)
+        );
+        first
+            .admin_service
+            .delete_global_scope(&scope)
+            .await
+            .unwrap();
+        first
+            .admin_service
+            .delete_global_scope(&missed_scope)
+            .await
+            .unwrap();
+    }
 }

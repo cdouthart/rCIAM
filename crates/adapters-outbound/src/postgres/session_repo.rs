@@ -1,10 +1,11 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::session::Session;
+use rciam_domain::models::tenant::SessionPolicy;
 use rciam_domain::ports::repositories::SessionRepository;
 use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 
@@ -199,6 +200,44 @@ impl SessionRepository for PostgresSessionRepository {
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         Ok(())
+    }
+
+    async fn touch_if_active(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+        policy: &SessionPolicy,
+    ) -> Result<Option<Session>, DomainError> {
+        let idle_cutoff = policy
+            .inactivity_timeout_secs
+            .map(|secs| {
+                i64::try_from(secs)
+                    .ok()
+                    .and_then(Duration::try_seconds)
+                    .and_then(|duration| at.checked_sub_signed(duration))
+                    .ok_or_else(|| {
+                        DomainError::Validation(
+                            "session inactivity timeout is outside the supported range".into(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let row: Option<SessionRow> = sqlx::query_as(
+            "UPDATE sessions SET last_activity_at = GREATEST(last_activity_at, $3) \
+             WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > $3 \
+               AND ($4::timestamptz IS NULL OR last_activity_at > $4) \
+             RETURNING id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(at)
+        .bind(idle_cutoff)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(row.map(Session::from))
     }
 
     async fn extend(

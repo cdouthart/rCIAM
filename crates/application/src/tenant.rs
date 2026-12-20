@@ -34,12 +34,14 @@ impl TenantService {
         let tenant = if let Some(cached) = self.by_slug.get(slug) {
             cached
         } else {
+            let generation = self.by_slug.generation();
             let fetched = self
                 .repo
                 .find_by_slug(slug)
                 .await?
                 .ok_or(DomainError::TenantNotFound)?;
-            self.by_slug.insert(slug.clone(), fetched.clone());
+            self.by_slug
+                .insert_if_current(slug.clone(), fetched.clone(), generation);
             fetched
         };
 
@@ -57,12 +59,14 @@ impl TenantService {
         let tenant = if let Some(cached) = self.by_issuer.get(issuer) {
             cached
         } else {
+            let generation = self.by_issuer.generation();
             let fetched = self
                 .repo
                 .find_by_issuer(issuer)
                 .await?
                 .ok_or(DomainError::TenantNotFound)?;
-            self.by_issuer.insert(issuer.clone(), fetched.clone());
+            self.by_issuer
+                .insert_if_current(issuer.clone(), fetched.clone(), generation);
             fetched
         };
 

@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: rciam
+resources:
+  - ../../kubernetes
+  - object-store.yaml
+  - scheduled-backup.yaml
+patches:
+  - path: postgres-plugin.yaml

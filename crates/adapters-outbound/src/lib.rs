@@ -15,6 +15,7 @@ pub use audit::{
 pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
 pub use crypto::CryptoProvider;
+pub use federation::state::ValkeyFederationStateRepository;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
 pub use mfa::{
     LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, TotpAdapter,
@@ -23,7 +24,6 @@ pub use mfa::{
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
     PostgresCacheInvalidator, claim_next_job, cleanup_expired_records, mark_job_done,
-    spawn_cache_invalidation_listener,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;
 pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;

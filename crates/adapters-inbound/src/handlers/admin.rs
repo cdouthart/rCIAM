@@ -356,8 +356,6 @@ pub async fn create_user(
 pub struct SetUserTagsRequest {
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
-    #[schema(value_type = Object)]
-    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Replaces runtime selection tags on a user.
@@ -2335,4 +2333,19 @@ pub async fn delete_auth_flow(
         .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
     admin.delete_auth_flow(auth.tenant.id, existing.id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SetUserTagsRequest;
+
+    #[test]
+    fn user_tags_request_needs_only_tags() {
+        let request: SetUserTagsRequest =
+            serde_json::from_str(r#"{"tags":{"department":["engineering"]}}"#).unwrap();
+        assert_eq!(
+            request.tags.get("department"),
+            Some(&vec!["engineering".to_owned()])
+        );
+    }
 }

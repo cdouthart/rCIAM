@@ -464,7 +464,7 @@ impl OidcFederationClient for HttpOidcFederationClient {
                         description: format!("Upstream token endpoint returned non-JSON body: {e}"),
                         error_uri: None,
                         http_status: Some(http_status),
-                        raw_response: non_empty_truncated(&raw_text, 4096),
+                        raw_response: None,
                     }),
                     warnings,
                 };
@@ -481,7 +481,7 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     description: "Upstream token endpoint JSON response must be an object".into(),
                     error_uri: None,
                     http_status: Some(http_status),
-                    raw_response: non_empty_truncated(&raw_text, 4096),
+                    raw_response: None,
                 }),
                 warnings,
             };
@@ -515,18 +515,8 @@ impl OidcFederationClient for HttpOidcFederationClient {
             .filter(|s| !s.is_empty());
 
         let mut additional_fields = serde_json::Map::new();
-        for (k, v) in obj {
-            if !matches!(
-                k.as_str(),
-                "access_token"
-                    | "refresh_token"
-                    | "id_token"
-                    | "token_type"
-                    | "expires_in"
-                    | "scope"
-            ) {
-                additional_fields.insert(k.clone(), v.clone());
-            }
+        if let Some(value) = obj.get("ext_expires_in").and_then(|v| v.as_u64()) {
+            additional_fields.insert("ext_expires_in".into(), value.into());
         }
 
         let expires_in = obj.get("expires_in").and_then(|v| {
@@ -1593,7 +1583,7 @@ impl SamlFederationClient for Saml2SpClient {
             }
         }
 
-        let Some(subject) = assertion.subject_name_id.clone() else {
+        if assertion.subject_name_id.is_none() {
             return SamlInspectionReport {
                 identity: None,
                 details,
@@ -1607,34 +1597,19 @@ impl SamlFederationClient for Saml2SpClient {
                 }),
                 warnings,
             };
-        };
-
-        let raw_claims = assertion.attributes;
-        let email = raw_claims
-            .get("email")
-            .and_then(first_json_string)
-            .and_then(|s| EmailAddress::parse(s).ok())
-            .or_else(|| EmailAddress::parse(&subject).ok());
-        let display_name = raw_claims
-            .get("displayName")
-            .or_else(|| raw_claims.get("name"))
-            .and_then(first_json_string)
-            .map(str::to_owned);
-        let email_verified = email.is_some();
+        }
 
         SamlInspectionReport {
-            identity: Some(FederatedIdentity {
-                subject,
-                email,
-                email_verified,
-                display_name,
-                session_index: assertion.session_index,
-                raw_id_token: None,
-                raw_claims,
-            }),
+            identity: None,
             details,
-            error_stage: None,
-            error: None,
+            error_stage: Some("saml_response_validation".into()),
+            error: Some(DryRunErrorDetail {
+                code: "signature_not_verified".into(),
+                description: "SAML response is inspection-only: its XML signature was not cryptographically verified.".into(),
+                error_uri: None,
+                http_status: None,
+                raw_response: None,
+            }),
             warnings,
         }
     }
@@ -1774,44 +1749,27 @@ fn non_empty_truncated(raw: &str, max_chars: usize) -> Option<String> {
 }
 
 fn parse_oauth_error_response(http_status: u16, raw_text: &str) -> DryRunErrorDetail {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_text)
-        && let Some(obj) = val.as_object()
-    {
-        let code = obj
-            .get("error")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("http_{http_status}"));
-        let description = obj
-            .get("error_description")
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("message").and_then(|v| v.as_str()))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                format!("Upstream OIDC token endpoint returned HTTP {http_status} ({code})")
-            });
-        let error_uri = obj
-            .get("error_uri")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        return DryRunErrorDetail {
-            code,
-            description,
-            error_uri,
-            http_status: Some(http_status),
-            raw_response: non_empty_truncated(raw_text, 4096),
-        };
-    }
-
+    let code = serde_json::from_str::<serde_json::Value>(raw_text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+        .filter(|code| {
+            matches!(
+                code.as_str(),
+                "invalid_request"
+                    | "invalid_client"
+                    | "invalid_grant"
+                    | "unauthorized_client"
+                    | "unsupported_grant_type"
+                    | "invalid_scope"
+            )
+        })
+        .unwrap_or_else(|| format!("http_{http_status}"));
     DryRunErrorDetail {
-        code: format!("http_{http_status}"),
-        description: format!("Upstream OIDC token endpoint returned HTTP {http_status}"),
+        description: format!("Upstream OIDC token endpoint returned HTTP {http_status} ({code})"),
+        code,
         error_uri: None,
         http_status: Some(http_status),
-        raw_response: non_empty_truncated(raw_text, 4096),
+        raw_response: None,
     }
 }
 
@@ -1847,16 +1805,16 @@ fn inspect_access_token_unverified(token: &str) -> DecodedAccessTokenInspection 
     }
 }
 
+fn is_saml_status_success(status_code: &str) -> bool {
+    status_code == "Success" || status_code.ends_with(":Success")
+}
+
 fn first_json_string(val: &serde_json::Value) -> Option<&str> {
     match val {
         serde_json::Value::String(s) => Some(s.as_str()),
         serde_json::Value::Array(arr) => arr.iter().find_map(|item| item.as_str()),
         _ => None,
     }
-}
-
-fn is_saml_status_success(status_code: &str) -> bool {
-    status_code == "Success" || status_code.ends_with(":Success")
 }
 
 fn normalize_x509_cert_der(pem_or_b64: &str) -> Option<Vec<u8>> {
@@ -2127,6 +2085,22 @@ mod tests {
     use chrono::Duration;
 
     use super::*;
+
+    #[test]
+    fn token_errors_do_not_persist_upstream_secrets() {
+        for body in [
+            r#"{"error":"invalid_client","error_description":"secret-value","error_uri":"secret-value","session_token":"secret-value"}"#,
+            r#"{"error":"secret-value"}"#,
+            "secret-value",
+        ] {
+            let error = parse_oauth_error_response(401, body);
+            assert!(
+                !serde_json::to_string(&error)
+                    .unwrap()
+                    .contains("secret-value")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn saml2_sp_builds_authn_request_and_parses_attributes() {
@@ -2435,13 +2409,13 @@ mod tests {
         assert_eq!(report.details.token_endpoint_http_status, Some(401));
         let err = report.error.unwrap();
         assert_eq!(err.code, "invalid_client");
-        assert_eq!(err.description, "Client secret authentication failed");
         assert_eq!(
-            err.error_uri.as_deref(),
-            Some("https://idp.example.com/docs/errors#invalid_client")
+            err.description,
+            "Upstream OIDC token endpoint returned HTTP 401 (invalid_client)"
         );
+        assert!(err.error_uri.is_none());
         assert_eq!(err.http_status, Some(401));
-        assert!(err.raw_response.unwrap().contains("invalid_client"));
+        assert!(err.raw_response.is_none());
         server.await.unwrap();
     }
 
@@ -2499,7 +2473,9 @@ mod tests {
             "token_type": "Bearer",
             "expires_in": 3600,
             "scope": "openid profile email",
-            "ext_expires_in": 7200
+            "ext_expires_in": 7200,
+            "session_token": "do-not-persist",
+            "custom": {"credential": "do-not-persist"}
         })
         .to_string();
 
@@ -2566,6 +2542,7 @@ mod tests {
         assert!(!meta.additional_fields.contains_key("access_token"));
         assert!(!meta.additional_fields.contains_key("refresh_token"));
         assert!(!meta.additional_fields.contains_key("id_token"));
+        assert_eq!(meta.additional_fields.len(), 1);
 
         let id_inspection = report.details.id_token.unwrap();
         assert!(id_inspection.signature_verified);
@@ -2815,18 +2792,21 @@ mod tests {
             )
             .await;
 
-        assert!(report.error.is_none());
-        let ident = report.identity.unwrap();
-        assert_eq!(ident.subject, "bob@example.com");
-        assert_eq!(ident.session_index.as_deref(), Some("_sess_bob_1"));
-        assert_eq!(ident.raw_claims["department"], "platform");
+        assert_eq!(report.error.unwrap().code, "signature_not_verified");
+        assert!(report.identity.is_none());
+        let assertion = report.details.assertion.unwrap();
         assert_eq!(
-            ident.raw_claims["groups"],
+            assertion.subject_name_id.as_deref(),
+            Some("bob@example.com")
+        );
+        assert_eq!(assertion.session_index.as_deref(), Some("_sess_bob_1"));
+        assert_eq!(assertion.attributes["department"], "platform");
+        assert_eq!(
+            assertion.attributes["groups"],
             serde_json::json!(["sre", "iam-admins"])
         );
-        assert!(!ident.raw_claims.contains_key("empty_attr"));
+        assert!(!assertion.attributes.contains_key("empty_attr"));
 
-        let assertion = report.details.assertion.unwrap();
         assert_eq!(assertion.assertion_id.as_deref(), Some("_assert_ok"));
         assert_eq!(
             assertion.name_id_format.as_deref(),

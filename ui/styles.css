@@ -304,11 +304,6 @@ select[aria-invalid="true"] {
   .topbar-right a { display: none; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card { padding: 1rem; }
-  .modal-backdrop { align-items: flex-end; padding: 0; }
-  .modal {
-    max-height: 92vh;
-    border-radius: 12px 12px 0 0;
-  }
 }
 
 .modal-backdrop {
@@ -335,6 +330,14 @@ select[aria-invalid="true"] {
 .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; }
 .modal-header h3 { margin: 0; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1.25rem; }
+
+@media (max-width: 520px) {
+  .modal-backdrop { align-items: flex-end; padding: 0; }
+  .modal {
+    max-height: 92vh;
+    border-radius: 12px 12px 0 0;
+  }
+}
 
 /* Login Gate */
 .login-gate {

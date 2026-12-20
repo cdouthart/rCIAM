@@ -2340,12 +2340,13 @@ mod tests {
     use super::SetUserTagsRequest;
 
     #[test]
-    fn user_tags_request_needs_only_tags() {
+    fn user_tags_request_needs_only_tags() -> Result<(), serde_json::Error> {
         let request: SetUserTagsRequest =
-            serde_json::from_str(r#"{"tags":{"department":["engineering"]}}"#).unwrap();
+            serde_json::from_str(r#"{"tags":{"department":["engineering"]}}"#)?;
         assert_eq!(
             request.tags.get("department"),
             Some(&vec!["engineering".to_owned()])
         );
+        Ok(())
     }
 }

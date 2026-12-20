@@ -9061,8 +9061,16 @@ tenants:
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(report_json["status"], "completed");
-        assert_eq!(report_json["result"]["success"], true);
+        assert_eq!(report_json["status"], "failed");
+        assert_eq!(report_json["result"]["success"], false);
+        assert_eq!(
+            report_json["result"]["error_stage"],
+            "saml_response_validation"
+        );
+        assert_eq!(
+            report_json["result"]["error"]["code"],
+            "signature_not_verified"
+        );
         assert_eq!(
             report_json["result"]["saml"]["assertion"]["subject_name_id"],
             "saml.dryrun@example.com"

@@ -106,6 +106,8 @@ Use `__` for nested keys, for example `RCIAM_DATABASE__MAX_CONNECTIONS=30`.
 
 At startup, rCIAM applies SQL migrations and, when bootstrap is enabled, loads YAML manifests from `RCIAM_BOOTSTRAP__DIR`. See [the bootstrap example](config/bootstrap.example.yaml) for tenants, clients, users, groups, and identity providers.
 
+Federation state defaults to PostgreSQL. An optional Valkey backend requires a dedicated state store and synchronous PostgreSQL replication for replay fencing; see the [Kubernetes deployment reference](deploy/kubernetes/README.md) for consistency and rollout requirements.
+
 ## Try an endpoint
 
 Check server health:

@@ -1,34 +1,12 @@
 use axum::Json;
 use axum::extract::State;
+use axum::http::header::{CACHE_CONTROL, HeaderName};
 
-use rciam_application::{AdminService, build_oidc_discovery_with_acr_values, list_builtin_flows};
-use rciam_domain::models::tenant::{Tenant, default_global_scopes};
+use rciam_application::AdminService;
 
 use crate::dto::DiscoveryResponse;
+use crate::error::AppError;
 use crate::extractors::TenantContext;
-
-async fn build_discovery(tenant: &Tenant, admin: &AdminService) -> DiscoveryResponse {
-    let global_scopes = admin
-        .list_global_scopes()
-        .await
-        .unwrap_or_else(|_| default_global_scopes());
-    let mut acr_values: Vec<String> = list_builtin_flows(tenant.id)
-        .into_iter()
-        .filter(|f| f.enabled)
-        .filter_map(|f| f.acr_value)
-        .collect();
-    if let Ok(custom_flows) = admin.list_auth_flows(tenant.id).await {
-        for flow in custom_flows {
-            if flow.enabled
-                && let Some(acr) = flow.acr_value
-                && !acr_values.contains(&acr)
-            {
-                acr_values.push(acr);
-            }
-        }
-    }
-    build_oidc_discovery_with_acr_values(tenant, &global_scopes, acr_values).into()
-}
 
 /// OIDC Discovery 1.0 (`/.well-known/openid-configuration`).
 #[utoipa::path(
@@ -40,14 +18,18 @@ async fn build_discovery(tenant: &Tenant, admin: &AdminService) -> DiscoveryResp
     ),
     responses(
         (status = 200, description = "OIDC Discovery document", body = DiscoveryResponse),
-        (status = 404, description = "Tenant not found", body = crate::error::ErrorResponseBody)
+        (status = 404, description = "Tenant not found", body = crate::error::ErrorResponseBody),
+        (status = 500, description = "Metadata unavailable", body = crate::error::ErrorResponseBody)
     )
 )]
 pub async fn openid_configuration(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
-) -> Json<DiscoveryResponse> {
-    Json(build_discovery(&tenant, &admin).await)
+) -> Result<([(HeaderName, &'static str); 1], Json<DiscoveryResponse>), AppError> {
+    Ok((
+        [(CACHE_CONTROL, "public, max-age=30")],
+        Json(admin.discovery_document(&tenant).await?.into()),
+    ))
 }
 
 /// RFC 8414 OAuth 2.0 Authorization Server Metadata (`/.well-known/oauth-authorization-server`).
@@ -60,12 +42,16 @@ pub async fn openid_configuration(
     ),
     responses(
         (status = 200, description = "OAuth AS Metadata document", body = DiscoveryResponse),
-        (status = 404, description = "Tenant not found", body = crate::error::ErrorResponseBody)
+        (status = 404, description = "Tenant not found", body = crate::error::ErrorResponseBody),
+        (status = 500, description = "Metadata unavailable", body = crate::error::ErrorResponseBody)
     )
 )]
 pub async fn oauth_authorization_server(
     TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
-) -> Json<DiscoveryResponse> {
-    Json(build_discovery(&tenant, &admin).await)
+) -> Result<([(HeaderName, &'static str); 1], Json<DiscoveryResponse>), AppError> {
+    Ok((
+        [(CACHE_CONTROL, "public, max-age=30")],
+        Json(admin.discovery_document(&tenant).await?.into()),
+    ))
 }

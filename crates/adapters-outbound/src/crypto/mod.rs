@@ -734,11 +734,17 @@ impl TokenSigner for CryptoProvider {
 impl SecretHasher for CryptoProvider {
     async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
         use secrecy::ExposeSecret;
+        let queued_at = std::time::Instant::now();
         let _permit = self
             .argon2_semaphore
             .acquire()
             .await
             .map_err(|e| DomainError::Internal(format!("argon2 semaphore closed: {e}")))?;
+        tracing::debug!(
+            operation = "hash",
+            wait_seconds = queued_at.elapsed().as_secs_f64(),
+            "argon2 permit acquired"
+        );
         let secret = secret.clone();
         let hash = tokio::task::spawn_blocking(move || {
             Argon2::default()
@@ -757,11 +763,17 @@ impl SecretHasher for CryptoProvider {
         hash: &SecretString,
     ) -> Result<bool, DomainError> {
         use secrecy::ExposeSecret;
+        let queued_at = std::time::Instant::now();
         let _permit = self
             .argon2_semaphore
             .acquire()
             .await
             .map_err(|e| DomainError::Internal(format!("argon2 semaphore closed: {e}")))?;
+        tracing::debug!(
+            operation = "verify",
+            wait_seconds = queued_at.elapsed().as_secs_f64(),
+            "argon2 permit acquired"
+        );
         let secret = secret.clone();
         let hash = hash.clone();
         tokio::task::spawn_blocking(move || {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Utc};
 use secrecy::SecretString;
@@ -30,7 +31,7 @@ use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::federation::OidcFederationClient;
 use rciam_domain::ports::repositories::{
-    AuthFlowRepository, CacheInvalidator, ClientRepository, FederationRepository,
+    AuthFlowRepository, CacheInvalidator, CacheTopic, ClientRepository, FederationRepository,
     GlobalScopeRepository, KeyRepository, ResourceRepository, SessionRepository, TenantRepository,
     TokenContractRepository, TokenRepository, UserRepository,
 };
@@ -39,7 +40,9 @@ use rciam_domain::values::oauth::{GrantType, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
 
 use crate::audit::NoopAuditPublisher;
+use crate::cache::TtlCache;
 use crate::contracts::{EvaluatedContractClaims, TokenContractService};
+use crate::discovery::{DiscoveryDocument, build_oidc_discovery_with_acr_values};
 use crate::keys::KeyManagerService;
 use crate::tenant::TenantService;
 
@@ -74,6 +77,7 @@ pub struct AdminService {
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
     pub(crate) audit: Arc<dyn AuditPublisher>,
+    discovery_cache: TtlCache<(TenantId, DateTime<Utc>), DiscoveryDocument>,
 }
 
 impl AdminService {
@@ -110,6 +114,7 @@ impl AdminService {
             hasher,
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
+            discovery_cache: TtlCache::new(StdDuration::from_secs(30), 1024),
         }
     }
 
@@ -178,6 +183,41 @@ impl AdminService {
         }
     }
 
+    /// Builds and caches complete tenant discovery metadata.
+    pub async fn discovery_document(
+        &self,
+        tenant: &Tenant,
+    ) -> Result<DiscoveryDocument, DomainError> {
+        let cache_key = (tenant.id, tenant.updated_at);
+        if let Some(document) = self.discovery_cache.get(&cache_key) {
+            return Ok(document);
+        }
+        let generation = self.discovery_cache.generation();
+        let scopes = self.list_global_scopes().await?;
+        let mut acr_values: Vec<String> = crate::auth_flow_engine::list_builtin_flows(tenant.id)
+            .into_iter()
+            .filter(|flow| flow.enabled)
+            .filter_map(|flow| flow.acr_value)
+            .collect();
+        for flow in self.list_auth_flows(tenant.id).await? {
+            if flow.enabled
+                && let Some(acr) = flow.acr_value
+                && !acr_values.contains(&acr)
+            {
+                acr_values.push(acr);
+            }
+        }
+        let document = build_oidc_discovery_with_acr_values(tenant, &scopes, acr_values);
+        self.discovery_cache
+            .insert_if_current(cache_key, document.clone(), generation);
+        Ok(document)
+    }
+
+    /// Clears cached discovery metadata after a configuration change or listener disconnect.
+    pub fn invalidate_discovery(&self) {
+        self.discovery_cache.clear();
+    }
+
     pub async fn upsert_global_scope(
         &self,
         name: String,
@@ -201,6 +241,13 @@ impl AdminService {
         };
         if let Some(repo) = &self.global_scopes {
             repo.upsert(&scope).await?;
+            self.invalidate_discovery();
+            self.invalidator
+                .notify(
+                    CacheTopic::GlobalScopes,
+                    TenantId::from_uuid(uuid::Uuid::nil()),
+                )
+                .await?;
         }
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -225,6 +272,13 @@ impl AdminService {
             None => false,
         };
         if deleted {
+            self.invalidate_discovery();
+            self.invalidator
+                .notify(
+                    CacheTopic::GlobalScopes,
+                    TenantId::from_uuid(uuid::Uuid::nil()),
+                )
+                .await?;
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::system(),
@@ -391,6 +445,7 @@ impl AdminService {
             updated_at: now,
         };
         self.tenants.upsert(&tenant).await?;
+        self.invalidate_discovery();
         if let Some(ts) = &self.tenant_cache {
             ts.invalidate_all();
         }
@@ -398,7 +453,9 @@ impl AdminService {
         if auto_provision_bff {
             self.ensure_default_bff_client(tenant.id, now).await?;
         }
-        self.invalidator.notify("tenant", tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Tenant, tenant.id)
+            .await?;
         let details = if existing.is_some() {
             AuditDetails::TenantUpdated {
                 tenant_id: tenant.id,
@@ -443,10 +500,13 @@ impl AdminService {
         tenant.settings = settings.clone();
         tenant.updated_at = Utc::now();
         self.tenants.upsert(&tenant).await?;
+        self.invalidate_discovery();
         if let Some(ts) = &self.tenant_cache {
             ts.invalidate_all();
         }
-        self.invalidator.notify("tenant", tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Tenant, tenant.id)
+            .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -482,7 +542,9 @@ impl AdminService {
             .await?
             .is_some();
         self.clients.upsert(client).await?;
-        self.invalidator.notify("clients", ctx.tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Clients, ctx.tenant.id)
+            .await?;
         let details = if existed {
             AuditDetails::ClientUpdated {
                 client_id: client.id.clone(),
@@ -659,7 +721,7 @@ impl AdminService {
 
     pub async fn generate_key(&self, tenant_id: TenantId) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.generate_active_key(tenant_id).await?;
-        self.invalidator.notify("jwks", tenant_id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant_id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
@@ -682,7 +744,7 @@ impl AdminService {
             .key_manager
             .generate_active_key_with_algorithm(tenant_id, algorithm)
             .await?;
-        self.invalidator.notify("jwks", tenant_id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant_id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
@@ -705,7 +767,7 @@ impl AdminService {
             .key_manager
             .generate_encryption_key(tenant_id, algorithm)
             .await?;
-        self.invalidator.notify("jwks", tenant_id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant_id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
@@ -721,7 +783,7 @@ impl AdminService {
 
     pub async fn deactivate_key(&self, tenant: &Tenant, key_id: &KeyId) -> Result<(), DomainError> {
         self.key_manager.deactivate_key(tenant, key_id).await?;
-        self.invalidator.notify("jwks", tenant.id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -737,7 +799,7 @@ impl AdminService {
 
     pub async fn rotate_key(&self, tenant: &Tenant) -> Result<SigningKey, DomainError> {
         let key = self.key_manager.rotate_key(tenant).await?;
-        self.invalidator.notify("jwks", tenant.id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -760,7 +822,7 @@ impl AdminService {
             .key_manager
             .rotate_key_with_algorithm(tenant, algorithm)
             .await?;
-        self.invalidator.notify("jwks", tenant.id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -783,7 +845,7 @@ impl AdminService {
             .key_manager
             .rotate_encryption_key(tenant, algorithm)
             .await?;
-        self.invalidator.notify("jwks", tenant.id).await?;
+        self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -871,7 +933,9 @@ impl AdminService {
             .await?
             .is_some();
         self.federation.upsert_idp(&idp).await?;
-        self.invalidator.notify("idps", idp.tenant_id).await?;
+        self.invalidator
+            .notify(CacheTopic::Idps, idp.tenant_id)
+            .await?;
         let protocol = match idp.protocol {
             FederationProtocol::Oidc => "oidc".to_owned(),
             FederationProtocol::Saml2 => "saml2".to_owned(),
@@ -904,10 +968,13 @@ impl AdminService {
         tenant.settings.hooks = hooks.clone();
         tenant.updated_at = Utc::now();
         self.tenants.upsert(&tenant).await?;
+        self.invalidate_discovery();
         if let Some(ts) = &self.tenant_cache {
             ts.invalidate_all();
         }
-        self.invalidator.notify("tenant", tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Tenant, tenant.id)
+            .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -979,7 +1046,9 @@ impl AdminService {
             svc.invalidate_all();
         }
         if let Some(tid) = saved.tenant_id {
-            self.invalidator.notify("token_contracts", tid).await?;
+            self.invalidator
+                .notify(CacheTopic::TokenContracts, tid)
+                .await?;
         }
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -1008,7 +1077,9 @@ impl AdminService {
                 svc.invalidate_all();
             }
             if let Some(tid) = tenant_id {
-                self.invalidator.notify("token_contracts", tid).await?;
+                self.invalidator
+                    .notify(CacheTopic::TokenContracts, tid)
+                    .await?;
             }
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
@@ -1078,7 +1149,9 @@ impl AdminService {
         }
         let repo = self.require_resource_repo()?;
         let saved = repo.upsert(resource).await?;
-        self.invalidator.notify("resources", ctx.tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Resources, ctx.tenant.id)
+            .await?;
         Ok(saved)
     }
 
@@ -1090,7 +1163,9 @@ impl AdminService {
         let repo = self.require_resource_repo()?;
         let deleted = repo.delete(ctx.tenant.id, id).await?;
         if deleted {
-            self.invalidator.notify("resources", ctx.tenant.id).await?;
+            self.invalidator
+                .notify(CacheTopic::Resources, ctx.tenant.id)
+                .await?;
         }
         Ok(deleted)
     }
@@ -1255,8 +1330,9 @@ impl AdminService {
             ));
         }
         self.require_auth_flow_repo()?.create(flow).await?;
+        self.invalidate_discovery();
         self.invalidator
-            .notify("auth_flows", flow.tenant_id)
+            .notify(CacheTopic::AuthFlows, flow.tenant_id)
             .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -1282,8 +1358,9 @@ impl AdminService {
             ));
         }
         self.require_auth_flow_repo()?.update(flow).await?;
+        self.invalidate_discovery();
         self.invalidator
-            .notify("auth_flows", flow.tenant_id)
+            .notify(CacheTopic::AuthFlows, flow.tenant_id)
             .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -1313,7 +1390,10 @@ impl AdminService {
         }
         let deleted = repo.delete(tenant_id, id).await?;
         if deleted {
-            self.invalidator.notify("auth_flows", tenant_id).await?;
+            self.invalidate_discovery();
+            self.invalidator
+                .notify(CacheTopic::AuthFlows, tenant_id)
+                .await?;
             let flow_slug = existing.map_or_else(|| id.to_string(), |f| f.slug);
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
@@ -1379,7 +1459,9 @@ impl AdminService {
             updated_at: now,
         };
         self.clients.upsert(&bff_client).await?;
-        self.invalidator.notify("clients", tenant_id).await
+        self.invalidator
+            .notify(CacheTopic::Clients, tenant_id)
+            .await
     }
 }
 

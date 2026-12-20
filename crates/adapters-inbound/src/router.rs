@@ -788,7 +788,7 @@ mod tests {
     use rciam_domain::models::user::{Group, User};
     use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
     use rciam_domain::ports::repositories::{
-        AuthFlowRepository, AuthFlowSessionRepository, CacheInvalidator, CimdResolver,
+        AuthFlowRepository, AuthFlowSessionRepository, CacheInvalidator, CacheTopic, CimdResolver,
         ClientRepository, FederationRepository, KeyRepository, MfaRepository, PasskeyRepository,
         ResourceRepository, SessionRepository, TenantRepository, TokenRepository, UserRepository,
     };
@@ -2045,7 +2045,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CacheInvalidator for NoopCacheInvalidator {
-        async fn notify(&self, _topic: &str, _tenant_id: TenantId) -> Result<(), DomainError> {
+        async fn notify(
+            &self,
+            _topic: CacheTopic,
+            _tenant_id: TenantId,
+        ) -> Result<(), DomainError> {
             Ok(())
         }
     }

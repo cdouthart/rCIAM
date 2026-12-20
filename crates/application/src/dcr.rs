@@ -21,7 +21,7 @@ use rciam_domain::models::tenant::{
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
-    CacheInvalidator, ClientRepository, ResourceRepository, TenantRepository,
+    CacheInvalidator, CacheTopic, ClientRepository, ResourceRepository, TenantRepository,
 };
 use rciam_domain::values::ids::ClientId;
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
@@ -425,7 +425,9 @@ impl DynamicClientRegistrationService {
         };
 
         self.clients.upsert(&client).await?;
-        self.invalidator.notify("clients", tenant.id).await?;
+        self.invalidator
+            .notify(CacheTopic::Clients, tenant.id)
+            .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),

@@ -5,6 +5,12 @@ bind_addr = "127.0.0.1:8080"
 url = "postgres://postgres:postgres@localhost:5432/rciam"
 max_connections = 30
 
+[federation_state]
+backend = "postgres" # "postgres" | "valkey"
+valkey_cluster = false
+# Configure valkey_url on all replicas before switching the backend to valkey.
+# Supply RCIAM_FEDERATION_STATE__VALKEY_URL via a secret.
+
 [bootstrap]
 dir = "config/bootstrap.d"
 

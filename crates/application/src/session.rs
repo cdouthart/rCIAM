@@ -59,15 +59,19 @@ pub async fn validate_and_touch_session_with_audit(
     session_id: SessionId,
     audit: &dyn AuditPublisher,
 ) -> Result<Option<Session>, DomainError> {
-    let Some(mut session) = sessions.find_by_id(tenant.id, session_id).await? else {
+    let now = Utc::now();
+    if let Some(session) = sessions
+        .touch_if_active(tenant.id, session_id, now, &tenant.settings.session_policy)
+        .await?
+    {
+        return Ok(Some(session));
+    }
+
+    let Some(session) = sessions.find_by_id(tenant.id, session_id).await? else {
         return Ok(None);
     };
-
-    let now = Utc::now();
     if session.is_active_at(now, &tenant.settings.session_policy) {
-        sessions.touch_activity(tenant.id, session_id, now).await?;
-        session.last_activity_at = now;
-        return Ok(Some(session));
+        return Ok(None);
     }
 
     if session.revoked_at.is_none() {

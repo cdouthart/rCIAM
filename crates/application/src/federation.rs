@@ -22,7 +22,8 @@ use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
 use rciam_domain::ports::repositories::{
-    FederationRepository, SessionRepository, TokenRepository, UserRepository,
+    FederationRepository, FederationStateRepository, SessionRepository, TokenRepository,
+    UserRepository,
 };
 use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
@@ -70,6 +71,8 @@ pub struct OidcCallbackInput {
 #[derive(Clone)]
 pub struct FederationService {
     repo: Arc<dyn FederationRepository>,
+    state_repo: Option<Arc<dyn FederationStateRepository>>,
+    write_valkey_state: bool,
     users: Arc<dyn UserRepository>,
     sessions: Arc<dyn SessionRepository>,
     oidc_client: Arc<dyn OidcFederationClient>,
@@ -92,6 +95,8 @@ impl FederationService {
     ) -> Self {
         Self {
             repo,
+            state_repo: None,
+            write_valkey_state: false,
             users,
             sessions,
             oidc_client,
@@ -119,6 +124,55 @@ impl FederationService {
     pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
         self.tokens = Some(tokens);
         self
+    }
+
+    /// Enables reading versioned state and optionally writing new state to the external store.
+    #[must_use]
+    pub fn with_state_store(
+        mut self,
+        store: Arc<dyn FederationStateRepository>,
+        write_new_state: bool,
+    ) -> Self {
+        self.state_repo = Some(store);
+        self.write_valkey_state = write_new_state;
+        self
+    }
+
+    fn new_state_value(&self) -> String {
+        let value = Uuid::new_v4().simple().to_string();
+        if self.write_valkey_state {
+            format!("v1_{value}")
+        } else {
+            value
+        }
+    }
+
+    async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
+        if self.write_valkey_state {
+            self.state_repo
+                .as_ref()
+                .ok_or_else(|| DomainError::Internal("federation state store unavailable".into()))?
+                .save(state)
+                .await
+        } else {
+            self.repo.save_state(state).await
+        }
+    }
+
+    async fn consume_state(
+        &self,
+        tenant_id: TenantId,
+        state: &str,
+    ) -> Result<Option<FederationAuthState>, DomainError> {
+        if state.starts_with("v1_") {
+            self.state_repo
+                .as_ref()
+                .ok_or_else(|| DomainError::Internal("federation state store unavailable".into()))?
+                .consume(tenant_id, state)
+                .await
+        } else {
+            self.repo.consume_state(tenant_id, state).await
+        }
     }
 
     pub async fn list_enabled_idps_for_tags(
@@ -185,23 +239,22 @@ impl FederationService {
             .oidc
             .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
 
-        let state = Uuid::new_v4().simple().to_string();
+        let state = self.new_state_value();
         let nonce = Uuid::new_v4().simple().to_string();
         let now = Utc::now();
-        self.repo
-            .save_state(&FederationAuthState {
-                state: state.clone(),
-                tenant_id: tenant.id,
-                idp_slug: idp.slug.clone(),
-                nonce: Some(nonce.clone()),
-                code_verifier: None,
-                return_to,
-                flow_session_id,
-                dry_run_id: None,
-                expires_at: now + Duration::minutes(10),
-                created_at: now,
-            })
-            .await?;
+        self.save_state(&FederationAuthState {
+            state: state.clone(),
+            tenant_id: tenant.id,
+            idp_slug: idp.slug.clone(),
+            nonce: Some(nonce.clone()),
+            code_verifier: None,
+            return_to,
+            flow_session_id,
+            dry_run_id: None,
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+        })
+        .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -249,7 +302,6 @@ impl FederationService {
         code: &str,
     ) -> Result<FederationCallbackResult, DomainError> {
         let auth_state = self
-            .repo
             .consume_state(tenant.id, state)
             .await?
             .filter(|s| s.idp_slug == idp_slug)
@@ -375,22 +427,21 @@ impl FederationService {
             .saml
             .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
-        let relay_state = Uuid::new_v4().simple().to_string();
+        let relay_state = self.new_state_value();
         let now = Utc::now();
-        self.repo
-            .save_state(&FederationAuthState {
-                state: relay_state.clone(),
-                tenant_id: tenant.id,
-                idp_slug: idp.slug.clone(),
-                nonce: None,
-                code_verifier: None,
-                return_to,
-                flow_session_id,
-                dry_run_id: None,
-                expires_at: now + Duration::minutes(10),
-                created_at: now,
-            })
-            .await?;
+        self.save_state(&FederationAuthState {
+            state: relay_state.clone(),
+            tenant_id: tenant.id,
+            idp_slug: idp.slug.clone(),
+            nonce: None,
+            code_verifier: None,
+            return_to,
+            flow_session_id,
+            dry_run_id: None,
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+        })
+        .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -433,7 +484,6 @@ impl FederationService {
         saml_response_b64: &str,
     ) -> Result<FederationCallbackResult, DomainError> {
         let auth_state = self
-            .repo
             .consume_state(tenant.id, relay_state)
             .await?
             .filter(|s| s.idp_slug == idp_slug)
@@ -518,7 +568,7 @@ impl FederationService {
                 let cfg = idp.oidc.as_ref().ok_or_else(|| {
                     DomainError::Validation("OIDC identity provider missing oidc config".into())
                 })?;
-                let state = Uuid::new_v4().simple().to_string();
+                let state = self.new_state_value();
                 let nonce = Uuid::new_v4().simple().to_string();
                 let callback = tenant
                     .issuer
@@ -564,27 +614,26 @@ impl FederationService {
                     created_at: now,
                 };
                 self.repo.save_dry_run(&session).await?;
-                self.repo
-                    .save_state(&FederationAuthState {
-                        state,
-                        tenant_id: tenant.id,
-                        idp_slug: idp.slug,
-                        nonce: Some(nonce),
-                        code_verifier: None,
-                        return_to: None,
-                        flow_session_id: None,
-                        dry_run_id: Some(dry_run_id),
-                        expires_at,
-                        created_at: now,
-                    })
-                    .await?;
+                self.save_state(&FederationAuthState {
+                    state,
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug,
+                    nonce: Some(nonce),
+                    code_verifier: None,
+                    return_to: None,
+                    flow_session_id: None,
+                    dry_run_id: Some(dry_run_id),
+                    expires_at,
+                    created_at: now,
+                })
+                .await?;
                 Ok(session)
             }
             FederationProtocol::Saml2 => {
                 let cfg = idp.saml.as_ref().ok_or_else(|| {
                     DomainError::Validation("SAML identity provider missing saml config".into())
                 })?;
-                let relay_state = Uuid::new_v4().simple().to_string();
+                let relay_state = self.new_state_value();
                 let acs_url = tenant
                     .issuer
                     .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
@@ -620,20 +669,19 @@ impl FederationService {
                     created_at: now,
                 };
                 self.repo.save_dry_run(&session).await?;
-                self.repo
-                    .save_state(&FederationAuthState {
-                        state: relay_state,
-                        tenant_id: tenant.id,
-                        idp_slug: idp.slug,
-                        nonce: None,
-                        code_verifier: None,
-                        return_to: None,
-                        flow_session_id: None,
-                        dry_run_id: Some(dry_run_id),
-                        expires_at,
-                        created_at: now,
-                    })
-                    .await?;
+                self.save_state(&FederationAuthState {
+                    state: relay_state,
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug,
+                    nonce: None,
+                    code_verifier: None,
+                    return_to: None,
+                    flow_session_id: None,
+                    dry_run_id: Some(dry_run_id),
+                    expires_at,
+                    created_at: now,
+                })
+                .await?;
                 Ok(session)
             }
         }
@@ -681,7 +729,6 @@ impl FederationService {
         }
 
         let auth_state = self
-            .repo
             .consume_state(tenant.id, state_val)
             .await?
             .filter(|s| s.idp_slug == idp_slug)
@@ -906,7 +953,6 @@ impl FederationService {
         saml_response_b64: &str,
     ) -> Result<FederationCallbackOutcome, DomainError> {
         let auth_state = self
-            .repo
             .consume_state(tenant.id, relay_state)
             .await?
             .filter(|s| s.idp_slug == idp_slug)

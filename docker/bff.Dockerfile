@@ -50,6 +50,7 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/rciam-bff /usr/local/bin/rciam-bff
@@ -57,4 +58,6 @@ COPY ui /app/ui
 
 EXPOSE 3000
 USER 65532:65532
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:3000/healthz"]
 ENTRYPOINT ["/usr/local/bin/rciam-bff"]

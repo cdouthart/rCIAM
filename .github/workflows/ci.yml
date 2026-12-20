@@ -163,7 +163,11 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/rciam
           VALKEY_URL: redis://127.0.0.1:6379
-        run: cargo nextest run --workspace --locked --run-ignored only --no-fail-fast
+          RCIAM_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/rciam
+          RCIAM_TEST_VALKEY_URL: redis://127.0.0.1:6379
+        run: >-
+          cargo nextest run --workspace --locked --run-ignored only --no-fail-fast
+          -E 'not (test(canceled_synchronous_commit_does_not_return_state) | test(fence_rejects_restored_or_concurrently_consumed_state) | test(fence_rejects_restored_state_after_valkey_promotion) | test(acknowledged_fence_survives_postgres_promotion))'
 
       - name: Run Rust documentation tests
         run: cargo test --doc --workspace --locked

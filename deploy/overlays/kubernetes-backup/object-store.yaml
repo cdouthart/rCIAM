@@ -1,0 +1,16 @@
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: rciam-backups
+spec:
+  configuration:
+    destinationPath: REPLACE_WITH_S3_URI
+    s3Credentials:
+      accessKeyId:
+        name: rciam-backup-credentials
+        key: access-key-id
+      secretAccessKey:
+        name: rciam-backup-credentials
+        key: secret-access-key
+    wal:
+      compression: gzip

@@ -1,0 +1,22 @@
+apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: rciam-state
+spec:
+  nodes: 3
+  replicas: 1
+  tls: true
+  issuerRef:
+    name: rciam-valkey-issuer
+    kind: Issuer
+  persistence:
+    mode: aof
+    aof:
+      fsync: everysec
+  extraConfig: |
+    maxmemory 1gb
+    maxmemory-policy noeviction
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway

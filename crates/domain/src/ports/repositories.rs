@@ -20,7 +20,7 @@ use crate::models::mfa::{
 };
 use crate::models::resource::Resource;
 use crate::models::session::Session;
-use crate::models::tenant::{ScopeDefinition, Tenant};
+use crate::models::tenant::{ScopeDefinition, SessionPolicy, Tenant};
 use crate::models::token::{
     AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
 };
@@ -201,6 +201,25 @@ pub trait SessionRepository: Send + Sync {
         session_id: SessionId,
         at: DateTime<Utc>,
     ) -> Result<(), DomainError>;
+    /// Validates and touches an active session. Persistent implementations must perform
+    /// the check and update atomically with respect to revocation.
+    async fn touch_if_active(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        at: DateTime<Utc>,
+        policy: &SessionPolicy,
+    ) -> Result<Option<Session>, DomainError> {
+        let Some(mut session) = self.find_by_id(tenant_id, session_id).await? else {
+            return Ok(None);
+        };
+        if !session.is_active_at(at, policy) {
+            return Ok(None);
+        }
+        self.touch_activity(tenant_id, session_id, at).await?;
+        session.last_activity_at = at;
+        Ok(Some(session))
+    }
     async fn extend(
         &self,
         tenant_id: TenantId,
@@ -420,10 +439,67 @@ pub trait FederationRepository: Send + Sync {
     }
 }
 
+/// Storage for short-lived, single-use federation login state.
+#[async_trait]
+pub trait FederationStateRepository: Send + Sync {
+    async fn save(&self, state: &FederationAuthState) -> Result<(), DomainError>;
+    async fn consume(
+        &self,
+        tenant_id: TenantId,
+        state: &str,
+    ) -> Result<Option<FederationAuthState>, DomainError>;
+}
+
+/// Cache invalidation topics shared by publishers and listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTopic {
+    Tenant,
+    Jwks,
+    TokenContracts,
+    AuthFlows,
+    GlobalScopes,
+    Clients,
+    Idps,
+    Resources,
+}
+
+impl CacheTopic {
+    /// Returns the stable wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Jwks => "jwks",
+            Self::TokenContracts => "token_contracts",
+            Self::AuthFlows => "auth_flows",
+            Self::GlobalScopes => "global_scopes",
+            Self::Clients => "clients",
+            Self::Idps => "idps",
+            Self::Resources => "resources",
+        }
+    }
+
+    /// Parses a known wire topic, including the legacy key-cache alias.
+    #[must_use]
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "tenant" => Some(Self::Tenant),
+            "jwks" | "keys" => Some(Self::Jwks),
+            "token_contracts" => Some(Self::TokenContracts),
+            "auth_flows" => Some(Self::AuthFlows),
+            "global_scopes" => Some(Self::GlobalScopes),
+            "clients" => Some(Self::Clients),
+            "idps" => Some(Self::Idps),
+            "resources" => Some(Self::Resources),
+            _ => None,
+        }
+    }
+}
+
 /// Outbound port for broadcasting distributed cache invalidation events across cluster nodes.
 #[async_trait]
 pub trait CacheInvalidator: Send + Sync {
-    async fn notify(&self, topic: &str, tenant_id: TenantId) -> Result<(), DomainError>;
+    async fn notify(&self, topic: CacheTopic, tenant_id: TenantId) -> Result<(), DomainError>;
 }
 
 /// Outbound persistence port for global (`tenant_id = None`) and tenant-scoped token contracts.

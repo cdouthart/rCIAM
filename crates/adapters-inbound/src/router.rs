@@ -13,7 +13,7 @@ use rciam_application::{
 
 use crate::dto::{
     DeviceAuthorizationResponseDto, DiscoveryResponse, HealthResponse, JwksResponse,
-    ParResponseDto, TokenResponseDto,
+    ParResponseDto, ProtectedResourceMetadataResponse, TokenResponseDto,
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
@@ -69,6 +69,7 @@ impl Modify for SecurityAddon {
         health::readyz,
         discovery::openid_configuration,
         discovery::oauth_authorization_server,
+        discovery::oauth_protected_resource,
         jwks::jwks,
         auth_ui::login,
         auth_ui::logout,
@@ -138,6 +139,7 @@ impl Modify for SecurityAddon {
     components(schemas(
         HealthResponse,
         DiscoveryResponse,
+        ProtectedResourceMetadataResponse,
         JwksResponse,
         DeviceAuthFormRequest,
         DeviceAuthorizationResponseDto,
@@ -280,6 +282,10 @@ where
         .route(
             "/.well-known/oauth-authorization-server",
             get(discovery::oauth_authorization_server),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(discovery::oauth_protected_resource),
         )
         .route("/.well-known/jwks.json", get(jwks::jwks))
         .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
@@ -463,6 +469,10 @@ where
         .route(
             "/t/{tenant_slug}/.well-known/oauth-authorization-server",
             get(discovery::oauth_authorization_server),
+        )
+        .route(
+            "/t/{tenant_slug}/.well-known/oauth-protected-resource",
+            get(discovery::oauth_protected_resource),
         )
         .route("/t/{tenant_slug}/.well-known/jwks.json", get(jwks::jwks))
         .route(
@@ -9377,5 +9387,36 @@ tenants:
 
         let c3 = fetch_client().await;
         assert!(c3["auth_flow_slug"].is_null());
+    }
+
+    #[tokio::test]
+    async fn oauth_protected_resource_metadata_returns_rfc9728_document() {
+        let (app, tenant, _crypto, _clients) = setup_app().await;
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/oauth-protected-resource")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let expected_issuer = tenant.issuer.as_str().trim_end_matches('/');
+        assert_eq!(json["resource"], expected_issuer);
+        assert_eq!(
+            json["authorization_servers"],
+            serde_json::json!([expected_issuer])
+        );
+        assert_eq!(
+            json["bearer_methods_supported"],
+            serde_json::json!(["header"])
+        );
+        assert!(json["scopes_supported"].is_array());
     }
 }

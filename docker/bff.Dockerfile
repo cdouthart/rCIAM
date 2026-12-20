@@ -59,5 +59,5 @@ COPY ui /app/ui
 EXPOSE 3000
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl --fail --silent --show-error http://127.0.0.1:3000/healthz || exit 1
+    CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:3000/healthz"]
 ENTRYPOINT ["/usr/local/bin/rciam-bff"]

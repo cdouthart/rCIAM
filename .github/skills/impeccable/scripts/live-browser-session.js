@@ -40,7 +40,7 @@
     return randomUUID(cryptoImpl).replace(/-/g, '').slice(0, 8);
   }
 
-  function createLiveBrowserSessionState({ prefix, storage, idFactory }) {
+  function createLiveBrowserSessionState({ prefix, storage, idFactory, onStale }) {
     if (!prefix) throw new Error('prefix required');
     let store = storage;
     if (!store) {
@@ -51,6 +51,11 @@
     const handledKey = sessionKey + '-handled';
     const scrollKey = sessionKey + '-scroll';
     let checkpointRevision = 0;
+    let cachedSession = null;
+    let version = 0;
+    let database = null;
+    let stale = false;
+    let pending = Promise.resolve();
     const owner = makeId();
 
     function safeRead(key) {
@@ -65,40 +70,166 @@
       try { store.removeItem(key); } catch { /* unavailable storage */ }
     }
 
-    function loadSession() {
+    function legacySession() {
       try {
         const raw = safeRead(sessionKey);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (Number.isInteger(parsed.checkpointRevision)) {
-          checkpointRevision = Math.max(checkpointRevision, parsed.checkpointRevision);
-        }
-        return parsed;
+        return raw ? JSON.parse(raw) : null;
       } catch { return null; }
     }
 
+    function openDatabase() {
+      return new Promise((resolve) => {
+        let request;
+        try { request = root.indexedDB.open('impeccable-live-sessions', 1); }
+        catch { resolve(null); return; }
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) { settled = true; resolve(null); }
+        }, 2000);
+        request.onupgradeneeded = () => request.result.createObjectStore('sessions');
+        request.onsuccess = () => {
+          if (settled) { request.result.close(); return; }
+          settled = true;
+          clearTimeout(timer);
+          resolve(request.result);
+        };
+        request.onerror = request.onblocked = () => {
+          if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+        };
+      });
+    }
+
+    async function initialize() {
+      database = await openDatabase();
+      if (!database) {
+        cachedSession = legacySession();
+        if (Number.isInteger(cachedSession?.checkpointRevision)) {
+          checkpointRevision = cachedSession.checkpointRevision;
+        }
+        console.warn('[impeccable] IndexedDB unavailable; live session recovery is disabled.');
+        return;
+      }
+      database.onversionchange = () => { database.close(); database = null; };
+      const legacy = legacySession();
+      try {
+        const record = await new Promise((resolve, reject) => {
+          const tx = database.transaction('sessions', 'readwrite');
+          const objectStore = tx.objectStore('sessions');
+          const request = objectStore.get(sessionKey);
+          let current;
+          request.onsuccess = () => {
+            current = request.result;
+            if (!current) {
+              current = {
+                version: 0,
+                session: legacy?.id ? legacy : null,
+                revision: Number.isInteger(legacy?.checkpointRevision) ? legacy.checkpointRevision : 0,
+              };
+              objectStore.put(current, sessionKey);
+            }
+          };
+          tx.oncomplete = () => resolve(current);
+          tx.onabort = tx.onerror = () => reject(tx.error);
+        });
+        version = record.version;
+        checkpointRevision = record.revision;
+        cachedSession = record.session;
+        safeRemove(sessionKey);
+      } catch {
+        database?.close();
+        database = null;
+        cachedSession = legacy;
+        if (Number.isInteger(legacy?.checkpointRevision)) {
+          checkpointRevision = legacy.checkpointRevision;
+        }
+        console.warn('[impeccable] IndexedDB unavailable; live session recovery is disabled.');
+      }
+    }
+
+    const ready = initialize();
+
+    function mutate(update, revisionOnly = false) {
+      const operation = pending.then(async () => {
+        await ready;
+        if (!database || (stale && !revisionOnly)) return null;
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = database.transaction('sessions', 'readwrite');
+            const objectStore = tx.objectStore('sessions');
+            const request = objectStore.get(sessionKey);
+            let result = null;
+            request.onsuccess = () => {
+              const record = request.result;
+              if (!record || (!revisionOnly && record.version !== version)) {
+                stale = true;
+                cachedSession = record?.session || null;
+                console.warn('[impeccable] Ignoring a stale live session checkpoint; reload this tab to resume persistence.');
+                if (typeof onStale === 'function') {
+                  try { onStale(); } catch { /* notification must not abort the transaction */ }
+                }
+                return;
+              }
+              result = update(record);
+              if (!revisionOnly) record.version += 1;
+              objectStore.put(record, sessionKey);
+            };
+            tx.oncomplete = () => {
+              if (!revisionOnly && !stale) version += 1;
+              resolve(result);
+            };
+            tx.onabort = tx.onerror = () => reject(tx.error);
+          });
+        } catch {
+          console.warn('[impeccable] Could not persist live session checkpoint.');
+          return null;
+        }
+      });
+      pending = operation.then(() => undefined);
+      return operation;
+    }
+
+    function loadSession() {
+      return cachedSession;
+    }
+
     function saveSession(session) {
-      if (!session || !session.id) return;
-      // Adopt a revision another tab stored so this write does not lower it.
-      // localStorage has no compare-and-set, so a save from another tab that
-      // lands between this read and the write below can still be overwritten.
-      loadSession();
-      const payload = {
-        ...session,
-        checkpointRevision,
-      };
-      safeWrite(sessionKey, JSON.stringify(payload));
+      if (!session || !session.id || stale) return Promise.resolve(null);
+      const snapshot = JSON.parse(JSON.stringify(session));
+      cachedSession = { ...snapshot, checkpointRevision };
+      return mutate((record) => {
+        record.session = { ...snapshot, checkpointRevision: record.revision };
+        return true;
+      });
     }
 
     function clearSession() {
-      safeRemove(sessionKey);
+      if (!cachedSession || stale) return Promise.resolve(null);
+      cachedSession = null;
+      return mutate((record) => {
+        record.session = null;
+        return true;
+      });
+    }
+
+    function allocateCheckpointRevision(revisionOnly) {
+      return mutate((record) => {
+        record.revision = Math.max(record.revision, checkpointRevision) + 1;
+        checkpointRevision = record.revision;
+        if (record.session) record.session.checkpointRevision = record.revision;
+        if (cachedSession) cachedSession.checkpointRevision = record.revision;
+        return record.revision;
+      }, revisionOnly).then((revision) => {
+        if (revision == null && !database && (!stale || revisionOnly)) return ++checkpointRevision;
+        return revision;
+      });
     }
 
     function nextCheckpointRevision() {
-      const existing = loadSession();
-      checkpointRevision += 1;
-      if (existing?.id) saveSession(existing);
-      return checkpointRevision;
+      return allocateCheckpointRevision(false);
+    }
+
+    function nextSteerCheckpointRevision() {
+      return allocateCheckpointRevision(true);
     }
 
     function seedCheckpointRevision(value) {
@@ -164,10 +295,12 @@
       sessionKey,
       handledKey,
       scrollKey,
+      ready,
       saveSession,
       loadSession,
       clearSession,
       nextCheckpointRevision,
+      nextSteerCheckpointRevision,
       seedCheckpointRevision,
       currentCheckpointRevision,
       markHandled,

@@ -86,6 +86,7 @@
     sessionState = window.__IMPECCABLE_LIVE_SESSION__?.createLiveBrowserSessionState({
       prefix: PREFIX,
       storage: liveStorage,
+      onStale: () => showToast('Live session changed in another tab. Reload this tab to resume saving checkpoints.', 8000),
     });
   } catch (err) {
     console.error('[impeccable] Live mode could not create its session state.', err);
@@ -8197,7 +8198,6 @@
     return {
       type: 'checkpoint',
       id: currentSessionId,
-      revision: sessionState.nextCheckpointRevision(),
       revisionDomain: 'browser',
       owner: browserOwner,
       phase: String(state || '').toLowerCase(),
@@ -8215,21 +8215,28 @@
 
   function sendCheckpoint(reason) {
     if (!currentSessionId) return Promise.resolve(null);
-    return sendEvent(checkpointPayload(reason)).catch(() => null);
+    const payload = checkpointPayload(reason);
+    return sessionState.nextCheckpointRevision().then((revision) => {
+      if (revision == null || currentSessionId !== payload.id) return null;
+      return sendEvent({ ...payload, revision });
+    }).catch(() => null);
   }
 
   function sendSteerCheckpoint(id, reason, extra) {
     if (!id) return Promise.resolve(null);
-    return sendEvent({
+    const payload = {
       type: 'checkpoint',
       id,
-      revision: sessionState.nextCheckpointRevision(),
       revisionDomain: 'browser',
       owner: browserOwner,
       phase: 'steer',
       reason,
       pageUrl: location.pathname,
       ...(extra || {}),
+    };
+    return sessionState.nextSteerCheckpointRevision().then((revision) => {
+      if (revision == null) return null;
+      return sendEvent({ ...payload, revision });
     }).catch(() => null);
   }
 
@@ -10090,7 +10097,7 @@ void main() {
 
   function loadSession() {
     const saved = sessionState.loadSession();
-    // localStorage is per-origin, and two projects routinely reuse the same
+    // Browser storage is per-origin, and two projects routinely reuse the same
     // localhost port. A saved session stamped with another project's appRoot
     // is that project's leftover, never a session this server can complete;
     // resuming it freezes the picker behind an unfinishable banner.
@@ -10471,7 +10478,7 @@ void main() {
     const variants = wrapper.querySelectorAll('[data-impeccable-variant]:not([data-impeccable-variant="original"])');
     arrivedVariants = variants.length;
 
-    // Restore state from localStorage if available
+    // Restore the saved state if available
     const saved = loadSession();
     if (saved && saved.id === sessionId) {
       applySavedSessionMeta(saved);
@@ -13955,9 +13962,13 @@ void main() {
     syncPageChatFocus('init-complete');
   }
 
+  function start() {
+    sessionState.ready.then(init);
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    document.addEventListener('DOMContentLoaded', start);
   } else {
-    init();
+    start();
   }
 })();

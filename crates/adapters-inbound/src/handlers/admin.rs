@@ -12,14 +12,15 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use rciam_application::{AdminService, AdminSessionInfo, BootstrapManifest};
+use rciam_application::{AdminService, AdminSessionInfo, BootstrapManifest, FederationService};
 use rciam_domain::error::DomainError;
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::auth_flow::{AuthFlow, FlowNode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
 use rciam_domain::models::federation::{
-    AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
-    OidcDiscoveryMetadata, OidcIdpConfig, SamlIdpConfig,
+    AttributeMappingRule, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
+    FederationProtocol, IdentityProvider, OidcClientAuthMethod, OidcDiscoveryMetadata,
+    OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
@@ -355,8 +356,6 @@ pub async fn create_user(
 pub struct SetUserTagsRequest {
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
-    #[schema(value_type = Object)]
-    pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Replaces runtime selection tags on a user.
@@ -2014,6 +2013,106 @@ pub async fn discover_oidc_idp(
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct IdpDryRunSessionDto {
+    pub dry_run_id: Uuid,
+    pub idp_slug: String,
+    #[schema(value_type = String)]
+    pub protocol: FederationProtocol,
+    #[schema(value_type = String)]
+    pub status: FederationDryRunStatus,
+    pub authorization_url: String,
+    pub callback_or_acs_url: String,
+    pub request_details: serde_json::Value,
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<FederationDryRunResult>,
+    pub expires_at: String,
+    pub completed_at: Option<String>,
+    pub created_at: String,
+}
+
+impl From<FederationDryRunSession> for IdpDryRunSessionDto {
+    fn from(session: FederationDryRunSession) -> Self {
+        Self {
+            dry_run_id: session.id,
+            idp_slug: session.idp_slug,
+            protocol: session.protocol,
+            status: session.status,
+            authorization_url: session.authorization_url,
+            callback_or_acs_url: session.callback_or_acs_url,
+            request_details: session.request_details,
+            result: session.result,
+            expires_at: session.expires_at.to_rfc3339(),
+            completed_at: session.completed_at.map(|t| t.to_rfc3339()),
+            created_at: session.created_at.to_rfc3339(),
+        }
+    }
+}
+
+/// Initiates an interactive dry-run diagnostic session for an OIDC or SAML 2.0 Identity Provider.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/idps/{idp_slug}/dry-run",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("idp_slug" = String, Path, description = "Identity provider slug")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Dry-run session initiated", body = IdpDryRunSessionDto),
+        (status = 400, description = "Identity provider not found or invalid configuration", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn start_idp_dry_run(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(fed): State<FederationService>,
+) -> Result<Json<IdpDryRunSessionDto>, AppError> {
+    let idp_slug = params
+        .get("idp_slug")
+        .ok_or_else(|| DomainError::Validation("missing idp_slug".into()))?;
+    let session = fed.start_idp_dry_run(&auth.tenant, idp_slug).await?;
+    Ok(Json(session.into()))
+}
+
+/// Retrieves the status and captured diagnostic report for an Identity Provider dry-run session.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/idps/{idp_slug}/dry-run/{dry_run_id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("idp_slug" = String, Path, description = "Identity provider slug"),
+        ("dry_run_id" = Uuid, Path, description = "Dry-run session UUID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Dry-run session and diagnostic report", body = IdpDryRunSessionDto),
+        (status = 400, description = "Dry-run session not found", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_idp_dry_run(
+    auth: Authorized<TenantAdmin>,
+    PathParams(params): PathParams,
+    State(fed): State<FederationService>,
+) -> Result<Json<IdpDryRunSessionDto>, AppError> {
+    let idp_slug = params
+        .get("idp_slug")
+        .ok_or_else(|| DomainError::Validation("missing idp_slug".into()))?;
+    let raw_dry_run_id = params
+        .get("dry_run_id")
+        .ok_or_else(|| DomainError::Validation("missing dry_run_id".into()))?;
+    let dry_run_id = Uuid::parse_str(raw_dry_run_id)
+        .map_err(|_| DomainError::Validation("invalid dry_run_id UUID".into()))?;
+    let session = fed
+        .get_idp_dry_run(&auth.tenant, idp_slug, dry_run_id)
+        .await?;
+    Ok(Json(session.into()))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AuthFlowDto {
     pub id: Uuid,
     pub slug: String,
@@ -2234,4 +2333,20 @@ pub async fn delete_auth_flow(
         .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
     admin.delete_auth_flow(auth.tenant.id, existing.id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SetUserTagsRequest;
+
+    #[test]
+    fn user_tags_request_needs_only_tags() -> Result<(), serde_json::Error> {
+        let request: SetUserTagsRequest =
+            serde_json::from_str(r#"{"tags":{"department":["engineering"]}}"#)?;
+        assert_eq!(
+            request.tags.get("department"),
+            Some(&vec!["engineering".to_owned()])
+        );
+        Ok(())
+    }
 }

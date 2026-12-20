@@ -91,6 +91,7 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
         "DELETE FROM mfa_pending_sessions WHERE ctid IN (SELECT ctid FROM mfa_pending_sessions WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM webauthn_ceremonies WHERE ctid IN (SELECT ctid FROM webauthn_ceremonies WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM federation_auth_states WHERE ctid IN (SELECT ctid FROM federation_auth_states WHERE expires_at < NOW() LIMIT 1000)",
+        "DELETE FROM federation_dry_runs WHERE ctid IN (SELECT ctid FROM federation_dry_runs WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM pushed_authorization_requests WHERE ctid IN (SELECT ctid FROM pushed_authorization_requests WHERE expires_at < NOW() OR consumed_at IS NOT NULL LIMIT 1000)",
     ];
     for sql in tables {

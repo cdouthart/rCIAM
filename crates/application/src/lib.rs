@@ -42,7 +42,9 @@ pub use discovery::{
     DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_acr_values,
     build_oidc_discovery_with_global_scopes,
 };
-pub use federation::{FederationCallbackResult, FederationService};
+pub use federation::{
+    FederationCallbackOutcome, FederationCallbackResult, FederationService, OidcCallbackInput,
+};
 pub use grants::assertion::{JwtBearerGrantHandler, Saml2BearerGrantHandler};
 pub use grants::authorization_code::AuthorizationCodeGrantHandler;
 pub use grants::client_credentials::ClientCredentialsGrantHandler;

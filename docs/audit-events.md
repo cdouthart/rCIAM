@@ -75,6 +75,8 @@ Environment variable overrides (used by `docker-compose.yml`):
 
 When `audit.built_in_consumer_enabled = true`, `rciam-server` spawns `StructuredAuditLogConsumer` in `apps/server/src/workers/mod.rs`. It consumes from `audit.valkey.consumer_group` (`rciam-audit-log`) and emits ordered structured records to the `rciam::audit` tracing target:
 
+The Valkey transport uses a separate connection for blocking reads, so idle reads do not delay audit publishing. Allow two Valkey connections per server instance.
+
 ```json
 {
   "timestamp": "2026-12-13T15:30:00.123Z",

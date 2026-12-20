@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
@@ -11,7 +11,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use rciam_application::{
-    AuthFlowEngine, FederationCallbackResult, FederationService, FlowStepOutcome,
+    AuthFlowEngine, FederationCallbackOutcome, FederationCallbackResult, FederationService,
+    FlowStepOutcome, OidcCallbackInput,
 };
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::values::ids::SessionId;
@@ -21,6 +22,7 @@ use crate::extractors::TenantContext;
 use crate::handlers::auth_ui::{
     FLOW_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, clear_flow_session_cookie, extract_required_tags,
 };
+use crate::templates::TemplateEngine;
 
 #[derive(Debug, Deserialize)]
 pub struct FederationStartQuery {
@@ -31,8 +33,13 @@ pub struct FederationStartQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct OidcCallbackQuery {
-    pub code: String,
-    pub state: String,
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub error_uri: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,14 +132,51 @@ pub async fn oidc_callback(
     TenantContext(tenant): TenantContext,
     State(fed): State<FederationService>,
     State(engine): State<AuthFlowEngine>,
+    State(templates): State<TemplateEngine>,
     Path(params): Path<HashMap<String, String>>,
     jar: CookieJar,
     Query(q): Query<OidcCallbackQuery>,
-) -> Result<(CookieJar, Redirect), AppError> {
-    let result = fed
-        .finish_oidc_login_with_flow(&tenant, idp_slug_from_path(&params), &q.state, &q.code)
+) -> Result<Response, AppError> {
+    let outcome = fed
+        .handle_oidc_callback(
+            &tenant,
+            idp_slug_from_path(&params),
+            OidcCallbackInput {
+                code: q.code,
+                state: q.state,
+                error: q.error,
+                error_description: q.error_description,
+                error_uri: q.error_uri,
+                extra_params: q.extra,
+            },
+        )
         .await?;
-    finish_federation_callback(&tenant, &engine, jar, result).await
+
+    match outcome {
+        FederationCallbackOutcome::Login(result) => {
+            Ok(finish_federation_callback(&tenant, &engine, jar, result)
+                .await?
+                .into_response())
+        }
+        FederationCallbackOutcome::DryRunCompleted {
+            dry_run_id,
+            idp_slug,
+            success,
+            ..
+        } => {
+            let html = templates
+                .render_federation_dry_run_complete(&tenant, &idp_slug, dry_run_id, success)?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                html,
+            )
+                .into_response())
+        }
+    }
 }
 
 /// Initiates upstream SAML 2.0 SP login (`GET /federation/saml/{idp_slug}/login`).
@@ -159,19 +203,45 @@ pub async fn saml_acs(
     TenantContext(tenant): TenantContext,
     State(fed): State<FederationService>,
     State(engine): State<AuthFlowEngine>,
+    State(templates): State<TemplateEngine>,
     Path(params): Path<HashMap<String, String>>,
     jar: CookieJar,
     Form(form): Form<SamlAcsForm>,
-) -> Result<(CookieJar, Redirect), AppError> {
-    let result = fed
-        .finish_saml_login_with_flow(
+) -> Result<Response, AppError> {
+    let outcome = fed
+        .handle_saml_acs(
             &tenant,
             idp_slug_from_path(&params),
             &form.relay_state,
             &form.saml_response,
         )
         .await?;
-    finish_federation_callback(&tenant, &engine, jar, result).await
+
+    match outcome {
+        FederationCallbackOutcome::Login(result) => {
+            Ok(finish_federation_callback(&tenant, &engine, jar, result)
+                .await?
+                .into_response())
+        }
+        FederationCallbackOutcome::DryRunCompleted {
+            dry_run_id,
+            idp_slug,
+            success,
+            ..
+        } => {
+            let html = templates
+                .render_federation_dry_run_complete(&tenant, &idp_slug, dry_run_id, success)?;
+            Ok((
+                StatusCode::OK,
+                [
+                    (CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                html,
+            )
+                .into_response())
+        }
+    }
 }
 
 /// SAML 2.0 Service Provider Metadata XML (`GET /federation/saml/{idp_slug}/metadata`).

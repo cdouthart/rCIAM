@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,8 +39,25 @@ pub struct HttpOidcFederationClient {
 
 #[derive(Default)]
 struct JwksSlot {
-    generation: AtomicU64,
-    value: tokio::sync::Mutex<Option<(Instant, serde_json::Value)>>,
+    state: tokio::sync::RwLock<JwksState>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct JwksState {
+    value: Option<(Instant, serde_json::Value)>,
+    generation: u64,
+    last_kid: Option<Option<String>>,
+    retry_after: Option<Instant>,
+    last_error: Option<String>,
+}
+
+fn jwks_contains(value: &serde_json::Value, kid: Option<&str>) -> bool {
+    value
+        .get("keys")
+        .and_then(|keys| keys.as_array())
+        .and_then(|keys| find_jwk_in_list(keys, kid))
+        .is_some()
 }
 
 type SharedJwksSlot = Arc<JwksSlot>;
@@ -90,40 +106,87 @@ impl HttpOidcFederationClient {
             *accessed = Instant::now();
             Arc::clone(slot)
         };
-        let generation = slot.generation.load(Ordering::Acquire);
-        let mut cached = slot.value.lock().await;
-        if let Some((expires, value)) = cached.as_ref()
-            && *expires > Instant::now()
-            && (slot.generation.load(Ordering::Acquire) != generation
-                || value
-                    .get("keys")
-                    .and_then(|keys| keys.as_array())
-                    .and_then(|keys| find_jwk_in_list(keys, kid))
-                    .is_some())
+        let generation = {
+            let state = slot.state.read().await;
+            if let Some((expires, value)) = &state.value
+                && *expires > Instant::now()
+                && jwks_contains(value, kid)
+            {
+                return Ok(value.clone());
+            }
+            state.generation
+        };
+        let _refresh = tokio::time::timeout(Duration::from_secs(10), slot.refresh.lock())
+            .await
+            .map_err(|_| "upstream JWKS refresh wait timed out".to_owned())?;
         {
-            tracing::debug!(cache = "upstream_jwks", hit = true, "cache lookup");
-            return Ok(value.clone());
+            let state = slot.state.read().await;
+            if let Some((expires, value)) = &state.value
+                && *expires > Instant::now()
+                && jwks_contains(value, kid)
+            {
+                return Ok(value.clone());
+            }
+            if state
+                .retry_after
+                .is_some_and(|until| until > Instant::now())
+                && !(state.generation == generation.wrapping_add(1)
+                    && state.last_error.is_none()
+                    && state
+                        .last_kid
+                        .as_ref()
+                        .is_some_and(|last| last.as_deref() != kid))
+            {
+                if let Some(error) = &state.last_error {
+                    return Err(error.clone());
+                }
+                if let Some((expires, value)) = &state.value
+                    && *expires > Instant::now()
+                {
+                    return Ok(value.clone());
+                }
+                return Err("upstream JWKS refresh temporarily throttled".into());
+            }
         }
 
-        tracing::debug!(cache = "upstream_jwks", hit = false, "cache lookup");
-        let response = self
-            .http
-            .get(uri)
-            .send()
-            .await
-            .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("upstream JWKS request failed: {e}"))?;
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("invalid upstream JWKS JSON: {e}"))?;
-        if !value.get("keys").is_some_and(serde_json::Value::is_array) {
-            return Err("upstream JWKS missing keys array".into());
+        let fetch = async {
+            let response = self
+                .http
+                .get(uri)
+                .send()
+                .await
+                .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?
+                .error_for_status()
+                .map_err(|e| format!("upstream JWKS request failed: {e}"))?;
+            let value: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| format!("invalid upstream JWKS JSON: {e}"))?;
+            if !value.get("keys").is_some_and(serde_json::Value::is_array) {
+                return Err("upstream JWKS missing keys array".into());
+            }
+            Ok(value)
+        };
+        let result: Result<serde_json::Value, String> =
+            tokio::time::timeout(Duration::from_secs(10), fetch)
+                .await
+                .unwrap_or_else(|_| Err("upstream JWKS fetch timed out".into()));
+        let mut state = slot.state.write().await;
+        state.generation = state.generation.wrapping_add(1);
+        state.last_kid = Some(kid.map(str::to_owned));
+        match &result {
+            Ok(value) => {
+                state.value = Some((Instant::now() + Duration::from_secs(30), value.clone()));
+                state.last_error = None;
+                state.retry_after =
+                    (!jwks_contains(value, kid)).then(|| Instant::now() + Duration::from_secs(1));
+            }
+            Err(error) => {
+                state.last_error = Some(error.clone());
+                state.retry_after = Some(Instant::now() + Duration::from_secs(1));
+            }
         }
-        *cached = Some((Instant::now() + Duration::from_secs(30), value.clone()));
-        slot.generation.fetch_add(1, Ordering::Release);
-        Ok(value)
+        result
     }
 
     async fn verify_id_token_signature_only(
@@ -2185,6 +2248,119 @@ mod tests {
             .unwrap();
         assert_eq!(missing.unwrap()["keys"][0]["kid"], "second");
         assert_eq!(concurrent.unwrap()["keys"][0]["kid"], "second");
+        assert_eq!(
+            client
+                .upstream_jwks("issuer", &uri, Some("another-missing"))
+                .await
+                .unwrap()["keys"][0]["kid"],
+            "second"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_keys_remain_available_and_different_waiting_kids_refresh() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut started = Some(started_tx);
+            let mut release = Some(release_rx);
+            for (index, kid) in ["known", "known", "rotated"].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0 && request.len() + read <= 8192);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                if index == 1 {
+                    started.take().unwrap().send(()).unwrap();
+                    release.take().unwrap().await.unwrap();
+                }
+                let body = format!(r#"{{"keys":[{{"kid":"{kid}"}}]}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HttpOidcFederationClient::new();
+        client
+            .upstream_jwks("issuer", &uri, Some("known"))
+            .await
+            .unwrap();
+        let first = tokio::spawn({
+            let client = client.clone();
+            let uri = uri.clone();
+            async move { client.upstream_jwks("issuer", &uri, Some("missing")).await }
+        });
+        started_rx.await.unwrap();
+        let cached = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            client.upstream_jwks("issuer", &uri, Some("known")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cached["keys"][0]["kid"], "known");
+        let rotated = client.upstream_jwks("issuer", &uri, Some("rotated"));
+        tokio::pin!(rotated);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut rotated)
+                .await
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap()["keys"][0]["kid"], "known");
+        assert_eq!(rotated.await.unwrap()["keys"][0]["kid"], "rotated");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_jwks_refresh_is_backed_off_without_blocking_cached_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"keys\":[{\"kid\":\"known\"}]}",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HttpOidcFederationClient::new();
+        client
+            .upstream_jwks("issuer", &uri, Some("known"))
+            .await
+            .unwrap();
+        let first = client
+            .upstream_jwks("issuer", &uri, Some("missing"))
+            .await
+            .unwrap_err();
+        let second = client
+            .upstream_jwks("issuer", &uri, Some("other"))
+            .await
+            .unwrap_err();
+        assert_eq!(first, second);
+        assert_eq!(
+            client
+                .upstream_jwks("issuer", &uri, Some("known"))
+                .await
+                .unwrap()["keys"][0]["kid"],
+            "known"
+        );
         server.await.unwrap();
     }
 

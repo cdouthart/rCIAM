@@ -123,6 +123,7 @@ fn build_router(state: BffState) -> Router {
     let index_html = format!("{}/index.html", ui_dir.trim_end_matches('/'));
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/console") }))
+        .route("/healthz", get(|| async { StatusCode::OK }))
         .route_service("/console", ServeFile::new(&index_html))
         .route_service("/console/", ServeFile::new(&index_html))
         .route("/bff/login", get(bff_login))
@@ -940,6 +941,21 @@ mod tests {
         let (verifier, challenge) = generate_pkce_pair();
         assert_eq!(verifier.len(), 64);
         assert_eq!(challenge.len(), 43);
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_process_liveness() {
+        let app = build_router(test_bff_state("http://127.0.0.1:8080".into()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

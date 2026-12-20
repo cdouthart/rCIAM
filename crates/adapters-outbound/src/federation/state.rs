@@ -140,7 +140,7 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
             .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(format!("state fence setup failed: {e}")))?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
+        sqlx::query("SET LOCAL statement_timeout = '0'")
             .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(format!("state fence setup failed: {e}")))?;
@@ -167,8 +167,9 @@ impl FederationStateRepository for ValkeyFederationStateRepository {
         if result.rows_affected() != 1 {
             return Ok(None);
         }
-        tx.commit()
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.commit())
             .await
+            .map_err(|_| DomainError::Internal("state fence commit timed out".into()))?
             .map_err(|e| DomainError::Internal(format!("state fence commit failed: {e}")))?;
         Ok((record.expires_at > Utc::now()).then_some(record))
     }

@@ -67,6 +67,11 @@ cannot be maintained, keep federation traffic disabled until state has been
 invalidated. Alert on capacity, evictions, fence errors, replication/quorum loss,
 database pool waits and dropped audit events.
 
+Do not enable the Valkey state backend in production yet. PostgreSQL can report
+a successful COMMIT after an operator cancels its synchronous replication wait;
+SQLx logs the resulting warning without exposing it to this application. The
+application cannot currently distinguish that outcome from a durable commit.
+
 The HPA permits six server replicas with 20 database connections each; reserve
 at least 120 connections plus maintenance, operator and administrative capacity,
 or reduce these limits. Each server also holds a PostgreSQL LISTEN connection.

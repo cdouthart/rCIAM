@@ -849,6 +849,9 @@ mod tests {
         async fn upsert(&self, _: &User) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn update_user(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn update_password(
             &self,
             _: TenantId,
@@ -880,11 +883,25 @@ mod tests {
         async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
             Ok(vec![])
         }
+        async fn count_group_members(
+            &self,
+            _: TenantId,
+        ) -> Result<HashMap<GroupId, usize>, DomainError> {
+            Ok(HashMap::new())
+        }
         async fn set_user_groups(
             &self,
             _: TenantId,
             _: UserId,
             _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _: TenantId,
+            _: GroupId,
+            _: &[UserId],
         ) -> Result<(), DomainError> {
             Ok(())
         }

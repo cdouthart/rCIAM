@@ -188,6 +188,42 @@ impl UserRepository for PostgresUserRepository {
         Ok(())
     }
 
+    async fn update_user(&self, user: &User) -> Result<(), DomainError> {
+        let tags_json = serde_json::to_value(&user.tags)
+            .map_err(|e| DomainError::Internal(format!("serialize user tags: {e}")))?;
+        sqlx::query(
+            "UPDATE users SET \
+               email = $3, \
+               email_verified = $4, \
+               display_name = $5, \
+               password_hash = $6, \
+               attributes = $7, \
+               tags = $8, \
+               enabled = $9, \
+               updated_at = $10 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(user.tenant_id.as_uuid())
+        .bind(user.id.as_uuid())
+        .bind(user.email.as_str())
+        .bind(user.email_verified)
+        .bind(&user.display_name)
+        .bind(
+            user.password_hash
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        )
+        .bind(serde_json::Value::Object(user.attributes.clone()))
+        .bind(tags_json)
+        .bind(user.enabled)
+        .bind(user.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
     async fn mark_email_verified(
         &self,
         tenant_id: TenantId,
@@ -297,6 +333,28 @@ impl UserRepository for PostgresUserRepository {
         Ok(rows.into_iter().map(Group::from).collect())
     }
 
+    async fn count_group_members(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<HashMap<GroupId, usize>, DomainError> {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT group_id, COUNT(*)::bigint \
+             FROM user_groups \
+             WHERE tenant_id = $1 \
+             GROUP BY group_id",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        let mut map = HashMap::with_capacity(rows.len());
+        for (group_id, count) in rows {
+            map.insert(GroupId::from_uuid(group_id), count.max(0) as usize);
+        }
+        Ok(map)
+    }
+
     async fn upsert_group(&self, group: &Group) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO groups (id, tenant_id, name, description, created_at) \
@@ -343,6 +401,44 @@ impl UserRepository for PostgresUserRepository {
             .bind(tenant_id.as_uuid())
             .bind(user_id.as_uuid())
             .bind(gid.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        Ok(())
+    }
+
+    async fn set_group_members(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+        user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        sqlx::query("DELETE FROM user_groups WHERE tenant_id = $1 AND group_id = $2")
+            .bind(tenant_id.as_uuid())
+            .bind(group_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        for uid in user_ids {
+            sqlx::query(
+                "INSERT INTO user_groups (tenant_id, user_id, group_id) VALUES ($1, $2, $3) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(uid.as_uuid())
+            .bind(group_id.as_uuid())
             .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;

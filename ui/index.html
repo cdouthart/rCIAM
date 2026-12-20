@@ -171,12 +171,13 @@
                   <th>Name</th>
                   <th>Type</th>
                   <th>Auth Method</th>
+                  <th>Auth Flow</th>
                   <th>Grants</th>
                   <th>Scopes</th>
                   <th>Resources</th>
                   <th>Redirect URIs</th>
                   <th>Status / Flags</th>
-                  <th>Actions</th>
+                  <th class="actions-col">Actions</th>
                 </tr>
               </thead>
               <tbody id="clientsTable"></tbody>
@@ -353,6 +354,47 @@
           </div>
         </section>
 
+        <!-- User Details -->
+        <section id="view-user-detail" class="view" style="display:none;">
+          <div class="view-header">
+            <div>
+              <button class="btn btn-secondary btn-sm" onclick="switchView('users')" style="margin-bottom:0.5rem;">&larr; Back to Users</button>
+              <h2 id="udTitle" style="margin:0;">User Details</h2>
+              <p class="subtitle" id="udSubtitle" style="margin:0.2rem 0 0;"></p>
+            </div>
+            <div class="toolbar">
+              <button class="btn btn-secondary" id="udManageTagsBtn" onclick="openCurrentUserTags()">Tags</button>
+              <button class="btn" id="udEditBtn" onclick="openCurrentUserEdit()">Edit User</button>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div class="card">
+              <div class="card-section-header">
+                <h3>Profile &amp; Status</h3>
+                <div id="udBadges" style="display:flex; gap:0.4rem;"></div>
+              </div>
+              <dl id="udCoreFields" class="kv-grid"></dl>
+              <h4 style="margin:1.25rem 0 0.6rem;">OIDC <code>profile</code> Scope Attributes</h4>
+              <dl id="udProfileAttrs" class="kv-grid"></dl>
+              <h4 style="margin:1.25rem 0 0.6rem;">Custom Attributes</h4>
+              <div id="udCustomAttrs"></div>
+              <h4 style="margin:1.25rem 0 0.6rem;">Tags</h4>
+              <div id="udTags"></div>
+            </div>
+            <div class="card">
+              <div class="card-section-header">
+                <h3>Group Memberships <span id="udGroupCount" class="badge badge-slate">0</span></h3>
+                <button class="btn btn-secondary btn-sm" onclick="openCurrentUserGroups()">Manage Checklist</button>
+              </div>
+              <div id="udGroupChips" class="chip-list" style="margin-bottom:1rem;"></div>
+              <div class="add-member-row">
+                <select id="udAddGroupSelect" aria-label="Select group to add"></select>
+                <button class="btn btn-sm" onclick="addCurrentUserToSelectedGroup()">Add to Group</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- Active User Sessions -->
         <section id="view-sessions" class="view" style="display:none;">
           <div class="view-header">
@@ -524,10 +566,57 @@
                 <tr>
                   <th>Name</th>
                   <th>Description</th>
+                  <th>Members</th>
                   <th>Group ID</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="groupsTable"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Group Details -->
+        <section id="view-group-detail" class="view" style="display:none;">
+          <div class="view-header">
+            <div>
+              <button class="btn btn-secondary btn-sm" onclick="switchView('groups')" style="margin-bottom:0.5rem;">&larr; Back to Groups</button>
+              <h2 id="gdTitle" style="margin:0;">Group Details</h2>
+              <p class="subtitle" id="gdSubtitle" style="margin:0.2rem 0 0;"></p>
+            </div>
+            <div class="toolbar">
+              <span id="gdMemberCountBadge" class="badge badge-blue">0 members</span>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom:1rem;">
+            <dl id="gdMeta" class="kv-grid"></dl>
+          </div>
+          <div class="card" style="margin-bottom:1rem;">
+            <div class="card-section-header">
+              <h3>Add Users to Group</h3>
+              <input id="gdUserSearch" class="search-input" type="text" placeholder="Filter available users..."
+                oninput="renderGroupDetailAvailableUsers()" />
+            </div>
+            <div id="gdAvailableUsers" class="checkbox-grid" style="margin-bottom:0.85rem;"></div>
+            <div style="display:flex; justify-content:flex-end;">
+              <button class="btn btn-sm" onclick="addSelectedUsersToCurrentGroup()">Add Selected Users</button>
+            </div>
+          </div>
+          <div class="card table-wrap">
+            <div class="card-section-header" style="padding:0 0 0.75rem;">
+              <h3>Current Members</h3>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Display Name</th>
+                  <th>Status</th>
+                  <th>User ID</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="gdMembersTable"></tbody>
             </table>
           </div>
         </section>
@@ -1445,6 +1534,10 @@
         placeholder="http://localhost:3000/callback"></textarea>
       <label>Allowed Scopes (space-delimited)</label><input id="cScopes" type="text"
         value="openid profile email offline_access" />
+      <label for="cAuthFlowSlug">Authentication Flow</label>
+      <select id="cAuthFlowSlug">
+        <option value="">Inherit Tenant Default</option>
+      </select>
       <details class="advanced-settings" style="margin-top:1rem;">
         <summary>Advanced OAuth, resource, and agentic settings</summary>
         <div class="advanced-settings-body">
@@ -1468,10 +1561,6 @@
       <label>Token Contract (optional)</label>
       <select id="cTokenContract">
         <option value="">Default (Tenant / Global)</option>
-      </select>
-      <label>Authentication Flow Override (optional)</label>
-      <select id="cAuthFlowSlug">
-        <option value="">Inherit Tenant Default</option>
       </select>
       <label>Allowed Grants</label>
       <div id="cGrantsGrid" class="checkbox-grid"></div>
@@ -1514,20 +1603,63 @@
     </div>
   </div>
 
-  <!-- User Modal -->
+  <!-- User Modal (Create / Edit) -->
   <div id="userModal" class="modal-backdrop">
-    <div class="modal">
+    <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>Create Local User</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('userModal')">✕</button>
+        <h3 id="userModalTitle">Create Local User</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('userModal')">✕</button>
       </div>
-      <label>Email</label><input id="uEmail" type="email" placeholder="bob@example.com" />
-      <label>Display Name</label><input id="uName" type="text" placeholder="Bob User" />
-      <label>Password</label><input id="uPass" type="password" placeholder="Min 8 characters" />
-      <label>Tags (key=val1,val2 per line)</label><textarea id="uTags" rows="2"
-        placeholder="siteId=site1,site2"></textarea>
+      <div class="form-grid">
+        <div class="field">
+          <label for="uEmail">Email</label>
+          <input id="uEmail" type="email" placeholder="bob@example.com" />
+        </div>
+        <div class="field">
+          <label for="uName">Display Name</label>
+          <input id="uName" type="text" placeholder="Bob User" />
+        </div>
+        <div class="field">
+          <label for="uPass">Password</label>
+          <input id="uPass" type="password" placeholder="Min 8 characters" />
+        </div>
+        <div class="field" style="display:flex; gap:1.25rem; align-items:center; padding-top:1.45rem;">
+          <label class="checkbox-item" style="margin:0;">
+            <input id="uEmailVerified" type="checkbox" checked /> Email Verified
+          </label>
+          <label class="checkbox-item" style="margin:0;">
+            <input id="uEnabled" type="checkbox" checked /> Account Enabled
+          </label>
+        </div>
+      </div>
+
+      <h4 class="modal-section-title">OIDC <code>profile</code> Scope Attributes</h4>
+      <div class="form-grid">
+        <div class="field"><label for="uAttr_given_name">Given Name</label><input id="uAttr_given_name" type="text" placeholder="Bob" /></div>
+        <div class="field"><label for="uAttr_family_name">Family Name</label><input id="uAttr_family_name" type="text" placeholder="Smith" /></div>
+        <div class="field"><label for="uAttr_middle_name">Middle Name</label><input id="uAttr_middle_name" type="text" placeholder="Lee" /></div>
+        <div class="field"><label for="uAttr_nickname">Nickname</label><input id="uAttr_nickname" type="text" placeholder="Bobby" /></div>
+        <div class="field"><label for="uAttr_preferred_username">Preferred Username</label><input id="uAttr_preferred_username" type="text" placeholder="bsmith" /></div>
+        <div class="field"><label for="uAttr_profile">Profile URL</label><input id="uAttr_profile" type="text" placeholder="https://example.com/bob" /></div>
+        <div class="field"><label for="uAttr_picture">Picture URL</label><input id="uAttr_picture" type="text" placeholder="https://example.com/bob.png" /></div>
+        <div class="field"><label for="uAttr_website">Website</label><input id="uAttr_website" type="text" placeholder="https://bob.example.com" /></div>
+        <div class="field"><label for="uAttr_gender">Gender</label><input id="uAttr_gender" type="text" placeholder="Optional" /></div>
+        <div class="field"><label for="uAttr_birthdate">Birthdate</label><input id="uAttr_birthdate" type="text" placeholder="YYYY-MM-DD" /></div>
+        <div class="field"><label for="uAttr_zoneinfo">Timezone (zoneinfo)</label><input id="uAttr_zoneinfo" type="text" placeholder="America/New_York" /></div>
+        <div class="field"><label for="uAttr_locale">Locale</label><input id="uAttr_locale" type="text" placeholder="en-US" /></div>
+      </div>
+
+      <h4 class="modal-section-title">Custom Attributes &amp; Tags</h4>
+      <div class="field">
+        <label for="uCustomAttributes">Custom Attributes (JSON object)</label>
+        <textarea id="uCustomAttributes" rows="3" placeholder='{"department": "engineering", "employee_id": "E-1042"}'></textarea>
+      </div>
+      <div class="field" style="margin-top:0.65rem;">
+        <label for="uTags">Tags (key=val1,val2 per line)</label>
+        <textarea id="uTags" rows="2" placeholder="siteId=site1,site2"></textarea>
+      </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('userModal')">Cancel</button>
-        <button class="btn" onclick="submitUser()">Create User</button>
+        <button id="userModalSubmitBtn" class="btn" onclick="submitUser()">Create User</button>
       </div>
     </div>
   </div>

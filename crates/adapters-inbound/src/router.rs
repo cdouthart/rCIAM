@@ -89,6 +89,8 @@ impl Modify for SecurityAddon {
         admin::upsert_client,
         admin::list_users,
         admin::create_user,
+        admin::get_user,
+        admin::update_user,
         admin::list_sessions,
         admin::revoke_session,
         admin::extend_session,
@@ -96,6 +98,7 @@ impl Modify for SecurityAddon {
         admin::set_user_tags,
         admin::list_groups,
         admin::upsert_group,
+        admin::set_group_members,
         admin::list_keys,
         admin::generate_key,
         admin::deactivate_key,
@@ -364,6 +367,10 @@ where
             get(admin::list_users).post(admin::create_user),
         )
         .route(
+            "/admin/users/{user_id}",
+            get(admin::get_user).put(admin::update_user),
+        )
+        .route(
             "/admin/users/{user_id}/groups",
             axum::routing::put(admin::set_user_groups),
         )
@@ -383,6 +390,10 @@ where
         .route(
             "/admin/groups",
             get(admin::list_groups).post(admin::upsert_group),
+        )
+        .route(
+            "/admin/groups/{group_id}/members",
+            axum::routing::put(admin::set_group_members),
         )
         .route("/admin/keys", get(admin::list_keys))
         .route("/admin/keys/generate", post(admin::generate_key))
@@ -581,6 +592,10 @@ where
             get(admin::list_users).post(admin::create_user),
         )
         .route(
+            "/t/{tenant_slug}/admin/users/{user_id}",
+            get(admin::get_user).put(admin::update_user),
+        )
+        .route(
             "/t/{tenant_slug}/admin/users/{user_id}/groups",
             axum::routing::put(admin::set_user_groups),
         )
@@ -600,6 +615,10 @@ where
         .route(
             "/t/{tenant_slug}/admin/groups",
             get(admin::list_groups).post(admin::upsert_group),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/groups/{group_id}/members",
+            axum::routing::put(admin::set_group_members),
         )
         .route("/t/{tenant_slug}/admin/keys", get(admin::list_keys))
         .route(
@@ -1281,6 +1300,15 @@ mod tests {
             self.users.write().await.push(user.clone());
             Ok(())
         }
+        async fn update_user(&self, user: &User) -> Result<(), DomainError> {
+            for u in self.users.write().await.iter_mut() {
+                if u.tenant_id == user.tenant_id && u.id == user.id {
+                    *u = user.clone();
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
         async fn update_password(
             &self,
             tenant_id: TenantId,
@@ -1360,6 +1388,20 @@ mod tests {
                 .cloned()
                 .collect())
         }
+        async fn count_group_members(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<HashMap<GroupId, usize>, DomainError> {
+            let mut counts: HashMap<GroupId, usize> = HashMap::new();
+            for ((tid, _uid), gids) in self.memberships.read().await.iter() {
+                if *tid == tenant_id {
+                    for gid in gids {
+                        *counts.entry(*gid).or_insert(0) += 1;
+                    }
+                }
+            }
+            Ok(counts)
+        }
         async fn upsert_group(&self, group: &Group) -> Result<(), DomainError> {
             let mut guard = self.groups.write().await;
             guard.retain(|g| !(g.tenant_id == group.tenant_id && g.name == group.name));
@@ -1376,6 +1418,28 @@ mod tests {
                 .write()
                 .await
                 .insert((tenant_id, user_id), group_ids.to_vec());
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            tenant_id: TenantId,
+            group_id: GroupId,
+            user_ids: &[UserId],
+        ) -> Result<(), DomainError> {
+            let target_users: std::collections::HashSet<UserId> =
+                user_ids.iter().copied().collect();
+            let mut memberships = self.memberships.write().await;
+            for ((tid, _uid), gids) in memberships.iter_mut() {
+                if *tid == tenant_id {
+                    gids.retain(|g| *g != group_id);
+                }
+            }
+            for uid in target_users {
+                let entry = memberships.entry((tenant_id, uid)).or_default();
+                if !entry.contains(&group_id) {
+                    entry.push(group_id);
+                }
+            }
             Ok(())
         }
     }
@@ -9182,5 +9246,136 @@ tenants:
         )
         .unwrap();
         assert_eq!(users_after.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_client_upsert_persists_preserves_and_clears_auth_flow_slug() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. Create client with explicit auth_flow_slug
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "flow-override-app",
+                            "name": "Flow Override App",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "redirect_uris": ["https://app.example.com/cb"],
+                            "allowed_grants": ["authorization_code"],
+                            "allowed_scopes": "openid profile",
+                            "auth_flow_slug": "local-mfa-required",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let fetch_client = || async {
+            let list_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/t/dev/admin/clients")
+                        .header(AUTHORIZATION, &admin_bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(list_res.status(), StatusCode::OK);
+            let clients: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(list_res.into_body(), 65_536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            clients
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == "flow-override-app")
+                .cloned()
+                .unwrap()
+        };
+
+        let c1 = fetch_client().await;
+        assert_eq!(c1["auth_flow_slug"], "local-mfa-required");
+
+        // 2. Updating without auth_flow_slug preserves existing value
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "flow-override-app",
+                            "name": "Flow Override App Updated",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "redirect_uris": ["https://app.example.com/cb"],
+                            "allowed_grants": ["authorization_code"],
+                            "allowed_scopes": "openid profile",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let c2 = fetch_client().await;
+        assert_eq!(c2["name"], "Flow Override App Updated");
+        assert_eq!(c2["auth_flow_slug"], "local-mfa-required");
+
+        // 3. Updating with empty string clears auth_flow_slug back to null
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "flow-override-app",
+                            "name": "Flow Override App Updated",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "redirect_uris": ["https://app.example.com/cb"],
+                            "allowed_grants": ["authorization_code"],
+                            "allowed_scopes": "openid profile",
+                            "auth_flow_slug": "",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let c3 = fetch_client().await;
+        assert!(c3["auth_flow_slug"].is_null());
     }
 }

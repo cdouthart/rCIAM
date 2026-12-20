@@ -20,7 +20,10 @@ const state = {
   selectedUserIds: new Set(),
   sessions: [],
   groups: [],
+  editingUserId: null,
   editingUserGroupsId: null,
+  selectedDetailUserId: null,
+  selectedDetailGroupId: null,
   keys: [],
   idps: [],
   authFlows: [],
@@ -373,7 +376,66 @@ function editTenant(slug) {
   const found = state.tenants.find((t) => t.slug === slug);
   if (found) openTenantModal(found);
 }
-function openUserModal() { openModal("userModal"); }
+const OIDC_PROFILE_ATTRIBUTE_KEYS = [
+  "given_name",
+  "family_name",
+  "middle_name",
+  "nickname",
+  "preferred_username",
+  "profile",
+  "picture",
+  "website",
+  "gender",
+  "birthdate",
+  "zoneinfo",
+  "locale",
+];
+
+function openUserModal(userId = null) {
+  const user = userId ? state.users.find((u) => u.id === userId) : null;
+  state.editingUserId = user ? user.id : null;
+  const titleEl = document.getElementById("userModalTitle");
+  const submitEl = document.getElementById("userModalSubmitBtn");
+  const passEl = document.getElementById("uPass");
+  if (user) {
+    titleEl.textContent = "Edit User";
+    submitEl.textContent = "Save Changes";
+    passEl.placeholder = "Leave blank to keep current password";
+    document.getElementById("uEmail").value = user.email || "";
+    document.getElementById("uName").value = user.display_name || "";
+    passEl.value = "";
+    document.getElementById("uEmailVerified").checked = Boolean(user.email_verified);
+    document.getElementById("uEnabled").checked = Boolean(user.enabled);
+    document.getElementById("uTags").value = formatTags(user.tags);
+    const attrs = user.attributes && typeof user.attributes === "object" ? user.attributes : {};
+    for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
+      const el = document.getElementById(`uAttr_${key}`);
+      if (el) el.value = attrs[key] != null ? String(attrs[key]) : "";
+    }
+    const customAttrs = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!OIDC_PROFILE_ATTRIBUTE_KEYS.includes(k)) customAttrs[k] = v;
+    }
+    document.getElementById("uCustomAttributes").value =
+      Object.keys(customAttrs).length ? JSON.stringify(customAttrs, null, 2) : "";
+  } else {
+    titleEl.textContent = "Create Local User";
+    submitEl.textContent = "Create User";
+    passEl.placeholder = "Min 8 characters";
+    document.getElementById("uEmail").value = "";
+    document.getElementById("uName").value = "";
+    passEl.value = "";
+    document.getElementById("uEmailVerified").checked = true;
+    document.getElementById("uEnabled").checked = true;
+    document.getElementById("uTags").value = "";
+    for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
+      const el = document.getElementById(`uAttr_${key}`);
+      if (el) el.value = "";
+    }
+    document.getElementById("uCustomAttributes").value = "";
+  }
+  openModal("userModal");
+}
 
 function openClientModal(existing = null) {
   document.getElementById("clientModalTitle").textContent = existing
@@ -677,8 +739,10 @@ async function refreshAll() {
   renderClients();
   renderResources();
   renderUsers();
+  renderUserDetail();
   renderSessions();
   renderGroups();
+  renderGroupDetail();
   renderKeys();
   renderIdps();
   renderAuthFlows();
@@ -766,18 +830,22 @@ function renderClients() {
     if (c.obo_policy && ((c.obo_policy.allowed_subject_clients || []).length || (c.obo_policy.allowed_audiences || []).length)) {
       flags.push('<span class="badge badge-slate">OBO</span>');
     }
+    const authFlowLabel = c.auth_flow_slug
+      ? `<span class="badge badge-blue">${esc(c.auth_flow_slug)}</span>`
+      : `<span class="badge badge-slate">Tenant default</span>`;
     return `
     <tr>
-      <td><code>${c.id}</code></td>
-      <td>${c.name}</td>
-      <td><span class="badge ${c.kind === "confidential" ? "badge-amber" : "badge-blue"}">${c.kind}</span></td>
+      <td><code>${esc(c.id)}</code></td>
+      <td>${esc(c.name)}</td>
+      <td><span class="badge ${c.kind === "confidential" ? "badge-amber" : "badge-blue"}">${esc(c.kind)}</span></td>
       <td>${authDetail}</td>
-      <td>${c.allowed_grants.map((g) => `<code>${g.replace("urn:ietf:params:oauth:grant-type:", "")}</code>`).join(" ")}</td>
-      <td><code>${c.allowed_scopes || "-"}</code></td>
+      <td>${authFlowLabel}</td>
+      <td>${c.allowed_grants.map((g) => `<code>${esc(g.replace("urn:ietf:params:oauth:grant-type:", ""))}</code>`).join(" ")}</td>
+      <td><code>${esc(c.allowed_scopes || "-")}</code></td>
       <td>${resources}</td>
-      <td>${c.redirect_uris.map((u) => `<div><code>${u}</code></div>`).join("") || "-"}</td>
+      <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
       <td>${flags.join(" ")}</td>
-      <td><button class="btn btn-secondary btn-sm" onclick="editClient('${c.id}')">Edit</button></td>
+      <td class="actions-col"><button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
     </tr>
   `;
   }).join("");
@@ -818,20 +886,117 @@ function renderUsers() {
     <tr>
       <td><input type="checkbox" aria-label="Select ${esc(u.email)}"
         ${state.selectedUserIds.has(u.id) ? "checked" : ""}
-        onchange="toggleSelectedUser('${u.id}', this.checked)" /></td>
-      <td>${u.email}</td>
-      <td>${u.display_name || "-"}</td>
-      <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${g}</span>`).join("") || "-"}</td>
+        onchange="toggleSelectedUser('${esc(u.id)}', this.checked)" /></td>
+      <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
+      <td>${esc(u.display_name || "-")}</td>
+      <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${esc(g)}</span>`).join("") || "-"}</td>
       <td>${renderTagBadges(u.tags)}</td>
       <td><span class="badge ${u.email_verified ? "badge-green" : "badge-amber"}">${u.email_verified ? "Verified" : "Pending"}</span></td>
       <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
-      <td><code>${u.id}</code></td>
+      <td><code>${esc(u.id)}</code></td>
       <td>
-        <button class="btn btn-secondary btn-sm" onclick="openUserGroupsModal('${u.id}')">Groups</button>
-        <button class="btn btn-secondary btn-sm" onclick="openUserTagsModal('${u.id}')">Tags</button>
+        <button class="btn btn-secondary btn-sm" onclick="openUserModal('${esc(u.id)}')">Edit</button>
+        <button class="btn btn-secondary btn-sm" onclick="openUserGroupsModal('${esc(u.id)}')">Groups</button>
+        <button class="btn btn-secondary btn-sm" onclick="openUserTagsModal('${esc(u.id)}')">Tags</button>
       </td>
     </tr>
   `).join("");
+}
+
+function openUserDetail(userId) {
+  state.selectedDetailUserId = userId;
+  renderUserDetail();
+  switchView("user-detail");
+}
+
+function openCurrentUserEdit() {
+  if (state.selectedDetailUserId) openUserModal(state.selectedDetailUserId);
+}
+
+function openCurrentUserTags() {
+  if (state.selectedDetailUserId) openUserTagsModal(state.selectedDetailUserId);
+}
+
+function openCurrentUserGroups() {
+  if (state.selectedDetailUserId) openUserGroupsModal(state.selectedDetailUserId);
+}
+
+function renderUserDetail() {
+  if (!state.selectedDetailUserId) return;
+  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
+  if (!user) return;
+  document.getElementById("udTitle").textContent = user.display_name || user.email;
+  document.getElementById("udSubtitle").textContent = user.email;
+  document.getElementById("udBadges").innerHTML = `
+    <span class="badge ${user.email_verified ? "badge-green" : "badge-amber"}">${user.email_verified ? "Email Verified" : "Email Pending"}</span>
+    <span class="badge ${user.enabled ? "badge-green" : "badge-slate"}">${user.enabled ? "Active" : "Disabled"}</span>
+  `;
+  document.getElementById("udCoreFields").innerHTML = `
+    <dt>User ID</dt><dd><code>${esc(user.id)}</code></dd>
+    <dt>Email</dt><dd>${esc(user.email)}</dd>
+    <dt>Email Verified</dt><dd>${user.email_verified ? "Yes" : "No"}</dd>
+    <dt>Display Name (name)</dt><dd>${esc(user.display_name || "—")}</dd>
+    <dt>Account Enabled</dt><dd>${user.enabled ? "Yes" : "No"}</dd>
+  `;
+  const attrs = user.attributes && typeof user.attributes === "object" ? user.attributes : {};
+  document.getElementById("udProfileAttrs").innerHTML = OIDC_PROFILE_ATTRIBUTE_KEYS
+    .map((k) => `<dt>${esc(k)}</dt><dd>${attrs[k] != null && attrs[k] !== "" ? esc(String(attrs[k])) : "—"}</dd>`)
+    .join("");
+  const customEntries = Object.entries(attrs).filter(([k]) => !OIDC_PROFILE_ATTRIBUTE_KEYS.includes(k));
+  document.getElementById("udCustomAttrs").innerHTML = customEntries.length
+    ? `<dl class="kv-grid">${customEntries.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</dd>`).join("")}</dl>`
+    : `<span class="subtitle">No custom attributes set.</span>`;
+  document.getElementById("udTags").innerHTML = renderTagBadges(user.tags);
+
+  const memberGroupIds = new Set(user.group_ids || []);
+  const memberGroups = state.groups.filter((g) => memberGroupIds.has(g.id));
+  document.getElementById("udGroupCount").textContent = String(memberGroups.length);
+  document.getElementById("udGroupChips").innerHTML = memberGroups.length
+    ? memberGroups.map((g) => `
+      <span class="chip-item">
+        <button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button>
+        <button type="button" class="chip-remove" title="Remove from ${esc(g.name)}" aria-label="Remove from ${esc(g.name)}"
+          onclick="removeCurrentUserFromGroup('${esc(g.id)}')">&times;</button>
+      </span>
+    `).join("")
+    : `<span class="subtitle">Not a member of any groups yet.</span>`;
+
+  const availableGroups = state.groups.filter((g) => !memberGroupIds.has(g.id));
+  const selectEl = document.getElementById("udAddGroupSelect");
+  if (!availableGroups.length) {
+    selectEl.innerHTML = `<option value="">${state.groups.length ? "User belongs to all groups" : "No groups defined"}</option>`;
+    selectEl.disabled = true;
+  } else {
+    selectEl.disabled = false;
+    selectEl.innerHTML = availableGroups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("");
+  }
+}
+
+async function addCurrentUserToSelectedGroup() {
+  if (!state.selectedDetailUserId) return;
+  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
+  const groupId = document.getElementById("udAddGroupSelect").value;
+  if (!user || !groupId) return;
+  const nextGroupIds = Array.from(new Set([...(user.group_ids || []), groupId]));
+  await api(`/users/${encodeURIComponent(user.id)}/groups`, {
+    method: "PUT",
+    body: JSON.stringify({ group_ids: nextGroupIds }),
+  });
+  toast("User added to group.");
+  await refreshAll();
+}
+
+async function removeCurrentUserFromGroup(groupId) {
+  if (!state.selectedDetailUserId) return;
+  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
+  if (!user) return;
+  const nextGroupIds = (user.group_ids || []).filter((id) => id !== groupId);
+  await api(`/users/${encodeURIComponent(user.id)}/groups`, {
+    method: "PUT",
+    body: JSON.stringify({ group_ids: nextGroupIds }),
+  });
+  toast("User removed from group.");
+  await refreshAll();
 }
 
 function toggleSelectedUser(userId, selected) {
@@ -900,13 +1065,115 @@ async function submitUserTags() {
 }
 
 function renderGroups() {
-  document.getElementById("groupsTable").innerHTML = state.groups.map((g) => `
+  document.getElementById("groupsTable").innerHTML = state.groups.map((g) => {
+    const count = typeof g.member_count === "number"
+      ? g.member_count
+      : state.users.filter((u) => (u.group_ids || []).includes(g.id)).length;
+    return `
     <tr>
-      <td><strong>${g.name}</strong></td>
-      <td>${g.description || "-"}</td>
-      <td><code>${g.id}</code></td>
+      <td><button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button></td>
+      <td>${esc(g.description || "-")}</td>
+      <td><span class="badge badge-blue">${count}</span></td>
+      <td><code>${esc(g.id)}</code></td>
+      <td><button class="btn btn-secondary btn-sm" onclick="openGroupDetail('${esc(g.id)}')">Details</button></td>
     </tr>
+  `;
+  }).join("");
+}
+
+function openGroupDetail(groupId) {
+  state.selectedDetailGroupId = groupId;
+  const searchEl = document.getElementById("gdUserSearch");
+  if (searchEl) searchEl.value = "";
+  renderGroupDetail();
+  switchView("group-detail");
+}
+
+function renderGroupDetail() {
+  if (!state.selectedDetailGroupId) return;
+  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
+  if (!group) return;
+  const members = state.users.filter((u) => (u.group_ids || []).includes(group.id));
+  document.getElementById("gdTitle").textContent = group.name;
+  document.getElementById("gdSubtitle").textContent = group.description || "No description";
+  document.getElementById("gdMemberCountBadge").textContent = `${members.length} member${members.length === 1 ? "" : "s"}`;
+  document.getElementById("gdMeta").innerHTML = `
+    <dt>Group ID</dt><dd><code>${esc(group.id)}</code></dd>
+    <dt>Name</dt><dd>${esc(group.name)}</dd>
+    <dt>Description</dt><dd>${esc(group.description || "—")}</dd>
+    <dt>Members</dt><dd>${members.length}</dd>
+  `;
+  document.getElementById("gdMembersTable").innerHTML = members.length
+    ? members.map((u) => `
+      <tr>
+        <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
+        <td>${esc(u.display_name || "-")}</td>
+        <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
+        <td><code>${esc(u.id)}</code></td>
+        <td>
+          <button class="btn btn-secondary btn-sm" onclick="openUserDetail('${esc(u.id)}')">View</button>
+          <button class="btn btn-secondary btn-sm" onclick="removeUserFromCurrentGroup('${esc(u.id)}')">Remove</button>
+        </td>
+      </tr>
+    `).join("")
+    : `<tr><td colspan="5" class="subtitle" style="text-align:center;">No users in this group yet.</td></tr>`;
+  renderGroupDetailAvailableUsers();
+}
+
+function renderGroupDetailAvailableUsers() {
+  if (!state.selectedDetailGroupId) return;
+  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
+  if (!group) return;
+  const q = (document.getElementById("gdUserSearch")?.value || "").toLowerCase();
+  const available = state.users.filter((u) =>
+    !(u.group_ids || []).includes(group.id) &&
+    (u.email.toLowerCase().includes(q) || (u.display_name || "").toLowerCase().includes(q))
+  );
+  const container = document.getElementById("gdAvailableUsers");
+  if (!available.length) {
+    container.innerHTML = `<span class="subtitle">${q ? "No matching users available to add." : "All tenant users are already members of this group."}</span>`;
+    return;
+  }
+  container.innerHTML = available.map((u) => `
+    <label class="checkbox-item">
+      <input type="checkbox" value="${esc(u.id)}" />
+      <span>${esc(u.email)}${u.display_name ? ` <span class="subtitle">(${esc(u.display_name)})</span>` : ""}</span>
+    </label>
   `).join("");
+}
+
+async function addSelectedUsersToCurrentGroup() {
+  if (!state.selectedDetailGroupId) return;
+  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
+  if (!group) return;
+  const selectedIds = Array.from(document.querySelectorAll("#gdAvailableUsers input[type=checkbox]:checked")).map((cb) => cb.value);
+  if (!selectedIds.length) {
+    toast("Select at least one user to add.", true);
+    return;
+  }
+  const existingIds = state.users.filter((u) => (u.group_ids || []).includes(group.id)).map((u) => u.id);
+  const nextUserIds = Array.from(new Set([...existingIds, ...selectedIds]));
+  await api(`/groups/${encodeURIComponent(group.id)}/members`, {
+    method: "PUT",
+    body: JSON.stringify({ user_ids: nextUserIds }),
+  });
+  toast(`${selectedIds.length} user${selectedIds.length === 1 ? "" : "s"} added to ${group.name}.`);
+  await refreshAll();
+}
+
+async function removeUserFromCurrentGroup(userId) {
+  if (!state.selectedDetailGroupId) return;
+  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
+  if (!group) return;
+  const nextUserIds = state.users
+    .filter((u) => (u.group_ids || []).includes(group.id) && u.id !== userId)
+    .map((u) => u.id);
+  await api(`/groups/${encodeURIComponent(group.id)}/members`, {
+    method: "PUT",
+    body: JSON.stringify({ user_ids: nextUserIds }),
+  });
+  toast(`User removed from ${group.name}.`);
+  await refreshAll();
 }
 
 function openGroupModal() {
@@ -2147,8 +2414,8 @@ async function submitClient() {
       allowed_grants: getCheckedGrants("cGrantsGrid"),
       allowed_scopes: document.getElementById("cScopes").value.trim(),
       resource_policy: collectClientResourcePolicy(),
-      token_contract: document.getElementById("cTokenContract").value || null,
-      auth_flow_slug: document.getElementById("cAuthFlowSlug").value || null,
+      token_contract: document.getElementById("cTokenContract").value,
+      auth_flow_slug: document.getElementById("cAuthFlowSlug").value,
       consent_required: document.getElementById("cConsentRequired").checked,
       dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
       enabled: document.getElementById("cEnabled").checked,
@@ -2166,17 +2433,59 @@ async function submitClient() {
 }
 
 async function submitUser() {
-  await api("/users", {
-    method: "POST",
-    body: JSON.stringify({
-      email: document.getElementById("uEmail").value.trim(),
-      display_name: document.getElementById("uName").value.trim() || null,
-      password: document.getElementById("uPass").value || null,
-      tags: parseTags(document.getElementById("uTags").value),
-    }),
-  });
+  const email = document.getElementById("uEmail").value.trim();
+  if (!email) {
+    toast("Email is required.", true);
+    return;
+  }
+  let attributes = {};
+  const customRaw = document.getElementById("uCustomAttributes").value.trim();
+  if (customRaw) {
+    try {
+      const parsed = JSON.parse(customRaw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        toast("Custom attributes must be a JSON object.", true);
+        return;
+      }
+      attributes = { ...parsed };
+    } catch {
+      toast("Custom attributes JSON is invalid.", true);
+      return;
+    }
+  }
+  for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
+    const el = document.getElementById(`uAttr_${key}`);
+    const val = el ? el.value.trim() : "";
+    if (val) attributes[key] = val;
+    else delete attributes[key];
+  }
+  const passwordRaw = document.getElementById("uPass").value;
+  const payload = {
+    email,
+    display_name: document.getElementById("uName").value.trim() || (state.editingUserId ? "" : null),
+    email_verified: document.getElementById("uEmailVerified").checked,
+    enabled: document.getElementById("uEnabled").checked,
+    tags: parseTags(document.getElementById("uTags").value),
+    attributes,
+  };
+  if (passwordRaw) payload.password = passwordRaw;
+
+  if (state.editingUserId) {
+    await api(`/users/${encodeURIComponent(state.editingUserId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    toast("User updated.");
+  } else {
+    payload.password = passwordRaw || null;
+    await api("/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    toast("User created.");
+  }
+  state.editingUserId = null;
   closeModal("userModal");
-  toast("User created.");
   await refreshAll();
 }
 
@@ -4396,10 +4705,14 @@ function populateClientAuthFlowDropdown(selectedSlug = "") {
   const sel = document.getElementById("cAuthFlowSlug");
   if (!sel) return;
   const opts = ['<option value="">Inherit Tenant Default</option>'];
-  (state.authFlows || []).forEach((f) => {
+  const flows = state.authFlows || [];
+  flows.forEach((f) => {
     const tag = f.is_builtin ? "Built-in" : "Custom";
     opts.push(`<option value="${esc(f.slug)}">${esc(f.display_name)} (${esc(f.slug)} — ${tag})</option>`);
   });
+  if (selectedSlug && !flows.some((f) => f.slug === selectedSlug)) {
+    opts.push(`<option value="${esc(selectedSlug)}">${esc(selectedSlug)} (unavailable)</option>`);
+  }
   sel.innerHTML = opts.join("");
   sel.value = selectedSlug || "";
 }

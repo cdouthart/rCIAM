@@ -122,6 +122,7 @@ pub trait UserRepository: Send + Sync {
     ) -> Result<Option<User>, DomainError>;
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
     async fn upsert(&self, user: &User) -> Result<(), DomainError>;
+    async fn update_user(&self, user: &User) -> Result<(), DomainError>;
     async fn update_password(
         &self,
         tenant_id: TenantId,
@@ -144,12 +145,22 @@ pub trait UserRepository: Send + Sync {
         user_ids: &[UserId],
     ) -> Result<HashMap<UserId, Vec<Group>>, DomainError>;
     async fn list_groups(&self, tenant_id: TenantId) -> Result<Vec<Group>, DomainError>;
+    async fn count_group_members(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<HashMap<GroupId, usize>, DomainError>;
     async fn upsert_group(&self, group: &Group) -> Result<(), DomainError>;
     async fn set_user_groups(
         &self,
         tenant_id: TenantId,
         user_id: UserId,
         group_ids: &[GroupId],
+    ) -> Result<(), DomainError>;
+    async fn set_group_members(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+        user_ids: &[UserId],
     ) -> Result<(), DomainError>;
 }
 

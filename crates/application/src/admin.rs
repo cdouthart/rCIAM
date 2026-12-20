@@ -572,6 +572,15 @@ impl AdminService {
         self.users.list_for_tenant(tenant_id).await
     }
 
+    pub async fn get_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<User>, DomainError> {
+        self.users.find_by_id(tenant_id, user_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_user(
         &self,
         tenant_id: TenantId,
@@ -579,6 +588,9 @@ impl AdminService {
         display_name: Option<String>,
         password: Option<SecretString>,
         tags: rciam_domain::models::TagMap,
+        attributes: serde_json::Map<String, serde_json::Value>,
+        email_verified: Option<bool>,
+        enabled: Option<bool>,
     ) -> Result<User, DomainError> {
         let password_hash = match password {
             Some(p) => Some(self.hasher.hash_secret(&p).await?),
@@ -589,12 +601,12 @@ impl AdminService {
             id: UserId::new(),
             tenant_id,
             email,
-            email_verified: true,
+            email_verified: email_verified.unwrap_or(true),
             display_name,
             password_hash,
-            attributes: serde_json::Map::new(),
+            attributes,
             tags,
-            enabled: true,
+            enabled: enabled.unwrap_or(true),
             created_at: now,
             updated_at: now,
         };
@@ -607,6 +619,78 @@ impl AdminService {
                 user_id: user.id,
                 source: UserCreationSource::Admin,
                 email_verified: user.email_verified,
+            },
+        ));
+        Ok(user)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        email: Option<EmailAddress>,
+        display_name: Option<Option<String>>,
+        password: Option<SecretString>,
+        email_verified: Option<bool>,
+        enabled: Option<bool>,
+        tags: Option<rciam_domain::models::TagMap>,
+        attributes: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<User, DomainError> {
+        let mut user = self
+            .users
+            .find_by_id(tenant_id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::Validation("user not found".into()))?;
+        let mut changed_fields: Vec<String> = Vec::new();
+
+        if let Some(new_email) = email
+            && new_email != user.email
+        {
+            if let Some(existing) = self.users.find_by_email(tenant_id, &new_email).await?
+                && existing.id != user.id
+            {
+                return Err(DomainError::Validation(
+                    "a user with that email already exists".into(),
+                ));
+            }
+            user.email = new_email;
+            changed_fields.push("email".into());
+        }
+        if let Some(new_display_name) = display_name {
+            user.display_name = new_display_name;
+            changed_fields.push("display_name".into());
+        }
+        if let Some(new_password) = password {
+            user.password_hash = Some(self.hasher.hash_secret(&new_password).await?);
+            changed_fields.push("password".into());
+        }
+        if let Some(new_verified) = email_verified {
+            user.email_verified = new_verified;
+            changed_fields.push("email_verified".into());
+        }
+        if let Some(new_enabled) = enabled {
+            user.enabled = new_enabled;
+            changed_fields.push("enabled".into());
+        }
+        if let Some(new_tags) = tags {
+            user.tags = new_tags;
+            changed_fields.push("tags".into());
+        }
+        if let Some(new_attributes) = attributes {
+            user.attributes = new_attributes;
+            changed_fields.push("attributes".into());
+        }
+
+        user.updated_at = Utc::now();
+        self.users.update_user(&user).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::UserUpdated {
+                user_id: user.id,
+                changed_fields,
             },
         ));
         Ok(user)
@@ -640,6 +724,13 @@ impl AdminService {
 
     pub async fn list_groups(&self, tenant_id: TenantId) -> Result<Vec<Group>, DomainError> {
         self.users.list_groups(tenant_id).await
+    }
+
+    pub async fn count_group_members(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<HashMap<GroupId, usize>, DomainError> {
+        self.users.count_group_members(tenant_id).await
     }
 
     pub async fn upsert_group(
@@ -703,6 +794,32 @@ impl AdminService {
             AuditDetails::UserGroupsUpdated {
                 user_id,
                 group_ids: group_ids.to_vec(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub async fn set_group_members(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+        user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        let groups = self.users.list_groups(tenant_id).await?;
+        let group = groups
+            .into_iter()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| DomainError::Validation("group not found".into()))?;
+        self.users
+            .set_group_members(tenant_id, group_id, user_ids)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin("admin")),
+            AuditDetails::GroupUpdated {
+                group_id,
+                group_name: group.name,
             },
         ));
         Ok(())

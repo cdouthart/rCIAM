@@ -73,6 +73,8 @@ pub struct ClientSummaryDto {
     pub obo_policy: ClientOboPolicy,
     #[serde(default)]
     pub token_contract: Option<String>,
+    #[serde(default)]
+    pub auth_flow_slug: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
 }
@@ -107,6 +109,8 @@ pub struct UpsertClientRequest {
     pub obo_policy: ClientOboPolicy,
     #[serde(default)]
     pub token_contract: Option<String>,
+    #[serde(default)]
+    pub auth_flow_slug: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
 }
@@ -145,6 +149,7 @@ pub async fn list_clients(
                 enabled: c.enabled,
                 obo_policy: c.obo_policy,
                 token_contract: c.token_contract.map(|r| r.to_string()),
+                auth_flow_slug: c.auth_flow_slug,
                 jwks: c.jwks,
                 jwks_uri: c.jwks_uri,
             })
@@ -192,6 +197,11 @@ pub async fn upsert_client(
         Some(_) => None,
         None => existing.as_ref().and_then(|c| c.token_contract.clone()),
     };
+    let auth_flow_slug = match body.auth_flow_slug {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+        Some(_) => None,
+        None => existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
+    };
     let client = Client {
         id: client_id,
         tenant_id: tenant.id,
@@ -214,7 +224,7 @@ pub async fn upsert_client(
         enabled: body.enabled,
         obo_policy: body.obo_policy,
         token_contract,
-        auth_flow_slug: existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
+        auth_flow_slug,
         software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
         client_secret_expires_at: existing.as_ref().and_then(|c| c.client_secret_expires_at),
         created_at: existing.map_or(now, |c| c.created_at),
@@ -245,11 +255,35 @@ pub struct CreateUserRequest {
     pub display_name: Option<String>,
     pub password: Option<String>,
     #[serde(default)]
+    pub email_verified: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
     #[serde(default)]
     #[schema(value_type = Object)]
     pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateUserRequest {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub email_verified: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub tags: Option<rciam_domain::models::TagMap>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -334,6 +368,9 @@ pub async fn create_user(
             body.display_name,
             body.password.map(SecretString::from),
             body.tags,
+            body.attributes,
+            body.email_verified,
+            body.enabled,
         )
         .await?;
     Ok((
@@ -350,6 +387,117 @@ pub async fn create_user(
             attributes: user.attributes,
         }),
     ))
+}
+
+/// Gets a single user by UUID in the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/users/{user_id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("user_id" = Uuid, Path, description = "User UUID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "User details", body = UserSummaryDto),
+        (status = 404, description = "User not found", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_user(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<UserSummaryDto>, AppError> {
+    let user_id_raw = params
+        .get("user_id")
+        .ok_or_else(|| DomainError::Validation("missing user_id".into()))?;
+    let user_uuid = Uuid::parse_str(user_id_raw)
+        .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
+    let user_id = UserId::from_uuid(user_uuid);
+    let user = admin
+        .get_user(tenant.id, user_id)
+        .await?
+        .ok_or_else(|| DomainError::Validation("user not found".into()))?;
+    let groups = admin.list_groups_for_user(tenant.id, user_id).await?;
+    Ok(Json(UserSummaryDto {
+        id: user.id.as_uuid(),
+        email: user.email.as_str().to_owned(),
+        email_verified: user.email_verified,
+        display_name: user.display_name,
+        enabled: user.enabled,
+        groups: groups.iter().map(|g| g.name.clone()).collect(),
+        group_ids: groups.iter().map(|g| g.id.as_uuid()).collect(),
+        tags: user.tags,
+        attributes: user.attributes,
+    }))
+}
+
+/// Updates a user's profile, credentials, status, tags, and attributes.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/users/{user_id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("user_id" = Uuid, Path, description = "User UUID")
+    ),
+    request_body = UpdateUserRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "User updated", body = UserSummaryDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_user(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<UpdateUserRequest>,
+) -> Result<Json<UserSummaryDto>, AppError> {
+    let user_id_raw = params
+        .get("user_id")
+        .ok_or_else(|| DomainError::Validation("missing user_id".into()))?;
+    let user_uuid = Uuid::parse_str(user_id_raw)
+        .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
+    let user_id = UserId::from_uuid(user_uuid);
+    let email = body.email.map(EmailAddress::parse).transpose()?;
+    let display_name = body
+        .display_name
+        .map(|s| if s.trim().is_empty() { None } else { Some(s) });
+    let password = body
+        .password
+        .filter(|s| !s.is_empty())
+        .map(SecretString::from);
+    let user = admin
+        .update_user(
+            tenant.id,
+            user_id,
+            email,
+            display_name,
+            password,
+            body.email_verified,
+            body.enabled,
+            body.tags,
+            body.attributes,
+        )
+        .await?;
+    let groups = admin.list_groups_for_user(tenant.id, user_id).await?;
+    Ok(Json(UserSummaryDto {
+        id: user.id.as_uuid(),
+        email: user.email.as_str().to_owned(),
+        email_verified: user.email_verified,
+        display_name: user.display_name,
+        enabled: user.enabled,
+        groups: groups.iter().map(|g| g.name.clone()).collect(),
+        group_ids: groups.iter().map(|g| g.id.as_uuid()).collect(),
+        tags: user.tags,
+        attributes: user.attributes,
+    }))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -397,6 +545,7 @@ pub struct GroupSummaryDto {
     pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
+    pub member_count: usize,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -408,6 +557,11 @@ pub struct UpsertGroupRequest {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetUserGroupsRequest {
     pub group_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupMembersRequest {
+    pub user_ids: Vec<Uuid>,
 }
 
 /// Lists groups defined for the tenant.
@@ -428,6 +582,7 @@ pub async fn list_groups(
     _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<Vec<GroupSummaryDto>>, AppError> {
     let groups = admin.list_groups(tenant.id).await?;
+    let counts = admin.count_group_members(tenant.id).await?;
     Ok(Json(
         groups
             .into_iter()
@@ -435,6 +590,7 @@ pub async fn list_groups(
                 id: g.id.as_uuid(),
                 name: g.name,
                 description: g.description,
+                member_count: counts.get(&g.id).copied().unwrap_or(0),
             })
             .collect(),
     ))
@@ -462,14 +618,48 @@ pub async fn upsert_group(
     let g = admin
         .upsert_group(tenant.id, body.name, body.description)
         .await?;
+    let counts = admin.count_group_members(tenant.id).await?;
     Ok((
         StatusCode::CREATED,
         Json(GroupSummaryDto {
             id: g.id.as_uuid(),
             name: g.name,
             description: g.description,
+            member_count: counts.get(&g.id).copied().unwrap_or(0),
         }),
     ))
+}
+
+/// Replaces member users for a group.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/groups/{group_id}/members",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("group_id" = Uuid, Path, description = "Group UUID")
+    ),
+    request_body = SetGroupMembersRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Group members updated"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn set_group_members(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+    Json(body): Json<SetGroupMembersRequest>,
+) -> Result<StatusCode, AppError> {
+    let raw_gid = params.get("group_id").map_or("", String::as_str);
+    let gid = Uuid::parse_str(raw_gid)
+        .map(GroupId::from_uuid)
+        .map_err(|_| DomainError::Validation("invalid group_id UUID".into()))?;
+    let user_ids: Vec<UserId> = body.user_ids.into_iter().map(UserId::from_uuid).collect();
+    admin.set_group_members(tenant.id, gid, &user_ids).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Sets group memberships for a user.

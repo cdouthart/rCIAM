@@ -1321,11 +1321,16 @@ impl AdminService {
                 .await?;
                 continue;
             }
-            let user = user_map.get(&session.user_id);
+            let user = session.user_id.and_then(|uid| user_map.get(&uid));
+            let fed = session.federated_identity.as_ref();
             let idle_expires_at = session.idle_expires_at(&tenant.settings.session_policy);
             active.push(AdminSessionInfo {
-                user_email: user.map(|u| u.email.as_str().to_owned()),
-                user_display_name: user.and_then(|u| u.display_name.clone()),
+                user_email: user
+                    .map(|u| u.email.as_str().to_owned())
+                    .or_else(|| fed.and_then(|f| f.email.clone())),
+                user_display_name: user
+                    .and_then(|u| u.display_name.clone())
+                    .or_else(|| fed.and_then(|f| f.display_name.clone())),
                 idle_expires_at,
                 session,
             });
@@ -1383,7 +1388,12 @@ impl AdminService {
             .await?
             .ok_or_else(|| DomainError::Validation(format!("session {session_id} not found")))?;
 
-        let user = self.users.find_by_id(tenant.id, updated.user_id).await?;
+        let user = match updated.user_id {
+            Some(uid) => self.users.find_by_id(tenant.id, uid).await?,
+            None => None,
+        };
+        let principal_id = updated.principal_id().unwrap_or_else(UserId::new);
+        let fed = updated.federated_identity.as_ref();
         let idle_expires_at = updated.idle_expires_at(&tenant.settings.session_policy);
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -1391,13 +1401,18 @@ impl AdminService {
             Some(ActorRef::admin("admin")),
             AuditDetails::SessionExtended {
                 session_id,
-                user_id: updated.user_id,
+                user_id: principal_id,
                 new_expires_at: updated.expires_at,
             },
         ));
         Ok(AdminSessionInfo {
-            user_email: user.as_ref().map(|u| u.email.as_str().to_owned()),
-            user_display_name: user.and_then(|u| u.display_name),
+            user_email: user
+                .as_ref()
+                .map(|u| u.email.as_str().to_owned())
+                .or_else(|| fed.and_then(|f| f.email.clone())),
+            user_display_name: user
+                .and_then(|u| u.display_name)
+                .or_else(|| fed.and_then(|f| f.display_name.clone())),
             idle_expires_at,
             session: updated,
         })

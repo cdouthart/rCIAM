@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::audit::{
-    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef, UserCreationSource,
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef,
 };
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::federation::{
@@ -16,7 +16,7 @@ use rciam_domain::models::federation::{
     FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcDryRunResponseDetails,
     SamlDryRunResponseDetails,
 };
-use rciam_domain::models::session::Session;
+use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
@@ -73,6 +73,7 @@ pub struct FederationService {
     repo: Arc<dyn FederationRepository>,
     state_repo: Option<Arc<dyn FederationStateRepository>>,
     write_valkey_state: bool,
+    #[allow(dead_code)]
     users: Arc<dyn UserRepository>,
     sessions: Arc<dyn SessionRepository>,
     oidc_client: Arc<dyn OidcFederationClient>,
@@ -1396,6 +1397,7 @@ impl FederationService {
         amr_protocol: &str,
         persist_session: bool,
     ) -> Result<Session, DomainError> {
+        let now = Utc::now();
         let email = match ident.email {
             Some(e) => e,
             None => EmailAddress::parse(format!(
@@ -1407,27 +1409,32 @@ impl FederationService {
             ))?,
         };
 
-        let existing = self.users.find_by_email(tenant.id, &email).await?;
-        let jit_provisioned = existing.is_none();
-        let now = Utc::now();
-        let mut attributes = existing
-            .as_ref()
-            .map(|u| u.attributes.clone())
-            .unwrap_or_default();
-
+        let mut attributes = serde_json::Map::new();
         apply_attribute_mapping(&idp.attribute_mapping, &ident.raw_claims, &mut attributes);
 
+        let principal_id = derive_federated_principal_id(tenant.id, idp.id, &ident.subject);
+        let transient = TransientFederatedUser {
+            idp_id: idp.id,
+            idp_slug: idp.slug.clone(),
+            subject: ident.subject.clone(),
+            principal_id,
+            email: Some(email.as_str().to_owned()),
+            email_verified: ident.email_verified,
+            display_name: ident.display_name.clone(),
+            attributes: attributes.clone(),
+            tags: idp.tags.clone(),
+            upstream_claims: ident.raw_claims.clone(),
+        };
+
         let user = User {
-            id: existing.as_ref().map_or_else(UserId::new, |u| u.id),
+            id: principal_id,
             tenant_id: tenant.id,
             email,
             email_verified: ident.email_verified,
-            display_name: ident
-                .display_name
-                .or_else(|| existing.as_ref().and_then(|u| u.display_name.clone())),
-            password_hash: existing.as_ref().and_then(|u| u.password_hash.clone()),
+            display_name: ident.display_name,
+            password_hash: None,
             attributes,
-            tags: existing.map_or_else(|| idp.tags.clone(), |u| u.tags),
+            tags: idp.tags.clone(),
             enabled: true,
             created_at: now,
             updated_at: now,
@@ -1443,38 +1450,35 @@ impl FederationService {
             vec![],
         );
         ctx.upstream_claims = Some(ident.raw_claims);
-        self.hooks
+        let hook_out = self
+            .hooks
             .run_if_configured(tenant, HookStage::PostAuth, ctx)
             .await?;
 
-        self.users.upsert(&user).await?;
-        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
-        if jit_provisioned {
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Success,
-                tenant_ref.clone(),
-                Some(ActorRef::user(user.id)),
-                AuditDetails::UserCreated {
-                    user_id: user.id,
-                    source: UserCreationSource::Jit,
-                    email_verified: user.email_verified,
-                },
-            ));
+        let mut transient = transient;
+        if let Some(u) = hook_out.user {
+            transient.attributes = u.attributes;
+            transient.display_name = u.display_name;
         }
+
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             tenant_ref,
-            Some(ActorRef::user(user.id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::FederationSuccess {
                 idp_id: idp.id,
                 protocol: amr_protocol.to_owned(),
-                user_id: user.id,
-                jit_provisioned,
+                user_id: principal_id,
+                jit_provisioned: false,
             },
         ));
 
-        let mut session =
-            crate::session::new_session(tenant, user.id, vec!["fed".into(), amr_protocol.into()]);
+        let mut session = crate::session::new_federated_session(
+            tenant,
+            transient,
+            vec!["fed".into(), amr_protocol.into()],
+        );
         session.upstream_idp_slug = Some(idp.slug.clone());
         session.upstream_subject = Some(ident.subject);
         session.upstream_sid = ident.session_index;
@@ -1484,6 +1488,34 @@ impl FederationService {
         }
         Ok(session)
     }
+}
+
+/// Derives a deterministic UUID for a federated principal from `(tenant_id, idp_id, subject)`
+/// without creating a row in the local `users` table.
+fn derive_federated_principal_id(tenant_id: TenantId, idp_id: Uuid, subject: &str) -> UserId {
+    use std::hash::{Hash, Hasher};
+
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    "rciam:federated:v1:a".hash(&mut h1);
+    tenant_id.as_uuid().hash(&mut h1);
+    idp_id.hash(&mut h1);
+    subject.hash(&mut h1);
+    let a = h1.finish();
+
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    "rciam:federated:v1:b".hash(&mut h2);
+    subject.hash(&mut h2);
+    idp_id.hash(&mut h2);
+    tenant_id.as_uuid().hash(&mut h2);
+    let b = h2.finish();
+
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_be_bytes());
+    bytes[8..].copy_from_slice(&b.to_be_bytes());
+    // Set RFC 4122 variant and version 5 bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    UserId::from_uuid(Uuid::from_bytes(bytes))
 }
 
 fn apply_attribute_mapping(

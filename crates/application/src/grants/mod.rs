@@ -25,8 +25,9 @@ use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ResourceRepository, SessionRepository, TokenRepository,
+    UserRepository,
 };
-use rciam_domain::values::ids::{ClientId, SessionId};
+use rciam_domain::values::ids::{ClientId, SessionId, UserId};
 use rciam_domain::values::oauth::{CodeVerifier, GrantType, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
@@ -551,7 +552,7 @@ impl TokenService {
                     active: true,
                     scope: Some(record.scope.to_space_delimited()),
                     client_id: Some(record.client_id.as_str().to_owned()),
-                    sub: Some(record.user_id.as_uuid().to_string()),
+                    sub: record.user_id.map(|u| u.as_uuid().to_string()),
                     exp: Some(record.expires_at.timestamp()),
                     iat: Some(record.created_at.timestamp()),
                     iss: Some(tenant.issuer.as_str().to_owned()),
@@ -694,6 +695,73 @@ pub fn apply_dpop_binding(claims: &mut serde_json::Value, dpop_jkt: Option<&str>
     }
 }
 
+/// Resolves `(User, group_names, Option<upstream_claims>)` for either a local user
+/// (`user_id = Some(...)`) or a transient federated session (`user_id = None`).
+pub async fn resolve_principal(
+    users: &dyn UserRepository,
+    sessions: Option<&dyn SessionRepository>,
+    tenant: &Tenant,
+    user_id: Option<UserId>,
+    session_id: Option<SessionId>,
+) -> Result<
+    (
+        User,
+        Vec<String>,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    ),
+    DomainError,
+> {
+    if let Some(uid) = user_id {
+        let user = users
+            .find_by_id(tenant.id, uid)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "user not found".into(),
+            })?;
+        let groups = users
+            .list_groups_for_user(tenant.id, user.id)
+            .await?
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        return Ok((user, groups, None));
+    }
+
+    let sid = session_id.ok_or_else(|| DomainError::OAuth {
+        code: OAuthErrorCode::InvalidGrant,
+        description: "federated session is missing".into(),
+    })?;
+    let session_repo = sessions.ok_or_else(|| {
+        DomainError::Internal("session repository is required for federated tokens".into())
+    })?;
+    let session = session_repo
+        .find_active(tenant.id, sid)
+        .await?
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: "federated session is expired or revoked".into(),
+        })?;
+    let fed = session
+        .federated_identity
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: "session missing federated identity".into(),
+        })?;
+    let upstream_claims = if fed.upstream_claims.is_empty() {
+        None
+    } else {
+        Some(fed.upstream_claims.clone())
+    };
+    let user = fed
+        .to_transient_user(tenant.id)
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: "invalid federated identity email".into(),
+        })?;
+    Ok((user, Vec::new(), upstream_claims))
+}
+
 /// Evaluates the effective `TokenContract` (if configured) and merges claims into `access_claims` / `id_claims`.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_token_contract(
@@ -707,6 +775,35 @@ pub async fn apply_token_contract(
     access_claims: &mut serde_json::Value,
     id_claims: Option<&mut serde_json::Value>,
 ) -> Result<(), DomainError> {
+    apply_token_contract_with_upstream(
+        contracts,
+        tenant,
+        client,
+        grant_type,
+        scopes,
+        user,
+        groups,
+        None,
+        access_claims,
+        id_claims,
+    )
+    .await
+}
+
+/// Evaluates the effective `TokenContract` with optional federated `upstream_claims`.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_token_contract_with_upstream(
+    contracts: Option<&TokenContractService>,
+    tenant: &Tenant,
+    client: &Client,
+    grant_type: GrantType,
+    scopes: &[String],
+    user: Option<&User>,
+    groups: &[String],
+    upstream_claims: Option<serde_json::Map<String, serde_json::Value>>,
+    access_claims: &mut serde_json::Value,
+    id_claims: Option<&mut serde_json::Value>,
+) -> Result<(), DomainError> {
     let Some(service) = contracts else {
         return Ok(());
     };
@@ -717,7 +814,7 @@ pub async fn apply_token_contract(
         scopes.to_vec(),
         user,
         groups.to_vec(),
-        None,
+        upstream_claims,
     );
     let evaluated = service
         .resolve_and_evaluate(tenant, client, &auth_ctx)

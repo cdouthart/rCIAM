@@ -133,7 +133,9 @@ fn outcome_to_response(
                     StatusCode::OK,
                     Json(FlowOutcomeResponse::Completed {
                         session_id: session.id.as_uuid(),
-                        user_id: session.user_id.as_uuid(),
+                        user_id: session
+                            .principal_id()
+                            .map_or_else(Uuid::nil, |u| u.as_uuid()),
                         amr: session.amr,
                         acr: session.acr,
                     }),

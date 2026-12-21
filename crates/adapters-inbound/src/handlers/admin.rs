@@ -2038,7 +2038,10 @@ impl From<AdminSessionInfo> for SessionSummaryDto {
     fn from(info: AdminSessionInfo) -> Self {
         Self {
             id: info.session.id.as_uuid(),
-            user_id: info.session.user_id.as_uuid(),
+            user_id: info
+                .session
+                .principal_id()
+                .map_or_else(Uuid::nil, |u| u.as_uuid()),
             user_email: info.user_email,
             user_display_name: info.user_display_name,
             amr: info.session.amr,

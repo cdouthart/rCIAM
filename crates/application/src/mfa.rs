@@ -296,9 +296,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local password management is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant_id, session.user_id)
+            .find_by_id(tenant_id, local_user_id)
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -341,9 +345,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local MFA enrollment is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant.id, session.user_id)
+            .find_by_id(tenant.id, local_user_id)
             .await?
             .ok_or(DomainError::TenantNotFound)?;
 
@@ -380,9 +388,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local TOTP enrollment is not available for federated users".into(),
+        })?;
         let enrollment = self
             .mfa_repo
-            .find_totp_for_user(tenant_id, session.user_id)
+            .find_totp_for_user(tenant_id, local_user_id)
             .await?
             .ok_or_else(|| DomainError::Validation("no pending TOTP enrollment".into()))?;
 
@@ -400,9 +412,9 @@ impl MfaService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(local_user_id)),
             AuditDetails::MfaEnrolled {
-                user_id: session.user_id,
+                user_id: local_user_id,
                 factor: MfaFactor::Totp,
             },
         ));
@@ -562,9 +574,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local MFA enrollment is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant.id, session.user_id)
+            .find_by_id(tenant.id, local_user_id)
             .await?
             .ok_or(DomainError::TenantNotFound)?;
 
@@ -617,13 +633,17 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local passkey enrollment is not available for federated users".into(),
+        })?;
         let ceremony = self
             .passkey_repo
             .consume_ceremony(tenant_id, ceremony_id, "reg")
             .await?
             .ok_or_else(|| DomainError::Validation("passkey ceremony expired or invalid".into()))?;
 
-        if ceremony.user_id != Some(session.user_id) {
+        if ceremony.user_id != Some(local_user_id) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "passkey ceremony user mismatch".into(),
@@ -639,7 +659,7 @@ impl MfaService {
             .save_passkey(&PasskeyCredential {
                 id: Uuid::new_v4(),
                 tenant_id,
-                user_id: session.user_id,
+                user_id: local_user_id,
                 credential_id,
                 label,
                 passkey_json,
@@ -649,9 +669,9 @@ impl MfaService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(local_user_id)),
             AuditDetails::MfaEnrolled {
-                user_id: session.user_id,
+                user_id: local_user_id,
                 factor: MfaFactor::Passkey,
             },
         ));

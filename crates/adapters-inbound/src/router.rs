@@ -1734,7 +1734,7 @@ mod tests {
             &self,
             tenant_id: TenantId,
             user_code: &str,
-            user_id: UserId,
+            user_id: Option<UserId>,
             session_id: Option<SessionId>,
             approved: bool,
         ) -> Result<bool, DomainError> {
@@ -1748,7 +1748,7 @@ mod tests {
                     } else {
                         DeviceCodeStatus::Denied
                     };
-                    d.user_id = Some(user_id);
+                    d.user_id = user_id;
                     d.session_id = session_id;
                     return Ok(true);
                 }
@@ -7993,44 +7993,8 @@ tenants:
         )
         .unwrap();
         assert!(enroll_html.contains("Set Up Two-Factor Authentication"));
-        let uri_start = enroll_html.find("otpauth:").unwrap();
-        let uri_end = enroll_html[uri_start..].find('<').unwrap() + uri_start;
-        let otpauth_uri = enroll_html[uri_start..uri_end]
-            .replace("&#x2f;", "/")
-            .replace("&amp;", "&");
-        let code = generate_totp_from_uri(&otpauth_uri);
-
-        // 6. POST /t/dev/auth/mfa/enroll -> completes flow, sets rciam_sid, redirects to return_to
-        let enroll_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("action", "confirm")
-            .append_pair("code", &code)
-            .append_pair("return_to", "/t/dev/account/security")
-            .finish();
-        let enroll_res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/t/dev/auth/mfa/enroll")
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
-                    .body(Body::from(enroll_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(enroll_res.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            enroll_res
-                .headers()
-                .get(LOCATION)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "/t/dev/account/security"
-        );
-        assert!(
-            extract_cookie_value(enroll_res.headers(), "rciam_sid").is_some_and(|v| !v.is_empty())
-        );
+        // Transient federated users have no local `users` row, so local TOTP enrollment is not started.
+        assert!(!enroll_html.contains("otpauth:"));
     }
 
     #[tokio::test]

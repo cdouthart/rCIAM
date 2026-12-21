@@ -102,6 +102,9 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_policy: Option<rciam_domain::models::tenant::SessionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_rotation:
+        Option<rciam_domain::models::tenant::ClientSecretRotationTenantPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_signing_algorithm: Option<rciam_domain::models::key::SigningAlgorithm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_encryption_algorithm: Option<rciam_domain::models::key::EncryptionAlgorithm>,
@@ -153,6 +156,9 @@ impl BootstrapTenantSettings {
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
             session_policy: self.session_policy.unwrap_or(base.session_policy),
+            client_secret_rotation: self
+                .client_secret_rotation
+                .unwrap_or(base.client_secret_rotation),
             default_token_contract: self.default_token_contract.or(base.default_token_contract),
             default_auth_flow_slug: base.default_auth_flow_slug,
             branding: base.branding,
@@ -185,6 +191,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
             session_policy: Some(s.session_policy),
+            client_secret_rotation: Some(s.client_secret_rotation),
             default_token_contract: s.default_token_contract,
             attributes: Some(s.attributes),
         }
@@ -468,9 +475,25 @@ impl AdminService {
                     auth_flow_slug: existing.as_ref().and_then(|ex| ex.auth_flow_slug.clone()),
                     token_contract: existing.as_ref().and_then(|ex| ex.token_contract.clone()),
                     software_id: existing.as_ref().and_then(|ex| ex.software_id.clone()),
+                    admin_email: existing.as_ref().and_then(|ex| ex.admin_email.clone()),
+                    secret_rotation_policy: existing
+                        .as_ref()
+                        .and_then(|ex| ex.secret_rotation_policy),
+                    secret_rotation_webhook_url: existing
+                        .as_ref()
+                        .and_then(|ex| ex.secret_rotation_webhook_url.clone()),
+                    secret_rotation_webhook_secret: existing
+                        .as_ref()
+                        .and_then(|ex| ex.secret_rotation_webhook_secret.clone()),
+                    client_secret_rotated_at: existing
+                        .as_ref()
+                        .and_then(|ex| ex.client_secret_rotated_at),
                     client_secret_expires_at: existing
                         .as_ref()
                         .and_then(|ex| ex.client_secret_expires_at),
+                    client_secret_rotation_notified_at: existing
+                        .as_ref()
+                        .and_then(|ex| ex.client_secret_rotation_notified_at),
                     created_at: existing.map_or(now, |ex| ex.created_at),
                     updated_at: now,
                 };

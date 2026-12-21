@@ -71,7 +71,6 @@ redis = { version = "1.8", features = ["tokio-rustls-comp", "connection-manager"
 
 # OpenAPI & Observability
 utoipa = { version = "5.3", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-swagger-ui = { version = "9.0", features = ["axum"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 

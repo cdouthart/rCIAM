@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 
 use crate::error::DomainError;
@@ -42,6 +43,36 @@ pub trait EmailSender: Send + Sync {
         _token: &str,
     ) -> Result<(), DomainError> {
         self.send_otp(to, tenant_name, verify_url).await
+    }
+
+    /// Sends a 7-day advance warning email to a client admin before an automatic `client_secret` rotation.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_client_secret_rotation_warning(
+        &self,
+        _to: &EmailAddress,
+        _tenant_name: &str,
+        _client_id: &str,
+        _client_name: &str,
+        _rotation_due_at: DateTime<Utc>,
+        _policy: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Sends a notification email to a client admin at the time of a `client_secret` rotation.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_client_secret_rotated(
+        &self,
+        _to: &EmailAddress,
+        _tenant_name: &str,
+        _client_id: &str,
+        _client_name: &str,
+        _rotated_at: DateTime<Utc>,
+        _next_rotation_at: Option<DateTime<Utc>>,
+        _policy: &str,
+        _trigger: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
     }
 }
 

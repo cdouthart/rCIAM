@@ -2388,7 +2388,13 @@ mod tests {
             auth_flow_slug: Some(BUILTIN_LOCAL_MFA_REQUIRED.into()),
             token_contract: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };

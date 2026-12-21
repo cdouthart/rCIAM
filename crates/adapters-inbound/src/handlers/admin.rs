@@ -12,11 +12,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use rciam_application::{AdminService, AdminSessionInfo, BootstrapManifest, FederationService};
+use rciam_application::{
+    AdminService, AdminSessionInfo, BootstrapManifest, FederationService, compute_next_rotation_at,
+    effective_rotation_policy, supports_secret_rotation,
+};
 use rciam_domain::error::DomainError;
+use rciam_domain::models::audit::ActorRef;
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::auth_flow::{AuthFlow, FlowNode};
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::client::{
+    Client, ClientAuthMethod, ClientKind, ClientOboPolicy, ClientSecretRotationPolicy,
+};
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
     FederationProtocol, IdentityProvider, OidcClientAuthMethod, OidcDiscoveryMetadata,
@@ -77,6 +83,24 @@ pub struct ClientSummaryDto {
     pub auth_flow_slug: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub admin_email: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub secret_rotation_policy: Option<ClientSecretRotationPolicy>,
+    #[serde(default)]
+    #[schema(value_type = String)]
+    pub effective_secret_rotation_policy: ClientSecretRotationPolicy,
+    #[serde(default)]
+    pub secret_rotation_webhook_url: Option<String>,
+    #[serde(default)]
+    pub secret_rotation_webhook_has_secret: bool,
+    #[serde(default)]
+    pub client_secret_rotated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub client_secret_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub client_secret_rotation_notified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -113,6 +137,15 @@ pub struct UpsertClientRequest {
     pub auth_flow_slug: Option<String>,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub admin_email: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub secret_rotation_policy: Option<ClientSecretRotationPolicy>,
+    #[serde(default)]
+    pub secret_rotation_webhook_url: Option<String>,
+    #[serde(default)]
+    pub secret_rotation_webhook_secret: Option<String>,
 }
 
 /// Lists all OAuth/OIDC clients registered for the tenant.
@@ -135,23 +168,37 @@ pub async fn list_clients(
     Ok(Json(
         clients
             .into_iter()
-            .map(|c| ClientSummaryDto {
-                id: c.id.as_str().to_owned(),
-                name: c.name,
-                kind: c.kind,
-                auth_method: c.auth_method,
-                redirect_uris: c.redirect_uris.into_iter().map(String::from).collect(),
-                allowed_grants: c.allowed_grants,
-                allowed_scopes: c.allowed_scopes.to_space_delimited(),
-                resource_policy: c.resource_policy,
-                consent_required: c.consent_required,
-                dpop_bound_access_tokens: c.dpop_bound_access_tokens,
-                enabled: c.enabled,
-                obo_policy: c.obo_policy,
-                token_contract: c.token_contract.map(|r| r.to_string()),
-                auth_flow_slug: c.auth_flow_slug,
-                jwks: c.jwks,
-                jwks_uri: c.jwks_uri,
+            .map(|c| {
+                let effective_secret_rotation_policy = effective_rotation_policy(&auth.tenant, &c);
+                let client_secret_expires_at = compute_next_rotation_at(&auth.tenant, &c);
+                let secret_rotation_webhook_has_secret =
+                    c.secret_rotation_webhook_secret.as_ref().is_some();
+                ClientSummaryDto {
+                    id: c.id.as_str().to_owned(),
+                    name: c.name,
+                    kind: c.kind,
+                    auth_method: c.auth_method,
+                    redirect_uris: c.redirect_uris.into_iter().map(String::from).collect(),
+                    allowed_grants: c.allowed_grants,
+                    allowed_scopes: c.allowed_scopes.to_space_delimited(),
+                    resource_policy: c.resource_policy,
+                    consent_required: c.consent_required,
+                    dpop_bound_access_tokens: c.dpop_bound_access_tokens,
+                    enabled: c.enabled,
+                    obo_policy: c.obo_policy,
+                    token_contract: c.token_contract.map(|r| r.to_string()),
+                    auth_flow_slug: c.auth_flow_slug,
+                    jwks: c.jwks,
+                    jwks_uri: c.jwks_uri,
+                    admin_email: c.admin_email,
+                    secret_rotation_policy: c.secret_rotation_policy,
+                    effective_secret_rotation_policy,
+                    secret_rotation_webhook_url: c.secret_rotation_webhook_url,
+                    secret_rotation_webhook_has_secret,
+                    client_secret_rotated_at: c.client_secret_rotated_at,
+                    client_secret_expires_at,
+                    client_secret_rotation_notified_at: c.client_secret_rotation_notified_at,
+                }
             })
             .collect(),
     ))
@@ -181,6 +228,7 @@ pub async fn upsert_client(
     let client_id = ClientId::parse(body.id)?;
     let existing = admin.find_client(tenant.id, &client_id).await?;
 
+    let secret_changed = body.secret.as_ref().is_some_and(|s| !s.is_empty());
     let secret_hash = match body.secret.filter(|s| !s.is_empty()) {
         Some(s) => Some(admin.hash_secret(&SecretString::from(s)).await?),
         None => existing.as_ref().and_then(|c| c.secret_hash.clone()),
@@ -201,6 +249,62 @@ pub async fn upsert_client(
         Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
         Some(_) => None,
         None => existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
+    };
+    let admin_email = match body.admin_email {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+        Some(_) => None,
+        None => existing.as_ref().and_then(|c| c.admin_email.clone()),
+    };
+    let policy_changed = body.secret_rotation_policy.is_some()
+        && body.secret_rotation_policy != existing.as_ref().and_then(|c| c.secret_rotation_policy);
+    let secret_rotation_policy = body
+        .secret_rotation_policy
+        .or_else(|| existing.as_ref().and_then(|c| c.secret_rotation_policy));
+    let secret_rotation_webhook_url = match body.secret_rotation_webhook_url {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+        Some(_) => None,
+        None => existing
+            .as_ref()
+            .and_then(|c| c.secret_rotation_webhook_url.clone()),
+    };
+    let secret_rotation_webhook_secret = match body.secret_rotation_webhook_secret {
+        Some(raw) if !raw.is_empty() => Some(SecretString::from(raw)),
+        Some(_) => None,
+        None => existing
+            .as_ref()
+            .and_then(|c| c.secret_rotation_webhook_secret.clone()),
+    };
+    let effective_policy =
+        secret_rotation_policy.unwrap_or(tenant.settings.client_secret_rotation.policy);
+    let created_at = existing.as_ref().map_or(now, |c| c.created_at);
+    let is_secret_client = body.kind == ClientKind::Confidential
+        && matches!(
+            body.auth_method,
+            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost
+        );
+    let client_secret_rotated_at = if secret_changed {
+        Some(now)
+    } else {
+        existing
+            .as_ref()
+            .and_then(|c| c.client_secret_rotated_at)
+            .or_else(|| is_secret_client.then_some(created_at))
+    };
+    let client_secret_expires_at = if is_secret_client {
+        if secret_changed || policy_changed || existing.is_none() {
+            effective_policy.next_rotation_from(client_secret_rotated_at.unwrap_or(now))
+        } else {
+            existing.as_ref().and_then(|c| c.client_secret_expires_at)
+        }
+    } else {
+        None
+    };
+    let client_secret_rotation_notified_at = if secret_changed || policy_changed {
+        None
+    } else {
+        existing
+            .as_ref()
+            .and_then(|c| c.client_secret_rotation_notified_at)
     };
     let client = Client {
         id: client_id,
@@ -226,12 +330,248 @@ pub async fn upsert_client(
         token_contract,
         auth_flow_slug,
         software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
-        client_secret_expires_at: existing.as_ref().and_then(|c| c.client_secret_expires_at),
-        created_at: existing.map_or(now, |c| c.created_at),
+        admin_email,
+        secret_rotation_policy,
+        secret_rotation_webhook_url,
+        secret_rotation_webhook_secret,
+        client_secret_rotated_at,
+        client_secret_expires_at,
+        client_secret_rotation_notified_at,
+        created_at,
         updated_at: now,
     };
     admin.upsert_client(&auth.context(), &client).await?;
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ClientSecretRotationStatusDto {
+    pub client_id: String,
+    pub supports_rotation: bool,
+    #[schema(value_type = Option<String>)]
+    pub policy: Option<ClientSecretRotationPolicy>,
+    #[schema(value_type = String)]
+    pub effective_policy: ClientSecretRotationPolicy,
+    pub admin_email: Option<String>,
+    pub effective_admin_email: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_has_secret: bool,
+    pub client_secret_rotated_at: Option<DateTime<Utc>>,
+    pub next_rotation_at: Option<DateTime<Utc>>,
+    pub rotation_notified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateClientSecretRotationRequest {
+    /// Per-client rotation policy (`null` inherits the tenant policy).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub policy: Option<ClientSecretRotationPolicy>,
+    /// Client admin email notified 7 days prior and upon rotation.
+    #[serde(default)]
+    pub admin_email: Option<String>,
+    /// Webhook URL invoked on secret rotation (`https://` or `http://localhost`).
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for webhook requests.
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RotateClientSecretResponse {
+    pub client_id: String,
+    pub client_secret: String,
+    #[schema(value_type = String)]
+    pub policy: ClientSecretRotationPolicy,
+    pub trigger: String,
+    pub rotated_at: DateTime<Utc>,
+    pub next_rotation_at: Option<DateTime<Utc>>,
+    pub email_notified: bool,
+    pub webhook_dispatched: bool,
+}
+
+fn build_rotation_status(
+    tenant: &rciam_domain::models::tenant::Tenant,
+    client: &Client,
+) -> ClientSecretRotationStatusDto {
+    let effective_policy = effective_rotation_policy(tenant, client);
+    let effective_admin_email = client
+        .admin_email
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            tenant
+                .settings
+                .client_secret_rotation
+                .default_admin_email
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let next_rotation_at = compute_next_rotation_at(tenant, client);
+    ClientSecretRotationStatusDto {
+        client_id: client.id.as_str().to_owned(),
+        supports_rotation: supports_secret_rotation(client),
+        policy: client.secret_rotation_policy,
+        effective_policy,
+        admin_email: client.admin_email.clone(),
+        effective_admin_email,
+        webhook_url: client.secret_rotation_webhook_url.clone(),
+        webhook_has_secret: client.secret_rotation_webhook_secret.is_some(),
+        client_secret_rotated_at: client.client_secret_rotated_at,
+        next_rotation_at,
+        rotation_notified_at: client.client_secret_rotation_notified_at,
+    }
+}
+
+/// Returns the `client_secret` rotation policy, schedule, and webhook configuration for a client.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Secret rotation configuration", body = ClientSecretRotationStatusDto),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_client_secret_rotation(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+) -> Result<Json<ClientSecretRotationStatusDto>, AppError> {
+    let raw_id = params
+        .get("client_id")
+        .ok_or_else(|| DomainError::Validation("missing client_id path parameter".into()))?;
+    let client_id = ClientId::parse(raw_id.clone())?;
+    let client = admin
+        .find_client(auth.tenant.id, &client_id)
+        .await?
+        .ok_or(DomainError::ClientNotFound)?;
+    Ok(Json(build_rotation_status(&auth.tenant, &client)))
+}
+
+/// Updates a client's `client_secret` rotation policy, admin email, and/or webhook registration.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    request_body = UpdateClientSecretRotationRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Updated secret rotation configuration", body = ClientSecretRotationStatusDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_client_secret_rotation(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    Json(body): Json<UpdateClientSecretRotationRequest>,
+) -> Result<Json<ClientSecretRotationStatusDto>, AppError> {
+    let raw_id = params
+        .get("client_id")
+        .ok_or_else(|| DomainError::Validation("missing client_id path parameter".into()))?;
+    let client_id = ClientId::parse(raw_id.clone())?;
+    let client = admin
+        .secret_rotation_service()
+        .update_client_rotation_config(
+            &auth.tenant,
+            &client_id,
+            body.policy,
+            Some(body.admin_email),
+            Some(body.webhook_url),
+            body.webhook_secret.map(Some),
+        )
+        .await?;
+    Ok(Json(build_rotation_status(&auth.tenant, &client)))
+}
+
+/// Immediately rotates a client's `client_secret`, notifies the admin by email, and invokes the registered webhook.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/rotate-secret",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Rotated client secret", body = RotateClientSecretResponse),
+        (status = 400, description = "Client cannot rotate secrets", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn rotate_client_secret(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+) -> Result<Json<RotateClientSecretResponse>, AppError> {
+    let raw_id = params
+        .get("client_id")
+        .ok_or_else(|| DomainError::Validation("missing client_id path parameter".into()))?;
+    let client_id = ClientId::parse(raw_id.clone())?;
+    let res = admin
+        .secret_rotation_service()
+        .rotate_client_secret(
+            &auth.tenant,
+            &client_id,
+            "manual",
+            ActorRef::admin(&auth.context().principal.subject),
+            Utc::now(),
+        )
+        .await?;
+    Ok(Json(RotateClientSecretResponse {
+        client_id: res.client_id,
+        client_secret: res.client_secret,
+        policy: res.policy,
+        trigger: res.trigger,
+        rotated_at: res.rotated_at,
+        next_rotation_at: res.next_rotation_at,
+        email_notified: res.email_notified,
+        webhook_dispatched: res.webhook_dispatched,
+    }))
+}
+
+/// Unregisters a client's `client_secret` rotation webhook.
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation/webhook",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Webhook unregistered"),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_client_secret_webhook(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+) -> Result<StatusCode, AppError> {
+    let raw_id = params
+        .get("client_id")
+        .ok_or_else(|| DomainError::Validation("missing client_id path parameter".into()))?;
+    let client_id = ClientId::parse(raw_id.clone())?;
+    admin
+        .secret_rotation_service()
+        .clear_client_webhook(auth.tenant.id, &client_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Serialize, ToSchema)]

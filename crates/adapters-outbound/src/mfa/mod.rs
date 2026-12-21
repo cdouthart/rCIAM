@@ -1,6 +1,7 @@
 pub mod smtp;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 
 pub use smtp::{SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode};
@@ -113,6 +114,52 @@ impl EmailSender for LoggingEmailSender {
             verify_url = verify_url,
             verification_token = token,
             "dispatched email verification link"
+        );
+        Ok(())
+    }
+
+    async fn send_client_secret_rotation_warning(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        client_id: &str,
+        client_name: &str,
+        rotation_due_at: DateTime<Utc>,
+        policy: &str,
+    ) -> Result<(), DomainError> {
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            client_id = client_id,
+            client_name = client_name,
+            rotation_due_at = %rotation_due_at,
+            policy = policy,
+            "dispatched client_secret rotation warning email"
+        );
+        Ok(())
+    }
+
+    async fn send_client_secret_rotated(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        client_id: &str,
+        client_name: &str,
+        rotated_at: DateTime<Utc>,
+        next_rotation_at: Option<DateTime<Utc>>,
+        policy: &str,
+        trigger: &str,
+    ) -> Result<(), DomainError> {
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            client_id = client_id,
+            client_name = client_name,
+            rotated_at = %rotated_at,
+            next_rotation_at = ?next_rotation_at,
+            policy = policy,
+            trigger = trigger,
+            "dispatched client_secret rotated notification email"
         );
         Ok(())
     }

@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::models::auth_context::{ExternalApiConfig, TenantHookScripts};
+use crate::models::client::ClientSecretRotationPolicy;
 use crate::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use crate::models::resource::{CimdResourcePolicy, DcrResourcePolicy, TenantResourcePolicy};
 use crate::models::token_contract::ContractRef;
@@ -808,6 +809,23 @@ impl TenantBranding {
     }
 }
 
+/// Per-tenant default policy for automatic `client_secret` rotation and notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ClientSecretRotationTenantPolicy {
+    /// Default rotation policy applied to confidential clients unless overridden per client.
+    #[serde(default)]
+    pub policy: ClientSecretRotationPolicy,
+    /// Fallback client admin email for rotation warnings and notifications.
+    #[serde(default)]
+    pub default_admin_email: Option<String>,
+    /// Fallback webhook URL invoked when a client's secret is rotated.
+    #[serde(default)]
+    pub default_webhook_url: Option<String>,
+    /// Fallback HMAC-SHA256 signing secret for rotation webhook deliveries.
+    #[serde(default)]
+    pub default_webhook_secret: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantSettings {
     pub access_token_ttl_secs: u64,
@@ -849,6 +867,8 @@ pub struct TenantSettings {
     pub password_policy: PasswordPolicy,
     #[serde(default)]
     pub session_policy: SessionPolicy,
+    #[serde(default)]
+    pub client_secret_rotation: ClientSecretRotationTenantPolicy,
     #[serde(default)]
     pub branding: TenantBranding,
     #[serde(default)]
@@ -892,6 +912,7 @@ impl Default for TenantSettings {
             self_registration: SelfRegistrationPolicy::default(),
             password_policy: PasswordPolicy::default(),
             session_policy: SessionPolicy::default(),
+            client_secret_rotation: ClientSecretRotationTenantPolicy::default(),
             branding: TenantBranding::default(),
             default_token_contract: None,
             default_auth_flow_slug: None,

@@ -17,11 +17,12 @@ use crate::dto::{
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
-    AuthFlowDto, BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest,
-    EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto,
-    KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto,
-    OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
-    TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
+    AuthFlowDto, BootstrapImportSummaryDto, ClientSecretRotationStatusDto, ClientSummaryDto,
+    CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
+    IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
+    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, RotateClientSecretResponse, SessionSummaryDto,
+    SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
+    TestTokenContractResponse, TokenContractDto, UpdateClientSecretRotationRequest,
     UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
     UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
 };
@@ -88,6 +89,10 @@ impl Modify for SecurityAddon {
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
+        admin::get_client_secret_rotation,
+        admin::update_client_secret_rotation,
+        admin::rotate_client_secret,
+        admin::delete_client_secret_webhook,
         admin::list_users,
         admin::create_user,
         admin::get_user,
@@ -168,6 +173,9 @@ impl Modify for SecurityAddon {
         ErrorResponseBody,
         ClientSummaryDto,
         UpsertClientRequest,
+        ClientSecretRotationStatusDto,
+        UpdateClientSecretRotationRequest,
+        RotateClientSecretResponse,
         UserSummaryDto,
         CreateUserRequest,
         SessionSummaryDto,
@@ -367,6 +375,18 @@ where
         .route(
             "/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/admin/clients/{client_id}/secret-rotation",
+            get(admin::get_client_secret_rotation).put(admin::update_client_secret_rotation),
+        )
+        .route(
+            "/admin/clients/{client_id}/secret-rotation/webhook",
+            axum::routing::delete(admin::delete_client_secret_webhook),
+        )
+        .route(
+            "/admin/clients/{client_id}/rotate-secret",
+            post(admin::rotate_client_secret),
         )
         .route(
             "/admin/users",
@@ -596,6 +616,18 @@ where
         .route(
             "/t/{tenant_slug}/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation",
+            get(admin::get_client_secret_rotation).put(admin::update_client_secret_rotation),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation/webhook",
+            axum::routing::delete(admin::delete_client_secret_webhook),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/rotate-secret",
+            post(admin::rotate_client_secret),
         )
         .route(
             "/t/{tenant_slug}/admin/users",
@@ -2277,7 +2309,13 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -2313,7 +2351,13 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -2638,7 +2682,13 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };

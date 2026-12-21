@@ -7,7 +7,9 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::client::{
+    Client, ClientAuthMethod, ClientKind, ClientOboPolicy, ClientSecretRotationPolicy,
+};
 use rciam_domain::models::resource::ClientResourcePolicy;
 use rciam_domain::models::token_contract::ContractRef;
 use rciam_domain::ports::repositories::ClientRepository;
@@ -36,7 +38,13 @@ struct ClientRow {
     token_contract: Option<String>,
     auth_flow_slug: Option<String>,
     software_id: Option<String>,
+    admin_email: Option<String>,
+    secret_rotation_policy: Option<String>,
+    secret_rotation_webhook_url: Option<String>,
+    secret_rotation_webhook_secret: Option<String>,
+    client_secret_rotated_at: Option<DateTime<Utc>>,
     client_secret_expires_at: Option<DateTime<Utc>>,
+    client_secret_rotation_notified_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -68,6 +76,16 @@ impl TryFrom<ClientRow> for Client {
             .transpose()
             .map_err(|e| DomainError::Internal(format!("corrupt token_contract: {e}")))?;
 
+        let secret_rotation_policy = row
+            .secret_rotation_policy
+            .map(|raw| {
+                serde_json::from_value::<ClientSecretRotationPolicy>(serde_json::Value::String(raw))
+                    .map_err(|e| {
+                        DomainError::Internal(format!("corrupt secret_rotation_policy: {e}"))
+                    })
+            })
+            .transpose()?;
+
         Ok(Self {
             id: ClientId::parse(row.id)?,
             tenant_id: TenantId::from_uuid(row.tenant_id),
@@ -88,7 +106,15 @@ impl TryFrom<ClientRow> for Client {
             token_contract,
             auth_flow_slug: row.auth_flow_slug,
             software_id: row.software_id,
+            admin_email: row.admin_email,
+            secret_rotation_policy,
+            secret_rotation_webhook_url: row.secret_rotation_webhook_url,
+            secret_rotation_webhook_secret: row
+                .secret_rotation_webhook_secret
+                .map(SecretString::from),
+            client_secret_rotated_at: row.client_secret_rotated_at,
             client_secret_expires_at: row.client_secret_expires_at,
+            client_secret_rotation_notified_at: row.client_secret_rotation_notified_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -116,7 +142,7 @@ impl ClientRepository for PostgresClientRepository {
     ) -> Result<Option<Client>, DomainError> {
         let row: Option<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -131,7 +157,7 @@ impl ClientRepository for PostgresClientRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
         let rows: Vec<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -166,11 +192,14 @@ impl ClientRepository for PostgresClientRepository {
             .map_err(|e| DomainError::Internal(format!("serialize resource_policy: {e}")))?;
 
         let token_contract = client.token_contract.as_ref().map(ToString::to_string);
+        let secret_rotation_policy = client
+            .secret_rotation_policy
+            .map(ClientSecretRotationPolicy::as_str);
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, client_secret_expires_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                name = EXCLUDED.name, \
                kind = EXCLUDED.kind, \
@@ -189,7 +218,13 @@ impl ClientRepository for PostgresClientRepository {
                token_contract = EXCLUDED.token_contract, \
                auth_flow_slug = EXCLUDED.auth_flow_slug, \
                software_id = EXCLUDED.software_id, \
+               admin_email = EXCLUDED.admin_email, \
+               secret_rotation_policy = EXCLUDED.secret_rotation_policy, \
+               secret_rotation_webhook_url = EXCLUDED.secret_rotation_webhook_url, \
+               secret_rotation_webhook_secret = EXCLUDED.secret_rotation_webhook_secret, \
+               client_secret_rotated_at = EXCLUDED.client_secret_rotated_at, \
                client_secret_expires_at = EXCLUDED.client_secret_expires_at, \
+               client_secret_rotation_notified_at = EXCLUDED.client_secret_rotation_notified_at, \
                updated_at = EXCLUDED.updated_at",
         )
         .bind(client.id.as_str())
@@ -211,7 +246,18 @@ impl ClientRepository for PostgresClientRepository {
         .bind(token_contract)
         .bind(&client.auth_flow_slug)
         .bind(&client.software_id)
+        .bind(&client.admin_email)
+        .bind(secret_rotation_policy)
+        .bind(&client.secret_rotation_webhook_url)
+        .bind(
+            client
+                .secret_rotation_webhook_secret
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        )
+        .bind(client.client_secret_rotated_at)
         .bind(client.client_secret_expires_at)
+        .bind(client.client_secret_rotation_notified_at)
         .bind(client.created_at)
         .bind(client.updated_at)
         .execute(&self.pool)

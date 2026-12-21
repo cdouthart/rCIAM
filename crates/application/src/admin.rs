@@ -44,6 +44,7 @@ use crate::cache::TtlCache;
 use crate::contracts::{EvaluatedContractClaims, TokenContractService};
 use crate::discovery::{DiscoveryDocument, build_oidc_discovery_with_acr_values};
 use crate::keys::KeyManagerService;
+use crate::secret_rotation::ClientSecretRotationService;
 use crate::tenant::TenantService;
 
 /// Enriched active session information for the tenant admin API / UI.
@@ -73,6 +74,7 @@ pub struct AdminService {
     sessions: Option<Arc<dyn SessionRepository>>,
     tokens: Option<Arc<dyn TokenRepository>>,
     oidc_client: Option<Arc<dyn OidcFederationClient>>,
+    secret_rotation: Option<ClientSecretRotationService>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
@@ -110,6 +112,7 @@ impl AdminService {
             sessions: None,
             tokens: None,
             oidc_client: None,
+            secret_rotation: None,
             signer,
             hasher,
             invalidator,
@@ -163,6 +166,27 @@ impl AdminService {
     pub fn with_oidc_client(mut self, client: Arc<dyn OidcFederationClient>) -> Self {
         self.oidc_client = Some(client);
         self
+    }
+
+    #[must_use]
+    pub fn with_secret_rotation(mut self, service: ClientSecretRotationService) -> Self {
+        self.secret_rotation = Some(service);
+        self
+    }
+
+    /// Returns the configured [`ClientSecretRotationService`], or constructs a minimal
+    /// fallback instance (without email/webhook adapters) for tests and standalone usage.
+    #[must_use]
+    pub fn secret_rotation_service(&self) -> ClientSecretRotationService {
+        self.secret_rotation.clone().unwrap_or_else(|| {
+            ClientSecretRotationService::new(
+                self.tenants.clone(),
+                self.clients.clone(),
+                self.hasher.clone(),
+                self.invalidator.clone(),
+            )
+            .with_audit_publisher(self.audit.clone())
+        })
     }
 
     #[must_use]
@@ -489,6 +513,16 @@ impl AdminService {
             .session_policy
             .validate_policy()
             .map_err(DomainError::Validation)?;
+        ClientSecretRotationService::validate_settings(
+            settings
+                .client_secret_rotation
+                .default_admin_email
+                .as_deref(),
+            settings
+                .client_secret_rotation
+                .default_webhook_url
+                .as_deref(),
+        )?;
         for cidr in settings
             .self_registration
             .allowed_ip_cidrs
@@ -536,6 +570,10 @@ impl AdminService {
         ctx: &RequestContext,
         client: &Client,
     ) -> Result<(), DomainError> {
+        ClientSecretRotationService::validate_settings(
+            client.admin_email.as_deref(),
+            client.secret_rotation_webhook_url.as_deref(),
+        )?;
         let existed = self
             .clients
             .find(ctx.tenant.id, &client.id)
@@ -1571,7 +1609,13 @@ impl AdminService {
             auth_flow_slug: None,
             token_contract: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };

@@ -56,7 +56,6 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg).await?;
 
-    let worker_handles = workers::spawn_workers(pool.clone(), audit_workers, shutdown.clone());
     let email_sender = build_email_sender(&cfg)?;
     let write_valkey_state = cfg.federation_state.backend == FederationStateBackend::Valkey;
     let federation_state = match &cfg.federation_state.valkey_url {
@@ -76,11 +75,17 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let state = AppState::new_with_federation_state(
-        pool,
+        pool.clone(),
         audit_publisher,
         pii_hasher,
         email_sender,
         federation_state.map(|store| (store, write_valkey_state)),
+    );
+    let worker_handles = workers::spawn_workers(
+        pool,
+        audit_workers,
+        Some(state.secret_rotation_service.clone()),
+        shutdown.clone(),
     );
 
     if let Some(bootstrap) = &cfg.bootstrap

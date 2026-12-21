@@ -280,6 +280,10 @@ pub enum AuditEventType {
     ClientCreated,
     #[serde(rename = "Client.Updated")]
     ClientUpdated,
+    #[serde(rename = "Client.SecretRotationWarningSent")]
+    ClientSecretRotationWarningSent,
+    #[serde(rename = "Client.SecretRotated")]
+    ClientSecretRotated,
 
     // Federation
     #[serde(rename = "Federation.Initiated")]
@@ -375,6 +379,8 @@ impl AuditEventType {
             Self::ClientAuthFailure => "ClientAuth.Failure",
             Self::ClientCreated => "Client.Created",
             Self::ClientUpdated => "Client.Updated",
+            Self::ClientSecretRotationWarningSent => "Client.SecretRotationWarningSent",
+            Self::ClientSecretRotated => "Client.SecretRotated",
             Self::FederationInitiated => "Federation.Initiated",
             Self::FederationSuccess => "Federation.Success",
             Self::FederationFailure => "Federation.Failure",
@@ -446,7 +452,9 @@ impl AuditEventType {
             Self::ClientAuthSuccess
             | Self::ClientAuthFailure
             | Self::ClientCreated
-            | Self::ClientUpdated => AuditCategory::Client,
+            | Self::ClientUpdated
+            | Self::ClientSecretRotationWarningSent
+            | Self::ClientSecretRotated => AuditCategory::Client,
 
             Self::FederationInitiated
             | Self::FederationSuccess
@@ -725,6 +733,20 @@ pub enum AuditDetails {
     ClientUpdated {
         client_id: ClientId,
     },
+    ClientSecretRotationWarningSent {
+        client_id: ClientId,
+        policy: String,
+        rotation_due_at: DateTime<Utc>,
+    },
+    ClientSecretRotated {
+        client_id: ClientId,
+        policy: String,
+        trigger: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_rotation_at: Option<DateTime<Utc>>,
+        webhook_dispatched: bool,
+        email_notified: bool,
+    },
 
     // Federation
     FederationInitiated {
@@ -863,6 +885,10 @@ impl AuditDetails {
             Self::ClientAuthFailure { .. } => AuditEventType::ClientAuthFailure,
             Self::ClientCreated { .. } => AuditEventType::ClientCreated,
             Self::ClientUpdated { .. } => AuditEventType::ClientUpdated,
+            Self::ClientSecretRotationWarningSent { .. } => {
+                AuditEventType::ClientSecretRotationWarningSent
+            }
+            Self::ClientSecretRotated { .. } => AuditEventType::ClientSecretRotated,
             Self::FederationInitiated { .. } => AuditEventType::FederationInitiated,
             Self::FederationSuccess { .. } => AuditEventType::FederationSuccess,
             Self::FederationFailure { .. } => AuditEventType::FederationFailure,

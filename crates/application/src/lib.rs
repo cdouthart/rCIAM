@@ -18,6 +18,7 @@ pub mod keys;
 pub mod mfa;
 pub mod registration;
 pub mod resources;
+pub mod secret_rotation;
 pub mod session;
 pub mod tenant;
 
@@ -62,5 +63,10 @@ pub use registration::{
     RegisterOutcome, RegisterUserInput, RegistrationChallenge, RegistrationService,
 };
 pub use resources::{ResourcePolicyService, ValidatedResources};
+pub use secret_rotation::{
+    ClientSecretRotationService, RotationSweepSummary, SecretRotationResult, WARNING_LEAD_DAYS,
+    WEBHOOK_EVENT_SECRET_ROTATED, compute_next_rotation_at, effective_rotation_policy,
+    generate_client_secret, supports_secret_rotation,
+};
 pub use session::{new_session, revoke_session_and_tokens, validate_and_touch_session};
 pub use tenant::TenantService;

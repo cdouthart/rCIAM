@@ -10,19 +10,20 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
 };
 use rciam_adapters_outbound::{
     CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpOidcFederationClient,
-    HttpRestHookClient, LoggingEmailSender, PostgresCacheInvalidator, PostgresClientRepository,
-    PostgresConsentRepository, PostgresEmailVerificationRepository, PostgresFederationRepository,
-    PostgresGlobalScopeRepository, PostgresKeyRepository, PostgresMfaRepository,
-    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
-    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
-    QuickJsScriptEngine, Saml2SpClient, TotpAdapter, WebAuthnPasskeyProvider,
+    HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender, PostgresCacheInvalidator,
+    PostgresClientRepository, PostgresConsentRepository, PostgresEmailVerificationRepository,
+    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresKeyRepository,
+    PostgresMfaRepository, PostgresResourceRepository, PostgresSessionRepository,
+    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
+    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, TotpAdapter,
+    WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
     AdminService, AuthFlowEngine, AuthService, AuthorizationCodeGrantHandler,
-    ClientCredentialsGrantHandler, DeviceAuthorizationService, DeviceCodeGrantHandler,
-    DynamicClientRegistrationService, FederationService, GrantRegistry, HookPipeline,
-    JwtBearerGrantHandler, KeyManagerService, MfaService, RefreshTokenGrantHandler,
+    ClientCredentialsGrantHandler, ClientSecretRotationService, DeviceAuthorizationService,
+    DeviceCodeGrantHandler, DynamicClientRegistrationService, FederationService, GrantRegistry,
+    HookPipeline, JwtBearerGrantHandler, KeyManagerService, MfaService, RefreshTokenGrantHandler,
     RegistrationService, Saml2BearerGrantHandler, TenantService, TokenContractService,
     TokenExchangeGrantHandler, TokenService,
 };
@@ -45,6 +46,7 @@ pub struct AppState {
     pub federation_service: FederationService,
     pub auth_flow_engine: AuthFlowEngine,
     pub admin_service: AdminService,
+    pub secret_rotation_service: ClientSecretRotationService,
     pub dcr_service: DynamicClientRegistrationService,
     pub registration_service: RegistrationService,
     pub token_contract_service: TokenContractService,
@@ -263,7 +265,7 @@ impl AppState {
             mfa_repo.clone(),
             mfa_repo,
             totp,
-            email_sender,
+            email_sender.clone(),
             passkeys,
             crypto.clone(),
             crypto.clone(),
@@ -271,6 +273,16 @@ impl AppState {
         )
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher);
+
+        let secret_rotation_service = ClientSecretRotationService::new(
+            tenant_repo.clone(),
+            client_repo.clone(),
+            crypto.clone(),
+            invalidator.clone(),
+        )
+        .with_email_sender(email_sender.clone())
+        .with_webhook_dispatcher(Arc::new(HttpWebhookDispatcher::new()))
+        .with_audit_publisher(audit_publisher.clone());
 
         let admin_service = AdminService::new(
             tenant_repo.clone(),
@@ -290,6 +302,7 @@ impl AppState {
         .with_session_repos(session_repo.clone(), token_repo.clone())
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo)
+        .with_secret_rotation(secret_rotation_service.clone())
         .with_audit_publisher(audit_publisher.clone());
 
         let dcr_service = DynamicClientRegistrationService::new(
@@ -321,6 +334,7 @@ impl AppState {
             federation_service,
             auth_flow_engine,
             admin_service,
+            secret_rotation_service,
             dcr_service,
             registration_service,
             token_contract_service,

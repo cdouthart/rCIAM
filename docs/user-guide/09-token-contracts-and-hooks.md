@@ -2,7 +2,7 @@
 
 ## Token Contracts (Native Path + CEL)
 
-Navigate to **Customization → Token Contracts** to define declarative claim-mapping contracts for access and ID tokens.
+Navigate to **Customization → Token Contracts** to define declarative claim-mapping contracts for access and ID tokens. For contract schemas, inheritance rules, and claim-fulfillment flows across local users, federated IdPs, and external REST services, see [Token Contracts](../token-contracts.md).
 
 ![Token Contracts](assets/09-token-contracts.png)
 

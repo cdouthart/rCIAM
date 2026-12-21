@@ -1411,7 +1411,9 @@ pub struct ConfigExportQuery {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BootstrapImportSummaryDto {
     pub global_scopes: usize,
+    pub global_token_contracts: usize,
     pub tenants: usize,
+    pub token_contracts: usize,
     pub groups: usize,
     pub clients: usize,
     pub users: usize,
@@ -1462,7 +1464,9 @@ pub async fn import_config(
     let summary = admin.import_manifest(manifest, query.overwrite).await?;
     Ok(Json(BootstrapImportSummaryDto {
         global_scopes: summary.global_scopes,
+        global_token_contracts: summary.global_token_contracts,
         tenants: summary.tenants,
+        token_contracts: summary.token_contracts,
         groups: summary.groups,
         clients: summary.clients,
         users: summary.users,

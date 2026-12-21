@@ -202,6 +202,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 ## Documentation and support
 
 - [OAuth 2.0 and OIDC implementation guide](docs/oauth.md)
+- [Token contracts and claim fulfillment](docs/token-contracts.md)
 - [Admin Console user guide](docs/user-guide/README.md)
 - [Architecture and security notes](docs/security.md)
 - [Agentic authorization flows](docs/agentic-flows.md)

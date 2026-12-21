@@ -1107,6 +1107,10 @@ impl AdminService {
         self.hasher.hash_secret(secret).await
     }
 
+    pub(crate) fn has_token_contracts(&self) -> bool {
+        self.token_contracts.is_some()
+    }
+
     fn require_contract_repo(&self) -> Result<&Arc<dyn TokenContractRepository>, DomainError> {
         self.token_contracts.as_ref().ok_or_else(|| {
             DomainError::Internal("token contract repository is not configured".into())

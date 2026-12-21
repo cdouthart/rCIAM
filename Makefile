@@ -275,10 +275,11 @@ docker-build-ui: ## Build rciam-ui container image
 
 docker-build: docker-build-server docker-build-bff docker-build-ui ## Build all local container images
 
-docker-build-multiarch: ## Build multi-arch container images with buildx (amd64 & arm64)
-	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f Dockerfile -t $(SERVER_IMAGE) .
-	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/bff.Dockerfile -t $(BFF_IMAGE) .
-	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/ui.Dockerfile -t $(UI_IMAGE) .
+docker-build-multiarch: ## Export multi-arch OCI archives to DIST_DIR (requires an OCI-capable buildx builder)
+	@mkdir -p "$(DIST_DIR)"
+	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f Dockerfile -t $(SERVER_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-server.oci.tar" .
+	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/bff.Dockerfile -t $(BFF_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-bff.oci.tar" .
+	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/ui.Dockerfile -t $(UI_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-ui.oci.tar" .
 
 compose-up: ## Start the full local stack with Docker Compose
 	$(DOCKER) compose up --build

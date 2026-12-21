@@ -86,7 +86,7 @@ jobs:
         run: cargo nextest run --workspace --locked --no-fail-fast
 
   build-binaries:
-    name: Build Linux Binaries (${{ matrix.target }})
+    name: Build Binaries (${{ matrix.target }})
     needs:
       - verify
     runs-on: ${{ matrix.runner }}
@@ -100,6 +100,12 @@ jobs:
             export_openapi: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            export_openapi: false
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            export_openapi: false
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
             export_openapi: false
     steps:
       - name: Checkout repository
@@ -130,7 +136,11 @@ jobs:
 
           cp "target/${TARGET}/release/rciam-server" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-bff" "${stage_dir}/"
-          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
+          if [[ "${TARGET}" == *apple-darwin* ]]; then
+            strip -x "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
+          else
+            strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
+          fi
           cp LICENSE README.md "${stage_dir}/"
           cp config/default.toml config/bootstrap.example.yaml "${stage_dir}/config/"
           cp -r migrations "${stage_dir}/migrations"

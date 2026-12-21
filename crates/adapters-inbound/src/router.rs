@@ -666,6 +666,14 @@ where
             post(admin::test_contract),
         )
         .route(
+            "/t/{tenant_slug}/admin/global-contracts",
+            get(admin::list_global_contracts),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/global-contracts/{slug}",
+            axum::routing::put(admin::upsert_global_contract),
+        )
+        .route(
             "/t/{tenant_slug}/admin/resources",
             get(admin::list_resources).post(admin::upsert_resource),
         )

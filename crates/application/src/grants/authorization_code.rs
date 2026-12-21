@@ -155,6 +155,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
         let (user, group_names, upstream_claims) = resolve_principal(
             self.users.as_ref(),
             self.sessions.as_deref(),
+            Some(self.tokens.as_ref()),
             &ctx.tenant,
             auth_code.user_id,
             auth_code.session_id,

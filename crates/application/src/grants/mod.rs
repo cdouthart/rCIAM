@@ -533,17 +533,30 @@ impl TokenService {
                     emit_introspect(false);
                     return Ok(IntrospectionResponse::inactive());
                 }
-                if let Some(sid) = record.session_id
-                    && let Some(sessions) = &self.sessions
-                    && crate::session::validate_and_touch_session(
-                        sessions.as_ref(),
-                        Some(self.tokens.as_ref()),
-                        tenant,
-                        sid,
-                    )
-                    .await?
-                    .is_none()
-                {
+                let session =
+                    if let (Some(sid), Some(sessions)) = (record.session_id, &self.sessions) {
+                        let session = crate::session::validate_and_touch_session(
+                            sessions.as_ref(),
+                            Some(self.tokens.as_ref()),
+                            tenant,
+                            sid,
+                        )
+                        .await?;
+                        if session.is_none() {
+                            emit_introspect(false);
+                            return Ok(IntrospectionResponse::inactive());
+                        }
+                        session
+                    } else {
+                        None
+                    };
+                let subject = record.user_id.or_else(|| {
+                    session
+                        .as_ref()
+                        .and_then(|s| s.federated_identity.as_ref())
+                        .map(|identity| identity.principal_id)
+                });
+                if subject.is_none() {
                     emit_introspect(false);
                     return Ok(IntrospectionResponse::inactive());
                 }
@@ -552,7 +565,7 @@ impl TokenService {
                     active: true,
                     scope: Some(record.scope.to_space_delimited()),
                     client_id: Some(record.client_id.as_str().to_owned()),
-                    sub: record.user_id.map(|u| u.as_uuid().to_string()),
+                    sub: subject.map(|u| u.as_uuid().to_string()),
                     exp: Some(record.expires_at.timestamp()),
                     iat: Some(record.created_at.timestamp()),
                     iss: Some(tenant.issuer.as_str().to_owned()),
@@ -700,6 +713,7 @@ pub fn apply_dpop_binding(claims: &mut serde_json::Value, dpop_jkt: Option<&str>
 pub async fn resolve_principal(
     users: &dyn UserRepository,
     sessions: Option<&dyn SessionRepository>,
+    tokens: Option<&dyn TokenRepository>,
     tenant: &Tenant,
     user_id: Option<UserId>,
     session_id: Option<SessionId>,
@@ -735,8 +749,7 @@ pub async fn resolve_principal(
     let session_repo = sessions.ok_or_else(|| {
         DomainError::Internal("session repository is required for federated tokens".into())
     })?;
-    let session = session_repo
-        .find_active(tenant.id, sid)
+    let session = crate::session::validate_and_touch_session(session_repo, tokens, tenant, sid)
         .await?
         .ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::InvalidGrant,

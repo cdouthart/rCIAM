@@ -1493,27 +1493,18 @@ impl FederationService {
 /// Derives a deterministic UUID for a federated principal from `(tenant_id, idp_id, subject)`
 /// without creating a row in the local `users` table.
 fn derive_federated_principal_id(tenant_id: TenantId, idp_id: Uuid, subject: &str) -> UserId {
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
 
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    "rciam:federated:v1:a".hash(&mut h1);
-    tenant_id.as_uuid().hash(&mut h1);
-    idp_id.hash(&mut h1);
-    subject.hash(&mut h1);
-    let a = h1.finish();
-
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    "rciam:federated:v1:b".hash(&mut h2);
-    subject.hash(&mut h2);
-    idp_id.hash(&mut h2);
-    tenant_id.as_uuid().hash(&mut h2);
-    let b = h2.finish();
-
+    let mut hash = Sha256::new();
+    hash.update(b"rciam:federated:sha256:v1\0");
+    hash.update(tenant_id.as_uuid().as_bytes());
+    hash.update(idp_id.as_bytes());
+    hash.update(subject.as_bytes());
+    let digest = hash.finalize();
     let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&a.to_be_bytes());
-    bytes[8..].copy_from_slice(&b.to_be_bytes());
-    // Set RFC 4122 variant and version 5 bits.
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes.copy_from_slice(&digest[..16]);
+    // UUIDv8 denotes an application-defined, SHA-256-based UUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     UserId::from_uuid(Uuid::from_bytes(bytes))
 }
@@ -2159,6 +2150,29 @@ mod tests {
         DecodedAccessTokenInspection, DecodedJwtInspection, OidcClientAuthMethod, OidcIdpConfig,
         SamlIdpConfig,
     };
+
+    #[test]
+    fn federated_principal_id_has_stable_domain_separated_test_vector() {
+        let tenant = TenantId::from_uuid(Uuid::from_u128(1));
+        let idp = Uuid::from_u128(2);
+        let principal = derive_federated_principal_id(tenant, idp, "subject");
+        assert_eq!(
+            principal.as_uuid().to_string(),
+            "33346aa9-94d8-8e0d-bc59-50119f3fd47c"
+        );
+        assert_ne!(
+            principal,
+            derive_federated_principal_id(TenantId::from_uuid(Uuid::from_u128(3)), idp, "subject")
+        );
+        assert_ne!(
+            principal,
+            derive_federated_principal_id(tenant, Uuid::from_u128(3), "subject")
+        );
+        assert_ne!(
+            principal,
+            derive_federated_principal_id(tenant, idp, "Subject")
+        );
+    }
 
     fn sample_oidc_idp(scopes: &str, logout_enabled: bool, enabled: bool) -> IdentityProvider {
         IdentityProvider {

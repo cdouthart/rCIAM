@@ -445,6 +445,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
         let (user, group_names, upstream_claims) = resolve_principal(
             self.users.as_ref(),
             self.sessions.as_deref(),
+            Some(self.tokens.as_ref()),
             &ctx.tenant,
             record.user_id,
             record.session_id,

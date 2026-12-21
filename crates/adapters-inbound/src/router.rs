@@ -6827,6 +6827,132 @@ tenants:
     }
 
     #[tokio::test]
+    async fn federated_refresh_introspection_requires_active_session_and_returns_subject() {
+        let (_, mut tenant, crypto, clients) = setup_app().await;
+        tenant.settings.session_policy.inactivity_timeout_secs = Some(60);
+        let sessions = Arc::new(InMemorySessionRepo::default());
+        let tokens = Arc::new(InMemoryTokenRepo::default());
+        let service = TokenService::new(
+            clients.clone(),
+            Arc::new(NoopCimdResolver),
+            tokens.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            GrantRegistry::new(),
+        )
+        .with_sessions(sessions.clone());
+        let principal = UserId::new();
+        let identity = rciam_domain::models::session::TransientFederatedUser {
+            idp_id: Uuid::new_v4(),
+            idp_slug: "corp".into(),
+            subject: "subject".into(),
+            principal_id: principal,
+            email: None,
+            email_verified: true,
+            display_name: None,
+            attributes: Default::default(),
+            tags: Default::default(),
+            upstream_claims: Default::default(),
+        };
+        let mut session =
+            rciam_application::session::new_federated_session(&tenant, identity, vec![]);
+        sessions.create(&session).await.unwrap();
+        let now = Utc::now();
+        let mut record = RefreshTokenRecord {
+            id: Uuid::new_v4(),
+            family_id: Uuid::new_v4(),
+            parent_id: None,
+            token_hash: crypto.sha256_hex("refresh"),
+            tenant_id: tenant.id,
+            client_id: ClientId::parse("dev-spa").unwrap(),
+            user_id: None,
+            session_id: Some(session.id),
+            scope: ScopeSet::default(),
+            dpop_jkt: None,
+            resources: vec![],
+            expires_at: now + chrono::Duration::minutes(10),
+            used_at: None,
+            revoked_at: None,
+            created_at: now,
+        };
+        tokens.save_refresh_token(&record).await.unwrap();
+        let client_id = ClientId::parse("dev-confidential").unwrap();
+        let secret = SecretString::from("dev-secret".to_owned());
+        let introspect = || {
+            service.introspect_token(
+                &tenant,
+                &client_id,
+                Some(&secret),
+                None,
+                None,
+                "refresh",
+                Some("refresh_token"),
+            )
+        };
+        let active = introspect().await.unwrap();
+        assert!(active.active);
+        assert_eq!(
+            active.sub.as_deref(),
+            Some(principal.as_uuid().to_string().as_str())
+        );
+        let no_sessions = TokenService::new(
+            clients,
+            Arc::new(NoopCimdResolver),
+            tokens.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            GrantRegistry::new(),
+        );
+        assert!(
+            !no_sessions
+                .introspect_token(
+                    &tenant,
+                    &client_id,
+                    Some(&secret),
+                    None,
+                    None,
+                    "refresh",
+                    Some("refresh_token"),
+                )
+                .await
+                .unwrap()
+                .active
+        );
+
+        record.session_id = None;
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        assert!(!introspect().await.unwrap().active);
+        record.session_id = Some(session.id);
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        sessions.0.write().await.remove(&session.id);
+        assert!(!introspect().await.unwrap().active);
+
+        let identity = session.federated_identity.take();
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+        session.revoked_at = Some(now);
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+
+        session.revoked_at = None;
+        session.federated_identity = identity;
+        session.last_activity_at = now - chrono::Duration::seconds(120);
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+
+        record.user_id = Some(principal);
+        record.session_id = None;
+        tokens.refresh_tokens.write().await[0] = record;
+        let local = introspect().await.unwrap();
+        assert!(local.active);
+        assert_eq!(
+            local.sub.as_deref(),
+            Some(principal.as_uuid().to_string().as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn session_lifecycle_introspection_extend_and_revoke_revokes_refresh_families() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
 
@@ -7845,7 +7971,7 @@ tenants:
     }
 
     #[tokio::test]
-    async fn federation_callback_resumes_into_mfa_and_completes_flow() {
+    async fn federation_callback_skips_local_mfa_and_completes_flow() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
 
         let admin_token =
@@ -7880,6 +8006,24 @@ tenants:
                                         "kind": "identity_provider",
                                         "requirement": "required",
                                         "config": {}
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "totp",
+                                        "kind": "totp",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "email-otp",
+                                        "kind": "email_otp",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
                                     },
                                     {
                                         "type": "authenticator",
@@ -7944,7 +8088,7 @@ tenants:
             .1
             .into_owned();
 
-        // 4. SAML ACS callback -> resumes flow into MFA enrollment and redirects to /t/dev/auth/login
+        // 4. SAML ACS callback completes without prompting for local MFA.
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
         let resp_xml = format!(
             r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-mfa@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /></saml:Assertion></samlp:Response>"#
@@ -7969,32 +8113,8 @@ tenants:
             .unwrap();
         assert_eq!(acs_res.status(), StatusCode::SEE_OTHER);
         let next_loc = acs_res.headers().get(LOCATION).unwrap().to_str().unwrap();
-        assert!(next_loc.starts_with("/t/dev/auth/login"));
-        assert!(extract_cookie_value(acs_res.headers(), "rciam_sid").is_none());
-
-        // 5. GET /t/dev/auth/login -> renders mfa_enroll.html with otpauth_uri
-        let enroll_page_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(next_loc)
-                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(enroll_page_res.status(), StatusCode::OK);
-        let enroll_html = String::from_utf8(
-            axum::body::to_bytes(enroll_page_res.into_body(), 131_072)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(enroll_html.contains("Set Up Two-Factor Authentication"));
-        // Transient federated users have no local `users` row, so local TOTP enrollment is not started.
-        assert!(!enroll_html.contains("otpauth:"));
+        assert_eq!(next_loc, "/t/dev/account/security");
+        assert!(extract_cookie_value(acs_res.headers(), "rciam_sid").is_some());
     }
 
     #[tokio::test]

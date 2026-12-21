@@ -1030,6 +1030,16 @@ impl AuthFlowEngine {
             FlowNode::Authenticator {
                 id, kind, config, ..
             } => {
+                if flow_session.federated_identity.is_some()
+                    && matches!(
+                        kind,
+                        AuthenticatorKind::Totp
+                            | AuthenticatorKind::EmailOtp
+                            | AuthenticatorKind::MfaEnrollment
+                    )
+                {
+                    return Ok(Vec::new());
+                }
                 if *kind == AuthenticatorKind::Totp
                     && !self
                         .user_has_totp_enrolled(tenant.id, flow_session.user_id)
@@ -2584,6 +2594,53 @@ mod tests {
         };
         assert_eq!(session.amr, vec!["pwd", "otp"]);
         assert_eq!(session.acr.as_deref(), Some("urn:rciam:loa:2"));
+    }
+
+    #[test]
+    fn federated_grant_principal_requires_active_session() {
+        let mut tenant = make_tenant();
+        tenant.settings.session_policy.inactivity_timeout_secs = Some(60);
+        let principal = UserId::new();
+        let identity = rciam_domain::models::session::TransientFederatedUser {
+            idp_id: Uuid::new_v4(),
+            idp_slug: "test".into(),
+            subject: "subject".into(),
+            principal_id: principal,
+            email: None,
+            email_verified: true,
+            display_name: None,
+            attributes: Default::default(),
+            tags: Default::default(),
+            upstream_claims: Default::default(),
+        };
+        let mut session = crate::session::new_federated_session(&tenant, identity, vec![]);
+        let sid = session.id;
+        let sessions = MemSessions(Mutex::new(vec![session.clone()]));
+        let users = MemUsers::default();
+        let resolve = || {
+            block_on(crate::grants::resolve_principal(
+                &users,
+                Some(&sessions),
+                None,
+                &tenant,
+                None,
+                Some(sid),
+            ))
+        };
+        assert_eq!(resolve().unwrap().0.id, principal);
+        session.last_activity_at = Utc::now() - Duration::seconds(120);
+        *sessions.0.lock().unwrap() = vec![session.clone()];
+        assert!(resolve().is_err());
+        session.last_activity_at = Utc::now();
+        session.revoked_at = Some(Utc::now());
+        *sessions.0.lock().unwrap() = vec![session.clone()];
+        assert!(resolve().is_err());
+        session.revoked_at = None;
+        session.expires_at = Utc::now() - Duration::seconds(1);
+        *sessions.0.lock().unwrap() = vec![session];
+        assert!(resolve().is_err());
+        sessions.0.lock().unwrap().clear();
+        assert!(resolve().is_err());
     }
 
     #[test]

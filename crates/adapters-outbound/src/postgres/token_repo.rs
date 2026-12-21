@@ -18,7 +18,7 @@ struct AuthCodeRow {
     code_hash: String,
     tenant_id: Uuid,
     client_id: String,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     session_id: Option<Uuid>,
     redirect_uri: String,
     scope: String,
@@ -39,7 +39,7 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             code_hash: row.code_hash,
             tenant_id: TenantId::from_uuid(row.tenant_id),
             client_id: ClientId::parse(row.client_id)?,
-            user_id: UserId::from_uuid(row.user_id),
+            user_id: row.user_id.map(UserId::from_uuid),
             session_id: row.session_id.map(SessionId::from_uuid),
             redirect_uri: RedirectUri::parse(row.redirect_uri)?,
             scope: ScopeSet::parse_space_delimited(&row.scope)?,
@@ -62,7 +62,7 @@ struct RefreshTokenRow {
     token_hash: String,
     tenant_id: Uuid,
     client_id: String,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     session_id: Option<Uuid>,
     scope: String,
     dpop_jkt: Option<String>,
@@ -84,7 +84,7 @@ impl TryFrom<RefreshTokenRow> for RefreshTokenRecord {
             token_hash: row.token_hash,
             tenant_id: TenantId::from_uuid(row.tenant_id),
             client_id: ClientId::parse(row.client_id)?,
-            user_id: UserId::from_uuid(row.user_id),
+            user_id: row.user_id.map(UserId::from_uuid),
             session_id: row.session_id.map(SessionId::from_uuid),
             scope: ScopeSet::parse_space_delimited(&row.scope)?,
             dpop_jkt: row.dpop_jkt,
@@ -120,7 +120,7 @@ impl TokenRepository for PostgresTokenRepository {
         .bind(&code.code_hash)
         .bind(code.tenant_id.as_uuid())
         .bind(code.client_id.as_str())
-        .bind(code.user_id.as_uuid())
+        .bind(code.user_id.map(|u| u.as_uuid()))
         .bind(code.session_id.map(|s| s.as_uuid()))
         .bind(code.redirect_uri.as_str())
         .bind(code.scope.to_space_delimited())
@@ -187,7 +187,7 @@ impl TokenRepository for PostgresTokenRepository {
         .bind(&token.token_hash)
         .bind(token.tenant_id.as_uuid())
         .bind(token.client_id.as_str())
-        .bind(token.user_id.as_uuid())
+        .bind(token.user_id.map(|u| u.as_uuid()))
         .bind(token.session_id.map(|s| s.as_uuid()))
         .bind(token.scope.to_space_delimited())
         .bind(&token.dpop_jkt)
@@ -377,7 +377,7 @@ impl TokenRepository for PostgresTokenRepository {
         &self,
         tenant_id: TenantId,
         user_code: &str,
-        user_id: UserId,
+        user_id: Option<UserId>,
         session_id: Option<SessionId>,
         approved: bool,
     ) -> Result<bool, DomainError> {
@@ -393,7 +393,7 @@ impl TokenRepository for PostgresTokenRepository {
         .bind(tenant_id.as_uuid())
         .bind(user_code)
         .bind(status)
-        .bind(user_id.as_uuid())
+        .bind(user_id.map(|u| u.as_uuid()))
         .bind(session_id.map(|s| s.as_uuid()))
         .execute(&self.pool)
         .await

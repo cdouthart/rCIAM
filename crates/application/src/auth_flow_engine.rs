@@ -301,6 +301,7 @@ impl AuthFlowEngine {
             flow_id: flow.id,
             flow_slug: flow.slug.clone(),
             user_id: None,
+            federated_identity: None,
             current_node_id: None,
             completed_nodes: Vec::new(),
             amr: Vec::new(),
@@ -764,7 +765,8 @@ impl AuthFlowEngine {
             .find_flow_by_id_or_slug(tenant.id, flow_session.flow_id, &flow_session.flow_slug)
             .await?;
 
-        flow_session.user_id = Some(callback.session.user_id);
+        flow_session.user_id = callback.session.user_id;
+        flow_session.federated_identity = callback.session.federated_identity.as_deref().cloned();
         for method in &callback.session.amr {
             flow_session.record_amr(method);
         }
@@ -873,11 +875,23 @@ impl AuthFlowEngine {
         tenant: &Tenant,
         flow_session: &AuthFlowSession,
     ) -> Result<Session, DomainError> {
-        let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "authentication flow completed without an authenticated user".into(),
-        })?;
-        let mut session = crate::session::new_session(tenant, user_id, flow_session.amr.clone());
+        let (mut session, principal_id) = if let Some(fed) = flow_session.federated_identity.clone()
+        {
+            let pid = fed.principal_id;
+            (
+                crate::session::new_federated_session(tenant, fed, flow_session.amr.clone()),
+                pid,
+            )
+        } else {
+            let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "authentication flow completed without an authenticated user".into(),
+            })?;
+            (
+                crate::session::new_session(tenant, user_id, flow_session.amr.clone()),
+                user_id,
+            )
+        };
         session.acr = flow_session.acr.clone();
         session.upstream_idp_slug = flow_session.federation_idp_slug.clone();
         session.upstream_sid = flow_session.federation_session_index.clone();
@@ -893,18 +907,18 @@ impl AuthFlowEngine {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             tenant_ref.clone(),
-            Some(ActorRef::user(user_id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::AuthFlowCompleted {
                 flow_id: flow_session.id,
-                user_id,
+                user_id: principal_id,
             },
         ));
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             tenant_ref.clone(),
-            Some(ActorRef::user(user_id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::LoginSuccess {
-                user_id,
+                user_id: principal_id,
                 method: LoginMethod::Flow,
                 mfa_required: false,
             },
@@ -912,10 +926,10 @@ impl AuthFlowEngine {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             tenant_ref,
-            Some(ActorRef::user(user_id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::SessionCreated {
                 session_id: session.id,
-                user_id,
+                user_id: principal_id,
                 ttl_secs: tenant.settings.session_policy.max_ttl_secs,
             },
         ));
@@ -1016,6 +1030,16 @@ impl AuthFlowEngine {
             FlowNode::Authenticator {
                 id, kind, config, ..
             } => {
+                if flow_session.federated_identity.is_some()
+                    && matches!(
+                        kind,
+                        AuthenticatorKind::Totp
+                            | AuthenticatorKind::EmailOtp
+                            | AuthenticatorKind::MfaEnrollment
+                    )
+                {
+                    return Ok(Vec::new());
+                }
                 if *kind == AuthenticatorKind::Totp
                     && !self
                         .user_has_totp_enrolled(tenant.id, flow_session.user_id)
@@ -1134,6 +1158,14 @@ impl AuthFlowEngine {
                         None => !vals.is_empty(),
                     });
                 }
+                if let Some(ref fed) = flow_session.federated_identity
+                    && let Some(vals) = fed.tags.get(key)
+                {
+                    return Ok(match value {
+                        Some(expected) => vals.iter().any(|v| v == expected),
+                        None => !vals.is_empty(),
+                    });
+                }
                 let req = flow_session.required_tags.get(key);
                 Ok(match value {
                     Some(expected) => req.map(String::as_str) == Some(expected.as_str()),
@@ -1143,15 +1175,22 @@ impl AuthFlowEngine {
             FlowCondition::Cel { expression } => {
                 let user = if let Some(uid) = flow_session.user_id {
                     self.users.find_by_id(tenant.id, uid).await?
+                } else if let Some(ref fed) = flow_session.federated_identity {
+                    fed.to_transient_user(tenant.id)
                 } else {
                     None
                 };
-                let ctx = build_flow_auth_context(
+                let mut ctx = build_flow_auth_context(
                     tenant,
                     flow_session,
                     user.as_ref(),
                     HookStage::PostAuth,
                 );
+                if let Some(ref fed) = flow_session.federated_identity
+                    && !fed.upstream_claims.is_empty()
+                {
+                    ctx.upstream_claims = Some(fed.upstream_claims.clone());
+                }
                 let compiled = compile_cel(expression, ClaimType::Bool)?;
                 let val = eval_cel(&compiled, &ctx)?;
                 Ok(val.as_bool().unwrap_or(false))
@@ -1256,6 +1295,8 @@ impl AuthFlowEngine {
     ) -> Result<(), DomainError> {
         let user = if let Some(uid) = flow_session.user_id {
             self.users.find_by_id(tenant.id, uid).await?
+        } else if let Some(ref fed) = flow_session.federated_identity {
+            fed.to_transient_user(tenant.id)
         } else {
             None
         };
@@ -1263,6 +1304,10 @@ impl AuthFlowEngine {
             build_flow_auth_context(tenant, flow_session, user.as_ref(), script_cfg.hook_stage);
         if !flow_session.custom_data.is_empty() {
             ctx.upstream_claims = Some(flow_session.custom_data.clone());
+        } else if let Some(ref fed) = flow_session.federated_identity
+            && !fed.upstream_claims.is_empty()
+        {
+            ctx.upstream_claims = Some(fed.upstream_claims.clone());
         }
 
         let result = self
@@ -2471,7 +2516,7 @@ mod tests {
         let FlowStepOutcome::Completed(session) = done else {
             panic!("expected completed session");
         };
-        assert_eq!(session.user_id, user.id);
+        assert_eq!(session.user_id, Some(user.id));
         assert_eq!(session.amr, vec!["pwd"]);
         assert_eq!(session.acr.as_deref(), Some("urn:rciam:loa:1"));
     }
@@ -2552,6 +2597,53 @@ mod tests {
     }
 
     #[test]
+    fn federated_grant_principal_requires_active_session() {
+        let mut tenant = make_tenant();
+        tenant.settings.session_policy.inactivity_timeout_secs = Some(60);
+        let principal = UserId::new();
+        let identity = rciam_domain::models::session::TransientFederatedUser {
+            idp_id: Uuid::new_v4(),
+            idp_slug: "test".into(),
+            subject: "subject".into(),
+            principal_id: principal,
+            email: None,
+            email_verified: true,
+            display_name: None,
+            attributes: Default::default(),
+            tags: Default::default(),
+            upstream_claims: Default::default(),
+        };
+        let mut session = crate::session::new_federated_session(&tenant, identity, vec![]);
+        let sid = session.id;
+        let sessions = MemSessions(Mutex::new(vec![session.clone()]));
+        let users = MemUsers::default();
+        let resolve = || {
+            block_on(crate::grants::resolve_principal(
+                &users,
+                Some(&sessions),
+                None,
+                &tenant,
+                None,
+                Some(sid),
+            ))
+        };
+        assert_eq!(resolve().unwrap().0.id, principal);
+        session.last_activity_at = Utc::now() - Duration::seconds(120);
+        *sessions.0.lock().unwrap() = vec![session.clone()];
+        assert!(resolve().is_err());
+        session.last_activity_at = Utc::now();
+        session.revoked_at = Some(Utc::now());
+        *sessions.0.lock().unwrap() = vec![session.clone()];
+        assert!(resolve().is_err());
+        session.revoked_at = None;
+        session.expires_at = Utc::now() - Duration::seconds(1);
+        *sessions.0.lock().unwrap() = vec![session];
+        assert!(resolve().is_err());
+        sessions.0.lock().unwrap().clear();
+        assert!(resolve().is_err());
+    }
+
+    #[test]
     fn condition_evaluator_handles_cel_and_combinators() {
         let tenant = make_tenant();
         let engine = make_engine(
@@ -2567,6 +2659,7 @@ mod tests {
             flow_id: Uuid::new_v4(),
             flow_slug: "custom".into(),
             user_id: None,
+            federated_identity: None,
             current_node_id: None,
             completed_nodes: vec![],
             amr: vec!["pwd".into()],

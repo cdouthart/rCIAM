@@ -160,6 +160,7 @@ impl AppState {
                 key_manager.clone(),
                 crypto.clone(),
             )
+            .with_sessions(session_repo.clone())
             .with_token_contracts(token_contract_service.clone()),
         ));
         registry.register(Arc::new(

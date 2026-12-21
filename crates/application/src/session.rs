@@ -4,7 +4,7 @@ use rciam_domain::error::DomainError;
 use rciam_domain::models::audit::{
     ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, SessionRevokedBy, TenantRef,
 };
-use rciam_domain::models::session::Session;
+use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::repositories::{SessionRepository, TokenRepository};
@@ -12,7 +12,7 @@ use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 
 use crate::audit::NoopAuditPublisher;
 
-/// Constructs a new `Session` bounded by the tenant's `session_policy.max_ttl_secs`.
+/// Constructs a new local-user `Session` bounded by the tenant's `session_policy.max_ttl_secs`.
 #[must_use]
 pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Session {
     let now = Utc::now();
@@ -20,7 +20,35 @@ pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Sessio
     Session {
         id: SessionId::new(),
         tenant_id: tenant.id,
-        user_id,
+        user_id: Some(user_id),
+        federated_identity: None,
+        amr,
+        acr: None,
+        upstream_idp_slug: None,
+        upstream_subject: None,
+        upstream_sid: None,
+        upstream_id_token: None,
+        expires_at: now + Duration::seconds(max_ttl),
+        last_activity_at: now,
+        revoked_at: None,
+        created_at: now,
+    }
+}
+
+/// Constructs a new transient federated `Session` with no local `users` row.
+#[must_use]
+pub fn new_federated_session(
+    tenant: &Tenant,
+    federated_identity: TransientFederatedUser,
+    amr: Vec<String>,
+) -> Session {
+    let now = Utc::now();
+    let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    Session {
+        id: SessionId::new(),
+        tenant_id: tenant.id,
+        user_id: None,
+        federated_identity: Some(Box::new(federated_identity)),
         amr,
         acr: None,
         upstream_idp_slug: None,
@@ -76,13 +104,14 @@ pub async fn validate_and_touch_session_with_audit(
 
     if session.revoked_at.is_none() {
         sessions.revoke(tenant.id, session_id).await?;
+        let principal = session.principal_id().unwrap_or_else(UserId::new);
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(principal)),
             AuditDetails::SessionRevoked {
                 session_id,
-                user_id: session.user_id,
+                user_id: principal,
                 revoked_by: SessionRevokedBy::Security,
             },
         ));
@@ -130,13 +159,14 @@ pub async fn revoke_session_and_tokens_with_audit(
             .await?;
     }
     if let Some(session) = existing {
+        let principal = session.principal_id().unwrap_or_else(UserId::new);
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(principal)),
             AuditDetails::SessionRevoked {
                 session_id,
-                user_id: session.user_id,
+                user_id: principal,
                 revoked_by,
             },
         ));
@@ -334,7 +364,7 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
-            _: UserId,
+            _: Option<UserId>,
             _: Option<SessionId>,
             _: bool,
         ) -> Result<bool, DomainError> {

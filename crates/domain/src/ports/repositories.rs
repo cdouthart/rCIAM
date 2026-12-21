@@ -307,7 +307,7 @@ pub trait TokenRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         user_code: &str,
-        user_id: UserId,
+        user_id: Option<UserId>,
         session_id: Option<SessionId>,
         approved: bool,
     ) -> Result<bool, DomainError>;

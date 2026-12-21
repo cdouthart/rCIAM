@@ -223,6 +223,8 @@ pub struct AuthFlowSession {
     pub flow_slug: String,
     #[serde(default)]
     pub user_id: Option<UserId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federated_identity: Option<crate::models::session::TransientFederatedUser>,
     #[serde(default)]
     pub current_node_id: Option<String>,
     #[serde(default)]

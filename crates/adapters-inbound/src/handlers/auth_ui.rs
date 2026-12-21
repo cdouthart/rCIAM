@@ -847,7 +847,7 @@ pub async fn login(
             jar.add(build_session_cookie(session.id)),
             Json(LoginResponse {
                 session_id: Some(session.id.as_uuid()),
-                user_id: Some(session.user_id.as_uuid()),
+                user_id: session.user_id.map(|u| u.as_uuid()),
                 mfa_required: false,
                 pending_mfa_id: None,
             }),
@@ -1131,7 +1131,7 @@ pub async fn passkey_login_finish(
         jar.add(build_session_cookie(session.id)),
         Json(LoginResponse {
             session_id: Some(session.id.as_uuid()),
-            user_id: Some(session.user_id.as_uuid()),
+            user_id: session.user_id.map(|u| u.as_uuid()),
             mfa_required: false,
             pending_mfa_id: None,
         }),

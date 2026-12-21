@@ -200,6 +200,7 @@ struct AuthFlowSessionRow {
     flow_id: Uuid,
     flow_slug: String,
     user_id: Option<Uuid>,
+    federated_identity: Option<serde_json::Value>,
     current_node_id: Option<String>,
     completed_nodes: Vec<String>,
     amr: Vec<String>,
@@ -227,6 +228,11 @@ impl TryFrom<AuthFlowSessionRow> for AuthFlowSession {
         let custom_data = json_object(row.custom_data, "custom_data")?;
         let access_token_claims = json_object(row.access_token_claims, "access_token_claims")?;
         let id_token_claims = json_object(row.id_token_claims, "id_token_claims")?;
+        let federated_identity = row
+            .federated_identity
+            .map(serde_json::from_value::<rciam_domain::models::session::TransientFederatedUser>)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("corrupt federated_identity: {e}")))?;
 
         Ok(Self {
             id: row.id,
@@ -234,6 +240,7 @@ impl TryFrom<AuthFlowSessionRow> for AuthFlowSession {
             flow_id: row.flow_id,
             flow_slug: row.flow_slug,
             user_id: row.user_id.map(UserId::from_uuid),
+            federated_identity,
             current_node_id: row.current_node_id,
             completed_nodes: row.completed_nodes,
             amr: row.amr,
@@ -273,19 +280,26 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         let custom_data = serde_json::Value::Object(session.custom_data.clone());
         let access_token_claims = serde_json::Value::Object(session.access_token_claims.clone());
         let id_token_claims = serde_json::Value::Object(session.id_token_claims.clone());
+        let federated_identity = session
+            .federated_identity
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("serialize federated_identity: {e}")))?;
 
         sqlx::query(
             "INSERT INTO auth_flow_sessions \
-             (id, tenant_id, flow_id, flow_slug, user_id, current_node_id, completed_nodes, amr, acr, \
+             (id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
               required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
               federation_raw_id_token, custom_data, access_token_claims, id_token_claims, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
         )
         .bind(session.id)
         .bind(session.tenant_id.as_uuid())
         .bind(session.flow_id)
         .bind(&session.flow_slug)
         .bind(session.user_id.map(|u| u.as_uuid()))
+        .bind(federated_identity)
         .bind(&session.current_node_id)
         .bind(&session.completed_nodes)
         .bind(&session.amr)
@@ -314,7 +328,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         id: Uuid,
     ) -> Result<Option<AuthFlowSession>, DomainError> {
         let row: Option<AuthFlowSessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, flow_id, flow_slug, user_id, current_node_id, completed_nodes, amr, acr, \
+            "SELECT id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
                     required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
                     federation_raw_id_token, custom_data, access_token_claims, id_token_claims, expires_at, created_at \
              FROM auth_flow_sessions WHERE tenant_id = $1 AND id = $2",
@@ -334,13 +348,19 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         let custom_data = serde_json::Value::Object(session.custom_data.clone());
         let access_token_claims = serde_json::Value::Object(session.access_token_claims.clone());
         let id_token_claims = serde_json::Value::Object(session.id_token_claims.clone());
+        let federated_identity = session
+            .federated_identity
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("serialize federated_identity: {e}")))?;
 
         sqlx::query(
             "UPDATE auth_flow_sessions \
-             SET flow_id = $3, flow_slug = $4, user_id = $5, current_node_id = $6, completed_nodes = $7, \
-                 amr = $8, acr = $9, required_tags = $10, client_id = $11, return_to = $12, \
-                 federation_idp_slug = $13, federation_session_index = $14, federation_raw_id_token = $15, \
-                 custom_data = $16, access_token_claims = $17, id_token_claims = $18, expires_at = $19 \
+             SET flow_id = $3, flow_slug = $4, user_id = $5, federated_identity = $6, current_node_id = $7, completed_nodes = $8, \
+                 amr = $9, acr = $10, required_tags = $11, client_id = $12, return_to = $13, \
+                 federation_idp_slug = $14, federation_session_index = $15, federation_raw_id_token = $16, \
+                 custom_data = $17, access_token_claims = $18, id_token_claims = $19, expires_at = $20 \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(session.tenant_id.as_uuid())
@@ -348,6 +368,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         .bind(session.flow_id)
         .bind(&session.flow_slug)
         .bind(session.user_id.map(|u| u.as_uuid()))
+        .bind(federated_identity)
         .bind(&session.current_node_id)
         .bind(&session.completed_nodes)
         .bind(&session.amr)

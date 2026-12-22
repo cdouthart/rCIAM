@@ -122,6 +122,10 @@ pub struct PasskeyRegFinishInput {
 #[derive(Debug, Deserialize)]
 pub struct PasskeyLoginStartInput {
     pub email: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub flow_session_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -501,7 +505,19 @@ pub async fn login_page(
         format!("/t/{}/account/security", tenant.slug),
     );
 
+    let client_id_raw = q
+        .client_id
+        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "client_id"));
+    let client_id = client_id_raw.map(ClientId::parse).transpose()?;
+    let acr_values = q
+        .acr_values
+        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "acr_values"));
+
     if let Some(flow_sid) = extract_flow_session_id(&jar)
+        && let Ok(existing) = engine.get_active_flow_session(tenant.id, flow_sid).await
+        && existing.client_id == client_id
+        && existing.required_tags == required_tags
+        && (acr_values.is_none() || existing.acr.as_deref() == acr_values.as_deref())
         && let Ok(outcome) = engine.get_prompt(&tenant, flow_sid).await
     {
         return handle_flow_ui_outcome(
@@ -515,14 +531,6 @@ pub async fn login_page(
         )
         .await;
     }
-
-    let client_id_raw = q
-        .client_id
-        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "client_id"));
-    let client_id = client_id_raw.map(ClientId::parse).transpose()?;
-    let acr_values = q
-        .acr_values
-        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "acr_values"));
 
     let outcome = engine
         .start_flow(
@@ -1103,12 +1111,31 @@ pub async fn passkey_reg_finish(
 pub async fn passkey_login_start(
     TenantContext(tenant): TenantContext,
     State(mfa): State<MfaService>,
+    State(engine): State<AuthFlowEngine>,
+    jar: CookieJar,
     Json(body): Json<PasskeyLoginStartInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let email = EmailAddress::parse(body.email)?;
     let (rp_id, origin) = rp_params(&tenant.issuer)?;
+    let client_id = match body.client_id {
+        Some(raw) => Some(ClientId::parse(raw)?),
+        None => {
+            if let Some(flow_sid) = body
+                .flow_session_id
+                .or_else(|| extract_flow_session_id(&jar))
+            {
+                engine
+                    .get_active_flow_session(tenant.id, flow_sid)
+                    .await
+                    .ok()
+                    .and_then(|s| s.client_id)
+            } else {
+                None
+            }
+        }
+    };
     let (ceremony_id, options) = mfa
-        .start_passkey_login(tenant.id, &email, &rp_id, &origin)
+        .start_passkey_login_for_client(tenant.id, &email, client_id.as_ref(), &rp_id, &origin)
         .await?;
     Ok(Json(serde_json::json!({
         "ceremony_id": ceremony_id,

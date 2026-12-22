@@ -16,7 +16,9 @@ use rciam_application::{AdminService, AdminSessionInfo, BootstrapManifest, Feder
 use rciam_domain::error::DomainError;
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::auth_flow::{AuthFlow, FlowNode};
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::client::{
+    Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
+};
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
     FederationProtocol, IdentityProvider, OidcClientAuthMethod, OidcDiscoveryMetadata,
@@ -232,6 +234,85 @@ pub async fn upsert_client(
     };
     admin.upsert_client(&auth.context(), &client).await?;
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct ClientAssignmentsDto {
+    #[serde(default)]
+    pub user_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub group_ids: Vec<Uuid>,
+}
+
+/// Gets optional local user and group assignments restricting login to a client.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/assignments",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Client user and group assignments", body = ClientAssignmentsDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_client_assignments(
+    TenantContext(tenant): TenantContext,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    _auth: Authorized<TenantAdmin>,
+) -> Result<Json<ClientAssignmentsDto>, AppError> {
+    let raw_cid = params.get("client_id").map_or("", String::as_str);
+    let client_id = ClientId::parse(raw_cid.to_owned())?;
+    let assignments = admin.get_client_assignments(tenant.id, &client_id).await?;
+    Ok(Json(ClientAssignmentsDto {
+        user_ids: assignments.user_ids.iter().map(UserId::as_uuid).collect(),
+        group_ids: assignments.group_ids.iter().map(GroupId::as_uuid).collect(),
+    }))
+}
+
+/// Replaces optional local user and group assignments restricting login to a client.
+/// Passing empty arrays clears all restrictions so all eligible tenant users may log in.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/clients/{client_id}/assignments",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("client_id" = String, Path, description = "Client identifier")
+    ),
+    request_body = ClientAssignmentsDto,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Updated client user and group assignments", body = ClientAssignmentsDto),
+        (status = 400, description = "Client does not support user-based grants or invalid user/group", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Client not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn set_client_assignments(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    Json(body): Json<ClientAssignmentsDto>,
+) -> Result<Json<ClientAssignmentsDto>, AppError> {
+    let raw_cid = params.get("client_id").map_or("", String::as_str);
+    let client_id = ClientId::parse(raw_cid.to_owned())?;
+    let assignments = ClientAssignments {
+        user_ids: body.user_ids.into_iter().map(UserId::from_uuid).collect(),
+        group_ids: body.group_ids.into_iter().map(GroupId::from_uuid).collect(),
+    };
+    let saved = admin
+        .set_client_assignments(&auth.context(), &client_id, &assignments)
+        .await?;
+    Ok(Json(ClientAssignmentsDto {
+        user_ids: saved.user_ids.iter().map(UserId::as_uuid).collect(),
+        group_ids: saved.group_ids.iter().map(GroupId::as_uuid).collect(),
+    }))
 }
 
 #[derive(Debug, Serialize, ToSchema)]

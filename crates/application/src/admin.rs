@@ -12,7 +12,9 @@ use rciam_domain::models::audit::{
 };
 use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
 use rciam_domain::models::auth_flow::AuthFlow;
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::client::{
+    Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
+};
 use rciam_domain::models::federation::{
     FederationProtocol, IdentityProvider, OidcDiscoveryMetadata,
 };
@@ -541,6 +543,18 @@ impl AdminService {
             .find(ctx.tenant.id, &client.id)
             .await?
             .is_some();
+        if existed && !client.supports_user_assignments() {
+            let assignments = self
+                .clients
+                .get_assignments(ctx.tenant.id, &client.id)
+                .await?;
+            if assignments.is_restricted() {
+                return Err(DomainError::Validation(format!(
+                    "client '{}' has user or group assignments; clear them before removing all user-based grants",
+                    client.id.as_str()
+                )));
+            }
+        }
         self.clients.upsert(client).await?;
         self.invalidator
             .notify(CacheTopic::Clients, ctx.tenant.id)
@@ -566,6 +580,107 @@ impl AdminService {
             details,
         ));
         Ok(())
+    }
+
+    /// Returns the optional local user and group assignments restricting login to `client_id`.
+    pub async fn get_client_assignments(
+        &self,
+        tenant_id: TenantId,
+        client_id: &ClientId,
+    ) -> Result<ClientAssignments, DomainError> {
+        let Some(_client) = self.clients.find(tenant_id, client_id).await? else {
+            return Err(DomainError::ClientNotFound);
+        };
+        self.clients.get_assignments(tenant_id, client_id).await
+    }
+
+    /// Replaces the optional local user and group assignments restricting login to `client_id`.
+    ///
+    /// Empty assignments clear all restrictions so all eligible tenant users may log in.
+    /// Non-empty assignments require the client to allow at least one user-based grant
+    /// (`authorization_code` or `device_code`), and all referenced users and groups must
+    /// belong to `tenant_id`.
+    pub async fn set_client_assignments(
+        &self,
+        ctx: &RequestContext,
+        client_id: &ClientId,
+        assignments: &ClientAssignments,
+    ) -> Result<ClientAssignments, DomainError> {
+        let tenant_id = ctx.tenant.id;
+        let Some(client) = self.clients.find(tenant_id, client_id).await? else {
+            return Err(DomainError::ClientNotFound);
+        };
+
+        let mut user_ids_seen = BTreeSet::new();
+        let mut dedup_users = Vec::new();
+        for &uid in &assignments.user_ids {
+            if user_ids_seen.insert(uid.as_uuid()) {
+                dedup_users.push(uid);
+            }
+        }
+
+        let mut group_ids_seen = BTreeSet::new();
+        let mut dedup_groups = Vec::new();
+        for &gid in &assignments.group_ids {
+            if group_ids_seen.insert(gid.as_uuid()) {
+                dedup_groups.push(gid);
+            }
+        }
+
+        let normalized = ClientAssignments {
+            user_ids: dedup_users,
+            group_ids: dedup_groups,
+        };
+
+        if normalized.is_restricted() && !client.supports_user_assignments() {
+            return Err(DomainError::Validation(format!(
+                "client '{}' does not support user-based grants (authorization_code or device_code)",
+                client_id.as_str()
+            )));
+        }
+
+        for &uid in &normalized.user_ids {
+            if self.users.find_by_id(tenant_id, uid).await?.is_none() {
+                return Err(DomainError::Validation(format!(
+                    "user '{}' not found in tenant",
+                    uid.as_uuid()
+                )));
+            }
+        }
+
+        if !normalized.group_ids.is_empty() {
+            let tenant_groups: BTreeSet<uuid::Uuid> = self
+                .users
+                .list_groups(tenant_id)
+                .await?
+                .into_iter()
+                .map(|g| g.id.as_uuid())
+                .collect();
+            for &gid in &normalized.group_ids {
+                if !tenant_groups.contains(&gid.as_uuid()) {
+                    return Err(DomainError::Validation(format!(
+                        "group '{}' not found in tenant",
+                        gid.as_uuid()
+                    )));
+                }
+            }
+        }
+
+        self.clients
+            .set_assignments(tenant_id, client_id, &normalized)
+            .await?;
+        self.invalidator
+            .notify(CacheTopic::Clients, tenant_id)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::ClientUpdated {
+                client_id: client_id.clone(),
+            },
+        ));
+        Ok(normalized)
     }
 
     pub async fn list_users(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {

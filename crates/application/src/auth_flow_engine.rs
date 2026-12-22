@@ -334,6 +334,15 @@ impl AuthFlowEngine {
             .await
     }
 
+    /// Returns the active `AuthFlowSession` if it exists and has not expired.
+    pub async fn get_active_flow_session(
+        &self,
+        tenant_id: TenantId,
+        flow_session_id: Uuid,
+    ) -> Result<AuthFlowSession, DomainError> {
+        self.load_active_session(tenant_id, flow_session_id).await
+    }
+
     /// Returns the current prompt for an active `AuthFlowSession`.
     pub async fn get_prompt(
         &self,
@@ -383,6 +392,15 @@ impl AuthFlowEngine {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
                     })?;
+                if !self
+                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                    .await?
+                {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    });
+                }
                 ensure_user_eligible(&user, &flow_session.required_tags)?;
                 flow_session.user_id = Some(user.id);
             }
@@ -414,6 +432,41 @@ impl AuthFlowEngine {
                         description: "invalid email or password".into(),
                     });
                 };
+                if !self
+                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                    .await?
+                {
+                    // Run password verification when a hash is present to avoid timing oracle
+                    // distinguishing unassigned users from assigned users with wrong passwords.
+                    if let Some(stored_hash) = user.password_hash.as_ref() {
+                        let _ = self.hasher.verify_secret(&password, stored_hash).await;
+                    }
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        None,
+                        AuditDetails::LoginFailure {
+                            user_id: None,
+                            principal_hash: Some(self.pii_hasher.hash_principal(email.as_str())),
+                            reason_code: "user_not_found".into(),
+                            method: LoginMethod::Password,
+                        },
+                    ));
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref,
+                        None,
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "user_not_found".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid email or password".into(),
+                    });
+                }
                 if let Err(err) = ensure_user_eligible(&user, &flow_session.required_tags) {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Denied,
@@ -515,6 +568,15 @@ impl AuthFlowEngine {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
                     })?;
+                if !self
+                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                    .await?
+                {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    });
+                }
                 ensure_user_eligible(&user, &flow_session.required_tags)?;
                 self.passkeys
                     .finish_authentication(&rp_id, &rp_origin, response, ceremony.state_json)
@@ -870,11 +932,57 @@ impl AuthFlowEngine {
         }
     }
 
+    async fn is_user_assigned(
+        &self,
+        tenant_id: TenantId,
+        client_id: Option<&ClientId>,
+        user_id: Option<UserId>,
+    ) -> Result<bool, DomainError> {
+        let Some(cid) = client_id else {
+            return Ok(true);
+        };
+        crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant_id,
+            cid,
+            user_id,
+        )
+        .await
+    }
+
     async fn finalize_session(
         &self,
         tenant: &Tenant,
         flow_session: &AuthFlowSession,
     ) -> Result<Session, DomainError> {
+        let local_user_id = if flow_session.federated_identity.is_some() {
+            None
+        } else {
+            flow_session.user_id
+        };
+        if !self
+            .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), local_user_id)
+            .await?
+        {
+            let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Failure,
+                tenant_ref,
+                None,
+                AuditDetails::LoginFailure {
+                    user_id: None,
+                    principal_hash: None,
+                    reason_code: "user_not_found".into(),
+                    method: LoginMethod::Flow,
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
+
         let (mut session, principal_id) = if let Some(fed) = flow_session.federated_identity.clone()
         {
             let pid = fed.principal_id;
@@ -1788,7 +1896,30 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MemClients(Mutex<Vec<Client>>);
+    struct MemClients {
+        clients: Mutex<Vec<Client>>,
+        assignments: Mutex<HashMap<ClientId, rciam_domain::models::client::ClientAssignments>>,
+    }
+    impl MemClients {
+        fn with_clients(clients: Vec<Client>) -> Self {
+            Self {
+                clients: Mutex::new(clients),
+                assignments: Mutex::new(HashMap::new()),
+            }
+        }
+        fn with_assignments(
+            clients: Vec<Client>,
+            client_id: ClientId,
+            assignments: rciam_domain::models::client::ClientAssignments,
+        ) -> Self {
+            let mut map = HashMap::new();
+            map.insert(client_id, assignments);
+            Self {
+                clients: Mutex::new(clients),
+                assignments: Mutex::new(map),
+            }
+        }
+    }
     #[async_trait]
     impl ClientRepository for MemClients {
         async fn find(
@@ -1797,7 +1928,7 @@ mod tests {
             client_id: &ClientId,
         ) -> Result<Option<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .lock()
                 .unwrap()
                 .iter()
@@ -1806,7 +1937,7 @@ mod tests {
         }
         async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .lock()
                 .unwrap()
                 .iter()
@@ -1815,7 +1946,32 @@ mod tests {
                 .collect())
         }
         async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
-            self.0.lock().unwrap().push(client.clone());
+            self.clients.lock().unwrap().push(client.clone());
+            Ok(())
+        }
+        async fn get_assignments(
+            &self,
+            _: TenantId,
+            client_id: &ClientId,
+        ) -> Result<rciam_domain::models::client::ClientAssignments, DomainError> {
+            Ok(self
+                .assignments
+                .lock()
+                .unwrap()
+                .get(client_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn set_assignments(
+            &self,
+            _: TenantId,
+            client_id: &ClientId,
+            assignments: &rciam_domain::models::client::ClientAssignments,
+        ) -> Result<(), DomainError> {
+            self.assignments
+                .lock()
+                .unwrap()
+                .insert(client_id.clone(), assignments.clone());
             Ok(())
         }
     }
@@ -2440,7 +2596,7 @@ mod tests {
 
         let engine = make_engine(
             Arc::new(MemFlows::default()),
-            Arc::new(MemClients(Mutex::new(vec![client.clone()]))),
+            Arc::new(MemClients::with_clients(vec![client.clone()])),
             Arc::new(MemUsers::default()),
             Arc::new(MemSessions::default()),
             Arc::new(MemMfa::default()),
@@ -2829,5 +2985,139 @@ mod tests {
         };
         assert_eq!(p5.options.len(), 1);
         assert_eq!(p5.options[0].kind, AuthenticatorKind::Totp);
+    }
+
+    #[test]
+    fn unassigned_user_receives_same_error_as_unknown_user_during_login_flow() {
+        let tenant = make_tenant();
+        let now = Utc::now();
+        let allowed_user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("allowed@example.com").unwrap(),
+            email_verified: true,
+            display_name: Some("Allowed User".into()),
+            password_hash: Some(SecretString::from("secret123".to_owned())),
+            attributes: serde_json::Map::new(),
+            tags: BTreeMap::new(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let denied_user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("denied@example.com").unwrap(),
+            email_verified: true,
+            display_name: Some("Denied User".into()),
+            password_hash: Some(SecretString::from("secret123".to_owned())),
+            attributes: serde_json::Map::new(),
+            tags: BTreeMap::new(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let client_id = ClientId::parse("restricted-app").unwrap();
+        let client = Client {
+            id: client_id.clone(),
+            tenant_id: tenant.id,
+            name: "Restricted App".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::from([GrantType::AuthorizationCode]),
+            allowed_scopes: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            auth_flow_slug: None,
+            token_contract: None,
+            software_id: None,
+            client_secret_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let engine = make_engine(
+            Arc::new(MemFlows::default()),
+            Arc::new(MemClients::with_assignments(
+                vec![client],
+                client_id.clone(),
+                rciam_domain::models::client::ClientAssignments {
+                    user_ids: vec![allowed_user.id],
+                    group_ids: vec![],
+                },
+            )),
+            Arc::new(MemUsers(Mutex::new(vec![
+                allowed_user.clone(),
+                denied_user.clone(),
+            ]))),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        let start = StartFlowInput {
+            client_id: Some(client_id),
+            ..StartFlowInput::default()
+        };
+
+        // Unknown email error
+        let FlowStepOutcome::Prompt(p_unknown) =
+            block_on(engine.start_flow(&tenant, start.clone())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let unknown_err = block_on(engine.submit_step(
+            &tenant,
+            p_unknown.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: EmailAddress::parse("nobody@example.com").unwrap(),
+                password: SecretString::from("wrong".to_owned()),
+            },
+        ))
+        .unwrap_err();
+
+        // Unassigned existing user gets the exact same error
+        let FlowStepOutcome::Prompt(p_denied) =
+            block_on(engine.start_flow(&tenant, start.clone())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let denied_err = block_on(engine.submit_step(
+            &tenant,
+            p_denied.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: denied_user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap_err();
+
+        assert_eq!(denied_err.to_string(), unknown_err.to_string());
+
+        // Assigned user completes login
+        let FlowStepOutcome::Prompt(p_allowed) =
+            block_on(engine.start_flow(&tenant, start)).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let outcome = block_on(engine.submit_step(
+            &tenant,
+            p_allowed.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: allowed_user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap();
+        assert!(matches!(outcome, FlowStepOutcome::Completed(_)));
     }
 }

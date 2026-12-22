@@ -18,9 +18,9 @@ use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
 use rciam_domain::ports::repositories::{
-    MfaRepository, PasskeyRepository, SessionRepository, UserRepository,
+    ClientRepository, MfaRepository, PasskeyRepository, SessionRepository, UserRepository,
 };
-use rciam_domain::values::ids::{SessionId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
 
 use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
@@ -36,6 +36,7 @@ pub enum LoginOutcome {
 #[derive(Clone)]
 pub struct MfaService {
     users: Arc<dyn UserRepository>,
+    clients: Option<Arc<dyn ClientRepository>>,
     sessions: Arc<dyn SessionRepository>,
     mfa_repo: Arc<dyn MfaRepository>,
     passkey_repo: Arc<dyn PasskeyRepository>,
@@ -64,6 +65,7 @@ impl MfaService {
     ) -> Self {
         Self {
             users,
+            clients: None,
             sessions,
             mfa_repo,
             passkey_repo,
@@ -75,6 +77,12 @@ impl MfaService {
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
         }
+    }
+
+    #[must_use]
+    pub fn with_clients(mut self, clients: Arc<dyn ClientRepository>) -> Self {
+        self.clients = Some(clients);
+        self
     }
 
     #[must_use]
@@ -686,6 +694,21 @@ impl MfaService {
         rp_id: &str,
         rp_origin: &str,
     ) -> Result<(Uuid, serde_json::Value), DomainError> {
+        self.start_passkey_login_for_client(tenant_id, email, None, rp_id, rp_origin)
+            .await
+    }
+
+    /// Starts passwordless WebAuthn passkey authentication for a user by email,
+    /// enforcing optional per-client user/group assignment restrictions when `client_id`
+    /// is provided so unassigned users receive the same error as unknown users.
+    pub async fn start_passkey_login_for_client(
+        &self,
+        tenant_id: TenantId,
+        email: &EmailAddress,
+        client_id: Option<&ClientId>,
+        rp_id: &str,
+        rp_origin: &str,
+    ) -> Result<(Uuid, serde_json::Value), DomainError> {
         let user = self
             .users
             .find_by_email(tenant_id, email)
@@ -694,6 +717,22 @@ impl MfaService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "user not found".into(),
             })?;
+
+        if let (Some(cid), Some(clients)) = (client_id, self.clients.as_ref())
+            && !crate::session::is_user_assigned_to_client(
+                clients.as_ref(),
+                self.users.as_ref(),
+                tenant_id,
+                cid,
+                Some(user.id),
+            )
+            .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
 
         let creds = self
             .passkey_repo

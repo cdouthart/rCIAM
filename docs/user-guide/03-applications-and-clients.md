@@ -49,6 +49,42 @@ Configure On-Behalf-Of delegation rules per client:
 - **Impersonation**: `Inherit tenant`, `Allow`, or `Disallow`
 - **Require `actor_token`**: `Inherit tenant`, `Require`, or `Optional`
 
+### Client User & Group Assignments (Optional Access Control)
+
+For clients that allow at least one user-based grant (`authorization_code` or `device_code`), tenant admins (`rciam:admin`) and global admins (`rciam:admin:global`) can optionally restrict which local users and/or groups may complete a login flow for that client.
+
+- **Default (unrestricted):** When no users or groups are assigned, **all** eligible tenant users (including federated users) may log in to the client.
+- **Restricted:** When one or more local users and/or groups are assigned, **only** the listed local users and local users belonging to any listed group may complete a login flow. Every other user (including unassigned local users and transient federated users) receives the same error response as an unknown user so account existence is not disclosed.
+- **Existing sessions and refresh tokens:** Assignment checks are enforced during login, authorization (`/oauth/authorize`), consent (`/oauth/consent`), and device approval (`/oauth/device`). Existing refresh tokens remain valid until expiry or manual session revocation; revoke active sessions to immediately cut off access for a newly unassigned user.
+- **Non-user-based grants:** Clients that do not enable `authorization_code` or `device_code` (for example, `client_credentials`-only services) cannot have non-empty user or group assignments. Clear any existing assignments before removing all user-based grants from a client.
+
+#### Managing Assignments in the Admin Console
+1. Navigate to **Identity & Access → Applications / Clients**.
+2. On any client that supports user-based grants, click **Access** next to **Edit**.
+3. Check the local users and/or groups permitted to sign in to the client.
+4. Click **Save Access** to persist changes, or click **Clear Restrictions** followed by **Save Access** to return to unrestricted access for all tenant users.
+
+#### Managing Assignments via Admin API
+- `GET /t/{tenant_slug}/admin/clients/{client_id}/assignments` — Returns the current `{ "user_ids": [...], "group_ids": [...] }` restrictions.
+- `PUT /t/{tenant_slug}/admin/clients/{client_id}/assignments` — Replaces the restrictions. Pass empty arrays (`{ "user_ids": [], "group_ids": [] }`) to clear restrictions.
+
+```bash
+# Restrict a client to specific local users and/or groups
+curl -s -X PUT http://localhost:8080/t/my-tenant/admin/clients/my-app/assignments \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_ids": ["11111111-1111-1111-1111-111111111111"],
+    "group_ids": ["22222222-2222-2222-2222-222222222222"]
+  }'
+
+# Clear all restrictions (allow all eligible tenant users)
+curl -s -X PUT http://localhost:8080/t/my-tenant/admin/clients/my-app/assignments \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "user_ids": [], "group_ids": [] }'
+```
+
 ---
 
 ## Dynamic Client Registration (DCR — RFC 7591)

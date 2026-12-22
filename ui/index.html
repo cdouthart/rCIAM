@@ -1704,6 +1704,34 @@
     </div>
   </div>
 
+  <!-- Manage Client User & Group Assignments Modal -->
+  <div id="clientAssignmentsModal" class="modal-backdrop">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>Manage Client Access</h3>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('clientAssignmentsModal')">✕</button>
+      </div>
+      <p class="subtitle" style="margin-bottom:0.5rem;">Client: <strong id="caClientId"></strong></p>
+      <p class="subtitle" style="margin-bottom:1rem;">
+        Assignment is optional. When no users or groups are selected, all tenant users may sign in.
+        When any user or group is selected, only those local users and members of those groups may complete a login flow.
+      </p>
+      <div class="field" style="margin-bottom:1rem;">
+        <label>Assigned Groups</label>
+        <div id="caGroupsList" class="checkbox-grid"></div>
+      </div>
+      <div class="field" style="margin-bottom:1rem;">
+        <label>Assigned Local Users</label>
+        <div id="caUsersList" class="checkbox-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="clearClientAssignments()">Clear Restrictions</button>
+        <button class="btn btn-secondary" onclick="closeModal('clientAssignmentsModal')">Cancel</button>
+        <button class="btn" onclick="submitClientAssignments()">Save Access</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Manage User Tags Modal -->
   <div id="userTagsModal" class="modal-backdrop">
     <div class="modal">

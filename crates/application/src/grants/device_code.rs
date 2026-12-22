@@ -56,6 +56,7 @@ pub struct DeviceAuthorizationService {
     clients: Arc<dyn ClientRepository>,
     sessions: Arc<dyn SessionRepository>,
     tokens: Arc<dyn TokenRepository>,
+    users: Option<Arc<dyn UserRepository>>,
     consents: Option<Arc<dyn ConsentRepository>>,
     resources: Option<Arc<dyn ResourceRepository>>,
     signer: Arc<dyn TokenSigner>,
@@ -74,11 +75,18 @@ impl DeviceAuthorizationService {
             clients,
             sessions,
             tokens,
+            users: None,
             consents: None,
             resources: None,
             signer,
             audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_users(mut self, users: Arc<dyn UserRepository>) -> Self {
+        self.users = Some(users);
+        self
     }
 
     #[must_use]
@@ -240,6 +248,37 @@ impl DeviceAuthorizationService {
             .tokens
             .find_device_code_by_user_code(tenant.id, &normalized)
             .await?;
+
+        if approved && let Some(ref rec) = record {
+            let assigned = match &self.users {
+                Some(users) => {
+                    crate::session::is_user_assigned_to_client(
+                        self.clients.as_ref(),
+                        users.as_ref(),
+                        tenant.id,
+                        &rec.client_id,
+                        session.user_id,
+                    )
+                    .await?
+                }
+                None => {
+                    let assignments = self
+                        .clients
+                        .get_assignments(tenant.id, &rec.client_id)
+                        .await?;
+                    !assignments.is_restricted()
+                        || session
+                            .user_id
+                            .is_some_and(|uid| assignments.user_ids.contains(&uid))
+                }
+            };
+            if !assigned {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "user not found".into(),
+                });
+            }
+        }
 
         let principal_id = session
             .principal_id()

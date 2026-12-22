@@ -10,8 +10,8 @@ CREATE TABLE IF NOT EXISTS client_users (
     FOREIGN KEY (tenant_id, client_id) REFERENCES clients (tenant_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_client_users_tenant_client
-    ON client_users (tenant_id, client_id);
+CREATE INDEX IF NOT EXISTS idx_client_users_user
+    ON client_users (user_id);
 
 CREATE TABLE IF NOT EXISTS client_groups (
     tenant_id UUID NOT NULL,
@@ -21,6 +21,6 @@ CREATE TABLE IF NOT EXISTS client_groups (
     FOREIGN KEY (tenant_id, client_id) REFERENCES clients (tenant_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_client_groups_tenant_client
-    ON client_groups (tenant_id, client_id);
+CREATE INDEX IF NOT EXISTS idx_client_groups_group
+    ON client_groups (group_id);
 

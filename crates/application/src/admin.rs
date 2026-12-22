@@ -543,6 +543,18 @@ impl AdminService {
             .find(ctx.tenant.id, &client.id)
             .await?
             .is_some();
+        if existed && !client.supports_user_assignments() {
+            let assignments = self
+                .clients
+                .get_assignments(ctx.tenant.id, &client.id)
+                .await?;
+            if assignments.is_restricted() {
+                return Err(DomainError::Validation(format!(
+                    "client '{}' has user or group assignments; clear them before removing all user-based grants",
+                    client.id.as_str()
+                )));
+            }
+        }
         self.clients.upsert(client).await?;
         self.invalidator
             .notify(CacheTopic::Clients, ctx.tenant.id)

@@ -334,6 +334,15 @@ impl AuthFlowEngine {
             .await
     }
 
+    /// Returns the active `AuthFlowSession` if it exists and has not expired.
+    pub async fn get_active_flow_session(
+        &self,
+        tenant_id: TenantId,
+        flow_session_id: Uuid,
+    ) -> Result<AuthFlowSession, DomainError> {
+        self.load_active_session(tenant_id, flow_session_id).await
+    }
+
     /// Returns the current prompt for an active `AuthFlowSession`.
     pub async fn get_prompt(
         &self,
@@ -427,6 +436,11 @@ impl AuthFlowEngine {
                     .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
                     .await?
                 {
+                    // Run password verification when a hash is present to avoid timing oracle
+                    // distinguishing unassigned users from assigned users with wrong passwords.
+                    if let Some(stored_hash) = user.password_hash.as_ref() {
+                        let _ = self.hasher.verify_secret(&password, stored_hash).await;
+                    }
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
                         tenant_ref.clone(),

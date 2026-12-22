@@ -55,7 +55,8 @@ For clients that allow at least one user-based grant (`authorization_code` or `d
 
 - **Default (unrestricted):** When no users or groups are assigned, **all** eligible tenant users (including federated users) may log in to the client.
 - **Restricted:** When one or more local users and/or groups are assigned, **only** the listed local users and local users belonging to any listed group may complete a login flow. Every other user (including unassigned local users and transient federated users) receives the same error response as an unknown user so account existence is not disclosed.
-- **Non-user-based grants:** Clients that do not enable `authorization_code` or `device_code` (for example, `client_credentials`-only services) cannot have non-empty user or group assignments.
+- **Existing sessions and refresh tokens:** Assignment checks are enforced during login, authorization (`/oauth/authorize`), consent (`/oauth/consent`), and device approval (`/oauth/device`). Existing refresh tokens remain valid until expiry or manual session revocation; revoke active sessions to immediately cut off access for a newly unassigned user.
+- **Non-user-based grants:** Clients that do not enable `authorization_code` or `device_code` (for example, `client_credentials`-only services) cannot have non-empty user or group assignments. Clear any existing assignments before removing all user-based grants from a client.
 
 #### Managing Assignments in the Admin Console
 1. Navigate to **Identity & Access → Applications / Clients**.

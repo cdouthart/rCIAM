@@ -216,6 +216,7 @@ impl AppState {
             crypto.clone(),
             crypto.clone(),
         )
+        .with_clients(client_repo.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 

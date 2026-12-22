@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
 use rciam_domain::models::auth_context::{ExternalApiConfig, TenantHookScripts};
-use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+use rciam_domain::models::client::{
+    Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
+};
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
     OidcIdpConfig, SamlIdpConfig,
@@ -214,6 +216,14 @@ pub struct BootstrapGroup {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapClientAssignments {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapClient {
     pub id: String,
@@ -246,6 +256,8 @@ pub struct BootstrapClient {
     pub obo_policy: ClientOboPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_contract: Option<ContractRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignments: Option<BootstrapClientAssignments>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,12 +490,14 @@ impl AdminService {
                 }
             }
 
+            let mut pending_assignments: Vec<(ClientId, BootstrapClientAssignments)> = Vec::new();
             for c in entry.clients.into_iter().chain(entry.applications) {
                 let client_id = ClientId::parse(c.id)?;
                 let existing = self.clients.find(tenant.id, &client_id).await?;
                 if existing.is_some() && !overwrite {
                     continue;
                 }
+                let client_assignments = c.assignments;
 
                 let mut grants = BTreeSet::new();
                 for g in c.allowed_grants {
@@ -545,6 +559,9 @@ impl AdminService {
                     updated_at: now,
                 };
                 self.clients.upsert(&client).await?;
+                if let Some(assignments) = client_assignments {
+                    pending_assignments.push((client.id.clone(), assignments));
+                }
                 self.invalidator
                     .notify(CacheTopic::Clients, tenant.id)
                     .await?;
@@ -595,6 +612,57 @@ impl AdminService {
                         .await?;
                 }
                 summary.users += 1;
+            }
+
+            if !pending_assignments.is_empty() {
+                for (cid, raw_assignments) in pending_assignments {
+                    let mut user_ids = Vec::with_capacity(raw_assignments.users.len());
+                    for raw_email in &raw_assignments.users {
+                        let email = EmailAddress::parse(raw_email.clone())?;
+                        let user = self
+                            .users
+                            .find_by_email(tenant.id, &email)
+                            .await?
+                            .ok_or_else(|| {
+                                DomainError::Validation(format!(
+                                    "client '{}' assignment references unknown user '{}'",
+                                    cid.as_str(),
+                                    raw_email
+                                ))
+                            })?;
+                        user_ids.push(user.id);
+                    }
+                    let mut group_ids = Vec::with_capacity(raw_assignments.groups.len());
+                    for g_name in &raw_assignments.groups {
+                        let gid = group_ids_by_name.get(g_name).copied().ok_or_else(|| {
+                            DomainError::Validation(format!(
+                                "client '{}' assignment references unknown group '{}'",
+                                cid.as_str(),
+                                g_name
+                            ))
+                        })?;
+                        group_ids.push(gid);
+                    }
+                    let normalized = ClientAssignments {
+                        user_ids,
+                        group_ids,
+                    };
+                    if normalized.is_restricted()
+                        && let Some(client) = self.clients.find(tenant.id, &cid).await?
+                        && !client.supports_user_assignments()
+                    {
+                        return Err(DomainError::Validation(format!(
+                            "client '{}' does not support user-based grants (authorization_code or device_code)",
+                            cid.as_str()
+                        )));
+                    }
+                    self.clients
+                        .set_assignments(tenant.id, &cid, &normalized)
+                        .await?;
+                }
+                self.invalidator
+                    .notify(CacheTopic::Clients, tenant.id)
+                    .await?;
             }
 
             for idp in entry.identity_providers {
@@ -688,9 +756,10 @@ impl AdminService {
                 Vec::new()
             };
 
-            let groups = self
-                .list_groups(tenant.id)
-                .await?
+            let groups_raw = self.list_groups(tenant.id).await?;
+            let group_name_by_id: HashMap<_, _> =
+                groups_raw.iter().map(|g| (g.id, g.name.clone())).collect();
+            let groups = groups_raw
                 .into_iter()
                 .map(|g| BootstrapGroup {
                     name: g.name,
@@ -698,12 +767,34 @@ impl AdminService {
                 })
                 .collect();
 
-            let clients = self
-                .clients
-                .list_for_tenant(tenant.id)
-                .await?
-                .into_iter()
-                .map(|c| BootstrapClient {
+            let users_raw = self.list_users(tenant.id).await?;
+            let user_email_by_id: HashMap<_, _> = users_raw
+                .iter()
+                .map(|u| (u.id, u.email.as_str().to_owned()))
+                .collect();
+
+            let clients_raw = self.clients.list_for_tenant(tenant.id).await?;
+            let mut clients = Vec::with_capacity(clients_raw.len());
+            for c in clients_raw {
+                let raw_assignments = self.clients.get_assignments(tenant.id, &c.id).await?;
+                let assignments = if raw_assignments.is_restricted() {
+                    let mut users: Vec<String> = raw_assignments
+                        .user_ids
+                        .iter()
+                        .filter_map(|uid| user_email_by_id.get(uid).cloned())
+                        .collect();
+                    users.sort();
+                    let mut groups: Vec<String> = raw_assignments
+                        .group_ids
+                        .iter()
+                        .filter_map(|gid| group_name_by_id.get(gid).cloned())
+                        .collect();
+                    groups.sort();
+                    Some(BootstrapClientAssignments { users, groups })
+                } else {
+                    None
+                };
+                clients.push(BootstrapClient {
                     id: c.id.as_str().to_owned(),
                     name: c.name,
                     kind: Some(c.kind),
@@ -728,10 +819,10 @@ impl AdminService {
                     enabled: c.enabled,
                     obo_policy: c.obo_policy,
                     token_contract: c.token_contract,
-                })
-                .collect();
+                    assignments,
+                });
+            }
 
-            let users_raw = self.list_users(tenant.id).await?;
             let user_ids: Vec<UserId> = users_raw.iter().map(|u| u.id).collect();
             let user_groups_map = self.list_groups_for_users(tenant.id, &user_ids).await?;
             let users = users_raw
@@ -1303,6 +1394,7 @@ mod tests {
                         enabled: true,
                         obo_policy: ClientOboPolicy::default(),
                         token_contract: None,
+                        assignments: None,
                         resource_policy: ClientResourcePolicy::default(),
                         jwks: None,
                         jwks_uri: None,
@@ -1518,6 +1610,7 @@ mod tests {
                     enabled: true,
                     obo_policy: ClientOboPolicy::default(),
                     token_contract: Some(ContractRef::tenant("acme-custom")),
+                    assignments: None,
                 }],
                 applications: vec![],
                 users: vec![],

@@ -770,9 +770,11 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 async function signInWithPasskey() {
   const email = document.getElementById('email').value;
   if (!email) { alert('Enter your email first to use a passkey.'); return; }
+  const flowSessionId = '{{ flow_session_id | default("") }}';
+  const startPayload = flowSessionId ? { email, flow_session_id: flowSessionId } : { email };
   const start = await fetch('/t/{{ tenant_slug }}/auth/passkey/start', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ email })
+    body: JSON.stringify(startPayload)
   });
   if (!start.ok) { alert('Passkey login unavailable'); return; }
   const { ceremony_id, options } = await start.json();

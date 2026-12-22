@@ -1094,7 +1094,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct InMemoryClientRepo(RwLock<HashMap<(TenantId, String), Client>>);
+    struct InMemoryClientRepo {
+        clients: RwLock<HashMap<(TenantId, String), Client>>,
+        assignments:
+            RwLock<HashMap<(TenantId, String), rciam_domain::models::client::ClientAssignments>>,
+    }
 
     #[async_trait::async_trait]
     impl ClientRepository for InMemoryClientRepo {
@@ -1104,7 +1108,7 @@ mod tests {
             client_id: &ClientId,
         ) -> Result<Option<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .read()
                 .await
                 .get(&(tenant_id, client_id.as_str().to_owned()))
@@ -1112,7 +1116,7 @@ mod tests {
         }
         async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .read()
                 .await
                 .values()
@@ -1121,9 +1125,34 @@ mod tests {
                 .collect())
         }
         async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
-            self.0.write().await.insert(
+            self.clients.write().await.insert(
                 (client.tenant_id, client.id.as_str().to_owned()),
                 client.clone(),
+            );
+            Ok(())
+        }
+        async fn get_assignments(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+        ) -> Result<rciam_domain::models::client::ClientAssignments, DomainError> {
+            Ok(self
+                .assignments
+                .read()
+                .await
+                .get(&(tenant_id, client_id.as_str().to_owned()))
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn set_assignments(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+            assignments: &rciam_domain::models::client::ClientAssignments,
+        ) -> Result<(), DomainError> {
+            self.assignments.write().await.insert(
+                (tenant_id, client_id.as_str().to_owned()),
+                assignments.clone(),
             );
             Ok(())
         }
@@ -2429,6 +2458,7 @@ mod tests {
             token_repo.clone(),
             crypto.clone(),
         )
+        .with_users(user_repo.clone())
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone());
         let mfa_repo = Arc::new(InMemoryMfaRepo::default());
@@ -2445,7 +2475,8 @@ mod tests {
             passkey_provider.clone(),
             crypto.clone(),
             crypto.clone(),
-        );
+        )
+        .with_clients(client_repo.clone());
         let fed_repo = Arc::new(InMemoryFederationRepo::default());
         fed_repo
             .upsert_idp(&IdentityProvider {
@@ -9481,5 +9512,414 @@ tenants:
 
         let c3 = fetch_client().await;
         assert!(c3["auth_flow_slug"].is_null());
+    }
+
+    #[tokio::test]
+    async fn admin_client_assignments_crud_validation_and_authorize_device_enforcement() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. GET unknown client -> 404
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients/does-not-exist/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // 2. Create a client supporting auth_code + device_code and a cc-only client
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "restricted-app",
+                            "name": "Restricted App",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "redirect_uris": ["https://app.example.com/cb"],
+                            "allowed_grants": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
+                            "allowed_scopes": "openid profile",
+                            "consent_required": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "cc-only",
+                            "name": "CC Only",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic",
+                            "secret": "cc-secret",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "rciam:admin",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        // 3. Create group and two users
+        let group_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/groups")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "allowed-grp" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(group_res.status(), StatusCode::CREATED);
+        let group_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(group_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let group_id = group_json["id"].as_str().unwrap().to_owned();
+
+        let create_user = |email: &str| {
+            let app = app.clone();
+            let admin_bearer = admin_bearer.clone();
+            let email = email.to_owned();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/admin/users")
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "email": email,
+                                    "password": "Password123!",
+                                    "email_verified": true,
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::CREATED);
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(res.into_body(), 16_384).await.unwrap(),
+                )
+                .unwrap();
+                json["id"].as_str().unwrap().to_owned()
+            }
+        };
+
+        let allowed_user_id = create_user("allowed-assign@example.com").await;
+        let outsider_user_id = create_user("outsider-assign@example.com").await;
+
+        // 4. PUT non-empty assignments on cc-only client -> 400
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/cc-only/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_ids": [allowed_user_id],
+                            "group_ids": [],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 5. PUT duplicate IDs on restricted-app -> 200 deduplicated
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_ids": [allowed_user_id, allowed_user_id],
+                            "group_ids": [group_id, group_id],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(saved["user_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["group_ids"].as_array().unwrap().len(), 1);
+
+        // 6. GET returns saved assignments
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fetched: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(fetched["user_ids"][0], allowed_user_id);
+        assert_eq!(fetched["group_ids"][0], group_id);
+
+        // 7. Removing all user-based grants while restricted -> 400
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "restricted-app",
+                            "name": "Restricted App",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic",
+                            "secret": "s",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "openid",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Helper to log in and return session cookie header
+        let login_cookie = |email: &str| {
+            let app = app.clone();
+            let email = email.to_owned();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/auth/login")
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "email": email,
+                                    "password": "Password123!",
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                res.headers()
+                    .get("set-cookie")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let allowed_cookie = login_cookie("allowed-assign@example.com").await;
+        let outsider_cookie = login_cookie("outsider-assign@example.com").await;
+
+        // 8. /oauth/authorize denies outsider, allows assigned user
+        let auth_uri = "/t/dev/oauth/authorize?response_type=code&client_id=restricted-app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+        let outsider_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_auth.status(), StatusCode::FORBIDDEN);
+        let err_body = axum::body::to_bytes(outsider_auth.into_body(), 16_384)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&err_body).contains("user not found"));
+
+        let allowed_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &allowed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_auth.status(), StatusCode::SEE_OTHER);
+
+        // 9. /oauth/device denies outsider, allows assigned user
+        let dev_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device_authorization")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("client_id=restricted-app&scope=openid"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_res.status(), StatusCode::OK);
+        let dev_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let user_code = dev_json["user_code"].as_str().unwrap();
+
+        let outsider_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_dev.status(), StatusCode::OK);
+        let outsider_dev_html = String::from_utf8_lossy(
+            &axum::body::to_bytes(outsider_dev.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(outsider_dev_html.contains("user not found"));
+
+        let allowed_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, &allowed_cookie)
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_dev.status(), StatusCode::OK);
+        let allowed_dev_html = String::from_utf8_lossy(
+            &axum::body::to_bytes(allowed_dev.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(allowed_dev_html.contains("Device authorized"));
+
+        // 10. Clearing assignments restores access for outsider
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "user_ids": [], "group_ids": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = outsider_user_id;
+
+        let outsider_auth_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_auth_after.status(), StatusCode::SEE_OTHER);
     }
 }

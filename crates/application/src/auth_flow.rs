@@ -615,6 +615,39 @@ impl AuthService {
             }
         }
 
+        let client = self.resolve_client(tenant, &input.client_id).await?;
+        if !client.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client is disabled".into(),
+            });
+        }
+
+        if !crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant.id,
+            &client.id,
+            session.user_id,
+        )
+        .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
+
+        if !client
+            .allowed_grants
+            .contains(&GrantType::AuthorizationCode)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "client is not authorized for authorization_code".into(),
+            });
+        }
+
         let (user, groups, upstream_claims) = if let Some(uid) = session.user_id {
             let u = self.users.find_by_id(tenant.id, uid).await?;
             let g = self
@@ -652,39 +685,6 @@ impl AuthService {
         self.hooks
             .run_if_configured(tenant, HookStage::PostAuth, post_ctx)
             .await?;
-
-        let client = self.resolve_client(tenant, &input.client_id).await?;
-        if !client.enabled {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::InvalidClient,
-                description: "client is disabled".into(),
-            });
-        }
-
-        if !crate::session::is_user_assigned_to_client(
-            self.clients.as_ref(),
-            self.users.as_ref(),
-            tenant.id,
-            &client.id,
-            session.user_id,
-        )
-        .await?
-        {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "user not found".into(),
-            });
-        }
-
-        if !client
-            .allowed_grants
-            .contains(&GrantType::AuthorizationCode)
-        {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::UnauthorizedClient,
-                description: "client is not authorized for authorization_code".into(),
-            });
-        }
 
         if !client.redirect_uris.contains(&input.redirect_uri) {
             return Err(DomainError::OAuth {

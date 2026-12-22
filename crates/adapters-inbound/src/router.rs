@@ -17,13 +17,14 @@ use crate::dto::{
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
-    AuthFlowDto, BootstrapImportSummaryDto, ClientSummaryDto, CreateUserRequest,
-    EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto,
-    KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto,
-    OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
-    TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
-    UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
-    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
+    AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSummaryDto,
+    CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
+    IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
+    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest,
+    SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
+    TokenContractDto, UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest,
+    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
+    UserSummaryDto,
 };
 use crate::handlers::auth_flow::{
     FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
@@ -87,6 +88,8 @@ impl Modify for SecurityAddon {
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
+        admin::get_client_assignments,
+        admin::set_client_assignments,
         admin::list_users,
         admin::create_user,
         admin::get_user,
@@ -164,6 +167,7 @@ impl Modify for SecurityAddon {
         DynamicClientRegistrationResponse,
         TokenResponseDto,
         ErrorResponseBody,
+        ClientAssignmentsDto,
         ClientSummaryDto,
         UpsertClientRequest,
         UserSummaryDto,
@@ -361,6 +365,10 @@ where
         .route(
             "/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/admin/clients/{client_id}/assignments",
+            get(admin::get_client_assignments).put(admin::set_client_assignments),
         )
         .route(
             "/admin/users",
@@ -586,6 +594,10 @@ where
         .route(
             "/t/{tenant_slug}/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/assignments",
+            get(admin::get_client_assignments).put(admin::set_client_assignments),
         )
         .route(
             "/t/{tenant_slug}/admin/users",

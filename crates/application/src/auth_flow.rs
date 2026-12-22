@@ -661,6 +661,21 @@ impl AuthService {
             });
         }
 
+        if !crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant.id,
+            &client.id,
+            session.user_id,
+        )
+        .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
+
         if !client
             .allowed_grants
             .contains(&GrantType::AuthorizationCode)
@@ -799,6 +814,21 @@ impl AuthService {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
                 description: "client is disabled".into(),
+            });
+        }
+
+        if !crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant.id,
+            &client.id,
+            session.user_id,
+        )
+        .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
             });
         }
         if !client

@@ -10,6 +10,6 @@
     "test": "node --test --test-concurrency=1 suites/01-bootstrap-smoke.test.mjs suites/02-admin-ui.test.mjs suites/03-interactive-local-and-mfa.test.mjs suites/04-interactive-federation.test.mjs suites/05-nhi-flows.test.mjs suites/06-live-session.test.mjs"
   },
   "dependencies": {
-    "playwright-core": "^1.50.0"
+    "playwright-core": "^1.66.1"
   }
 }

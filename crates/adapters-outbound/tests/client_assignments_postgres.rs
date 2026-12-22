@@ -64,16 +64,14 @@ async fn client_assignments_persist_replace_clear_cascade_and_isolate_tenants() 
     }
 
     for group in [group_1, group_2] {
-        sqlx::query(
-            "INSERT INTO groups (id, tenant_id, name, created_at) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(group.as_uuid())
-        .bind(tenant_a.as_uuid())
-        .bind(format!("group-{}", group.as_uuid()))
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO groups (id, tenant_id, name, created_at) VALUES ($1, $2, $3, $4)")
+            .bind(group.as_uuid())
+            .bind(tenant_a.as_uuid())
+            .bind(format!("group-{}", group.as_uuid()))
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     let repo = PostgresClientRepository::new(pool.clone());
@@ -151,4 +149,3 @@ async fn client_assignments_persist_replace_clear_cascade_and_isolate_tenants() 
             .unwrap();
     }
 }
-

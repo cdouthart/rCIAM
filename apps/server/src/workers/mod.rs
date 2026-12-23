@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use rciam_adapters_outbound::{
     StructuredAuditLogConsumer, claim_next_job, cleanup_expired_records, mark_job_done,
+    with_secret_rotation_lock,
 };
+use rciam_application::ClientSecretRotationService;
 use rciam_application::audit::AuditDispatcher;
 use rciam_domain::ports::audit::AuditTransportConsumer;
 
@@ -22,14 +24,17 @@ pub struct AuditWorkerConfig {
 
 /// Spawns cluster-safe background workers:
 /// 1. `FOR UPDATE SKIP LOCKED` job worker + periodic expired-record GC
-/// 2. Audit event dispatcher and optional built-in structured log consumer
+/// 2. Advisory-locked `client_secret` rotation & 7-day warning notification worker
+/// 3. Audit event dispatcher and optional built-in structured log consumer
 pub fn spawn_workers(
     pool: PgPool,
     audit: Option<AuditWorkerConfig>,
+    secret_rotation: Option<ClientSecretRotationService>,
     shutdown: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
 
+    let gc_pool = pool.clone();
     let gc_shutdown = shutdown.clone();
     handles.push(tokio::spawn(async move {
         let jitter = std::time::SystemTime::now()
@@ -40,7 +45,7 @@ pub fn spawn_workers(
             Duration::from_secs(30),
         );
         run_periodically(interval, gc_shutdown, || {
-            let pool = pool.clone();
+            let pool = gc_pool.clone();
             async move {
                 tracing::debug!(
                     size = pool.size(),
@@ -74,6 +79,43 @@ pub fn spawn_workers(
         })
         .await;
     }));
+
+    if let Some(rotation_service) = secret_rotation {
+        let rot_pool = pool;
+        let rot_shutdown = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            let interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(15),
+                Duration::from_secs(300),
+            );
+            run_periodically(interval, rot_shutdown, || {
+                let pool = rot_pool.clone();
+                let service = rotation_service.clone();
+                async move {
+                    let now = chrono::Utc::now();
+                    match with_secret_rotation_lock(&pool, || async {
+                        let summary = service.run_scheduled_sweep(now).await?;
+                        if summary.warnings_sent > 0 || summary.secrets_rotated > 0 {
+                            tracing::info!(
+                                warnings_sent = summary.warnings_sent,
+                                secrets_rotated = summary.secrets_rotated,
+                                "completed scheduled client_secret rotation sweep"
+                            );
+                        }
+                        Ok(())
+                    })
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "client_secret rotation sweep failed");
+                        }
+                    }
+                }
+            })
+            .await;
+        }));
+    }
 
     if let Some(audit_cfg) = audit {
         let dispatcher_shutdown = shutdown.clone();

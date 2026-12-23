@@ -146,3 +146,19 @@ impl From<DiscoveryDocument> for DiscoveryResponse {
         }
     }
 }
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata document.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProtectedResourceMetadataResponse {
+    pub resource: String,
+    pub authorization_servers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+    pub bearer_methods_supported: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_documentation: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dpop_signing_alg_values_supported: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dpop_bound_access_tokens_required: bool,
+}

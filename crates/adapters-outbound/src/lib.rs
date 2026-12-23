@@ -8,6 +8,7 @@ pub mod federation;
 pub mod mfa;
 pub mod postgres;
 pub mod scripting;
+pub mod webhook;
 
 pub use audit::{
     InMemoryAuditTransport, StructuredAuditLogConsumer, ValkeyStreamsConfig, ValkeyStreamsTransport,
@@ -24,6 +25,7 @@ pub use mfa::{
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
     PostgresCacheInvalidator, claim_next_job, cleanup_expired_records, mark_job_done,
+    with_secret_rotation_lock,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;
 pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;
@@ -37,3 +39,4 @@ pub use postgres::token_contract_repo::PostgresTokenContractRepository;
 pub use postgres::token_repo::PostgresTokenRepository;
 pub use postgres::user_repo::PostgresUserRepository;
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
+pub use webhook::{HttpWebhookDispatcher, compute_webhook_signature};

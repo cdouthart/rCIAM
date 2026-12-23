@@ -11,9 +11,12 @@ rCIAM is an enterprise-grade identity and access management platform that serves
 - **Multi-tenant system** with isolated issuers and JWKS per tenant
 - **Flexible token customization** via JavaScript engines
 - **Session management** with comprehensive user/group management
+- **Admin UI & Backend-for-Frontend** (`ui/`, `apps/bff`) for browser-based administration over the core REST API
+- **MCP Server** (`apps/mcp`) exposing Model Context Protocol tools and resources over the core REST API
 - **Horizontally scalable** architecture for clustering
 
 **Key Design Principles:**
+- **API as Source of Truth**: The core application API (`crates/adapters-inbound`, served by `apps/server`) is always the single source of truth; the Admin UI application (`ui/` + `apps/bff`) and MCP server (`apps/mcp`) are downstream API consumers that must be updated whenever the core API changes
 - API-First design with Hexagonal Architecture
 - Developer experience focus
 - Configuration-driven customization
@@ -23,61 +26,41 @@ rCIAM is an enterprise-grade identity and access management platform that serves
 
 ## Repository Structure
 
-### Expected Layout (follows Cargo conventions)
+### Current Layout (follows Cargo workspace conventions)
 
 ```
 rCIAM/
 ├── Cargo.toml                 # Workspace root
-├── Cargo.lock                 # Locked dependencies (commit if library, track if app)
+├── Cargo.lock                 # Locked dependencies
+├── Makefile                   # Common build, test, OpenAPI, and Docker tasks
 ├── AGENTS.md                  # This file
 ├── README.md                  # Project overview and quick start
-├── CONTRIBUTING.md            # Contribution guidelines
-├── docs/                      # Architecture and design documentation
-│   ├── architecture.md        # Hexagonal architecture overview
-│   ├── data-model.md          # Domain entities and relationships
-│   └── api-specification.md   # API contracts and OpenAPI specs
-├── crates/                    # Workspace member crates
-│   ├── rciam-core/            # Domain logic and business rules
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── domain/        # Domain entities, value objects, aggregates
-│   │       ├── errors.rs      # Domain error types
-│   │       └── mod.rs
-│   ├── rciam-persistence/     # Data access layer
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── migrations/    # SQL migrations
-│   │       ├── repositories/  # Data access implementations
-│   │       └── models.rs      # Database schemas
-│   ├── rciam-oidc/            # OIDC/OAuth protocols
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── flows/         # OAuth flows (code, device, cc, etc.)
-│   │       ├── jwt.rs         # Token signing and validation
-│   │       └── discovery.rs   # OIDC discovery documents
-│   ├── rciam-federation/      # External IDP integration
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── oidc.rs        # OIDC federation
-│   │       └── saml.rs        # SAML federation
-│   ├── rciam-customization/   # JavaScript engine for token claims
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── js_engine.rs   # JavaScript runtime
-│   │       └── context.rs     # Authorization context
-│   ├── rciam-api/             # HTTP API layer
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── handlers/      # HTTP request handlers
-│   │       ├── middleware/    # Authentication, logging, error handling
-│   │       ├── extractors.rs  # Request extractors and validators
-│   │       └── routes.rs      # Route definitions
-│   └── rciam-cli/             # Optional: CLI tools
-│       └── src/
-├── tests/                     # Integration tests
-│   ├── e2e/                   # End-to-end test scenarios
-│   └── common/                # Shared test utilities
-├── examples/                  # Example configurations and usage
+├── PROGRESS.md                # Implementation roadmap and milestone log
+├── crates/                    # Core workspace member crates
+│   ├── domain/                # Pure domain models, value objects, errors, and port traits
+│   ├── application/           # Use cases, grant handlers, auth flows, admin/federation/token services
+│   ├── adapters-inbound/      # Axum HTTP handlers, wire DTOs, extractors, router, utoipa OpenAPI 3.1 (core API)
+│   └── adapters-outbound/     # PostgreSQL/SQLx repositories, crypto/JWKS, federation, MFA, scripting, audit, webhooks
+├── apps/                      # Runnable binaries
+│   ├── server/                # rciam-server: binary entrypoint, DI wiring, config, background workers
+│   ├── bff/                   # rciam-bff: OIDC Backend-for-Frontend for the Admin UI
+│   └── mcp/                   # rciam-mcp: standalone Model Context Protocol server
+├── ui/                        # Admin Console SPA (index.html, app.js, styles.css)
+├── migrations/                # SQL schema migrations
+├── config/                    # Layered config and bootstrap manifests
+├── docs/                      # Architecture, protocol, and user documentation
+│   ├── oauth.md               # OAuth 2.0 and OIDC implementation guide
+│   ├── security.md            # Architecture and security notes
+│   ├── agentic-flows.md       # Agentic authorization flows
+│   ├── token-contracts.md     # Token contracts and claim fulfillment
+│   ├── audit-events.md        # Audit event design
+│   ├── mcp.md                 # MCP server usage, tools, and safety exclusions
+│   └── user-guide/            # Admin Console user guide
+├── tests/                     # Test suites
+│   ├── functional/            # Docker-based functional E2E tests (including Admin UI suite)
+│   ├── conformance/           # OpenID Foundation conformance tests
+│   └── performance/           # Load tests
+├── examples/                  # Example consumers and configurations
 └── .github/
     └── workflows/             # CI/CD pipelines
 ```
@@ -89,9 +72,12 @@ rCIAM/
 ### Core Principles
 
 #### 1. **Hexagonal Architecture**
-- **Domain Layer** (`rciam-core`): Pure business logic, independent of frameworks
-- **Application Layer** (`rciam-api`): HTTP handlers, request/response marshaling
-- **Infrastructure Layer** (`rciam-persistence`, `rciam-federation`): External dependencies (DB, HTTP clients, caches)
+- **Domain Layer** (`crates/domain`): Pure business logic, value objects, errors, and port traits, independent of frameworks
+- **Application Layer** (`crates/application`): Use cases, grant handlers, authorization flows, and orchestration services
+- **Inbound Adapter Layer** (`crates/adapters-inbound`): Axum HTTP handlers, wire DTOs, extractors, router, and OpenAPI 3.1 generation (`utoipa`)
+- **Outbound Adapter Layer** (`crates/adapters-outbound`): External dependencies (PostgreSQL/SQLx, crypto/JWKS, federation, MFA, scripting, audit, webhooks)
+- **Composition Root** (`apps/server`): Binary entrypoint (`rciam-server`), dependency injection wiring, configuration, and background workers
+- **Downstream Consumer Apps** (`apps/bff` + `ui/`, and `apps/mcp`): Sit outside the core server and communicate exclusively through the core application HTTP API
 - **Port/Adapter Pattern**: Use traits to define boundaries between layers
 
 **Example:**
@@ -112,9 +98,17 @@ pub struct GetTenantUseCase<R: TenantRepository> {
 }
 ```
 
-#### 2. **API-First Design**
-- Define OpenAPI/JSON Schema specifications before implementation
-- Use `utoipa` or `aide` for automatic OpenAPI spec generation
+#### 2. **API-First Design & Source of Truth**
+- **Core API is Always the Source of Truth**: `crates/adapters-inbound` (handlers, wire DTOs, router, and the `utoipa` OpenAPI 3.1 specification served by `apps/server`) is the authoritative contract for endpoints, request/response schemas, validation rules, authorization scopes, pagination, and error semantics. Neither the Admin UI (`ui/` + `apps/bff`) nor the MCP server (`apps/mcp`) may invent divergent business logic or drift from the core API contract.
+- **Mandatory Downstream Sync Policy**: Whenever a change is made to the core application API (adding, modifying, deprecating, or removing routes, parameters, request/response fields, validation, pagination, or status/error semantics), the same change **must** update all affected downstream consumers:
+  1. **Core API & OpenAPI (`crates/adapters-inbound/`)**: Update handlers, DTOs, routes, and `utoipa` annotations (`#[utoipa::path]`, `ToSchema`, `ApiDoc`); verify OpenAPI output via `cargo run --bin rciam-server -- --print-openapi`.
+  2. **Admin UI Application (`ui/` and `apps/bff/`)**: Update `ui/index.html`, `ui/app.js`, and `ui/styles.css` (plus `apps/bff/src/main.rs` if proxy routes, OAuth scopes, headers, or session behavior change) so forms, views, requests, response rendering, and validation match the core API. Update relevant UI tests (`tests/functional/suites/02-admin-ui.test.mjs`) and `docs/user-guide/` when console workflows change.
+  3. **MCP Server (`apps/mcp/` and `docs/mcp.md`)**: Update `apps/mcp/src/client.rs`, `apps/mcp/src/server.rs` (tools, resources, JSON input schemas, path/input validators, tool descriptions, and tests), and `docs/mcp.md` to match the core API:
+     - Add/update read-only & diagnostic tools (always enabled) for read/discovery APIs.
+     - Add/update curated write tools (gated behind `--allow-writes` / `MCP_ALLOW_WRITES=true`) for safe management APIs.
+     - High-risk operations intentionally excluded from `rciam-mcp` (e.g., manual client secret rotation returning plaintext secrets, signing key rotation/deactivation, JS hook deployment, raw config import/export, bulk destructive deletes) must be explicitly evaluated and documented in `docs/mcp.md` rather than silently omitted.
+  4. **Definition of Done**: A core application API change is incomplete until both the Admin UI application and MCP server have been reviewed and updated (or an explicit reason is documented when an endpoint is strictly non-admin/protocol-only or intentionally excluded by `rciam-mcp` safety policy).
+- Define OpenAPI/JSON Schema specifications alongside implementation using `utoipa`
 - Document error responses explicitly
 - Maintain backward compatibility; version breaking changes
 
@@ -368,15 +362,23 @@ cargo test tenant::create_should -- --exact
 
 ### Local Development Server
 
+Release builds produce Linux binaries (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and multi-arch Linux containers (`linux/amd64`, `linux/arm64`). On macOS, Windows, and other non-Linux hosts, run rCIAM using Docker or Podman.
+
 ```bash
-# Install dependencies (if using database)
-# docker run -d -e POSTGRES_PASSWORD=password -p 5432:5432 postgres:15
+# Start full local stack (Postgres, Valkey, Mailpit, server, BFF/UI, MCP)
+docker compose up --build
+# Or with Podman:
+podman compose up --build
 
-# Run database migrations
-sqlx migrate run
+# Or run individual workspace binaries (Linux)
+cargo run --bin rciam-server
+cargo run --bin rciam-bff
+cargo run --bin rciam-mcp
 
-# Start server with hot reload
-cargo watch -x "run --bin rciam-api"
+# Common Makefile shortcuts (override DOCKER=podman for container/compose targets)
+make build     # Build rciam-server, rciam-bff, and rciam-mcp
+make openapi   # Generate openapi.json from rciam-server
+make ci        # Run fmt-check, clippy, test, and test-doc
 ```
 
 ### Git Workflow
@@ -415,46 +417,58 @@ When acting as an agent on this project:
 
 ### Before Implementation
 1. **Understand the existing architecture** — read relevant docs and source files
-2. **Identify the right layer** — domain, application, or infrastructure?
+2. **Identify the right layer** — domain, application, inbound/outbound adapter, or downstream consumer app?
 3. **Consider hexagonal boundaries** — keep layers loosely coupled
 4. **Check for existing patterns** — follow established conventions
 5. **Review domain logic** — ensure correctness against OIDC/OAuth specs
+6. **Identify downstream API impact** — before changing any core API endpoint or DTO, identify what must change in the Admin UI (`ui/`, `apps/bff`) and MCP server (`apps/mcp`, `docs/mcp.md`)
 
 ### During Implementation
 1. **Write tests first** (or alongside code) for critical features
-2. **Use strong typing** — leverage the type system to encode invariants
-3. **Handle errors explicitly** — no silent failures or generic exceptions
-4. **Document non-obvious decisions** — especially security-related choices
-5. **Avoid premature optimization** — correctness first, then measure and optimize
-6. **Keep functions focused** — single responsibility, testable in isolation
+2. **Core API first, then consumers** — implement and finalize changes in `crates/adapters-inbound` (the source of truth) first, then update the Admin UI (`ui/`, `apps/bff`) and MCP server (`apps/mcp`, `docs/mcp.md`) to match the finalized contract and OpenAPI schema
+3. **Use strong typing** — leverage the type system to encode invariants
+4. **Handle errors explicitly** — no silent failures or generic exceptions
+5. **Document non-obvious decisions** — especially security-related choices
+6. **Avoid premature optimization** — correctness first, then measure and optimize
+7. **Keep functions focused** — single responsibility, testable in isolation
 
 ### After Implementation
 1. **Run all checks**
    ```bash
-   cargo fmt && cargo clippy --all-targets --all-features && cargo test --all
+   cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
    ```
+   (or run `make ci`)
 
-2. **Review the diff** — ensure no unintended changes
-3. **Update documentation** — keep README and docs in sync
-4. **Consider edge cases** — what could go wrong? Add guards.
-5. **Performance review** — are there obvious bottlenecks?
+2. **Verify API consumer parity** — confirm `crates/adapters-inbound` (including OpenAPI via `cargo run --bin rciam-server -- --print-openapi`), `ui/` + `apps/bff`, `apps/mcp`, and `docs/mcp.md` are all in sync with zero unaddressed drift
+3. **Review the diff** — ensure no unintended changes
+4. **Update documentation** — keep README, `docs/mcp.md`, `docs/user-guide/`, and related docs in sync
+5. **Consider edge cases** — what could go wrong? Add guards.
+6. **Performance review** — are there obvious bottlenecks?
 
 ### Common Tasks
 
 #### Adding a New Feature
-1. Create a new crate or module in `rciam-*`
-2. Define domain types and traits
-3. Implement core logic with tests
-4. Add HTTP handlers in `rciam-api`
-5. Update OpenAPI spec
-6. Add integration tests
+1. Define domain types and port traits in `crates/domain`
+2. Implement use cases and orchestration in `crates/application`
+3. Implement persistence/external adapters in `crates/adapters-outbound`
+4. Add HTTP handlers, wire DTOs, routes, and `utoipa` OpenAPI annotations in `crates/adapters-inbound` (source of truth)
+5. Update the Admin UI application (`ui/` and `apps/bff` if proxy routes/scopes change)
+6. Update the MCP server (`apps/mcp` tools/resources/schemas/validators and `docs/mcp.md`, or explicitly document any safety exclusion)
+7. Add unit, integration, and functional tests (`tests/functional/suites/02-admin-ui.test.mjs` for UI workflows) and update user documentation
+
+#### Modifying the Core Application API
+1. Update handlers, DTOs, routes, and `utoipa` OpenAPI annotations in `crates/adapters-inbound` first (source of truth) and verify with `cargo run --bin rciam-server -- --print-openapi`
+2. Update the Admin UI (`ui/index.html`, `ui/app.js`, `ui/styles.css`) and `apps/bff/src/main.rs` (if proxy routes, scopes, headers, or session behavior changed) to match the updated API contract
+3. Update the MCP server (`apps/mcp/src/client.rs`, `apps/mcp/src/server.rs`, and `docs/mcp.md`) — read-only tools for read/discovery APIs, curated `--allow-writes` tools for safe management APIs, and explicit documentation in `docs/mcp.md` for any intentionally excluded high-risk operation
+4. Update affected tests (API, MCP, and `tests/functional/suites/02-admin-ui.test.mjs`) and user guide docs (`docs/user-guide/`)
 
 #### Fixing a Bug
 1. Write a failing test that reproduces the bug
 2. Implement the fix
-3. Verify the test passes
-4. Check for similar issues elsewhere
-5. Update changelog or commit message
+3. If the bug fix changes an API contract, validation rule, or payload shape, propagate the change to `ui/` / `apps/bff` and `apps/mcp`
+4. Verify the test passes
+5. Check for similar issues elsewhere
+6. Update changelog or commit message
 
 #### Refactoring
 1. Ensure full test coverage exists
@@ -503,13 +517,15 @@ cargo fmt && cargo clippy --all-targets --all-features && cargo test --all && ca
 ## Questions or Clarifications?
 
 Refer to:
-1. `README.md` for project overview
-2. `CONTRIBUTING.md` for contribution guidelines
-3. `docs/architecture.md` for design decisions
-4. GitHub Issues for feature requests and bug reports
-5. Pull Request discussions for implementation questions
+1. `README.md` for project overview and quick start
+2. `PROGRESS.md` for the implementation roadmap and milestone status
+3. `docs/oauth.md` for OAuth 2.0 and OIDC implementation details
+4. `docs/security.md` for architecture and security notes
+5. `docs/mcp.md` for MCP server tools, configuration, and safety exclusions
+6. `docs/user-guide/README.md` for Admin Console workflows
+7. GitHub Issues and Pull Request discussions for feature requests, bugs, and design questions
 
 ---
 
-**Last Updated:** 2026-11-26
+**Last Updated:** 2026-12-23
 **Maintainer:** rCIAM Community

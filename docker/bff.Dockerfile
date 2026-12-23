@@ -18,6 +18,7 @@ COPY crates/adapters-inbound/Cargo.toml crates/adapters-inbound/Cargo.toml
 COPY crates/adapters-outbound/Cargo.toml crates/adapters-outbound/Cargo.toml
 COPY apps/server/Cargo.toml apps/server/Cargo.toml
 COPY apps/bff/Cargo.toml apps/bff/Cargo.toml
+COPY apps/mcp/Cargo.toml apps/mcp/Cargo.toml
 
 RUN mkdir -p \
       crates/domain/src \
@@ -26,12 +27,14 @@ RUN mkdir -p \
       crates/adapters-outbound/src \
       apps/server/src \
       apps/bff/src \
+      apps/mcp/src \
     && printf 'pub fn _stub() {}\n' > crates/domain/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/application/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/adapters-inbound/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/adapters-outbound/src/lib.rs \
     && printf 'fn main() {}\n' > apps/server/src/main.rs \
     && printf 'fn main() {}\n' > apps/bff/src/main.rs \
+    && printf 'fn main() {}\n' > apps/mcp/src/main.rs \
     && cargo build --release --locked --bin rciam-bff \
     && rm -rf crates apps \
       target/release/.fingerprint/rciam-* \

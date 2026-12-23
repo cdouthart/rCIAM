@@ -13,18 +13,18 @@ use rciam_application::{
 
 use crate::dto::{
     DeviceAuthorizationResponseDto, DiscoveryResponse, HealthResponse, JwksResponse,
-    ParResponseDto, TokenResponseDto,
+    ParResponseDto, ProtectedResourceMetadataResponse, TokenResponseDto,
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
-    AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSummaryDto,
-    CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
+    AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSecretRotationStatusDto,
+    ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
     IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
-    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, SessionSummaryDto, SetUserGroupsRequest,
-    SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
-    TokenContractDto, UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest,
-    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
-    UserSummaryDto,
+    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, RotateClientSecretResponse, SessionSummaryDto,
+    SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
+    TestTokenContractResponse, TokenContractDto, UpdateClientSecretRotationRequest,
+    UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
+    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
 };
 use crate::handlers::auth_flow::{
     FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
@@ -70,6 +70,7 @@ impl Modify for SecurityAddon {
         health::readyz,
         discovery::openid_configuration,
         discovery::oauth_authorization_server,
+        discovery::oauth_protected_resource,
         jwks::jwks,
         auth_ui::login,
         auth_ui::logout,
@@ -88,6 +89,10 @@ impl Modify for SecurityAddon {
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
+        admin::get_client_secret_rotation,
+        admin::update_client_secret_rotation,
+        admin::rotate_client_secret,
+        admin::delete_client_secret_webhook,
         admin::get_client_assignments,
         admin::set_client_assignments,
         admin::list_users,
@@ -141,6 +146,7 @@ impl Modify for SecurityAddon {
     components(schemas(
         HealthResponse,
         DiscoveryResponse,
+        ProtectedResourceMetadataResponse,
         JwksResponse,
         DeviceAuthFormRequest,
         DeviceAuthorizationResponseDto,
@@ -170,6 +176,9 @@ impl Modify for SecurityAddon {
         ClientAssignmentsDto,
         ClientSummaryDto,
         UpsertClientRequest,
+        ClientSecretRotationStatusDto,
+        UpdateClientSecretRotationRequest,
+        RotateClientSecretResponse,
         UserSummaryDto,
         CreateUserRequest,
         SessionSummaryDto,
@@ -285,6 +294,10 @@ where
             "/.well-known/oauth-authorization-server",
             get(discovery::oauth_authorization_server),
         )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(discovery::oauth_protected_resource),
+        )
         .route("/.well-known/jwks.json", get(jwks::jwks))
         .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
         .route("/auth/mfa/enroll", post(auth_ui::mfa_enroll_form))
@@ -365,6 +378,18 @@ where
         .route(
             "/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/admin/clients/{client_id}/secret-rotation",
+            get(admin::get_client_secret_rotation).put(admin::update_client_secret_rotation),
+        )
+        .route(
+            "/admin/clients/{client_id}/secret-rotation/webhook",
+            axum::routing::delete(admin::delete_client_secret_webhook),
+        )
+        .route(
+            "/admin/clients/{client_id}/rotate-secret",
+            post(admin::rotate_client_secret),
         )
         .route(
             "/admin/clients/{client_id}/assignments",
@@ -471,6 +496,10 @@ where
         .route(
             "/t/{tenant_slug}/.well-known/oauth-authorization-server",
             get(discovery::oauth_authorization_server),
+        )
+        .route(
+            "/t/{tenant_slug}/.well-known/oauth-protected-resource",
+            get(discovery::oauth_protected_resource),
         )
         .route("/t/{tenant_slug}/.well-known/jwks.json", get(jwks::jwks))
         .route(
@@ -594,6 +623,18 @@ where
         .route(
             "/t/{tenant_slug}/admin/clients",
             get(admin::list_clients).post(admin::upsert_client),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation",
+            get(admin::get_client_secret_rotation).put(admin::update_client_secret_rotation),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/secret-rotation/webhook",
+            axum::routing::delete(admin::delete_client_secret_webhook),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/rotate-secret",
+            post(admin::rotate_client_secret),
         )
         .route(
             "/t/{tenant_slug}/admin/clients/{client_id}/assignments",
@@ -2316,7 +2357,15 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -2352,7 +2401,15 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -2679,7 +2736,15 @@ mod tests {
             token_contract: None,
             auth_flow_slug: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -9515,6 +9580,37 @@ tenants:
     }
 
     #[tokio::test]
+    async fn oauth_protected_resource_metadata_returns_rfc9728_document() {
+        let (app, tenant, _crypto, _clients) = setup_app().await;
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/oauth-protected-resource")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let expected_issuer = tenant.issuer.as_str().trim_end_matches('/');
+        assert_eq!(json["resource"], expected_issuer);
+        assert_eq!(
+            json["authorization_servers"],
+            serde_json::json!([expected_issuer])
+        );
+        assert_eq!(
+            json["bearer_methods_supported"],
+            serde_json::json!(["header"])
+        );
+        assert!(json["scopes_supported"].is_array());
+    }
+
+    #[tokio::test]
     async fn admin_client_assignments_crud_validation_and_authorize_device_enforcement() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
 
@@ -9921,5 +10017,296 @@ tenants:
             .await
             .unwrap();
         assert_eq!(outsider_auth_after.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn admin_client_secret_rotation_grace_period_tristate_and_redaction() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. Create a confidential client for secret rotation tests.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "rot-app",
+                            "name": "Rotation App",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_post",
+                            "secret": "initial-rot-secret",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "openid",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        // 2. PUT /secret-rotation sets policy, email, webhook URL, and signing secret.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "policy": "30_days",
+                            "admin_email": "ops@example.com",
+                            "webhook_url": "https://hooks.example.com/rotated",
+                            "webhook_secret": "whsec_initial",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(status["policy"], "30_days");
+        assert_eq!(status["admin_email"], "ops@example.com");
+        assert_eq!(status["webhook_url"], "https://hooks.example.com/rotated");
+        assert_eq!(status["webhook_has_secret"], true);
+
+        // 3. Omitting fields preserves them; explicit null policy resets to inherit tenant default.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "policy": null }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert!(status["policy"].is_null());
+        assert_eq!(status["admin_email"], "ops@example.com");
+        assert_eq!(status["webhook_url"], "https://hooks.example.com/rotated");
+        assert_eq!(status["webhook_has_secret"], true);
+
+        // 4. Clearing webhook_url via null also clears orphaned webhook_secret.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "webhook_url": null }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert!(status["webhook_url"].is_null());
+        assert_eq!(status["webhook_has_secret"], false);
+
+        // 5. Re-set webhook and verify DELETE /secret-rotation/webhook clears it.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "webhook_url": "https://hooks.example.com/rotated-2",
+                            "webhook_secret": "whsec_second",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation/webhook")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients/rot-app/secret-rotation")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let status: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert!(status["webhook_url"].is_null());
+        assert_eq!(status["webhook_has_secret"], false);
+
+        // 6. Manual rotate-secret returns new secret + previous_secret_expires_at, and BOTH secrets work during grace period.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients/rot-app/rotate-secret")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let rot: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        let new_secret = rot["client_secret"].as_str().unwrap();
+        assert!(rot["previous_secret_expires_at"].is_string());
+
+        for secret in ["initial-rot-secret", new_secret] {
+            let token_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/oauth/token")
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "grant_type=client_credentials&client_id=rot-app&client_secret={secret}&scope=openid"
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                token_res.status(),
+                StatusCode::OK,
+                "expected secret to authenticate during grace period"
+            );
+        }
+
+        // 7. Tenant settings redact default_webhook_secret on GET and PUT while preserving it when omitted.
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let mut settings = serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(get_res.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()["settings"]
+            .clone();
+
+        settings["client_secret_rotation"]["default_webhook_url"] =
+            serde_json::json!("https://tenant-hooks.example.com/rot");
+        settings["client_secret_rotation"]["default_webhook_secret"] =
+            serde_json::json!("tenant-whsec-super-secret");
+
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(settings.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let put_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(put_res.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(put_json["client_secret_rotation"]["default_webhook_secret"].is_null());
+        assert_eq!(
+            put_json["client_secret_rotation"]["default_webhook_has_secret"],
+            true
+        );
+
+        // Subsequent PUT omitting default_webhook_secret preserves it.
+        let put_res_2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(put_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res_2.status(), StatusCode::OK);
+        let put_json_2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(put_res_2.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(put_json_2["client_secret_rotation"]["default_webhook_secret"].is_null());
+        assert_eq!(
+            put_json_2["client_secret_rotation"]["default_webhook_has_secret"],
+            true
+        );
     }
 }

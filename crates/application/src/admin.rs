@@ -46,6 +46,7 @@ use crate::cache::TtlCache;
 use crate::contracts::{EvaluatedContractClaims, TokenContractService};
 use crate::discovery::{DiscoveryDocument, build_oidc_discovery_with_acr_values};
 use crate::keys::KeyManagerService;
+use crate::secret_rotation::ClientSecretRotationService;
 use crate::tenant::TenantService;
 
 /// Enriched active session information for the tenant admin API / UI.
@@ -75,6 +76,7 @@ pub struct AdminService {
     sessions: Option<Arc<dyn SessionRepository>>,
     tokens: Option<Arc<dyn TokenRepository>>,
     oidc_client: Option<Arc<dyn OidcFederationClient>>,
+    secret_rotation: Option<ClientSecretRotationService>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
@@ -112,6 +114,7 @@ impl AdminService {
             sessions: None,
             tokens: None,
             oidc_client: None,
+            secret_rotation: None,
             signer,
             hasher,
             invalidator,
@@ -165,6 +168,27 @@ impl AdminService {
     pub fn with_oidc_client(mut self, client: Arc<dyn OidcFederationClient>) -> Self {
         self.oidc_client = Some(client);
         self
+    }
+
+    #[must_use]
+    pub fn with_secret_rotation(mut self, service: ClientSecretRotationService) -> Self {
+        self.secret_rotation = Some(service);
+        self
+    }
+
+    /// Returns the configured [`ClientSecretRotationService`], or constructs a minimal
+    /// fallback instance (without email/webhook adapters) for tests and standalone usage.
+    #[must_use]
+    pub fn secret_rotation_service(&self) -> ClientSecretRotationService {
+        self.secret_rotation.clone().unwrap_or_else(|| {
+            ClientSecretRotationService::new(
+                self.tenants.clone(),
+                self.clients.clone(),
+                self.hasher.clone(),
+                self.invalidator.clone(),
+            )
+            .with_audit_publisher(self.audit.clone())
+        })
     }
 
     #[must_use]
@@ -436,6 +460,49 @@ impl AdminService {
         if let Some(attrs) = attributes {
             resolved_settings.attributes = attrs;
         }
+        resolved_settings
+            .client_secret_rotation
+            .validate()
+            .map_err(DomainError::Validation)?;
+        ClientSecretRotationService::validate_settings(
+            resolved_settings
+                .client_secret_rotation
+                .default_admin_email
+                .as_deref(),
+            resolved_settings
+                .client_secret_rotation
+                .default_webhook_url
+                .as_deref(),
+        )?;
+        // Normalize webhook secret: preserve existing if omitted while URL remains set; clear if URL cleared or empty string sent.
+        let prev_secret = existing.as_ref().and_then(|t| {
+            t.settings
+                .client_secret_rotation
+                .default_webhook_secret
+                .clone()
+        });
+        let has_url = resolved_settings
+            .client_secret_rotation
+            .default_webhook_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        resolved_settings
+            .client_secret_rotation
+            .default_webhook_secret = if !has_url {
+            None
+        } else {
+            match resolved_settings
+                .client_secret_rotation
+                .default_webhook_secret
+            {
+                Some(s) if s.is_empty() => None,
+                Some(s) => Some(s),
+                None => prev_secret,
+            }
+        };
+        resolved_settings
+            .client_secret_rotation
+            .default_webhook_has_secret = false;
         let tenant = Tenant {
             id: existing.as_ref().map_or_else(TenantId::new, |t| t.id),
             slug,
@@ -481,7 +548,7 @@ impl AdminService {
     pub async fn update_tenant_settings(
         &self,
         mut tenant: Tenant,
-        settings: TenantSettings,
+        mut settings: TenantSettings,
     ) -> Result<TenantSettings, DomainError> {
         settings
             .password_policy
@@ -491,6 +558,20 @@ impl AdminService {
             .session_policy
             .validate_policy()
             .map_err(DomainError::Validation)?;
+        settings
+            .client_secret_rotation
+            .validate()
+            .map_err(DomainError::Validation)?;
+        ClientSecretRotationService::validate_settings(
+            settings
+                .client_secret_rotation
+                .default_admin_email
+                .as_deref(),
+            settings
+                .client_secret_rotation
+                .default_webhook_url
+                .as_deref(),
+        )?;
         for cidr in settings
             .self_registration
             .allowed_ip_cidrs
@@ -499,9 +580,53 @@ impl AdminService {
         {
             validate_cidr(cidr).map_err(DomainError::Validation)?;
         }
+        let old_rotation_policy = tenant.settings.client_secret_rotation.policy;
+        let prev_secret = tenant
+            .settings
+            .client_secret_rotation
+            .default_webhook_secret
+            .clone();
+        let has_url = settings
+            .client_secret_rotation
+            .default_webhook_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        settings.client_secret_rotation.default_webhook_secret = if !has_url {
+            None
+        } else {
+            match settings.client_secret_rotation.default_webhook_secret {
+                Some(s) if s.is_empty() => None,
+                Some(s) => Some(s),
+                None => prev_secret,
+            }
+        };
+        settings.client_secret_rotation.default_webhook_has_secret = false;
+        let new_rotation_policy = settings.client_secret_rotation.policy;
+        let now = Utc::now();
         tenant.settings = settings.clone();
-        tenant.updated_at = Utc::now();
+        tenant.updated_at = now;
         self.tenants.upsert(&tenant).await?;
+        if old_rotation_policy != new_rotation_policy {
+            let clients = self.clients.list_for_tenant(tenant.id).await?;
+            let mut refreshed = false;
+            for mut client in clients {
+                if client.secret_rotation_policy.is_none()
+                    && crate::secret_rotation::supports_secret_rotation(&client)
+                {
+                    let base = client.client_secret_rotated_at.unwrap_or(client.created_at);
+                    client.client_secret_expires_at = new_rotation_policy.next_rotation_from(base);
+                    client.client_secret_rotation_notified_at = None;
+                    client.updated_at = now;
+                    self.clients.upsert(&client).await?;
+                    refreshed = true;
+                }
+            }
+            if refreshed {
+                self.invalidator
+                    .notify(CacheTopic::Clients, tenant.id)
+                    .await?;
+            }
+        }
         self.invalidate_discovery();
         if let Some(ts) = &self.tenant_cache {
             ts.invalidate_all();
@@ -538,6 +663,10 @@ impl AdminService {
         ctx: &RequestContext,
         client: &Client,
     ) -> Result<(), DomainError> {
+        ClientSecretRotationService::validate_settings(
+            client.admin_email.as_deref(),
+            client.secret_rotation_webhook_url.as_deref(),
+        )?;
         let existed = self
             .clients
             .find(ctx.tenant.id, &client.id)
@@ -1705,7 +1834,15 @@ impl AdminService {
             auth_flow_slug: None,
             token_contract: None,
             software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
             client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
             created_at: now,
             updated_at: now,
         };

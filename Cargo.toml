@@ -7,6 +7,7 @@ members = [
     "crates/adapters-outbound",
     "apps/server",
     "apps/bff",
+    "apps/mcp",
 ]
 
 [workspace.package]
@@ -81,4 +82,15 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 
 # Embedded JS Scripting Engine (Milestone 5)
 rquickjs = { version = "0.15.0" }
+
+# Model Context Protocol (MCP) Server
+rmcp = { version = "3.16", default-features = false, features = [
+    "base64",
+    "macros",
+    "server",
+    "schemars",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+schemars = "1.2"
 

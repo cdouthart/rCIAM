@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build multi-arch binaries and container images without pushing to GHCR or creating a GitHub Release"
+        description: "Build multi-arch Linux binaries and container images without pushing to GHCR or creating a GitHub Release"
         required: false
         default: true
         type: boolean
@@ -101,12 +101,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             export_openapi: false
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            export_openapi: false
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            export_openapi: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,7 +116,7 @@ jobs:
           shared-key: release-bin-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --locked --target "${{ matrix.target }}" --bin rciam-server --bin rciam-bff
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin rciam-server --bin rciam-bff --bin rciam-mcp
 
       - name: Package release archive
         env:
@@ -136,11 +130,8 @@ jobs:
 
           cp "target/${TARGET}/release/rciam-server" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-bff" "${stage_dir}/"
-          if [[ "${TARGET}" == *apple-darwin* ]]; then
-            strip -x "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
-          else
-            strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff"
-          fi
+          cp "target/${TARGET}/release/rciam-mcp" "${stage_dir}/"
+          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp"
           cp LICENSE README.md "${stage_dir}/"
           cp config/default.toml config/bootstrap.example.yaml "${stage_dir}/config/"
           cp -r migrations "${stage_dir}/migrations"
@@ -182,6 +173,8 @@ jobs:
             dockerfile: Dockerfile
           - image: rciam-bff
             dockerfile: docker/bff.Dockerfile
+          - image: rciam-mcp
+            dockerfile: docker/mcp.Dockerfile
           - image: rciam-ui
             dockerfile: docker/ui.Dockerfile
     steps:
@@ -273,6 +266,7 @@ jobs:
         image:
           - rciam-server
           - rciam-bff
+          - rciam-mcp
           - rciam-ui
     steps:
       - name: Download per-arch digests

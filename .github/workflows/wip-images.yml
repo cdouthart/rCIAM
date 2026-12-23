@@ -64,6 +64,8 @@ jobs:
             dockerfile: Dockerfile
           - image: rciam-bff
             dockerfile: docker/bff.Dockerfile
+          - image: rciam-mcp
+            dockerfile: docker/mcp.Dockerfile
           - image: rciam-ui
             dockerfile: docker/ui.Dockerfile
     steps:
@@ -135,6 +137,7 @@ jobs:
         image:
           - rciam-server
           - rciam-bff
+          - rciam-mcp
           - rciam-ui
     steps:
       - name: Download per-arch digests

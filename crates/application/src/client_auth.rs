@@ -1,3 +1,4 @@
+use chrono::Utc;
 use secrecy::SecretString;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
@@ -99,11 +100,22 @@ pub async fn authenticate_client_with_audit(
                 });
             };
             if !hasher.verify_secret(provided, stored_hash).await? {
-                emit_failure("invalid_client_secret");
-                return Err(DomainError::OAuth {
-                    code: OAuthErrorCode::InvalidClient,
-                    description: "invalid client credentials".into(),
-                });
+                let prev_valid = match (
+                    client.previous_secret_hash.as_ref(),
+                    client.previous_secret_expires_at,
+                ) {
+                    (Some(prev_hash), Some(expires_at)) if Utc::now() < expires_at => {
+                        hasher.verify_secret(provided, prev_hash).await?
+                    }
+                    _ => false,
+                };
+                if !prev_valid {
+                    emit_failure("invalid_client_secret");
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClient,
+                        description: "invalid client credentials".into(),
+                    });
+                }
             }
         }
         ClientAuthMethod::PrivateKeyJwt => {
@@ -148,4 +160,239 @@ pub async fn authenticate_client_with_audit(
         },
     ));
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use async_trait::async_trait;
+    use chrono::Duration;
+    use secrecy::ExposeSecret;
+
+    use rciam_domain::models::client::ClientOboPolicy;
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::resource::ClientResourcePolicy;
+    use rciam_domain::models::token::DpopProofClaims;
+    use rciam_domain::values::ids::{ClientId, KeyId, TenantId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge, ScopeSet};
+
+    use super::*;
+
+    struct FakeHasher;
+    #[async_trait]
+    impl SecretHasher for FakeHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(SecretString::from(format!(
+                "hash:{}",
+                secret.expose_secret()
+            )))
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(hash.expose_secret() == format!("hash:{}", secret.expose_secret()))
+        }
+    }
+
+    struct UnusedSigner;
+    #[async_trait]
+    impl TokenSigner for UnusedSigner {
+        async fn generate_signing_key(
+            &self,
+            _tenant_id: TenantId,
+            _key_id: KeyId,
+            _algorithm: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _tenant_id: TenantId,
+            _key_id: KeyId,
+            _algorithm: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _key: &SigningKey,
+            _claims: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn encrypt_jwe(
+            &self,
+            _recipient_jwk: &serde_json::Value,
+            _plaintext: &[u8],
+            _cty: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(
+            &self,
+            _keys: &[EncryptionKey],
+            _jwe: &str,
+        ) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _jwks: &serde_json::Value,
+            _assertion: &str,
+            _expected_client_id: &ClientId,
+            _expected_audiences: &[String],
+        ) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _jwks: &[serde_json::Value],
+            _token: &str,
+            _expected_issuer: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _jwks: &[serde_json::Value],
+            _assertion: &str,
+            _expected_audience: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _jwks: &[serde_json::Value],
+            _token: &str,
+            _expected_issuer: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _jwks: &[serde_json::Value],
+            _token: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _proof_jwt: &str,
+            _expected_htm: &str,
+            _expected_htu: &str,
+            _expected_ath: Option<&str>,
+            _allowed_algs: &[String],
+            _max_age_secs: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unreachable!()
+        }
+        fn sha256_hex(&self, _input: &str) -> String {
+            unreachable!()
+        }
+        fn sha256_base64url(&self, _input: &str) -> String {
+            unreachable!()
+        }
+        fn verify_pkce_s256(&self, _verifier: &CodeVerifier, _challenge: &PkceChallenge) -> bool {
+            unreachable!()
+        }
+    }
+
+    fn make_secret_client(prev_expires_at: Option<chrono::DateTime<Utc>>) -> Client {
+        let now = Utc::now();
+        Client {
+            id: ClientId::parse("grace-client").unwrap(),
+            tenant_id: TenantId::new(),
+            name: "Grace Client".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: Some(SecretString::from("hash:new-secret")),
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: Vec::new(),
+            allowed_grants: BTreeSet::new(),
+            allowed_scopes: ScopeSet::default(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: Some(SecretString::from("hash:old-secret")),
+            previous_secret_expires_at: prev_expires_at,
+            client_secret_rotated_at: Some(now),
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_secret_accepted_during_grace_period() {
+        let client = make_secret_client(Some(Utc::now() + Duration::hours(1)));
+        let old = SecretString::from("old-secret");
+        let new = SecretString::from("new-secret");
+        assert!(
+            authenticate_client(
+                &client,
+                Some(&old),
+                None,
+                None,
+                &[],
+                &FakeHasher,
+                &UnusedSigner
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            authenticate_client(
+                &client,
+                Some(&new),
+                None,
+                None,
+                &[],
+                &FakeHasher,
+                &UnusedSigner
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_secret_rejected_after_grace_period_expires() {
+        let client = make_secret_client(Some(Utc::now() - Duration::seconds(1)));
+        let old = SecretString::from("old-secret");
+        let err = authenticate_client(
+            &client,
+            Some(&old),
+            None,
+            None,
+            &[],
+            &FakeHasher,
+            &UnusedSigner,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                ..
+            }
+        ));
+    }
 }

@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
@@ -151,6 +152,77 @@ impl EmailSender for SmtpEmailSender {
             recipient = %to,
             tenant = tenant_name,
             "dispatched email verification link via SMTP"
+        );
+        Ok(())
+    }
+
+    async fn send_client_secret_rotation_warning(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        client_id: &str,
+        client_name: &str,
+        rotation_due_at: DateTime<Utc>,
+        policy: &str,
+    ) -> Result<(), DomainError> {
+        let subject = format!(
+            "{tenant_name}: Upcoming client secret rotation for {client_name} ({client_id})"
+        );
+        let body = format!(
+            "Hello,\n\n\
+             This is a reminder that the client_secret for OAuth client '{client_name}' \
+             (client_id: {client_id}) in tenant '{tenant_name}' is scheduled to rotate \
+             automatically in 7 days or less.\n\n\
+             Scheduled rotation time: {}\n\
+             Rotation policy: {policy}\n\n\
+             Please ensure your webhook handler or deployment pipeline is ready to receive \
+             and apply the new client secret when rotation occurs.\n",
+            rotation_due_at.to_rfc3339()
+        );
+        self.send_plain_text(to, subject, body).await?;
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            client_id = client_id,
+            "dispatched client_secret rotation warning email via SMTP"
+        );
+        Ok(())
+    }
+
+    async fn send_client_secret_rotated(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        client_id: &str,
+        client_name: &str,
+        rotated_at: DateTime<Utc>,
+        next_rotation_at: Option<DateTime<Utc>>,
+        policy: &str,
+        trigger: &str,
+    ) -> Result<(), DomainError> {
+        let subject =
+            format!("{tenant_name}: Client secret rotated for {client_name} ({client_id})");
+        let next_line = next_rotation_at
+            .map(|dt| format!("Next scheduled rotation: {}\n", dt.to_rfc3339()))
+            .unwrap_or_else(|| "Next scheduled rotation: manual\n".into());
+        let body = format!(
+            "Hello,\n\n\
+             The client_secret for OAuth client '{client_name}' (client_id: {client_id}) \
+             in tenant '{tenant_name}' has been rotated.\n\n\
+             Rotated at: {}\n\
+             Trigger: {trigger}\n\
+             Rotation policy: {policy}\n\
+             {next_line}\n\
+             For security reasons, the new secret is not included in this email. \
+             Retrieve it via your registered rotation webhook or rotate it through the admin API.\n",
+            rotated_at.to_rfc3339()
+        );
+        self.send_plain_text(to, subject, body).await?;
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            client_id = client_id,
+            "dispatched client_secret rotated notification email via SMTP"
         );
         Ok(())
     }

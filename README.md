@@ -33,15 +33,19 @@ For a protocol reference and endpoint examples, see [OAuth and OIDC support](doc
 
 ## Quick start
 
-The fastest way to run rCIAM locally is Docker Compose. Docker Compose starts PostgreSQL, Valkey, Mailpit, the server, and the management console.
+The fastest way to run rCIAM locally is Docker Compose (or Podman Compose). Compose starts PostgreSQL, Valkey, Mailpit, the server, the management console, and the MCP server.
+
+> Native binary builds target Linux only (`x86_64` and `aarch64`). On macOS, Windows, and other non-Linux platforms, run rCIAM using containers with Docker or Podman.
 
 Prerequisites:
 
-- Docker with Docker Compose
-- Ports `3000`, `5432`, `6379`, `8025`, `8080`, and `1025` available
+- Docker with Docker Compose, or Podman with Podman Compose
+- Ports `3000`, `5432`, `6379`, `8025`, `8080`, `8090`, and `1025` available
 
 ```bash
 docker compose up --build
+# Or with Podman:
+podman compose up --build
 ```
 
 Open:
@@ -58,17 +62,22 @@ Stop the stack and remove local volumes:
 
 ```bash
 docker compose down -v
+# Or with Podman:
+podman compose down -v
 ```
 
 ## Run without Compose
 
+Running native rCIAM binaries directly is supported on Linux (`x86_64` and `aarch64`). On macOS, Windows, and other non-Linux platforms, use Docker or Podman containers as shown in [Quick start](#quick-start).
+
 Prerequisites:
 
+- Linux (`x86_64` or `aarch64`)
 - Rust 1.88 or later
 - Cargo
 - PostgreSQL 15 or later
 
-Start PostgreSQL:
+Start PostgreSQL with Docker (or replace `docker` with `podman`):
 
 ```bash
 docker run --name rciam-pg \
@@ -131,6 +140,14 @@ curl -X POST http://127.0.0.1:8080/t/admin/oauth/token \
   -u 'admin-confidential:dev-secret' \
   -d 'grant_type=client_credentials&scope=read:users'
 ```
+
+## Supported platforms and releases
+
+Official builds produce Linux binaries and multi-arch Linux container images:
+
+- **Native release archives (Linux only):** `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (`.tar.gz` containing `rciam-server`, `rciam-bff`, and `rciam-mcp`, plus default config and migrations)
+- **Container images (`linux/amd64`, `linux/arm64`):** `rciam-server`, `rciam-bff`, `rciam-mcp`, and `rciam-ui`
+- **macOS, Windows, and other non-Linux platforms:** Run rCIAM using the container images with Docker or Podman. All container `Makefile` targets honor `DOCKER=podman` (for example, `make compose-up DOCKER=podman` or `make docker-build DOCKER=podman`).
 
 ## Architecture
 

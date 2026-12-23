@@ -38,6 +38,7 @@ const state = {
   testingContractSlug: null,
   testingContractGlobal: false,
   settings: null,
+  serverSettings: null,
   brandingPreviewSimMode: "light",
   hooks: {
     pre_auth: "",
@@ -793,7 +794,7 @@ function renderServerSettings() {
     effectiveEl.value = "";
     inputEl.value = "";
     badgeEl.textContent = "Unset";
-    badgeEl.className = "badge badge-gray";
+    badgeEl.className = "badge badge-slate";
     noticeEl.style.display = "none";
     return;
   }
@@ -813,7 +814,7 @@ function renderServerSettings() {
     noticeEl.style.display = "none";
   } else {
     badgeEl.textContent = "Unset";
-    badgeEl.className = "badge badge-gray";
+    badgeEl.className = "badge badge-slate";
     noticeEl.style.display = "none";
   }
 }
@@ -830,9 +831,13 @@ async function saveServerSettings() {
     const tenants = await api("/tenants");
     state.tenants = tenants;
     renderTenants();
-    toast("Server settings saved.");
+    toast(
+      updated.source === "config"
+        ? "Server settings saved (static config override remains active)."
+        : "Server settings saved."
+    );
   } catch (err) {
-    toast(err?.message || "Failed to save server settings.");
+    showError(err);
   }
 }
 

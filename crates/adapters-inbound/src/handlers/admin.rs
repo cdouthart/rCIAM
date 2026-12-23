@@ -1948,10 +1948,12 @@ pub async fn get_global_settings(
 )]
 pub async fn update_global_settings(
     State(admin): State<AdminService>,
-    _auth: Authorized<GlobalAdmin>,
+    auth: Authorized<GlobalAdmin>,
     Json(body): Json<UpdateGlobalSettingsRequest>,
 ) -> Result<Json<GlobalSettingsDto>, AppError> {
-    let view = admin.update_global_settings(body.server_base_url).await?;
+    let view = admin
+        .update_global_settings(&auth.principal.subject, body.server_base_url)
+        .await?;
     Ok(Json(GlobalSettingsDto {
         server_base_url: view.server_base_url,
         config_server_base_url: view.config_server_base_url,

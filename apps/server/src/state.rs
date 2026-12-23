@@ -413,6 +413,9 @@ fn spawn_state_cache_invalidation_listener(
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
+            if let Err(err) = admin_service.reload_global_settings().await {
+                tracing::warn!(error = %err, "failed to reload global settings");
+            }
             tenant_service.invalidate_all();
             key_manager.invalidate_all();
             token_contract_service.invalidate_all();

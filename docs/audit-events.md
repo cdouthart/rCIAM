@@ -128,7 +128,7 @@ Every `AuditEvent` serialized to the transport (under the Valkey Stream field `p
 - **Token & OAuth:** `AuthorizationCode.Issued`, `Par.Created`, `DeviceCode.Issued`, `DeviceCode.Authorized`, `AccessToken.Issued`, `AccessToken.Refresh`, `IdToken.Issued`, `Token.Revoked`, `Token.Introspected`, `Token.ReplayDetected`
 - **Client:** `ClientAuth.Success`, `ClientAuth.Failure`, `Client.Created`, `Client.Updated`
 - **Federation:** `Federation.Initiated`, `Federation.Success`, `Federation.Failure`, `Federation.LogoutReceived`
-- **Admin & Security:** `Tenant.Created`, `Tenant.Updated`, `Key.Generated`, `Key.Rotated`, `Key.Deactivated`, `Idp.Created`, `Idp.Updated`, `AuthFlowConfig.Created`, `AuthFlowConfig.Updated`, `AuthFlowConfig.Deleted`, `TokenContract.Upserted`, `TokenContract.Deleted`, `Hooks.Updated`, `GlobalScope.Upserted`, `GlobalScope.Deleted`, `Config.Imported`, `Hook.Rejected`, `RateLimit.Exceeded`
+- **Admin & Security:** `Tenant.Created`, `Tenant.Updated`, `Key.Generated`, `Key.Rotated`, `Key.Deactivated`, `Idp.Created`, `Idp.Updated`, `AuthFlowConfig.Created`, `AuthFlowConfig.Updated`, `AuthFlowConfig.Deleted`, `TokenContract.Upserted`, `TokenContract.Deleted`, `Hooks.Updated`, `GlobalScope.Upserted`, `GlobalScope.Deleted`, `GlobalSettings.Updated`, `Config.Imported`, `Hook.Rejected`, `RateLimit.Exceeded`
 
 ---
 

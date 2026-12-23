@@ -1673,4 +1673,158 @@ mod tests {
             Some(ContractRef::tenant("acme-custom"))
         );
     }
+
+    #[derive(Default)]
+    struct MemGlobalSettings(Mutex<HashMap<String, serde_json::Value>>);
+    #[async_trait]
+    impl rciam_domain::ports::repositories::GlobalSettingsRepository for MemGlobalSettings {
+        async fn get(&self, key: &str) -> Result<Option<serde_json::Value>, DomainError> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        async fn set(&self, key: &str, value: &serde_json::Value) -> Result<(), DomainError> {
+            self.0.lock().unwrap().insert(key.to_owned(), value.clone());
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<bool, DomainError> {
+            Ok(self.0.lock().unwrap().remove(key).is_some())
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingAudit(Mutex<Vec<rciam_domain::models::audit::AuditEventDraft>>);
+    impl rciam_domain::ports::audit::AuditPublisher for CapturingAudit {
+        fn publish(&self, event: rciam_domain::models::audit::AuditEventDraft) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn global_settings_service_enforces_validation_audit_precedence_and_preserves_raw_issuer() {
+        use rciam_domain::models::audit::{AuditDetails, AuditEventType};
+        use rciam_domain::ports::repositories::GlobalSettingsRepository;
+
+        // 1. Unconfigured global_settings repo fails closed.
+        let unconfigured = make_admin(Arc::new(MemClients::default()));
+        let err = block_on(
+            unconfigured.update_global_settings("admin", Some("https://a.example".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Internal(_)));
+
+        // 2. Configured repo + audit + config override precedence.
+        let raw_tenants = Arc::new(MemTenants::default());
+        let base_url_repo = crate::tenant::BaseUrlTenantRepository::new(
+            raw_tenants.clone(),
+            Some(IssuerUrl::parse_base_url("https://cfg.example.com").unwrap()),
+        );
+        let settings_repo = Arc::new(MemGlobalSettings::default());
+        let audit = Arc::new(CapturingAudit::default());
+        let keys_repo = Arc::new(MemKeys::default());
+        let signer: Arc<dyn TokenSigner> = Arc::new(StubSigner);
+        let km = KeyManagerService::new(keys_repo.clone(), signer.clone());
+        let admin = AdminService::new(
+            Arc::new(base_url_repo.clone()),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers),
+            keys_repo,
+            Arc::new(StubFed),
+            km,
+            signer,
+            Arc::new(StubHasher),
+            Arc::new(NoopInvalidator),
+        )
+        .with_global_settings(settings_repo.clone(), base_url_repo.clone())
+        .with_audit_publisher(audit.clone());
+
+        // Blank DB value is normalized to None in get_global_settings.
+        block_on(settings_repo.set(
+            crate::admin::SERVER_BASE_URL_SETTING_KEY,
+            &serde_json::json!("   "),
+        ))
+        .unwrap();
+        let view = block_on(admin.get_global_settings()).unwrap();
+        assert_eq!(view.server_base_url, None);
+        assert_eq!(
+            view.config_server_base_url.as_deref(),
+            Some("https://cfg.example.com")
+        );
+        assert_eq!(
+            view.effective_server_base_url.as_deref(),
+            Some("https://cfg.example.com")
+        );
+        assert_eq!(view.source, "config");
+
+        // update_global_settings persists DB value, keeps config precedence, and emits audit event.
+        let updated = block_on(
+            admin.update_global_settings("ops-admin", Some("https://db.example.com".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            updated.server_base_url.as_deref(),
+            Some("https://db.example.com")
+        );
+        assert_eq!(
+            updated.effective_server_base_url.as_deref(),
+            Some("https://cfg.example.com")
+        );
+        assert_eq!(updated.source, "config");
+        assert!(audit.0.lock().unwrap().iter().any(|e| {
+            e.event_type == AuditEventType::GlobalSettingsUpdated
+                && matches!(
+                    &e.details,
+                    AuditDetails::GlobalSettingsUpdated { key, value }
+                        if key == "server_base_url" && value.as_deref() == Some("https://db.example.com")
+                )
+        }));
+
+        // upsert_tenant returns rewritten issuer while preserving raw issuer in storage.
+        let slug = TenantSlug::parse("acme").unwrap();
+        let raw_issuer = IssuerUrl::parse("http://localhost:8080/t/acme").unwrap();
+        let created = block_on(admin.upsert_tenant(
+            slug.clone(),
+            "Acme".into(),
+            raw_issuer.clone(),
+            true,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(created.issuer.as_str(), "https://cfg.example.com/t/acme");
+        let stored = block_on(raw_tenants.find_by_slug(&slug)).unwrap().unwrap();
+        assert_eq!(stored.issuer.as_str(), "http://localhost:8080/t/acme");
+
+        // update_tenant_settings and update_hooks preserve raw stored issuer.
+        let mut s = created.settings.clone();
+        s.access_token_ttl_secs = 600;
+        block_on(admin.update_tenant_settings(created.clone(), s)).unwrap();
+        assert_eq!(
+            block_on(raw_tenants.find_by_slug(&slug))
+                .unwrap()
+                .unwrap()
+                .issuer
+                .as_str(),
+            "http://localhost:8080/t/acme"
+        );
+        block_on(admin.update_hooks(created, TenantHookScripts::default())).unwrap();
+        assert_eq!(
+            block_on(raw_tenants.find_by_slug(&slug))
+                .unwrap()
+                .unwrap()
+                .issuer
+                .as_str(),
+            "http://localhost:8080/t/acme"
+        );
+
+        // reload_global_settings reflects external DB change.
+        block_on(settings_repo.set(
+            crate::admin::SERVER_BASE_URL_SETTING_KEY,
+            &serde_json::json!("https://reloaded.example.com"),
+        ))
+        .unwrap();
+        block_on(admin.reload_global_settings()).unwrap();
+        assert_eq!(
+            base_url_repo.db_base_url().unwrap().as_str(),
+            "https://reloaded.example.com"
+        );
+    }
 }

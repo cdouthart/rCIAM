@@ -61,11 +61,18 @@ impl BaseUrlTenantRepository {
         }
     }
 
-    fn rewrite_tenant(&self, mut tenant: Tenant) -> Result<Tenant, DomainError> {
+    pub(crate) fn rewrite_tenant(&self, mut tenant: Tenant) -> Result<Tenant, DomainError> {
         if let Some(base) = self.effective_base_url() {
             tenant.issuer = tenant.issuer.with_base_url(&base)?;
         }
         Ok(tenant)
+    }
+
+    pub(crate) async fn find_raw_by_slug(
+        &self,
+        slug: &TenantSlug,
+    ) -> Result<Option<Tenant>, DomainError> {
+        self.inner.find_by_slug(slug).await
     }
 }
 
@@ -88,18 +95,22 @@ impl TenantRepository for BaseUrlTenantRepository {
     }
 
     async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
+        let Some(base) = self.effective_base_url() else {
+            return self.inner.find_by_issuer(issuer).await;
+        };
         if let Some(found) = self.inner.find_by_issuer(issuer).await? {
-            return Ok(Some(self.rewrite_tenant(found)?));
+            let rewritten = self.rewrite_tenant(found)?;
+            if &rewritten.issuer == issuer {
+                return Ok(Some(rewritten));
+            }
         }
-        if let Some(base) = self.effective_base_url() {
-            for tenant in self.inner.list_all().await? {
-                if let Ok(rewritten) = tenant.issuer.with_base_url(&base)
-                    && &rewritten == issuer
-                {
-                    let mut out = tenant;
-                    out.issuer = rewritten;
-                    return Ok(Some(out));
-                }
+        for tenant in self.inner.list_all().await? {
+            if let Ok(rewritten) = tenant.issuer.with_base_url(&base)
+                && &rewritten == issuer
+            {
+                let mut out = tenant;
+                out.issuer = rewritten;
+                return Ok(Some(out));
             }
         }
         Ok(None)
@@ -293,107 +304,22 @@ mod tests {
             .unwrap();
         assert_eq!(by_ext.id, tenant.id);
 
-        // Static config override takes precedence over database value.
-        let cfg_base = IssuerUrl::parse_base_url("http://localhost:9090").unwrap();
-        let with_cfg = BaseUrlTenantRepository::new(inner, Some(cfg_base));
-        with_cfg.set_db_base_url(Some(db_base));
-        let overridden = with_cfg.find_by_slug(&tenant.slug).await.unwrap().unwrap();
-        assert_eq!(overridden.issuer.as_str(), "http://localhost:9090/t/dev");
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use chrono::Utc;
-    use rciam_domain::models::tenant::TenantSettings;
-
-    use super::*;
-
-    struct MemoryTenantRepo(RwLock<Vec<Tenant>>);
-
-    #[async_trait]
-    impl TenantRepository for MemoryTenantRepo {
-        async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError> {
-            Ok(self
-                .0
-                .read()
+        // find_by_issuer rejects the old unrewritten issuer while an override is active.
+        assert!(
+            db_only
+                .find_by_issuer(&IssuerUrl::parse("http://localhost:8080/t/dev").unwrap())
+                .await
                 .unwrap()
-                .iter()
-                .find(|t| t.id == id)
-                .cloned())
-        }
+                .is_none()
+        );
 
-        async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
-            Ok(self
-                .0
-                .read()
-                .unwrap()
-                .iter()
-                .find(|t| &t.slug == slug)
-                .cloned())
-        }
-
-        async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
-            Ok(self
-                .0
-                .read()
-                .unwrap()
-                .iter()
-                .find(|t| &t.issuer == issuer)
-                .cloned())
-        }
-
-        async fn list_all(&self) -> Result<Vec<Tenant>, DomainError> {
-            Ok(self.0.read().unwrap().clone())
-        }
-
-        async fn upsert(&self, tenant: &Tenant) -> Result<(), DomainError> {
-            let mut guard = self.0.write().unwrap();
-            if let Some(existing) = guard.iter_mut().find(|t| t.id == tenant.id) {
-                *existing = tenant.clone();
-            } else {
-                guard.push(tenant.clone());
-            }
-            Ok(())
-        }
-
-        async fn health_check(&self) -> Result<(), DomainError> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn base_url_repo_rewrites_issuer_with_config_precedence() {
-        let now = Utc::now();
-        let tenant = Tenant {
-            id: TenantId::new(),
-            slug: TenantSlug::parse("dev").unwrap(),
-            display_name: "Dev".into(),
-            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
-            enabled: true,
-            settings: TenantSettings::default(),
-            created_at: now,
-            updated_at: now,
-        };
-        let inner = Arc::new(MemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
-
-        let db_only = BaseUrlTenantRepository::new(inner.clone(), None);
-        let original = db_only.find_by_slug(&tenant.slug).await.unwrap().unwrap();
-        assert_eq!(original.issuer.as_str(), "http://localhost:8080/t/dev");
-
-        let db_base = IssuerUrl::parse_base_url("http://localhost:8081").unwrap();
-        db_only.set_db_base_url(Some(db_base.clone()));
-        let rewritten = db_only.find_by_slug(&tenant.slug).await.unwrap().unwrap();
-        assert_eq!(rewritten.issuer.as_str(), "http://localhost:8081/t/dev");
-
-        // find_by_issuer resolves the rewritten external issuer back to the tenant.
-        let by_ext = db_only
-            .find_by_issuer(&IssuerUrl::parse("http://localhost:8081/t/dev").unwrap())
+        // find_raw_by_slug returns the original stored issuer even while an override is active.
+        let raw = db_only
+            .find_raw_by_slug(&tenant.slug)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(by_ext.id, tenant.id);
+        assert_eq!(raw.issuer.as_str(), "http://localhost:8080/t/dev");
 
         // Static config override takes precedence over database value.
         let cfg_base = IssuerUrl::parse_base_url("http://localhost:9090").unwrap();

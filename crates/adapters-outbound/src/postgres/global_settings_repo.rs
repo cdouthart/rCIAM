@@ -52,4 +52,3 @@ impl GlobalSettingsRepository for PostgresGlobalSettingsRepository {
         Ok(result.rows_affected() > 0)
     }
 }
-

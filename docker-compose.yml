@@ -52,7 +52,7 @@ services:
     restart: on-failure
     environment:
       RCIAM_SERVER__BIND_ADDR: "0.0.0.0:8080"
-      RCIAM_SERVER__BASE_URL: "${RCIAM_SERVER_BASE_URL:-http://localhost:${RCIAM_EXTERNAL_PORT:-8080}}"
+      RCIAM_SERVER__BASE_URL: "${RCIAM_SERVER_BASE_URL:-${RCIAM_EXTERNAL_PORT:+http://localhost:${RCIAM_EXTERNAL_PORT}}}"
       RCIAM_DATABASE__URL: "postgres://postgres:postgres@postgres:5432/rciam"
       RCIAM_DATABASE__MAX_CONNECTIONS: "30"
       RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/local/bootstrap.d"

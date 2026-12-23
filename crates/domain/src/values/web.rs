@@ -93,6 +93,11 @@ impl IssuerUrl {
     pub fn parse_base_url(raw: impl AsRef<str>) -> Result<Self, DomainError> {
         let trimmed = raw.as_ref().trim();
         let parsed = Self::parse(trimmed)?;
+        if !parsed.0.username().is_empty() || parsed.0.password().is_some() {
+            return Err(DomainError::Validation(
+                "server base URL must not contain credentials (userinfo)".into(),
+            ));
+        }
         let path = parsed.0.path().trim_end_matches('/');
         if !path.is_empty() {
             return Err(DomainError::Validation(format!(
@@ -274,6 +279,8 @@ mod tests {
         assert!(IssuerUrl::parse_base_url("http://localhost:8081/t/dev").is_err());
         assert!(IssuerUrl::parse_base_url("http://auth.example.com").is_err());
         assert!(IssuerUrl::parse_base_url("https://auth.example.com?a=1").is_err());
+        assert!(IssuerUrl::parse_base_url("https://user:pass@auth.example.com").is_err());
+        assert!(IssuerUrl::parse_base_url("https://user@auth.example.com").is_err());
 
         let orig = IssuerUrl::parse("http://localhost:8080/t/dev").unwrap();
         assert_eq!(

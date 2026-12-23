@@ -882,8 +882,9 @@ mod tests {
     use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
     use rciam_domain::ports::repositories::{
         AuthFlowRepository, AuthFlowSessionRepository, CacheInvalidator, CacheTopic, CimdResolver,
-        ClientRepository, FederationRepository, KeyRepository, MfaRepository, PasskeyRepository,
-        ResourceRepository, SessionRepository, TenantRepository, TokenRepository, UserRepository,
+        ClientRepository, FederationRepository, GlobalSettingsRepository, KeyRepository,
+        MfaRepository, PasskeyRepository, ResourceRepository, SessionRepository, TenantRepository,
+        TokenRepository, UserRepository,
     };
     use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
     use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
@@ -1101,6 +1102,23 @@ mod tests {
             let before = guard.len();
             guard.retain(|r| !(r.tenant_id == tenant_id && r.id == id));
             Ok(guard.len() < before)
+        }
+    }
+
+    #[derive(Default)]
+    struct InMemoryGlobalSettingsRepo(RwLock<HashMap<String, serde_json::Value>>);
+
+    #[async_trait::async_trait]
+    impl GlobalSettingsRepository for InMemoryGlobalSettingsRepo {
+        async fn get(&self, key: &str) -> Result<Option<serde_json::Value>, DomainError> {
+            Ok(self.0.read().await.get(key).cloned())
+        }
+        async fn set(&self, key: &str, value: &serde_json::Value) -> Result<(), DomainError> {
+            self.0.write().await.insert(key.to_owned(), value.clone());
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<bool, DomainError> {
+            Ok(self.0.write().await.remove(key).is_some())
         }
     }
 
@@ -2572,7 +2590,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let tenant_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
+        let raw_tenant_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
+        let base_url_repo = rciam_application::BaseUrlTenantRepository::new(raw_tenant_repo, None);
+        let tenant_repo: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
+        let global_settings_repo = Arc::new(InMemoryGlobalSettingsRepo::default());
         let auth_flow_repo = Arc::new(InMemoryAuthFlowRepo::default());
         let auth_flow_session_repo = Arc::new(InMemoryAuthFlowSessionRepo::default());
         let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
@@ -2614,6 +2635,7 @@ mod tests {
             Arc::new(NoopCacheInvalidator),
         )
         .with_tenant_service(tenants.clone())
+        .with_global_settings(global_settings_repo, base_url_repo)
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo, token_repo)
         .with_oidc_client(oidc_fed_client)
@@ -10320,6 +10342,281 @@ tenants:
         assert_eq!(
             put_json_2["client_secret_rotation"]["default_webhook_has_secret"],
             true
+        );
+    }
+
+    #[tokio::test]
+    async fn global_admin_settings_base_url_crud_authz_and_live_rewriting_work() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let basic = STANDARD.encode("dev-confidential:dev-secret");
+
+        // 1. Tenant-only admin token is rejected (403) on GET/PUT /admin/settings.
+        let tenant_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, format!("Basic {basic}"))
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenant_tok_res.status(), StatusCode::OK);
+        let tenant_tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tenant_tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tenant_token = tenant_tok_json["access_token"].as_str().unwrap();
+
+        for (method, body) in [("GET", Body::empty()), ("PUT", Body::from("{}"))] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/t/dev/admin/settings")
+                        .header(AUTHORIZATION, format!("Bearer {tenant_token}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "method={method}");
+        }
+
+        // 2. Global admin token reads unset global settings.
+        let issue_global_token = || async {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/oauth/token")
+                        .header(AUTHORIZATION, format!("Basic {basic}"))
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(
+                            "grant_type=client_credentials&scope=rciam:admin:global",
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 16_384).await.unwrap(),
+            )
+            .unwrap();
+            json["access_token"].as_str().unwrap().to_owned()
+        };
+        let global_token = issue_global_token().await;
+
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/settings")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(get_json["source"], "unset");
+        assert!(get_json.get("effective_server_base_url").is_none());
+
+        // 3. Invalid base URLs (path or userinfo) return 400.
+        for bad_url in [
+            "http://localhost:8081/t/dev",
+            "https://user:pass@auth.example.com",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/t/dev/admin/settings")
+                        .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "server_base_url": bad_url }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "bad_url={bad_url}");
+        }
+
+        // 4. Setting server_base_url immediately rewrites discovery and /admin/tenants.
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/settings")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "server_base_url": "http://localhost:8081" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let put_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(put_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(put_json["source"], "database");
+        assert_eq!(
+            put_json["effective_server_base_url"],
+            "http://localhost:8081"
+        );
+
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::OK);
+        let disc_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disc_json["issuer"], "http://localhost:8081/t/dev");
+
+        // Re-issue token under the new effective issuer.
+        let global_token = issue_global_token().await;
+        let tenants_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenants_res.status(), StatusCode::OK);
+        let tenants_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tenants_res.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tenants_json[0]["issuer"], "http://localhost:8081/t/dev");
+
+        // 5. Updating tenant settings while override is active must NOT overwrite stored issuer.
+        let mut settings = tenants_json[0]["settings"].clone();
+        settings["access_token_ttl_secs"] = serde_json::json!(1200);
+        let upd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(settings.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_res.status(), StatusCode::OK);
+
+        // 6. Clearing server_base_url restores the original stored issuer.
+        let clear_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/settings")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "server_base_url": null }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::OK);
+        let clear_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(clear_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clear_json["source"], "unset");
+
+        let disc_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_after.status(), StatusCode::OK);
+        let disc_after_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(disc_after.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disc_after_json["issuer"], "http://localhost:8080/t/dev");
+
+        let global_token = issue_global_token().await;
+        let tenants_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, format!("Bearer {global_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenants_after.status(), StatusCode::OK);
+        let tenants_after_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tenants_after.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tenants_after_json[0]["issuer"],
+            "http://localhost:8080/t/dev"
         );
     }
 }

@@ -176,10 +176,12 @@ impl AdminService {
     /// with any static `RCIAM_SERVER__BASE_URL` config override.
     pub async fn get_global_settings(&self) -> Result<GlobalSettingsView, DomainError> {
         let db_value = match &self.global_settings {
-            Some(repo) => repo
-                .get(SERVER_BASE_URL_SETTING_KEY)
-                .await?
-                .and_then(|v| v.as_str().map(str::to_owned)),
+            Some(repo) => repo.get(SERVER_BASE_URL_SETTING_KEY).await?.and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }),
             None => self
                 .base_url_repo
                 .as_ref()
@@ -212,39 +214,50 @@ impl AdminService {
     /// invalidates tenant/discovery caches across replicas.
     pub async fn update_global_settings(
         &self,
+        actor: &str,
         server_base_url: Option<String>,
     ) -> Result<GlobalSettingsView, DomainError> {
+        let repo = self.global_settings.as_ref().ok_or_else(|| {
+            DomainError::Internal("global settings repository is not configured".into())
+        })?;
         let parsed = match server_base_url.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(raw) => Some(IssuerUrl::parse_base_url(raw)?),
         };
 
-        if let Some(repo) = &self.global_settings {
-            match &parsed {
-                Some(url) => {
-                    repo.set(
-                        SERVER_BASE_URL_SETTING_KEY,
-                        &serde_json::Value::String(url.as_str().to_owned()),
-                    )
-                    .await?;
-                }
-                None => {
-                    repo.delete(SERVER_BASE_URL_SETTING_KEY).await?;
-                }
+        match &parsed {
+            Some(url) => {
+                repo.set(
+                    SERVER_BASE_URL_SETTING_KEY,
+                    &serde_json::Value::String(url.as_str().to_owned()),
+                )
+                .await?;
+            }
+            None => {
+                repo.delete(SERVER_BASE_URL_SETTING_KEY).await?;
             }
         }
 
         if let Some(base_url_repo) = &self.base_url_repo {
-            base_url_repo.set_db_base_url(parsed);
+            base_url_repo.set_db_base_url(parsed.clone());
         }
         if let Some(tenant_cache) = &self.tenant_cache {
             tenant_cache.invalidate_all();
         }
         self.invalidate_discovery();
-        let _ = self
-            .invalidator
+        self.invalidator
             .notify(CacheTopic::Tenant, TenantId::from_uuid(uuid::Uuid::nil()))
-            .await;
+            .await?;
+
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::system(),
+            Some(ActorRef::admin(actor)),
+            AuditDetails::GlobalSettingsUpdated {
+                key: SERVER_BASE_URL_SETTING_KEY.to_owned(),
+                value: parsed.as_ref().map(|u| u.as_str().to_owned()),
+            },
+        ));
 
         self.get_global_settings().await
     }
@@ -668,6 +681,10 @@ impl AdminService {
             Some(ActorRef::admin("admin")),
             details,
         ));
+        let tenant = match &self.base_url_repo {
+            Some(repo) => repo.rewrite_tenant(tenant)?,
+            None => tenant,
+        };
         Ok(tenant)
     }
 
@@ -676,6 +693,11 @@ impl AdminService {
         mut tenant: Tenant,
         mut settings: TenantSettings,
     ) -> Result<TenantSettings, DomainError> {
+        if let Some(base_url_repo) = &self.base_url_repo
+            && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
+        {
+            tenant.issuer = raw.issuer;
+        }
         settings
             .password_policy
             .validate_policy()
@@ -1452,6 +1474,11 @@ impl AdminService {
         mut tenant: Tenant,
         hooks: TenantHookScripts,
     ) -> Result<TenantHookScripts, DomainError> {
+        if let Some(base_url_repo) = &self.base_url_repo
+            && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
+        {
+            tenant.issuer = raw.issuer;
+        }
         tenant.settings.hooks = hooks.clone();
         tenant.updated_at = Utc::now();
         self.tenants.upsert(&tenant).await?;

@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, Utc};
 use secrecy::SecretString;
 
-use rciam_domain::error::DomainError;
+use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::audit::{
     ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, ClientCreationSource, SessionRevokedBy,
     TenantRef, UserCreationSource,
@@ -21,7 +21,8 @@ use rciam_domain::models::federation::{
 use rciam_domain::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::security::{
-    GLOBAL_ADMIN_POLICY, PrincipalClaims, RequestContext, SecurityPolicy, TENANT_ADMIN_POLICY,
+    GLOBAL_ADMIN_POLICY, GLOBAL_ADMIN_SCOPE, PrincipalClaims, RequestContext, SecurityPolicy,
+    TENANT_ADMIN_POLICY,
 };
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::{
@@ -86,6 +87,7 @@ pub struct AdminService {
     tenant_cache: Option<TenantService>,
     global_scopes: Option<Arc<dyn GlobalScopeRepository>>,
     global_settings: Option<Arc<dyn GlobalSettingsRepository>>,
+    global_admin_tenant: Option<TenantSlug>,
     base_url_repo: Option<BaseUrlTenantRepository>,
     token_contracts: Option<Arc<dyn TokenContractRepository>>,
     contract_service: Option<TokenContractService>,
@@ -126,6 +128,7 @@ impl AdminService {
             tenant_cache: None,
             global_scopes: None,
             global_settings: None,
+            global_admin_tenant: None,
             base_url_repo: None,
             token_contracts: None,
             contract_service: None,
@@ -159,6 +162,20 @@ impl AdminService {
     pub fn with_global_scope_repo(mut self, repo: Arc<dyn GlobalScopeRepository>) -> Self {
         self.global_scopes = Some(repo);
         self
+    }
+
+    /// Pins `rciam:admin:global` token acceptance and client scope provisioning to the
+    /// specified control-plane tenant slug (or `None` to disable tenant pinning).
+    #[must_use]
+    pub fn with_global_admin_tenant(mut self, tenant: impl Into<Option<TenantSlug>>) -> Self {
+        self.global_admin_tenant = tenant.into();
+        self
+    }
+
+    fn is_control_plane_tenant(&self, tenant: &Tenant) -> bool {
+        self.global_admin_tenant
+            .as_ref()
+            .is_none_or(|slug| tenant.slug == *slug)
     }
 
     #[must_use]
@@ -551,6 +568,18 @@ impl AdminService {
         .await?;
 
         let principal = PrincipalClaims::from_jwt_claims(claims);
+        if principal.scopes.contains(GLOBAL_ADMIN_SCOPE)
+            && let Some(ref control_plane_slug) = self.global_admin_tenant
+            && issuing_tenant.slug != *control_plane_slug
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: format!(
+                    "scope '{GLOBAL_ADMIN_SCOPE}' is only accepted from the control-plane tenant '{}'",
+                    control_plane_slug.as_str()
+                ),
+            });
+        }
         let endpoint_tenant_id = tenant.id.as_uuid().to_string();
         policy.evaluate(&principal, &endpoint_tenant_id, tenant.slug.as_str())?;
         Ok(principal)
@@ -693,9 +722,30 @@ impl AdminService {
 
     pub async fn update_tenant_settings(
         &self,
-        mut tenant: Tenant,
+        ctx: &RequestContext,
         mut settings: TenantSettings,
     ) -> Result<TenantSettings, DomainError> {
+        let mut tenant = ctx.tenant.clone();
+        if !ctx.principal.scopes.contains(GLOBAL_ADMIN_SCOPE) {
+            let blocked_lists = [
+                ("dcr.blocked_scopes", &settings.dcr.blocked_scopes),
+                (
+                    "token_exchange.blocked_scopes",
+                    &settings.token_exchange.blocked_scopes,
+                ),
+                ("cimd.blocked_scopes", &settings.cimd.blocked_scopes),
+            ];
+            for (field, scopes) in blocked_lists {
+                if !scopes.iter().any(|s| s == GLOBAL_ADMIN_SCOPE) {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: format!(
+                            "removing '{GLOBAL_ADMIN_SCOPE}' from {field} requires '{GLOBAL_ADMIN_SCOPE}'"
+                        ),
+                    });
+                }
+            }
+        }
         if let Some(base_url_repo) = &self.base_url_repo
             && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
         {
@@ -788,7 +838,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::TenantUpdated {
                 tenant_id: tenant.id,
                 tenant_slug: tenant.slug.as_str().to_owned(),
@@ -814,6 +864,32 @@ impl AdminService {
         ctx: &RequestContext,
         client: &Client,
     ) -> Result<(), DomainError> {
+        if client
+            .allowed_scopes
+            .iter()
+            .any(|s| s.as_str() == GLOBAL_ADMIN_SCOPE)
+        {
+            if !ctx.principal.scopes.contains(GLOBAL_ADMIN_SCOPE) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "assigning '{GLOBAL_ADMIN_SCOPE}' to a client requires '{GLOBAL_ADMIN_SCOPE}'"
+                    ),
+                });
+            }
+            if !self.is_control_plane_tenant(&ctx.tenant) {
+                let control_plane = self
+                    .global_admin_tenant
+                    .as_ref()
+                    .map_or("", TenantSlug::as_str);
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "scope '{GLOBAL_ADMIN_SCOPE}' may only be assigned to clients in the control-plane tenant '{control_plane}'"
+                    ),
+                });
+            }
+        }
         ClientSecretRotationService::validate_settings(
             client.admin_email.as_deref(),
             client.secret_rotation_webhook_url.as_deref(),

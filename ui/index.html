@@ -328,6 +328,10 @@
                 <label>Allowed CIMD Scopes (space-separated, empty = all tenant scopes)</label>
                 <input id="polCimdAllowedScopes" type="text" placeholder="openid profile email" />
               </div>
+              <div>
+                <label>Blocked CIMD Scopes (space-separated)</label>
+                <input id="polCimdBlockedScopes" type="text" placeholder="rciam:admin rciam:admin:global rciam:dcr" />
+              </div>
             </div>
             <label style="margin-top:1rem;">Allowed CIMD Grant Types (empty = authorization_code, refresh_token)</label>
             <div id="polCimdGrantsGrid" class="checkbox-grid"></div>

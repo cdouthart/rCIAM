@@ -8,6 +8,7 @@ use rciam_domain::models::auth_context::{
     AuthContext, ClientContext, HookStage, RequestMetadata, TenantHookContext, UserContext,
 };
 use rciam_domain::models::client::{Client, ClientKind};
+use rciam_domain::models::security::is_reserved_jwt_claim;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token_contract::{
     ClaimSource, ClaimType, ContractClaimRule, ContractRef, ContractScope, TokenContract,
@@ -19,10 +20,6 @@ use rciam_domain::values::ids::TenantId;
 
 use crate::cache::TtlCache;
 use crate::cel::{CompiledCel, compile_cel, eval_cel, resolve_path};
-
-const RESERVED_JWT_CLAIMS: &[&str] = &[
-    "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "azp", "cnf", "act",
-];
 
 /// Pre-compiled claim source ready for fast evaluation.
 #[derive(Debug, Clone)]
@@ -143,6 +140,14 @@ impl TokenContractService {
         contract: &TokenContract,
         parent: Option<&TokenContract>,
     ) -> Result<CompiledContract, DomainError> {
+        Self::compile_inner(contract, parent, true)
+    }
+
+    fn compile_inner(
+        contract: &TokenContract,
+        parent: Option<&TokenContract>,
+        reject_reserved: bool,
+    ) -> Result<CompiledContract, DomainError> {
         let mut merged: Vec<ContractClaimRule> = Vec::new();
         if let Some(p) = parent {
             if p.extends.is_some() {
@@ -172,10 +177,18 @@ impl TokenContractService {
                     "contract claim name cannot be empty".into(),
                 ));
             }
-            if RESERVED_JWT_CLAIMS.contains(&name.as_str()) {
-                return Err(DomainError::Validation(format!(
-                    "claim '{name}' is reserved by OAuth/OIDC and cannot be overridden by a token contract"
-                )));
+            if is_reserved_jwt_claim(&name) {
+                if reject_reserved {
+                    return Err(DomainError::Validation(format!(
+                        "claim '{name}' is reserved by OAuth/OIDC and cannot be overridden by a token contract"
+                    )));
+                }
+                tracing::warn!(
+                    contract_slug = %contract.slug,
+                    claim = %name,
+                    "ignoring reserved JWT claim in persisted token contract"
+                );
+                continue;
             }
             let source = match rule.source {
                 ClaimSource::Path(path) => {
@@ -270,7 +283,7 @@ impl TokenContractService {
             None => None,
         };
 
-        let compiled = Self::validate_and_compile(&contract, parent.as_ref())?;
+        let compiled = Self::compile_inner(&contract, parent.as_ref(), false)?;
         self.cache
             .insert_if_current(cache_key, compiled.clone(), generation);
         Ok(Some(compiled))
@@ -284,6 +297,9 @@ impl TokenContractService {
         let mut out = EvaluatedContractClaims::default();
 
         for rule in &compiled.rules {
+            if is_reserved_jwt_claim(&rule.name) {
+                continue;
+            }
             if let Some(req_scope) = &rule.required_scope
                 && !ctx.request.scopes.iter().any(|s| s == req_scope)
             {
@@ -504,6 +520,95 @@ mod tests {
         assert_eq!(
             evaluated.access_token_claims.get("app_roles"),
             Some(&serde_json::json!(["admin"]))
+        );
+    }
+
+    #[test]
+    fn rejects_all_reserved_jwt_claims_in_contracts() {
+        use rciam_domain::models::security::RESERVED_JWT_CLAIMS;
+
+        for &claim in RESERVED_JWT_CLAIMS {
+            let bad = dummy_contract(
+                Some(TenantId::new()),
+                "bad-reserved",
+                None,
+                vec![ContractClaimRule {
+                    name: claim.into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: false,
+                    required_scope: None,
+                    source: ClaimSource::Static(Value::String("rciam:admin:global".into())),
+                }],
+            );
+            let err = TokenContractService::validate_and_compile(&bad, None).unwrap_err();
+            assert!(
+                matches!(err, DomainError::Validation(_)),
+                "expected validation error for reserved claim '{claim}', got {err:?}"
+            );
+        }
+
+        // Defense in depth: even if a CompiledContract somehow holds a reserved rule
+        // (or a legacy persisted contract is compiled with reject_reserved = false),
+        // evaluate() never emits any reserved claim.
+        let legacy = dummy_contract(
+            None,
+            "legacy-seeded",
+            None,
+            vec![
+                ContractClaimRule {
+                    name: "tenant_slug".into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: false,
+                    required_scope: None,
+                    source: ClaimSource::Static(Value::String("spoofed".into())),
+                },
+                ContractClaimRule {
+                    name: "scope".into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: false,
+                    required_scope: None,
+                    source: ClaimSource::Static(Value::String("rciam:admin:global".into())),
+                },
+                ContractClaimRule {
+                    name: "department".into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: false,
+                    required_scope: None,
+                    source: ClaimSource::Static(Value::String("security".into())),
+                },
+            ],
+        );
+        let compiled_legacy = TokenContractService::compile_inner(&legacy, None, false).unwrap();
+        let ctx = AuthContext {
+            stage: HookStage::PreTokenIssue,
+            tenant_id: "t1".into(),
+            tenant_slug: "acme".into(),
+            tenant: TenantHookContext::default(),
+            client: None,
+            request: RequestMetadata {
+                client_id: "c1".into(),
+                grant_type: Some("client_credentials".into()),
+                scopes: vec!["openid".into()],
+                resources: Vec::new(),
+            },
+            user: None,
+            groups: Vec::new(),
+            upstream_claims: None,
+            access_token_claims: Map::new(),
+            id_token_claims: Map::new(),
+            rest_response: None,
+            denied_reason: None,
+        };
+        let evaluated = TokenContractService::evaluate(&compiled_legacy, &ctx).unwrap();
+        assert!(!evaluated.access_token_claims.contains_key("tenant_slug"));
+        assert!(!evaluated.access_token_claims.contains_key("scope"));
+        assert_eq!(
+            evaluated.access_token_claims.get("department"),
+            Some(&Value::String("security".into()))
         );
     }
 }

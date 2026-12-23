@@ -375,6 +375,7 @@ impl AuthFlowEngine {
             .await?;
         let target = select_frontier_node(&frontier, node_id, &submission)?;
         let target_id = target.id.clone();
+        let target_kind_enum = target.kind;
         let target_kind = format!("{:?}", target.kind);
         let target_config = target.config.clone();
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
@@ -787,13 +788,23 @@ impl AuthFlowEngine {
                 }
             }
             StepSubmission::CustomScript { inputs } => {
+                // Only a genuine, configured CustomScript node may be completed by a
+                // CustomScript submission; never allow free-form inputs to satisfy
+                // any other step or a script node without a script.
+                let Some(script_cfg) = target_config
+                    .script_config
+                    .as_ref()
+                    .filter(|_| target_kind_enum == AuthenticatorKind::CustomScript)
+                else {
+                    return Err(DomainError::Validation(format!(
+                        "flow step '{target_id}' is not a configured custom script step"
+                    )));
+                };
                 for (k, v) in inputs {
                     flow_session.custom_data.insert(k, v);
                 }
-                if let Some(script_cfg) = target_config.script_config.as_ref() {
-                    self.execute_script_step(tenant, &mut flow_session, script_cfg)
-                        .await?;
-                }
+                self.execute_script_step(tenant, &mut flow_session, script_cfg)
+                    .await?;
             }
         }
 
@@ -956,6 +967,27 @@ impl AuthFlowEngine {
         tenant: &Tenant,
         flow_session: &AuthFlowSession,
     ) -> Result<Session, DomainError> {
+        // A session may only be issued once at least one real authentication method
+        // has been verified. Steps such as `Identifier` (or script-only steps) never
+        // record an AMR value, so they can never finalize a session on their own.
+        if flow_session.amr.is_empty() {
+            let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                flow_session.user_id.map(ActorRef::user),
+                AuditDetails::AuthFlowStepFailed {
+                    flow_id: flow_session.id,
+                    step_id: flow_session.current_node_id.clone().unwrap_or_default(),
+                    reason_code: "no_authentication_method".into(),
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description:
+                    "authentication flow completed without a verified authentication method".into(),
+            });
+        }
         let local_user_id = if flow_session.federated_identity.is_some() {
             None
         } else {
@@ -1463,12 +1495,10 @@ fn select_frontier_node<'a>(
     node_id: Option<&str>,
     submission: &StepSubmission,
 ) -> Result<&'a FrontierNode, DomainError> {
-    if let Some(id) = node_id {
-        return frontier
-            .iter()
-            .find(|n| n.id == id)
-            .ok_or_else(|| DomainError::Validation(format!("flow step '{id}' is not active")));
-    }
+    // The submission kind is always authoritative: an explicit `node_id` may only
+    // select among active nodes of the matching authenticator kind. Otherwise a
+    // cheap submission (e.g. `Identifier`) could be used to mark an expensive
+    // node (e.g. `Password` or an MFA step) as completed.
     let expected_kind = match submission {
         StepSubmission::Identifier { .. } => AuthenticatorKind::Identifier,
         StepSubmission::Password { .. } => AuthenticatorKind::Password,
@@ -1479,6 +1509,18 @@ fn select_frontier_node<'a>(
         StepSubmission::MfaEnrollment(_) => AuthenticatorKind::MfaEnrollment,
         StepSubmission::CustomScript { .. } => AuthenticatorKind::CustomScript,
     };
+    if let Some(id) = node_id {
+        let node = frontier
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| DomainError::Validation(format!("flow step '{id}' is not active")))?;
+        if node.kind != expected_kind {
+            return Err(DomainError::Validation(format!(
+                "flow step '{id}' does not accept a {expected_kind:?} submission"
+            )));
+        }
+        return Ok(node);
+    }
     frontier
         .iter()
         .find(|n| n.kind == expected_kind)
@@ -3135,5 +3177,301 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(outcome, FlowStepOutcome::Completed(_)));
+    }
+
+    fn custom_flow(tenant: &Tenant, slug: &str, steps: Vec<FlowNode>) -> AuthFlow {
+        let now = Utc::now();
+        AuthFlow {
+            id: Uuid::new_v4(),
+            tenant_id: tenant.id,
+            slug: slug.into(),
+            display_name: slug.into(),
+            description: None,
+            acr_value: None,
+            root: FlowNode::SubFlow {
+                id: "root".into(),
+                name: "Root".into(),
+                requirement: StepRequirement::Required,
+                condition: None,
+                steps,
+            },
+            is_builtin: false,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn authenticator(id: &str, kind: AuthenticatorKind, config: AuthenticatorConfig) -> FlowNode {
+        FlowNode::Authenticator {
+            id: id.into(),
+            kind,
+            requirement: StepRequirement::Required,
+            condition: None,
+            config,
+        }
+    }
+
+    fn verified_user(tenant: &Tenant, email: &str) -> User {
+        let now = Utc::now();
+        User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse(email).unwrap(),
+            email_verified: true,
+            display_name: None,
+            password_hash: Some("secret123".into()),
+            enabled: true,
+            attributes: Default::default(),
+            tags: Default::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn should_reject_identifier_submission_targeting_password_node() {
+        let mut tenant = make_tenant();
+        let flow = custom_flow(
+            &tenant,
+            "id-then-password",
+            vec![
+                authenticator(
+                    "identifier",
+                    AuthenticatorKind::Identifier,
+                    AuthenticatorConfig::default(),
+                ),
+                authenticator(
+                    "password",
+                    AuthenticatorKind::Password,
+                    AuthenticatorConfig::default(),
+                ),
+            ],
+        );
+        tenant.settings.default_auth_flow_slug = Some(flow.slug.clone());
+        let user = verified_user(&tenant, "carol@acme.com");
+        let sessions = Arc::new(MemSessions::default());
+        let engine = make_engine(
+            Arc::new(MemFlows(Mutex::new(vec![flow]))),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            sessions.clone(),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected identifier prompt");
+        };
+        assert_eq!(p1.node_id, "identifier");
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            Some("identifier"),
+            StepSubmission::Identifier {
+                email: user.email.clone(),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected password prompt");
+        };
+        assert_eq!(p2.node_id, "password");
+
+        // Replaying an Identifier submission against the password node must not
+        // complete the password step.
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("password"),
+            StepSubmission::Identifier {
+                email: user.email.clone(),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+
+        // Without an explicit node id there is no active Identifier step either.
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            None,
+            StepSubmission::Identifier { email: user.email },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+        assert!(sessions.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn should_reject_custom_script_submission_targeting_mfa_node() {
+        let mut tenant = make_tenant();
+        let flow = custom_flow(
+            &tenant,
+            "password-then-mfa",
+            vec![
+                authenticator(
+                    "password",
+                    AuthenticatorKind::Password,
+                    AuthenticatorConfig::default(),
+                ),
+                authenticator(
+                    "mfa",
+                    AuthenticatorKind::Totp,
+                    AuthenticatorConfig {
+                        mfa_enforcement: MfaEnforcement::RequiredWithInlineEnrollment,
+                        ..AuthenticatorConfig::default()
+                    },
+                ),
+            ],
+        );
+        tenant.settings.default_auth_flow_slug = Some(flow.slug.clone());
+        let user = verified_user(&tenant, "dave@acme.com");
+        let sessions = Arc::new(MemSessions::default());
+        let engine = make_engine(
+            Arc::new(MemFlows(Mutex::new(vec![flow]))),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            sessions.clone(),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected password prompt");
+        };
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email.clone(),
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected MFA prompt");
+        };
+        assert_eq!(p2.node_id, "mfa");
+
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("mfa"),
+            StepSubmission::CustomScript {
+                inputs: serde_json::Map::new(),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+        assert!(sessions.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn should_reject_custom_script_submission_for_node_without_script_config() {
+        let mut tenant = make_tenant();
+        let flow = custom_flow(
+            &tenant,
+            "password-then-empty-script",
+            vec![
+                authenticator(
+                    "password",
+                    AuthenticatorKind::Password,
+                    AuthenticatorConfig::default(),
+                ),
+                authenticator(
+                    "script",
+                    AuthenticatorKind::CustomScript,
+                    AuthenticatorConfig::default(),
+                ),
+            ],
+        );
+        tenant.settings.default_auth_flow_slug = Some(flow.slug.clone());
+        let user = verified_user(&tenant, "erin@acme.com");
+        let engine = make_engine(
+            Arc::new(MemFlows(Mutex::new(vec![flow]))),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            Arc::new(MemSessions::default()),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected password prompt");
+        };
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected script prompt");
+        };
+        assert_eq!(p2.node_id, "script");
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("script"),
+            StepSubmission::CustomScript {
+                inputs: serde_json::Map::new(),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn should_not_finalize_session_with_empty_amr() {
+        let mut tenant = make_tenant();
+        let flow = custom_flow(
+            &tenant,
+            "identifier-only",
+            vec![authenticator(
+                "identifier",
+                AuthenticatorKind::Identifier,
+                AuthenticatorConfig::default(),
+            )],
+        );
+        tenant.settings.default_auth_flow_slug = Some(flow.slug.clone());
+        let user = verified_user(&tenant, "frank@acme.com");
+        let sessions = Arc::new(MemSessions::default());
+        let engine = make_engine(
+            Arc::new(MemFlows(Mutex::new(vec![flow]))),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers(Mutex::new(vec![user.clone()]))),
+            sessions.clone(),
+            Arc::new(MemMfa::default()),
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected identifier prompt");
+        };
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            Some("identifier"),
+            StepSubmission::Identifier { email: user.email },
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sessions.0.lock().unwrap().is_empty());
     }
 }

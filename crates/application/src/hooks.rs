@@ -8,6 +8,7 @@ use rciam_domain::models::auth_context::{
     AuthContext, ExternalApiAuth, HookStage, RequestMetadata, ResolvedExternalApi,
     RestHookEndpoint, TenantHookContext, UserContext,
 };
+use rciam_domain::models::security::is_reserved_jwt_claim;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
@@ -287,29 +288,80 @@ impl HookPipeline {
         Ok(resolved)
     }
 
-    /// Merges custom claims produced by JS hooks into a JWT JSON object,
-    /// preserving core security claims (`iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `tenant_id`, `tenant_slug`).
+    /// Merges custom claims produced by JS/REST hooks or token contracts into a JWT JSON object,
+    /// preserving all reserved OAuth 2.0 / OIDC / rCIAM security claims (`RESERVED_JWT_CLAIMS`).
     pub fn merge_custom_claims(
         target: &mut serde_json::Value,
         custom: &serde_json::Map<String, serde_json::Value>,
     ) {
-        const RESERVED: &[&str] = &[
-            "iss",
-            "sub",
-            "aud",
-            "exp",
-            "iat",
-            "jti",
-            "tenant_id",
-            "tenant_slug",
-        ];
         let Some(obj) = target.as_object_mut() else {
             return;
         };
         for (k, v) in custom {
-            if !RESERVED.contains(&k.as_str()) {
+            if !is_reserved_jwt_claim(k.as_str()) {
                 obj.insert(k.clone(), v.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rciam_domain::models::security::RESERVED_JWT_CLAIMS;
+
+    use super::*;
+
+    #[test]
+    fn merge_custom_claims_blocks_all_reserved_jwt_claims() {
+        let mut target = serde_json::json!({
+            "iss": "https://auth.example.com/t/acme",
+            "sub": "user-1",
+            "aud": "api",
+            "exp": 9999999999_i64,
+            "iat": 1700000000_i64,
+            "nbf": 1700000000_i64,
+            "jti": "orig-jti",
+            "azp": "orig-client",
+            "cnf": {"jkt": "orig-thumbprint"},
+            "act": {"sub": "orig-actor"},
+            "scope": "openid profile",
+            "scp": ["openid", "profile"],
+            "client_id": "orig-client",
+            "tenant_id": "orig-tenant-id",
+            "tenant_slug": "acme",
+            "sid": "orig-sid",
+            "nonce": "orig-nonce",
+            "amr": ["pwd"],
+            "acr": "urn:rciam:loa:1",
+            "auth_time": 1700000000_i64
+        });
+        let original = target.clone();
+
+        let mut custom = serde_json::Map::new();
+        for &reserved in RESERVED_JWT_CLAIMS {
+            custom.insert(
+                reserved.to_owned(),
+                serde_json::Value::String("rciam:admin:global".into()),
+            );
+        }
+        custom.insert(
+            "custom_org".into(),
+            serde_json::Value::String("engineering".into()),
+        );
+
+        HookPipeline::merge_custom_claims(&mut target, &custom);
+
+        for &reserved in RESERVED_JWT_CLAIMS {
+            assert_eq!(
+                target.get(reserved),
+                original.get(reserved),
+                "reserved claim '{reserved}' must not be overwritten by hooks"
+            );
+        }
+        assert_eq!(
+            target.get("custom_org"),
+            Some(&serde_json::Value::String("engineering".into()))
+        );
     }
 }

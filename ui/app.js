@@ -1850,6 +1850,8 @@ function renderPolicy() {
   document.getElementById("polCimdAllowedDomains").value = (cimd.allowed_domains || []).join(", ");
   document.getElementById("polCimdBlockedDomains").value = (cimd.blocked_domains || []).join(", ");
   document.getElementById("polCimdAllowedScopes").value = (cimd.allowed_scopes || []).join(" ");
+  document.getElementById("polCimdBlockedScopes").value =
+    (cimd.blocked_scopes || ["rciam:admin", "rciam:admin:global", "rciam:dcr"]).join(" ");
   renderGrantCheckboxes("polCimdGrantsGrid", cimd.allowed_grants || []);
   document.getElementById("polCimdRequireJwtObo").checked = cimd.require_private_key_jwt_for_obo ?? true;
   const cimdRes = cimd.resource_policy || {};
@@ -4110,6 +4112,7 @@ async function saveTenantPolicy(successMessage = "Tenant settings updated.") {
       allowed_domains: document.getElementById("polCimdAllowedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
       blocked_domains: document.getElementById("polCimdBlockedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
       allowed_scopes: document.getElementById("polCimdAllowedScopes").value.split(/\s+/).filter(Boolean),
+      blocked_scopes: document.getElementById("polCimdBlockedScopes").value.split(/\s+/).filter(Boolean),
       allowed_grants: getCheckedGrants("polCimdGrantsGrid"),
       require_private_key_jwt_for_obo: document.getElementById("polCimdRequireJwtObo").checked,
       resource_policy: {

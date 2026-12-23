@@ -29,6 +29,19 @@ pub struct ServerConfig {
     /// Env override: `RCIAM_SERVER__BASE_URL`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
     pub base_url: Option<String>,
+    /// Optional tenant slug acting as the control-plane tenant permitted to issue
+    /// `rciam:admin:global` tokens. Defaults to `"admin"` in `config/default.toml`;
+    /// empty/whitespace disables control-plane pinning (`None`).
+    /// Env override: `RCIAM_SERVER__GLOBAL_ADMIN_TENANT`.
+    #[serde(
+        default = "default_global_admin_tenant",
+        deserialize_with = "deserialize_optional_non_empty_string"
+    )]
+    pub global_admin_tenant: Option<String>,
+}
+
+fn default_global_admin_tenant() -> Option<String> {
+    Some("admin".to_owned())
 }
 
 fn deserialize_optional_non_empty_string<'de, D>(
@@ -622,6 +635,56 @@ max_connections = 10
         assert_eq!(
             cfg.server.base_url.as_deref(),
             Some("http://localhost:8081")
+        );
+    }
+
+    #[test]
+    fn server_global_admin_tenant_defaults_and_treats_empty_as_none() {
+        let toml_default = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_default))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.global_admin_tenant.as_deref(), Some("admin"));
+
+        let toml_empty = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+global_admin_tenant = "   "
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_empty))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.global_admin_tenant, None);
+
+        let toml_custom = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+global_admin_tenant = "control-plane"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_custom))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            cfg.server.global_admin_tenant.as_deref(),
+            Some("control-plane")
         );
     }
 }

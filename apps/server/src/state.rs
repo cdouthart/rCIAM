@@ -33,7 +33,7 @@ use rciam_domain::ports::mfa::EmailSender;
 use rciam_domain::ports::repositories::{
     CacheTopic, ClientRepository, FederationStateRepository, TenantRepository, UserRepository,
 };
-use rciam_domain::values::web::IssuerUrl;
+use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 
 /// Application dependency-injection container shared across Axum handlers.
 #[derive(Clone, FromRef)]
@@ -106,6 +106,7 @@ impl AppState {
             email_sender,
             federation_state,
             None,
+            None,
         )
     }
 
@@ -117,6 +118,7 @@ impl AppState {
         email_sender: Arc<dyn EmailSender>,
         federation_state: Option<(Arc<dyn FederationStateRepository>, bool)>,
         config_base_url: Option<IssuerUrl>,
+        global_admin_tenant: Option<TenantSlug>,
     ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
             Arc::new(PostgresTenantRepository::new(pool.clone())),
@@ -326,6 +328,7 @@ impl AppState {
         .with_tenant_service(tenant_service.clone())
         .with_global_scope_repo(global_scope_repo)
         .with_global_settings(global_settings_repo, base_url_repo)
+        .with_global_admin_tenant(global_admin_tenant)
         .with_token_contracts(contract_repo, token_contract_service.clone())
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo.clone(), token_repo.clone())

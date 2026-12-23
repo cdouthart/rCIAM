@@ -209,6 +209,8 @@ pub struct DecodedSamlAssertion {
     pub not_on_or_after: Option<String>,
     pub audiences: Vec<String>,
     pub signature_present: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
     pub certificate_matches_config: Option<bool>,
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }

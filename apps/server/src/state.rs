@@ -200,10 +200,12 @@ impl AppState {
             key_manager.clone(),
             crypto.clone(),
         )));
-        registry.register(Arc::new(Saml2BearerGrantHandler::new(
-            key_manager.clone(),
-            crypto.clone(),
-        )));
+        let saml_fed_client = Arc::new(Saml2SpClient::new());
+        registry.register(Arc::new(
+            Saml2BearerGrantHandler::new(key_manager.clone(), crypto.clone())
+                .with_saml_verifier(saml_fed_client.clone())
+                .with_federation_repo(fed_repo.clone()),
+        ));
 
         let token_service = TokenService::new(
             client_repo.clone(),
@@ -275,7 +277,7 @@ impl AppState {
             user_repo.clone(),
             session_repo.clone(),
             oidc_fed_client.clone(),
-            Arc::new(Saml2SpClient::new()),
+            saml_fed_client,
             hooks.clone(),
         )
         .with_key_manager(key_manager.clone())

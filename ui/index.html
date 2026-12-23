@@ -566,7 +566,7 @@
                 <input id="polRegCaptchaSiteKey" type="text" placeholder="site-key" />
               </div>
               <div>
-                <label>CAPTCHA Secret Key (external providers)</label>
+                <label for="polRegCaptchaSecretKey">CAPTCHA Secret Key (external providers)<span id="polRegCaptchaSecretKeyBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
                 <input id="polRegCaptchaSecretKey" type="password" placeholder="secret-key" />
               </div>
             </div>
@@ -2036,7 +2036,7 @@
 
       <div id="apiAuthBasic" class="form-grid" style="display:none;margin-top:0.5rem;">
         <div class="field"><label>Username</label><input id="apiBasicUser" type="text" /></div>
-        <div class="field"><label>Password</label><input id="apiBasicPass" type="password" /></div>
+        <div class="field"><label for="apiBasicPass">Password<span id="apiBasicPassBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label><input id="apiBasicPass" type="password" placeholder="Password" /></div>
       </div>
 
       <div id="apiAuthKey" class="form-grid" style="display:none;margin-top:0.5rem;">
@@ -2044,7 +2044,7 @@
         </div>
         <div class="field"><label>Prefix (optional)</label><input id="apiKeyPrefix" type="text"
             placeholder="Bearer or ApiKey" /></div>
-        <div class="field" style="grid-column:span 2;"><label>API Key</label><input id="apiKeyValue" type="password" />
+        <div class="field" style="grid-column:span 2;"><label for="apiKeyValue">API Key<span id="apiKeyValueBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label><input id="apiKeyValue" type="password" placeholder="API key secret" />
         </div>
       </div>
 

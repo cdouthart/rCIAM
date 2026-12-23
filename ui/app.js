@@ -236,7 +236,11 @@ function reauthenticateBff() {
 }
 
 async function bffLogout() {
-  await fetch("/bff/logout", { method: "POST", credentials: "same-origin" });
+  await fetch("/bff/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "X-Requested-With": "rciam-console" },
+  });
   window.location.reload();
 }
 
@@ -246,7 +250,8 @@ function esc(value) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/'/g, "&#39;")
+    .replace(/`/g, "&#96;");
 }
 
 function toast(msg, isError = false) {
@@ -359,7 +364,11 @@ async function api(path, options = {}) {
     res = await fetch(apiUrl, {
       ...options,
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "rciam-console",
+        ...(options.headers || {}),
+      },
     });
   } catch (networkErr) {
     throw new ApiError(`Network error reaching BFF: ${networkErr.message || networkErr}`, { status: 0 });
@@ -710,7 +719,7 @@ function addIdpClaimMappingRow(rule = null) {
     <input type="text" class="idp-map-source" placeholder="Source claim (e.g. department or groups)" value="${esc(rule?.source_claim || "")}" />
     <span class="idp-claim-map-arrow" aria-hidden="true">→</span>
     <input type="text" class="idp-map-target" placeholder="Target attribute (e.g. department or idp_groups)" value="${esc(rule?.target_attribute || "")}" />
-    <button type="button" class="btn btn-secondary btn-sm" title="Remove mapping" onclick="removeIdpClaimMappingRow(this)">✕</button>
+    <button type="button" class="btn btn-secondary btn-sm" title="Remove mapping" data-action="remove-idp-claim-mapping">✕</button>
   `;
   container.appendChild(row);
   updateIdpClaimMappingsEmptyHint();
@@ -790,7 +799,7 @@ function renderGrantCheckboxes(containerId, selected) {
   const el = document.getElementById(containerId);
   el.innerHTML = ALL_GRANTS.map((g) => {
     const checked = selected.includes(g) ? "checked" : "";
-    return `<label class="checkbox-item"><input type="checkbox" value="${g}" ${checked}/> <span>${g.replace("urn:ietf:params:oauth:grant-type:", "")}</span></label>`;
+    return `<label class="checkbox-item"><input type="checkbox" value="${esc(g)}" ${checked}/> <span>${esc(g.replace("urn:ietf:params:oauth:grant-type:", ""))}</span></label>`;
   }).join("");
 }
 
@@ -802,7 +811,7 @@ async function switchActiveTenant(slug) {
   if (state.consoleMode !== "global" || !slug) return;
   state.tenant = slug;
   document.getElementById("activeTenantBadge").textContent = slug;
-  document.getElementById("discoveryLink").href = `/t/${slug}/.well-known/openid-configuration`;
+  document.getElementById("discoveryLink").href = `/t/${encodeURIComponent(slug)}/.well-known/openid-configuration`;
   await refreshAll();
 }
 
@@ -900,7 +909,7 @@ function renderDashboard() {
   document.getElementById("kpiUsers").textContent = state.users.length;
   document.getElementById("kpiKeys").textContent = state.keys.length;
   document.getElementById("kpiIdps").textContent = state.idps.length;
-  const t = state.tenant;
+  const t = esc(state.tenant);
   document.getElementById("quickEndpoints").innerHTML = `
     <div><strong>Issuer:</strong> <code>/t/${t}</code></div>
     <div><strong>Discovery:</strong> <code>/t/${t}/.well-known/openid-configuration</code></div>
@@ -989,17 +998,17 @@ function renderTenants() {
     }
     return `
     <tr>
-      <td><code>${t.slug}</code></td>
-      <td>${t.display_name}</td>
-      <td><code>${t.issuer}</code></td>
+      <td><code>${esc(t.slug)}</code></td>
+      <td>${esc(t.display_name)}</td>
+      <td><code>${esc(t.issuer)}</code></td>
       <td>${caps.join(" ") || "-"}</td>
-      <td><code>${Object.keys(s.attributes || {}).length ? JSON.stringify(s.attributes) : "-"}</code></td>
+      <td><code>${Object.keys(s.attributes || {}).length ? esc(JSON.stringify(s.attributes)) : "-"}</code></td>
       <td><span class="badge ${t.enabled ? "badge-green" : "badge-slate"}">${t.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td>${formatDurationSecs(s.access_token_ttl_secs ?? 900)}</td>
+      <td>${esc(formatDurationSecs(s.access_token_ttl_secs ?? 900))}</td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="editTenant('${t.slug}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportConfig('yaml', '${t.slug}')">YAML</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportConfig('json', '${t.slug}')">JSON</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-tenant" data-slug="${esc(t.slug)}">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="yaml" data-slug="${esc(t.slug)}">YAML</button>
+        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="json" data-slug="${esc(t.slug)}">JSON</button>
       </td>
     </tr>
   `;
@@ -1014,7 +1023,7 @@ function renderClients() {
     const canRotateSecret = supportsClientSecretRotation(c);
     let authDetail;
     if (c.auth_method === "private_key_jwt") {
-      authDetail = `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
+      authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
     } else if (canRotateSecret) {
       const effectivePolicy = c.effective_secret_rotation_policy || "manual";
       const scopeNote = c.secret_rotation_policy ? "override" : "tenant";
@@ -1029,9 +1038,9 @@ function renderClients() {
     const resPol = c.resource_policy || { mode: "inherit_tenant_default", rules: [] };
     const modeLabel = (resPol.mode || "inherit_tenant_default").replace(/_/g, " ");
     const rulesHtml = (resPol.rules || []).length
-      ? resPol.rules.map((r) => `<div><code>${r.resource_identifier}</code></div>`).join("")
+      ? resPol.rules.map((r) => `<div><code>${esc(r.resource_identifier)}</code></div>`).join("")
       : "";
-    const resources = `<div><span class="badge badge-slate">${modeLabel}</span></div>${rulesHtml}`;
+    const resources = `<div><span class="badge badge-slate">${esc(modeLabel)}</span></div>${rulesHtml}`;
     const flags = [
       `<span class="badge ${c.enabled ? "badge-green" : "badge-slate"}">${c.enabled ? "Enabled" : "Disabled"}</span>`,
     ];
@@ -1047,10 +1056,10 @@ function renderClients() {
       (g) => g === "authorization_code" || g === "urn:ietf:params:oauth:grant-type:device_code"
     );
     const accessBtn = supportsUserAssignments
-      ? `<button class="btn btn-secondary btn-sm" onclick="openClientAssignmentsModal('${esc(c.id)}')">Access</button>`
+      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-assignments" data-client-id="${esc(c.id)}">Access</button>`
       : "";
     const rotationBtn = canRotateSecret
-      ? `<button class="btn btn-secondary btn-sm" onclick="openClientSecretRotationModal('${esc(c.id)}')">Secret Rotation</button>`
+      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-secret-rotation" data-client-id="${esc(c.id)}">Secret Rotation</button>`
       : "";
     return `
     <tr>
@@ -1064,7 +1073,7 @@ function renderClients() {
       <td>${resources}</td>
       <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
       <td>${flags.join(" ")}</td>
-      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
+      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Edit</button></td>
     </tr>
   `;
   }).join("");
@@ -1105,8 +1114,8 @@ function renderUsers() {
     <tr>
       <td><input type="checkbox" aria-label="Select ${esc(u.email)}"
         ${state.selectedUserIds.has(u.id) ? "checked" : ""}
-        onchange="toggleSelectedUser('${esc(u.id)}', this.checked)" /></td>
-      <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
+        data-action="toggle-selected-user" data-user-id="${esc(u.id)}" /></td>
+      <td><button type="button" class="link-btn" data-action="open-user-detail" data-user-id="${esc(u.id)}">${esc(u.email)}</button></td>
       <td>${esc(u.display_name || "-")}</td>
       <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${esc(g)}</span>`).join("") || "-"}</td>
       <td>${renderTagBadges(u.tags)}</td>
@@ -1114,9 +1123,9 @@ function renderUsers() {
       <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
       <td><code>${esc(u.id)}</code></td>
       <td>
-        <button class="btn btn-secondary btn-sm" onclick="openUserModal('${esc(u.id)}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="openUserGroupsModal('${esc(u.id)}')">Groups</button>
-        <button class="btn btn-secondary btn-sm" onclick="openUserTagsModal('${esc(u.id)}')">Tags</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-user" data-user-id="${esc(u.id)}">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="open-user-groups" data-user-id="${esc(u.id)}">Groups</button>
+        <button class="btn btn-secondary btn-sm" data-action="open-user-tags" data-user-id="${esc(u.id)}">Tags</button>
       </td>
     </tr>
   `).join("");
@@ -1173,9 +1182,9 @@ function renderUserDetail() {
   document.getElementById("udGroupChips").innerHTML = memberGroups.length
     ? memberGroups.map((g) => `
       <span class="chip-item">
-        <button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button>
+        <button type="button" class="link-btn" data-action="open-group-detail" data-group-id="${esc(g.id)}">${esc(g.name)}</button>
         <button type="button" class="chip-remove" title="Remove from ${esc(g.name)}" aria-label="Remove from ${esc(g.name)}"
-          onclick="removeCurrentUserFromGroup('${esc(g.id)}')">&times;</button>
+          data-action="remove-current-user-from-group" data-group-id="${esc(g.id)}">&times;</button>
       </span>
     `).join("")
     : `<span class="subtitle">Not a member of any groups yet.</span>`;
@@ -1290,11 +1299,11 @@ function renderGroups() {
       : state.users.filter((u) => (u.group_ids || []).includes(g.id)).length;
     return `
     <tr>
-      <td><button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button></td>
+      <td><button type="button" class="link-btn" data-action="open-group-detail" data-group-id="${esc(g.id)}">${esc(g.name)}</button></td>
       <td>${esc(g.description || "-")}</td>
       <td><span class="badge badge-blue">${count}</span></td>
       <td><code>${esc(g.id)}</code></td>
-      <td><button class="btn btn-secondary btn-sm" onclick="openGroupDetail('${esc(g.id)}')">Details</button></td>
+      <td><button class="btn btn-secondary btn-sm" data-action="open-group-detail" data-group-id="${esc(g.id)}">Details</button></td>
     </tr>
   `;
   }).join("");
@@ -1325,13 +1334,13 @@ function renderGroupDetail() {
   document.getElementById("gdMembersTable").innerHTML = members.length
     ? members.map((u) => `
       <tr>
-        <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
+        <td><button type="button" class="link-btn" data-action="open-user-detail" data-user-id="${esc(u.id)}">${esc(u.email)}</button></td>
         <td>${esc(u.display_name || "-")}</td>
         <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
         <td><code>${esc(u.id)}</code></td>
         <td>
-          <button class="btn btn-secondary btn-sm" onclick="openUserDetail('${esc(u.id)}')">View</button>
-          <button class="btn btn-secondary btn-sm" onclick="removeUserFromCurrentGroup('${esc(u.id)}')">Remove</button>
+          <button class="btn btn-secondary btn-sm" data-action="open-user-detail" data-user-id="${esc(u.id)}">View</button>
+          <button class="btn btn-secondary btn-sm" data-action="remove-user-from-current-group" data-user-id="${esc(u.id)}">Remove</button>
         </td>
       </tr>
     `).join("")
@@ -1423,7 +1432,7 @@ function openUserGroupsModal(userId) {
   } else {
     container.innerHTML = state.groups.map((g) => `
       <label class="checkbox-item">
-        <input type="checkbox" value="${g.id}" ${selected.has(g.id) ? "checked" : ""} /> ${g.name}
+        <input type="checkbox" value="${esc(g.id)}" ${selected.has(g.id) ? "checked" : ""} /> ${esc(g.name)}
       </label>
     `).join("");
   }
@@ -1704,7 +1713,7 @@ function renderSessions() {
     const sp = state.settings.session_policy || {};
     const maxTtl = sp.max_ttl_secs ?? 43200;
     const idle = sp.inactivity_timeout_secs ? formatDurationSecs(sp.inactivity_timeout_secs) : "Disabled";
-    summaryEl.innerHTML = `Max TTL: <strong>${formatDurationSecs(maxTtl)}</strong> &nbsp;|&nbsp; Inactivity Timeout: <strong>${idle}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${state.sessions.length}</strong>`;
+    summaryEl.innerHTML = `Max TTL: <strong>${esc(formatDurationSecs(maxTtl))}</strong> &nbsp;|&nbsp; Inactivity Timeout: <strong>${esc(idle)}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${esc(state.sessions.length)}</strong>`;
   }
   const tbody = document.getElementById("sessionsTable");
   if (!tbody) return;
@@ -1731,8 +1740,8 @@ function renderSessions() {
       <td>${formatSessionTs(s.expires_at)}</td>
       <td>${s.idle_expires_at ? formatSessionTs(s.idle_expires_at) : `<span style="color:var(--muted);">None</span>`}</td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="extendSession('${esc(s.id)}')">Extend</button>
-        <button class="btn btn-danger btn-sm" onclick="revokeSession('${esc(s.id)}')">Revoke</button>
+        <button class="btn btn-secondary btn-sm" data-action="extend-session" data-session-id="${esc(s.id)}">Extend</button>
+        <button class="btn btn-danger btn-sm" data-action="revoke-session" data-session-id="${esc(s.id)}">Revoke</button>
       </td>
     </tr>
   `).join("");
@@ -1757,12 +1766,12 @@ async function revokeSession(sessionId) {
 function renderKeys() {
   document.getElementById("keysTable").innerHTML = state.keys.map((k) => `
     <tr>
-      <td><code>${k.id}</code></td>
-      <td><code>${k.algorithm}</code></td>
-      <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${k.status}</span></td>
-      <td>${new Date(k.created_at).toLocaleString()}</td>
-      <td>${k.retires_at ? new Date(k.retires_at).toLocaleString() : "-"}</td>
-      <td>${k.status === "active" ? `<button class="btn btn-secondary btn-sm" onclick="deactivateKey('${k.id}')">Deactivate</button>` : "-"}</td>
+      <td><code>${esc(k.id)}</code></td>
+      <td><code>${esc(k.algorithm)}</code></td>
+      <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${esc(k.status)}</span></td>
+      <td>${esc(formatSessionTs(k.created_at))}</td>
+      <td>${k.retires_at ? esc(formatSessionTs(k.retires_at)) : "-"}</td>
+      <td>${k.status === "active" ? `<button class="btn btn-secondary btn-sm" data-action="deactivate-key" data-key-id="${esc(k.id)}">Deactivate</button>` : "-"}</td>
     </tr>
   `).join("");
 
@@ -1777,16 +1786,16 @@ function renderKeys() {
     const keyBadges = keys.length
       ? keys.map((k) => {
         const alg = k.alg || k.crv || k.kty || "JWK";
-        return `<div><code>${k.kid || "(no kid)"}</code> <span class="badge badge-slate">${alg}</span></div>`;
+        return `<div><code>${esc(k.kid || "(no kid)")}</code> <span class="badge badge-slate">${esc(alg)}</span></div>`;
       }).join("")
       : `<span style="color:var(--muted);">-</span>`;
     return `
       <tr>
-        <td><code>${c.id}</code></td>
-        <td>${c.name}</td>
+        <td><code>${esc(c.id)}</code></td>
+        <td>${esc(c.name)}</td>
         <td>${keyBadges}</td>
-        <td>${c.jwks_uri ? `<code>${c.jwks_uri}</code>` : "-"}</td>
-        <td><button class="btn btn-secondary btn-sm" onclick="editClient('${c.id}')">Manage Keys</button></td>
+        <td>${c.jwks_uri ? `<code>${esc(c.jwks_uri)}</code>` : "-"}</td>
+        <td><button class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Manage Keys</button></td>
       </tr>
     `;
   }).join("");
@@ -1814,8 +1823,8 @@ function renderIdps() {
       <td><span class="badge ${i.enabled ? "badge-green" : "badge-slate"}">${i.enabled ? "Enabled" : "Disabled"}</span></td>
       <td><code>/t/${esc(state.tenant)}/federation/${protoPath}/${esc(i.slug)}/login</code></td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="openIdpDryRun('${esc(i.slug)}')">Dry Run</button>
-        <button class="btn btn-secondary btn-sm" onclick="editIdp('${esc(i.slug)}')">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="open-idp-dry-run" data-slug="${esc(i.slug)}">Dry Run</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-idp" data-slug="${esc(i.slug)}">Edit</button>
       </td>
     </tr>
   `;
@@ -1936,7 +1945,16 @@ function renderPolicy() {
   document.getElementById("polRegCaptchaEnabled").checked = regCap.enabled ?? false;
   document.getElementById("polRegCaptchaProvider").value = regCap.provider || "builtin";
   document.getElementById("polRegCaptchaSiteKey").value = regCap.site_key || "";
-  document.getElementById("polRegCaptchaSecretKey").value = regCap.secret_key || "";
+  const regCapSecretEl = document.getElementById("polRegCaptchaSecretKey");
+  const regCapSecretConfigured = Boolean(regCap.secret_key_configured);
+  regCapSecretEl.value = "";
+  regCapSecretEl.placeholder = regCapSecretConfigured
+    ? "Configured (leave blank to keep existing)"
+    : "secret-key";
+  const regCapSecretBadge = document.getElementById("polRegCaptchaSecretKeyBadge");
+  if (regCapSecretBadge) {
+    regCapSecretBadge.style.display = regCapSecretConfigured ? "inline-block" : "none";
+  }
   const regBot = reg.bot_detection || {};
   document.getElementById("polRegBotHoneypot").checked = regBot.honeypot_enabled ?? true;
   setDurationField("polRegBotMinSecs", regBot.min_submit_secs ?? 2);
@@ -1963,10 +1981,10 @@ function renderScopes() {
   const globalNames = new Set(globalScopes.map((s) => s.name));
   document.getElementById("globalScopesTable").innerHTML = globalScopes.map((s) => `
     <tr>
-      <td><code>${s.name}</code></td>
-      <td>${s.description || "-"}</td>
+      <td><code>${esc(s.name)}</code></td>
+      <td>${esc(s.description || "-")}</td>
       <td><span class="badge ${s.standard ? "badge-blue" : "badge-green"}">${s.standard ? "Global Standard (OIDC)" : "Global Custom"}</span></td>
-      <td>${s.standard ? "-" : `<button class="btn btn-secondary btn-sm" onclick="removeGlobalScope('${s.name}')">Remove</button>`}</td>
+      <td>${s.standard ? "-" : `<button class="btn btn-secondary btn-sm" data-action="remove-global-scope" data-scope-name="${esc(s.name)}">Remove</button>`}</td>
     </tr>
   `).join("");
 
@@ -1974,10 +1992,10 @@ function renderScopes() {
   document.getElementById("scopesTable").innerHTML = tenantScopes.length
     ? tenantScopes.map((s) => `
       <tr>
-        <td><code>${s.name}</code></td>
-        <td>${s.description || "-"}</td>
+        <td><code>${esc(s.name)}</code></td>
+        <td>${esc(s.description || "-")}</td>
         <td><span class="badge badge-amber">Tenant Custom</span></td>
-        <td><button class="btn btn-secondary btn-sm" onclick="removeScope('${s.name}')">Remove</button></td>
+        <td><button class="btn btn-secondary btn-sm" data-action="remove-scope" data-scope-name="${esc(s.name)}">Remove</button></td>
       </tr>
     `).join("")
     : `<tr><td colspan="4" style="color:var(--muted);">No tenant-specific custom scopes defined.</td></tr>`;
@@ -2315,13 +2333,13 @@ function renderExternalApis() {
   } else {
     tbody.innerHTML = apis.map((a) => `
       <tr>
-        <td><strong>${a.name}</strong></td>
-        <td><code>${a.base_url}</code></td>
-        <td><span class="badge badge-slate">${a.auth?.type || "none"}</span></td>
-        <td>${formatDurationMs(a.timeout_ms ?? 5000)}</td>
+        <td><strong>${esc(a.name)}</strong></td>
+        <td><code>${esc(a.base_url)}</code></td>
+        <td><span class="badge badge-slate">${esc(a.auth?.type || "none")}</span></td>
+        <td>${esc(formatDurationMs(a.timeout_ms ?? 5000))}</td>
         <td>
-          <button class="btn btn-secondary btn-sm" onclick="openApiModal('${a.name}')">Edit</button>
-          <button class="btn btn-secondary btn-sm" onclick="deleteExternalApi('${a.name}')">Delete</button>
+          <button class="btn btn-secondary btn-sm" data-action="open-api-modal" data-api-name="${esc(a.name)}">Edit</button>
+          <button class="btn btn-secondary btn-sm" data-action="delete-external-api" data-api-name="${esc(a.name)}">Delete</button>
         </td>
       </tr>
     `).join("");
@@ -2330,7 +2348,7 @@ function renderExternalApis() {
   const sel = document.getElementById("restHookApi");
   const prev = sel.value;
   sel.innerHTML = `<option value="">(None / Direct URL)</option>` +
-    apis.map((a) => `<option value="${a.name}">${a.name} (${a.auth?.type || "none"})</option>`).join("");
+    apis.map((a) => `<option value="${esc(a.name)}">${esc(a.name)} (${esc(a.auth?.type || "none")})</option>`).join("");
   sel.value = prev;
 }
 
@@ -2355,10 +2373,26 @@ function openApiModal(name = null) {
   const auth = existing?.auth || { type: "none" };
   document.getElementById("apiAuthType").value = auth.type || "none";
   document.getElementById("apiBasicUser").value = auth.username || "";
-  document.getElementById("apiBasicPass").value = auth.password || "";
+  const basicPassEl = document.getElementById("apiBasicPass");
+  const basicPassConfigured = auth.type === "basic" && Boolean(auth.password_configured);
+  basicPassEl.value = "";
+  basicPassEl.placeholder = basicPassConfigured
+    ? "Configured (leave blank to keep existing)"
+    : "Password";
+  const basicPassBadge = document.getElementById("apiBasicPassBadge");
+  if (basicPassBadge) basicPassBadge.style.display = basicPassConfigured ? "inline-block" : "none";
+
   document.getElementById("apiKeyHeader").value = auth.header_name || "X-API-Key";
   document.getElementById("apiKeyPrefix").value = auth.prefix || "";
-  document.getElementById("apiKeyValue").value = auth.api_key || "";
+  const apiKeyEl = document.getElementById("apiKeyValue");
+  const apiKeyConfigured = auth.type === "api_key" && Boolean(auth.api_key_configured);
+  apiKeyEl.value = "";
+  apiKeyEl.placeholder = apiKeyConfigured
+    ? "Configured (leave blank to keep existing)"
+    : "API key secret";
+  const apiKeyBadge = document.getElementById("apiKeyValueBadge");
+  if (apiKeyBadge) apiKeyBadge.style.display = apiKeyConfigured ? "inline-block" : "none";
+
   document.getElementById("apiCcClientId").value = auth.client_id || "rciam-hook-client";
   document.getElementById("apiCcAud").value = auth.audience || "";
   document.getElementById("apiCcScopes").value = (auth.scopes || []).join(" ");
@@ -2593,7 +2627,7 @@ async function submitConfigImport() {
   const res = await fetch(`/bff/api/t/${encodeURIComponent(state.tenant)}/admin/config/import?${params.toString()}`, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": contentType },
+    headers: { "Content-Type": contentType, "X-Requested-With": "rciam-console" },
     body: payload,
   });
   if (!res.ok) {
@@ -2734,10 +2768,10 @@ function renderClientJwksList() {
     return `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);">
         <div style="font-size:0.82rem;min-width:0;overflow:hidden;text-overflow:ellipsis;">
-          <code>${k.kid || "(no kid)"}</code>
-          <span style="color:var(--muted);margin-left:0.4rem;">${label}</span>
+          <code>${esc(k.kid || "(no kid)")}</code>
+          <span style="color:var(--muted);margin-left:0.4rem;">${esc(label)}</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="removeClientJwk(${idx})">Remove</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="remove-client-jwk" data-index="${idx}">Remove</button>
       </div>
     `;
   }).join("");
@@ -3117,6 +3151,7 @@ function startIdpDryRunPolling() {
 }
 
 window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin) return;
   const data = event?.data;
   if (!data || typeof data !== "object" || data.type !== "rciam:idp-dry-run-complete") {
     return;
@@ -3387,7 +3422,7 @@ function renderIdpDryRunSession(session) {
          </div>`;
     const launchBtnHtml = isSafeHttpUrl(session.authorization_url)
       ? `<div style="margin-top:0.7rem;">
-           <button type="button" class="btn btn-sm" onclick="reopenIdpDryRunPopup()">Open IDP Login Window</button>
+           <button type="button" class="btn btn-sm" data-action="reopen-idp-dry-run-popup">Open IDP Login Window</button>
          </div>`
       : "";
     bodyEl.innerHTML = `
@@ -3511,7 +3546,7 @@ function renderIdpDryRunSession(session) {
       <div class="dryrun-section">
         <div class="dryrun-section-head">
           <h4 class="dryrun-section-title">Actionable Advice &amp; Warnings</h4>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Edit IDP &amp; Mappings</button>
         </div>
         <ul class="dryrun-advice-list">${itemsHtml}</ul>
       </div>
@@ -3616,7 +3651,7 @@ function renderIdpDryRunSession(session) {
     claimMappingsHtml = `
       <div style="margin-top:0.75rem;padding:0.65rem 0.8rem;border:1px dashed var(--border);border-radius:6px;font-size:0.82rem;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;">
         <span>No custom Attribute / Claim Mappings are configured for this Identity Provider.</span>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Configure Claim Mappings</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Configure Claim Mappings</button>
       </div>
     `;
   }
@@ -3625,7 +3660,7 @@ function renderIdpDryRunSession(session) {
     <div class="dryrun-section">
       <div class="dryrun-section-head">
         <h4 class="dryrun-section-title">Resolved Identity &amp; Claim Mapping Evaluation</h4>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Edit IDP &amp; Mappings</button>
       </div>
       ${identityHtml}
       ${claimMappingsHtml}
@@ -3872,7 +3907,7 @@ function renderIdpDryRunSession(session) {
       ? `<div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
              <div class="dryrun-kv-label">Decoded &lt;samlp:Response&gt; XML</div>
-             <button type="button" class="btn btn-secondary btn-sm" onclick="copyActiveDryRunSamlXml()">Copy XML</button>
+             <button type="button" class="btn btn-secondary btn-sm" data-action="copy-active-dry-run-saml-xml">Copy XML</button>
            </div>
            <pre class="dryrun-code-block">${esc(saml.decoded_xml)}</pre>
          </div>`
@@ -4565,7 +4600,7 @@ function updateBrandingPreview() {
   const monogram = esc(displayName.charAt(0).toUpperCase() || "R");
   const safeLogoUrl = logoUrl && isValidBrandingUrl(logoUrl) ? logoUrl : "";
   const brandVisual = safeLogoUrl
-    ? `<img class="prev-logo-img" src="${esc(safeLogoUrl)}" alt="${esc(logoAlt)}" onerror="this.style.display='none';this.nextElementSibling.style.display='grid';" /><div class="prev-monogram" style="display:none;">${monogram}</div>`
+    ? `<img class="prev-logo-img" src="${esc(safeLogoUrl)}" alt="${esc(logoAlt)}" /><div class="prev-monogram" style="display:none;">${monogram}</div>`
     : `<div class="prev-monogram">${monogram}</div>`;
 
   const brandHeaderHtml = `
@@ -4600,13 +4635,13 @@ function updateBrandingPreview() {
       <label class="prev-label">Password</label>
       <div class="prev-input-wrap">
         <input id="prevSamplePassword" class="prev-input" type="password" value="••••••••••••" aria-label="Preview password" style="padding-right:3rem;" />
-        <button type="button" class="prev-eye-btn" onclick="togglePreviewPassword(this)">Show</button>
+        <button type="button" class="prev-eye-btn" data-action="toggle-preview-password">Show</button>
       </div>
     </div>
-    <button type="button" class="prev-btn-primary" onclick="triggerPreviewSignIn()">Sign In</button>
+    <button type="button" class="prev-btn-primary" data-action="trigger-preview-sign-in">Sign In</button>
     <div class="prev-link-row">
-      <a class="prev-link" href="#preview-passkey" onclick="event.preventDefault();triggerPreviewSignIn('Passkey prompt simulated')">Use a passkey</a>
-      <a class="prev-link" href="#preview-forgot" onclick="event.preventDefault();">Forgot password?</a>
+      <a class="prev-link" href="#preview-passkey" data-action="trigger-preview-sign-in" data-msg="Passkey prompt simulated">Use a passkey</a>
+      <a class="prev-link" href="#preview-forgot" data-action="prevent-default">Forgot password?</a>
     </div>
     <div id="prevActionFeedback" class="prev-feedback"></div>
   `;
@@ -4637,6 +4672,16 @@ function updateBrandingPreview() {
         ${footerHtml}
       </div>
     `;
+  }
+
+  const previewLogoImg = stage.querySelector(".prev-logo-img");
+  if (previewLogoImg) {
+    previewLogoImg.addEventListener("error", () => {
+      previewLogoImg.style.display = "none";
+      if (previewLogoImg.nextElementSibling) {
+        previewLogoImg.nextElementSibling.style.display = "grid";
+      }
+    });
   }
 }
 
@@ -4706,11 +4751,11 @@ function renderContracts() {
               <td>${esc(c.display_name || "")}</td>
               <td>${c.extends ? `<code>${esc(c.extends)}</code>` : '<span style="color:var(--muted);">—</span>'}</td>
               <td><span class="badge badge-blue">${(c.claims || []).length} rules</span></td>
-              <td>v${c.version || 1}</td>
+              <td>v${esc(c.version || 1)}</td>
               <td style="display:flex;gap:0.4rem;">
-                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', false)">Edit</button>
-                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', false)">Test</button>
-                <button class="btn btn-danger btn-sm" onclick="deleteContract('${esc(c.slug)}')">Delete</button>
+                <button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="false">Edit</button>
+                <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="false">Test</button>
+                <button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}">Delete</button>
               </td>
             </tr>`,
         )
@@ -4727,10 +4772,10 @@ function renderContracts() {
               <td><code>global:${esc(c.slug)}</code></td>
               <td>${esc(c.display_name || "")}</td>
               <td><span class="badge badge-slate">${(c.claims || []).length} rules</span></td>
-              <td>v${c.version || 1}</td>
+              <td>v${esc(c.version || 1)}</td>
               <td style="display:flex;gap:0.4rem;">
-                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', true)">Edit</button>
-                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', true)">Test</button>
+                <button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="true">Edit</button>
+                <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="true">Test</button>
               </td>
             </tr>`,
         )
@@ -4824,7 +4869,7 @@ function addContractRuleRow(rule = null) {
       <label title="Required claim" style="margin:0;font-size:0.75rem;display:flex;align-items:center;gap:0.2rem;">
         <input class="tc-r-req" type="checkbox" ${rule?.required ? "checked" : ""} /> req
       </label>
-      <button type="button" class="btn btn-danger btn-sm" onclick="this.closest('.tc-rule-row').remove()">✕</button>
+      <button type="button" class="btn btn-danger btn-sm" data-action="remove-contract-rule-row">✕</button>
     </div>
   `;
 
@@ -4926,7 +4971,7 @@ function renderAttributeAssistant() {
           .map(
             (item) => `<button type="button" class="btn btn-secondary btn-sm"
                 title="${esc(item.hint)} (${esc(item.type)})"
-                onclick="applyDiscoveredAttribute('${esc(item.path)}', '${esc(item.claim)}', '${esc(item.type)}')">
+                data-action="apply-discovered-attribute" data-path="${esc(item.path)}" data-claim="${esc(item.claim)}" data-type="${esc(item.type)}">
                 <code>${esc(item.path)}</code>
                 <span style="color:var(--muted);font-size:0.72rem;margin-left:0.25rem;">${esc(item.hint)}</span>
               </button>`,
@@ -5144,15 +5189,15 @@ function renderResources() {
   if (!tbody) return;
   tbody.innerHTML = (state.resources || []).map((r) => `
     <tr>
-      <td><code>${r.identifier}</code></td>
-      <td>${r.name || "-"}</td>
-      <td><code>${r.allowed_scopes || "*"}</code></td>
-      <td>${r.token_ttl_secs != null ? formatDurationSecs(r.token_ttl_secs) : "Tenant default"}</td>
-      <td><code>${r.token_contract || "-"}</code></td>
+      <td><code>${esc(r.identifier)}</code></td>
+      <td>${esc(r.name || "-")}</td>
+      <td><code>${esc(r.allowed_scopes || "*")}</code></td>
+      <td>${r.token_ttl_secs != null ? esc(formatDurationSecs(r.token_ttl_secs)) : "Tenant default"}</td>
+      <td><code>${esc(r.token_contract || "-")}</code></td>
       <td><span class="badge ${r.enabled ? "badge-green" : "badge-slate"}">${r.enabled ? "Enabled" : "Disabled"}</span></td>
       <td>
-        <button class="btn btn-secondary btn-sm" onclick="editResource('${r.id}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="deleteResource('${r.id}')">Delete</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-resource" data-resource-id="${esc(r.id)}">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="delete-resource" data-resource-id="${esc(r.id)}">Delete</button>
       </td>
     </tr>
   `).join("") || '<tr><td colspan="7" style="color:var(--muted);">No resources registered for this tenant yet.</td></tr>';
@@ -5164,11 +5209,11 @@ function populateResourceContractDropdown(selected = "") {
   const opts = ['<option value="">Default (Tenant / Client)</option>'];
   (state.contracts || []).forEach((c) => {
     const val = `tenant:${c.slug}`;
-    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Tenant: ${c.slug}</option>`);
+    opts.push(`<option value="${esc(val)}" ${selected === val ? "selected" : ""}>Tenant: ${esc(c.slug)}</option>`);
   });
   (state.globalContracts || []).forEach((c) => {
     const val = `global:${c.slug}`;
-    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Global: ${c.slug}</option>`);
+    opts.push(`<option value="${esc(val)}" ${selected === val ? "selected" : ""}>Global: ${esc(c.slug)}</option>`);
   });
   sel.innerHTML = opts.join("");
 }
@@ -5244,7 +5289,7 @@ function addClientResourceRuleRow(rule = null) {
   row.style.cssText = "display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:0.4rem;align-items:center;";
   const datalistId = `res-options-${Math.random().toString(36).slice(2, 8)}`;
   const optionsHtml = (state.resources || [])
-    .map((r) => `<option value="${r.identifier}">${r.name || r.identifier}</option>`)
+    .map((r) => `<option value="${esc(r.identifier)}">${esc(r.name || r.identifier)}</option>`)
     .join("");
   const scopesVal = Array.isArray(rule?.allowed_scopes)
     ? rule.allowed_scopes.join(" ")
@@ -5252,12 +5297,12 @@ function addClientResourceRuleRow(rule = null) {
   const grantsVal = Array.isArray(rule?.allowed_grants) ? rule.allowed_grants.join(", ") : "";
   row.innerHTML = `
     <div>
-      <input type="text" class="crr-id" list="${datalistId}" placeholder="Resource identifier" value="${rule?.resource_identifier || ""}" />
+      <input type="text" class="crr-id" list="${datalistId}" placeholder="Resource identifier" value="${esc(rule?.resource_identifier || "")}" />
       <datalist id="${datalistId}">${optionsHtml}</datalist>
     </div>
-    <input type="text" class="crr-scopes" placeholder="Scopes override (space-sep)" value="${scopesVal}" />
-    <input type="text" class="crr-grants" placeholder="Grants override (comma-sep)" value="${grantsVal}" />
-    <button type="button" class="btn btn-secondary btn-sm" onclick="this.parentElement.remove()">✕</button>
+    <input type="text" class="crr-scopes" placeholder="Scopes override (space-sep)" value="${esc(scopesVal)}" />
+    <input type="text" class="crr-grants" placeholder="Grants override (comma-sep)" value="${esc(grantsVal)}" />
+    <button type="button" class="btn btn-secondary btn-sm" data-action="remove-client-resource-rule-row">✕</button>
   `;
   container.appendChild(row);
 }
@@ -5458,10 +5503,10 @@ function renderAuthFlows() {
       : '<span class="badge badge-slate">Disabled</span>';
     const acrHtml = f.acr_value ? ` · ACR: <code>${esc(f.acr_value)}</code>` : "";
     const actions = f.is_builtin
-      ? `<button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone &amp; Customize</button>`
-      : `<button class="btn btn-secondary btn-sm" onclick="editAuthFlow('${esc(f.slug)}')">Edit</button>
-         <button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone</button>
-         <button class="btn btn-secondary btn-sm" onclick="deleteAuthFlow('${esc(f.slug)}')">Delete</button>`;
+      ? `<button class="btn btn-secondary btn-sm" data-action="clone-auth-flow" data-slug="${esc(f.slug)}">Clone &amp; Customize</button>`
+      : `<button class="btn btn-secondary btn-sm" data-action="edit-auth-flow" data-slug="${esc(f.slug)}">Edit</button>
+         <button class="btn btn-secondary btn-sm" data-action="clone-auth-flow" data-slug="${esc(f.slug)}">Clone</button>
+         <button class="btn btn-secondary btn-sm" data-action="delete-auth-flow" data-slug="${esc(f.slug)}">Delete</button>`;
 
     return `
       <div class="flow-card">
@@ -5752,15 +5797,15 @@ function renderConditionHtml(stageIdx, stepIdx, cond) {
   let extra = "";
   if (t === "auth_method_is") {
     extra = `<label>Auth Method (e.g. pwd, hwk, fed)</label>
-      <input type="text" value="${esc(cond?.method || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'method',this.value)" />`;
+      <input type="text" value="${esc(cond?.method || "")}" data-action="update-step-condition-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="method" />`;
   } else if (t === "tag_matches") {
     extra = `<div class="row-2" style="margin-top:0.4rem;">
-      <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'key',this.value)" /></div>
-      <div><label style="margin-top:0;">Expected Value (optional)</label><input type="text" value="${esc(cond?.value || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'value',this.value)" /></div>
+      <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" data-action="update-step-condition-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="key" /></div>
+      <div><label style="margin-top:0;">Expected Value (optional)</label><input type="text" value="${esc(cond?.value || "")}" data-action="update-step-condition-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="value" /></div>
     </div>`;
   } else if (t === "cel") {
     extra = `<label>CEL Expression</label>
-      <input type="text" style="font-family:monospace;" value="${esc(cond?.expression || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'expression',this.value)" />`;
+      <input type="text" style="font-family:monospace;" value="${esc(cond?.expression || "")}" data-action="update-step-condition-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="expression" />`;
   } else if (!isKnown) {
     extra = `<div style="font-size:0.8rem;color:var(--muted);margin-top:0.35rem;">Complex condition (${esc(describeCondition(cond))}) — edit in Raw JSON if needed.</div>`;
   }
@@ -5768,7 +5813,7 @@ function renderConditionHtml(stageIdx, stepIdx, cond) {
   return `
     <div class="flow-step-subbox">
       <label style="margin-top:0;">Run This Step Only When</label>
-      <select onchange="updateStepConditionType(${stageIdx},${stepIdx},this.value)">
+      <select data-action="update-step-condition-type" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}">
         <option value="has_registered_idps" ${t === "has_registered_idps" ? "selected" : ""}>Tenant has ≥ 1 enabled Identity Provider</option>
         <option value="user_has_mfa_enrolled" ${t === "user_has_mfa_enrolled" ? "selected" : ""}>User already has MFA enrolled</option>
         <option value="auth_method_is" ${t === "auth_method_is" ? "selected" : ""}>Primary auth method matches</option>
@@ -5786,7 +5831,7 @@ function renderStepOptionsHtml(stageIdx, stepIdx, step) {
     return `
       <div class="flow-step-subbox">
         <label style="margin-top:0;">Allowed IDP Slugs (comma-separated, leave empty for all enabled IDPs)</label>
-        <input type="text" value="${esc(slugs)}" placeholder="e.g. corp-saml, google-oidc" oninput="updateStepIdpSlugs(${stageIdx},${stepIdx},this.value)" />
+        <input type="text" value="${esc(slugs)}" placeholder="e.g. corp-saml, google-oidc" data-action="update-step-idp-slugs" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" />
       </div>
     `;
   }
@@ -5795,7 +5840,7 @@ function renderStepOptionsHtml(stageIdx, stepIdx, step) {
     return `
       <div class="flow-step-subbox">
         <label style="margin-top:0;">MFA Enforcement Policy</label>
-        <select onchange="updateStepMfaEnforcement(${stageIdx},${stepIdx},this.value)">
+        <select data-action="update-step-mfa-enforcement" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}">
           <option value="optional" ${enf === "optional" ? "selected" : ""}>Optional</option>
           <option value="if_enrolled" ${enf === "if_enrolled" ? "selected" : ""}>If Enrolled</option>
           <option value="required_with_inline_enrollment" ${enf === "required_with_inline_enrollment" ? "selected" : ""}>Required (with Inline Enrollment)</option>
@@ -5810,20 +5855,20 @@ function renderStepOptionsHtml(stageIdx, stepIdx, step) {
       <div style="margin-top:0.6rem;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <label style="margin:0;">Prompt Fields</label>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="addPromptField(${stageIdx},${stepIdx})">+ Add Field</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="add-prompt-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}">+ Add Field</button>
         </div>
         ${fields.map((pf, fIdx) => `
           <div class="flow-prompt-field-row">
-            <input type="text" placeholder="name" value="${esc(pf.name || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'name',this.value)" />
-            <input type="text" placeholder="Label" value="${esc(pf.label || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'label',this.value)" />
-            <select onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'field_type',this.value)">
+            <input type="text" placeholder="name" value="${esc(pf.name || "")}" data-action="update-prompt-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field-idx="${fIdx}" data-field="name" />
+            <input type="text" placeholder="Label" value="${esc(pf.label || "")}" data-action="update-prompt-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field-idx="${fIdx}" data-field="label" />
+            <select data-action="update-prompt-field-select" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field-idx="${fIdx}" data-field="field_type">
               <option value="text" ${pf.field_type === "text" ? "selected" : ""}>text</option>
               <option value="password" ${pf.field_type === "password" ? "selected" : ""}>password</option>
               <option value="email" ${pf.field_type === "email" ? "selected" : ""}>email</option>
               <option value="number" ${pf.field_type === "number" ? "selected" : ""}>number</option>
             </select>
-            <label class="checkbox-item"><input type="checkbox" ${pf.required !== false ? "checked" : ""} onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'required',this.checked)" /> Req</label>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="removePromptField(${stageIdx},${stepIdx},${fIdx})">✕</button>
+            <label class="checkbox-item"><input type="checkbox" ${pf.required !== false ? "checked" : ""} data-action="update-prompt-field-bool" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field-idx="${fIdx}" data-field="required" /> Req</label>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="remove-prompt-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field-idx="${fIdx}">✕</button>
           </div>
         `).join("")}
       </div>
@@ -5832,12 +5877,12 @@ function renderStepOptionsHtml(stageIdx, stepIdx, step) {
     return `
       <div class="flow-step-subbox">
         <label style="margin-top:0;">JavaScript Script (optional)</label>
-        <textarea rows="3" style="font-family:monospace;font-size:0.8rem;" oninput="updateScriptField(${stageIdx},${stepIdx},'script',this.value)">${esc(cfg.script || "")}</textarea>
+        <textarea rows="3" style="font-family:monospace;font-size:0.8rem;" data-action="update-script-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="script">${esc(cfg.script || "")}</textarea>
         <label>REST Endpoint URL (optional)</label>
-        <input type="text" placeholder="https://example.com/auth-step" value="${esc(cfg.rest_endpoint?.url || "")}" oninput="updateScriptField(${stageIdx},${stepIdx},'rest_url',this.value)" />
+        <input type="text" placeholder="https://example.com/auth-step" value="${esc(cfg.rest_endpoint?.url || "")}" data-action="update-script-field" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="rest_url" />
         <div style="display:flex;gap:1.25rem;margin-top:0.65rem;flex-wrap:wrap;">
-          <label class="checkbox-item"><input type="checkbox" ${cfg.interactive ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'interactive',this.checked)" /> Interactive Form Step</label>
-          <label class="checkbox-item"><input type="checkbox" ${cfg.fail_open ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'fail_open',this.checked)" /> Fail Open on Error</label>
+          <label class="checkbox-item"><input type="checkbox" ${cfg.interactive ? "checked" : ""} data-action="update-script-field-bool" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="interactive" /> Interactive Form Step</label>
+          <label class="checkbox-item"><input type="checkbox" ${cfg.fail_open ? "checked" : ""} data-action="update-script-field-bool" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" data-field="fail_open" /> Fail Open on Error</label>
         </div>
         ${fieldsHtml}
       </div>
@@ -5852,10 +5897,10 @@ function renderFlowBuilderStages() {
   container.innerHTML = state.flowBuilderStages.map((stage, sIdx) => {
     const stepsHtml = (stage.steps || []).map((step, stIdx) => {
       const authOpts = Object.entries(AUTHENTICATOR_LABELS).map(([k, lbl]) =>
-        `<option value="${k}" ${step.kind === k ? "selected" : ""}>${lbl}</option>`
+        `<option value="${esc(k)}" ${step.kind === k ? "selected" : ""}>${esc(lbl)}</option>`
       ).join("");
       const reqOpts = Object.entries(REQUIREMENT_LABELS).map(([k, lbl]) =>
-        `<option value="${k}" ${step.requirement === k ? "selected" : ""}>${lbl}</option>`
+        `<option value="${esc(k)}" ${step.requirement === k ? "selected" : ""}>${esc(lbl)}</option>`
       ).join("");
       const condHtml = step.requirement === "conditional" ? renderConditionHtml(sIdx, stIdx, step.condition) : "";
       const optsHtml = renderStepOptionsHtml(sIdx, stIdx, step);
@@ -5864,16 +5909,16 @@ function renderFlowBuilderStages() {
           <div class="flow-step-row">
             <div>
               <label style="margin-top:0;">Authenticator</label>
-              <select onchange="updateStepKind(${sIdx},${stIdx},this.value)">${authOpts}</select>
+              <select data-action="update-step-kind" data-stage-idx="${sIdx}" data-step-idx="${stIdx}">${authOpts}</select>
             </div>
             <div>
               <label style="margin-top:0;">Requirement</label>
-              <select onchange="updateStepRequirement(${sIdx},${stIdx},this.value)">${reqOpts}</select>
+              <select data-action="update-step-requirement" data-stage-idx="${sIdx}" data-step-idx="${stIdx}">${reqOpts}</select>
             </div>
             <div style="display:flex;gap:0.3rem;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},-1)" title="Move Up">↑</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},1)" title="Move Down">↓</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStep(${sIdx},${stIdx})" title="Remove Step">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="move-auth-flow-step" data-stage-idx="${sIdx}" data-step-idx="${stIdx}" data-dir="-1" title="Move Up">↑</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="move-auth-flow-step" data-stage-idx="${sIdx}" data-step-idx="${stIdx}" data-dir="1" title="Move Down">↓</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="remove-auth-flow-step" data-stage-idx="${sIdx}" data-step-idx="${stIdx}" title="Remove Step">✕</button>
             </div>
           </div>
           ${condHtml}
@@ -5887,16 +5932,16 @@ function renderFlowBuilderStages() {
         <div class="flow-stage-header">
           <div style="display:flex;align-items:center;gap:0.6rem;flex:1;">
             <span class="flow-stage-num">Stage ${sIdx + 1}</span>
-            <input type="text" style="margin-top:0;max-width:280px;" value="${esc(stage.name)}" oninput="updateStageName(${sIdx},this.value)" />
+            <input type="text" style="margin-top:0;max-width:280px;" value="${esc(stage.name)}" data-action="update-stage-name" data-stage-idx="${sIdx}" />
           </div>
           <div style="display:flex;gap:0.35rem;">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},-1)" title="Move Stage Up">↑</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},1)" title="Move Stage Down">↓</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStage(${sIdx})" title="Remove Stage">✕</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="move-auth-flow-stage" data-stage-idx="${sIdx}" data-dir="-1" title="Move Stage Up">↑</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="move-auth-flow-stage" data-stage-idx="${sIdx}" data-dir="1" title="Move Stage Down">↓</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="remove-auth-flow-stage" data-stage-idx="${sIdx}" title="Remove Stage">✕</button>
           </div>
         </div>
         ${stepsHtml}
-        <button type="button" class="btn btn-secondary btn-sm" onclick="addAuthFlowStep(${sIdx})">+ Add Step</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="add-auth-flow-step" data-stage-idx="${sIdx}">+ Add Step</button>
       </div>
     `;
   }).join("");
@@ -5977,8 +6022,283 @@ async function submitAuthFlow() {
   await refreshAll();
 }
 
+let delegatedHandlersRegistered = false;
+
+function handleDelegatedClick(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "remove-idp-claim-mapping":
+      removeIdpClaimMappingRow(target);
+      break;
+    case "edit-tenant":
+      editTenant(target.dataset.slug);
+      break;
+    case "export-config":
+      exportConfig(target.dataset.format, target.dataset.slug);
+      break;
+    case "open-client-assignments":
+      openClientAssignmentsModal(target.dataset.clientId);
+      break;
+    case "open-client-secret-rotation":
+      openClientSecretRotationModal(target.dataset.clientId);
+      break;
+    case "edit-client":
+      editClient(target.dataset.clientId);
+      break;
+    case "open-user-detail":
+      openUserDetail(target.dataset.userId);
+      break;
+    case "edit-user":
+      openUserModal(target.dataset.userId);
+      break;
+    case "open-user-groups":
+      openUserGroupsModal(target.dataset.userId);
+      break;
+    case "open-user-tags":
+      openUserTagsModal(target.dataset.userId);
+      break;
+    case "open-group-detail":
+      openGroupDetail(target.dataset.groupId);
+      break;
+    case "remove-current-user-from-group":
+      removeCurrentUserFromGroup(target.dataset.groupId);
+      break;
+    case "remove-user-from-current-group":
+      removeUserFromCurrentGroup(target.dataset.userId);
+      break;
+    case "extend-session":
+      extendSession(target.dataset.sessionId);
+      break;
+    case "revoke-session":
+      revokeSession(target.dataset.sessionId);
+      break;
+    case "deactivate-key":
+      deactivateKey(target.dataset.keyId);
+      break;
+    case "open-idp-dry-run":
+      openIdpDryRun(target.dataset.slug);
+      break;
+    case "edit-idp":
+      editIdp(target.dataset.slug);
+      break;
+    case "remove-global-scope":
+      removeGlobalScope(target.dataset.scopeName);
+      break;
+    case "remove-scope":
+      removeScope(target.dataset.scopeName);
+      break;
+    case "open-api-modal":
+      openApiModal(target.dataset.apiName);
+      break;
+    case "delete-external-api":
+      deleteExternalApi(target.dataset.apiName);
+      break;
+    case "remove-client-jwk":
+      removeClientJwk(Number(target.dataset.index));
+      break;
+    case "reopen-idp-dry-run-popup":
+      reopenIdpDryRunPopup(event);
+      break;
+    case "edit-idp-from-dry-run":
+      editIdpFromDryRun();
+      break;
+    case "copy-active-dry-run-saml-xml":
+      copyActiveDryRunSamlXml();
+      break;
+    case "toggle-preview-password":
+      togglePreviewPassword(target);
+      break;
+    case "trigger-preview-sign-in":
+      event.preventDefault();
+      triggerPreviewSignIn(target.dataset.msg || undefined);
+      break;
+    case "prevent-default":
+      event.preventDefault();
+      break;
+    case "edit-contract":
+      editContract(target.dataset.slug, target.dataset.global === "true");
+      break;
+    case "test-contract":
+      openContractTestModal(target.dataset.slug, target.dataset.global === "true");
+      break;
+    case "delete-contract":
+      deleteContract(target.dataset.slug);
+      break;
+    case "remove-contract-rule-row":
+      target.closest(".tc-rule-row")?.remove();
+      break;
+    case "apply-discovered-attribute":
+      applyDiscoveredAttribute(target.dataset.path, target.dataset.claim, target.dataset.type);
+      break;
+    case "edit-resource":
+      editResource(target.dataset.resourceId);
+      break;
+    case "delete-resource":
+      deleteResource(target.dataset.resourceId);
+      break;
+    case "remove-client-resource-rule-row":
+      target.parentElement?.remove();
+      break;
+    case "clone-auth-flow":
+      cloneAuthFlow(target.dataset.slug);
+      break;
+    case "edit-auth-flow":
+      editAuthFlow(target.dataset.slug);
+      break;
+    case "delete-auth-flow":
+      deleteAuthFlow(target.dataset.slug);
+      break;
+    case "add-prompt-field":
+      addPromptField(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx));
+      break;
+    case "remove-prompt-field":
+      removePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+      );
+      break;
+    case "move-auth-flow-step":
+      moveAuthFlowStep(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.dir),
+      );
+      break;
+    case "remove-auth-flow-step":
+      removeAuthFlowStep(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx));
+      break;
+    case "move-auth-flow-stage":
+      moveAuthFlowStage(Number(target.dataset.stageIdx), Number(target.dataset.dir));
+      break;
+    case "remove-auth-flow-stage":
+      removeAuthFlowStage(Number(target.dataset.stageIdx));
+      break;
+    case "add-auth-flow-step":
+      addAuthFlowStep(Number(target.dataset.stageIdx));
+      break;
+    default:
+      break;
+  }
+}
+
+function handleDelegatedChange(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "toggle-selected-user":
+      toggleSelectedUser(target.dataset.userId, target.checked);
+      break;
+    case "update-step-condition-type":
+      updateStepConditionType(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-step-mfa-enforcement":
+      updateStepMfaEnforcement(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-prompt-field-select":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-prompt-field-bool":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.checked,
+      );
+      break;
+    case "update-script-field-bool":
+      updateScriptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.checked,
+      );
+      break;
+    case "update-step-kind":
+      updateStepKind(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-step-requirement":
+      updateStepRequirement(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    default:
+      break;
+  }
+}
+
+function handleDelegatedInput(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "update-step-condition-field":
+      updateStepConditionField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-step-idp-slugs":
+      updateStepIdpSlugs(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-prompt-field":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-script-field":
+      updateScriptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-stage-name":
+      updateStageName(Number(target.dataset.stageIdx), target.value);
+      break;
+    default:
+      break;
+  }
+}
+
+function setupDelegatedEventHandlers() {
+  if (delegatedHandlersRegistered) return;
+  delegatedHandlersRegistered = true;
+  document.addEventListener("click", handleDelegatedClick);
+  document.addEventListener("change", handleDelegatedChange);
+  document.addEventListener("input", handleDelegatedInput);
+}
+
+function showLoginErrorFromQuery() {
+  const loginErrorEl = document.getElementById("loginError");
+  if (!loginErrorEl) return;
+  const params = new URLSearchParams(window.location.search || "");
+  const authError = params.get("auth_error");
+  if (authError) {
+    loginErrorEl.textContent = authError;
+    loginErrorEl.style.display = "block";
+  }
+}
+
 async function init() {
+  setupDelegatedEventHandlers();
   detectConsoleContext();
+  showLoginErrorFromQuery();
   const loginErrorEl = document.getElementById("loginError");
   let res;
   try {
@@ -6014,7 +6334,7 @@ async function init() {
     el.style.display = state.consoleMode === "global" ? "" : "none";
   });
   document.getElementById("activeTenantBadge").textContent = state.tenant;
-  document.getElementById("discoveryLink").href = `/t/${state.tenant}/.well-known/openid-configuration`;
+  document.getElementById("discoveryLink").href = `/t/${encodeURIComponent(state.tenant || "")}/.well-known/openid-configuration`;
   document.getElementById("loginGate").style.display = "none";
   document.getElementById("appShell").style.display = "flex";
   try {

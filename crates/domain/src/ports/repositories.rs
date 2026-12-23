@@ -268,6 +268,14 @@ pub trait SessionRepository: Send + Sync {
         activity_at: DateTime<Utc>,
     ) -> Result<Option<Session>, DomainError>;
     async fn revoke(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError>;
+    /// Revokes every active session belonging to a local user (e.g. when the user is disabled).
+    async fn revoke_all_for_user(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 }
 
 /// Outbound persistence port for authorization codes and rotating refresh token families.
@@ -295,11 +303,17 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         token_hash: &str,
     ) -> Result<Option<RefreshTokenRecord>, DomainError>;
-    async fn mark_refresh_token_used(
+    /// Atomically marks a refresh token as used (rotated).
+    ///
+    /// Returns `true` only for the single caller that transitioned the token from unused to
+    /// used while it was neither revoked nor expired at `used_at`. Concurrent or repeated
+    /// callers receive `false`, which callers must treat as token replay.
+    async fn consume_refresh_token(
         &self,
+        tenant_id: TenantId,
         id: Uuid,
         used_at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
     async fn revoke_refresh_token_family(
         &self,
         tenant_id: TenantId,
@@ -315,6 +329,12 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), DomainError>;
+    /// Revokes every refresh token family issued to a local user (e.g. when the user is disabled).
+    async fn revoke_refresh_token_families_by_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError>;
 
     async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError>;
     async fn find_device_code_by_hash(
@@ -326,6 +346,14 @@ pub trait TokenRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         user_code: &str,
+    ) -> Result<Option<DeviceCodeRecord>, DomainError>;
+    /// Atomically consumes an approved, unexpired, not-yet-consumed device code so it can be
+    /// redeemed for tokens exactly once. Returns the record when this caller won the race.
+    async fn consume_approved_device_code(
+        &self,
+        tenant_id: TenantId,
+        device_code_hash: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<DeviceCodeRecord>, DomainError>;
     async fn update_device_code_poll(
         &self,

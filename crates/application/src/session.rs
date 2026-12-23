@@ -311,6 +311,20 @@ mod tests {
             }
             Ok(())
         }
+        async fn revoke_all_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            if let Some(s) = self.0.lock().unwrap().as_mut()
+                && s.tenant_id == tenant_id
+                && s.user_id == Some(user_id)
+                && s.revoked_at.is_none()
+            {
+                s.revoked_at = Some(Utc::now());
+            }
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -340,12 +354,13 @@ mod tests {
         ) -> Result<Option<RefreshTokenRecord>, DomainError> {
             Ok(None)
         }
-        async fn mark_refresh_token_used(
+        async fn consume_refresh_token(
             &self,
+            _: TenantId,
             _: Uuid,
             _: chrono::DateTime<Utc>,
-        ) -> Result<(), DomainError> {
-            Ok(())
+        ) -> Result<bool, DomainError> {
+            Ok(true)
         }
         async fn revoke_refresh_token_family(
             &self,
@@ -369,6 +384,13 @@ mod tests {
             self.revoked_sessions.lock().unwrap().push(session_id);
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
             Ok(())
         }
@@ -383,6 +405,14 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
         ) -> Result<Option<DeviceCodeRecord>, DomainError> {
             Ok(None)
         }

@@ -540,6 +540,32 @@ impl MfaService {
             });
         }
 
+        let pending_user = self
+            .users
+            .find_by_id(tenant_id, pending.user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            })?;
+        if !pending_user.enabled {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(pending.user_id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(pending.user_id),
+                    principal_hash: None,
+                    reason_code: "account_disabled".into(),
+                    method: LoginMethod::Password,
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
+
         let session =
             crate::session::new_session(tenant, pending.user_id, vec!["pwd".into(), "otp".into()]);
         self.sessions.create(&session).await?;
@@ -718,6 +744,13 @@ impl MfaService {
                 description: "user not found".into(),
             })?;
 
+        if !user.enabled || !user.email_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
+
         if let (Some(cid), Some(clients)) = (client_id, self.clients.as_ref())
             && !crate::session::is_user_assigned_to_client(
                 clients.as_ref(),
@@ -828,6 +861,49 @@ impl MfaService {
                 },
             ));
             return Err(err);
+        }
+
+        let user = self
+            .users
+            .find_by_id(tenant_id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            })?;
+        if !user.enabled {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user_id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user_id),
+                    principal_hash: None,
+                    reason_code: "account_disabled".into(),
+                    method: LoginMethod::Passkey,
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
+        if !user.email_verified {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                Some(ActorRef::user(user_id)),
+                AuditDetails::LoginFailure {
+                    user_id: Some(user_id),
+                    principal_hash: None,
+                    reason_code: "email_not_verified".into(),
+                    method: LoginMethod::Passkey,
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before signing in".into(),
+            });
         }
 
         let session = crate::session::new_session(tenant, user_id, vec!["hwk".into()]);

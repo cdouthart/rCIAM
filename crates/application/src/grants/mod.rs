@@ -733,6 +733,12 @@ pub async fn resolve_principal(
                 code: OAuthErrorCode::InvalidGrant,
                 description: "user not found".into(),
             })?;
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
         let groups = users
             .list_groups_for_user(tenant.id, user.id)
             .await?

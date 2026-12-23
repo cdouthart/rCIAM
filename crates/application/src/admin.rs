@@ -528,6 +528,9 @@ impl AdminService {
                 })?,
             _ => tenant.clone(),
         };
+        if !issuing_tenant.enabled {
+            return Err(DomainError::TenantDisabled);
+        }
 
         let jwks = self.key_manager.jwks_document(issuing_tenant.id).await?;
         let claims = self
@@ -1061,7 +1064,10 @@ impl AdminService {
             user.email_verified = new_verified;
             changed_fields.push("email_verified".into());
         }
+        let was_enabled = user.enabled;
+        let mut disabled_now = false;
         if let Some(new_enabled) = enabled {
+            disabled_now = was_enabled && !new_enabled;
             user.enabled = new_enabled;
             changed_fields.push("enabled".into());
         }
@@ -1076,6 +1082,17 @@ impl AdminService {
 
         user.updated_at = Utc::now();
         self.users.update_user(&user).await?;
+        if disabled_now {
+            // A disabled user must lose all existing authenticated state immediately.
+            if let Some(sessions) = &self.sessions {
+                sessions.revoke_all_for_user(tenant_id, user.id).await?;
+            }
+            if let Some(tokens) = &self.tokens {
+                tokens
+                    .revoke_refresh_token_families_by_user(tenant_id, user.id)
+                    .await?;
+            }
+        }
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
@@ -1176,6 +1193,26 @@ impl AdminService {
         user_id: UserId,
         group_ids: &[GroupId],
     ) -> Result<(), DomainError> {
+        if self.users.find_by_id(tenant_id, user_id).await?.is_none() {
+            return Err(DomainError::Validation("user not found".into()));
+        }
+        if !group_ids.is_empty() {
+            let tenant_groups: BTreeSet<uuid::Uuid> = self
+                .users
+                .list_groups(tenant_id)
+                .await?
+                .into_iter()
+                .map(|g| g.id.as_uuid())
+                .collect();
+            for gid in group_ids {
+                if !tenant_groups.contains(&gid.as_uuid()) {
+                    return Err(DomainError::Validation(format!(
+                        "group '{}' not found in tenant",
+                        gid.as_uuid()
+                    )));
+                }
+            }
+        }
         self.users
             .set_user_groups(tenant_id, user_id, group_ids)
             .await?;
@@ -1202,6 +1239,14 @@ impl AdminService {
             .into_iter()
             .find(|g| g.id == group_id)
             .ok_or_else(|| DomainError::Validation("group not found".into()))?;
+        for uid in user_ids {
+            if self.users.find_by_id(tenant_id, *uid).await?.is_none() {
+                return Err(DomainError::Validation(format!(
+                    "user '{}' not found in tenant",
+                    uid.as_uuid()
+                )));
+            }
+        }
         self.users
             .set_group_members(tenant_id, group_id, user_ids)
             .await?;

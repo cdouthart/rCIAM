@@ -665,6 +665,14 @@ impl AuthService {
             (None, Vec::new(), None)
         };
         if let Some(ref u) = user
+            && !u.enabled
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
+        if let Some(ref u) = user
             && !u.email_verified
         {
             return Err(DomainError::OAuth {
@@ -1098,6 +1106,12 @@ impl AuthService {
                     code: OAuthErrorCode::AccessDenied,
                     description: "user not found".into(),
                 })?;
+            if !u.enabled {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "user account is disabled".into(),
+                });
+            }
             let groups = self
                 .users
                 .list_groups_for_user(tenant.id, u.id)
@@ -1356,6 +1370,9 @@ mod tests {
         async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn revoke_all_for_user(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
     }
 
     struct StubClients(Vec<Client>);
@@ -1419,12 +1436,13 @@ mod tests {
         ) -> Result<Option<RefreshTokenRecord>, DomainError> {
             Ok(None)
         }
-        async fn mark_refresh_token_used(
+        async fn consume_refresh_token(
             &self,
+            _: TenantId,
             _: Uuid,
             _: chrono::DateTime<Utc>,
-        ) -> Result<(), DomainError> {
-            Ok(())
+        ) -> Result<bool, DomainError> {
+            Ok(true)
         }
         async fn revoke_refresh_token_family(
             &self,
@@ -1447,6 +1465,13 @@ mod tests {
         ) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
             Ok(())
         }
@@ -1461,6 +1486,14 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
         ) -> Result<Option<DeviceCodeRecord>, DomainError> {
             Ok(None)
         }

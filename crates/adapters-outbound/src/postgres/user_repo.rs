@@ -275,7 +275,7 @@ impl UserRepository for PostgresUserRepository {
         let rows: Vec<UserGroupRow> = sqlx::query_as(
             "SELECT ug.user_id, g.id, g.tenant_id, g.name, g.description, g.created_at \
              FROM groups g \
-             INNER JOIN user_groups ug ON ug.group_id = g.id \
+             INNER JOIN user_groups ug ON ug.group_id = g.id AND ug.tenant_id = g.tenant_id \
              WHERE ug.tenant_id = $1 AND ug.user_id = ANY($2) \
              ORDER BY g.name ASC",
         )

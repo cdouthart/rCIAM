@@ -856,7 +856,7 @@ mod tests {
     };
     use rciam_application::{
         AuthorizationCodeGrantHandler, ClientCredentialsGrantHandler, DeviceCodeGrantHandler,
-        GrantRegistry, HookPipeline, JwtBearerGrantHandler, RefreshTokenGrantHandler,
+        GrantHandler, GrantRegistry, HookPipeline, JwtBearerGrantHandler, RefreshTokenGrantHandler,
         Saml2BearerGrantHandler, TokenExchangeGrantHandler,
     };
     use rciam_domain::error::DomainError;
@@ -1687,6 +1687,20 @@ mod tests {
             }
             Ok(())
         }
+        async fn revoke_all_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            let now = Utc::now();
+            for s in self.0.write().await.values_mut() {
+                if s.tenant_id == tenant_id && s.user_id == Some(user_id) && s.revoked_at.is_none()
+                {
+                    s.revoked_at = Some(now);
+                }
+            }
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -1740,17 +1754,22 @@ mod tests {
                 .find(|t| t.tenant_id == tenant_id && t.token_hash == token_hash)
                 .cloned())
         }
-        async fn mark_refresh_token_used(
+        async fn consume_refresh_token(
             &self,
+            tenant_id: TenantId,
             id: Uuid,
             used_at: DateTime<Utc>,
-        ) -> Result<(), DomainError> {
+        ) -> Result<bool, DomainError> {
             for t in self.refresh_tokens.write().await.iter_mut() {
-                if t.id == id {
-                    t.used_at = Some(used_at);
+                if t.tenant_id == tenant_id && t.id == id {
+                    if t.used_at.is_none() && t.revoked_at.is_none() && t.expires_at > used_at {
+                        t.used_at = Some(used_at);
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
             }
-            Ok(())
+            Ok(false)
         }
         async fn revoke_refresh_token_family(
             &self,
@@ -1801,6 +1820,28 @@ mod tests {
             }
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            let now = Utc::now();
+            let mut guard = self.refresh_tokens.write().await;
+            let families: std::collections::HashSet<Uuid> = guard
+                .iter()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == Some(user_id))
+                .map(|t| t.family_id)
+                .collect();
+            for t in guard.iter_mut() {
+                if t.tenant_id == tenant_id
+                    && families.contains(&t.family_id)
+                    && t.revoked_at.is_none()
+                {
+                    t.revoked_at = Some(now);
+                }
+            }
+            Ok(())
+        }
         async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError> {
             self.device_codes.write().await.push(record.clone());
             Ok(())
@@ -1830,6 +1871,25 @@ mod tests {
                 .iter()
                 .find(|d| d.tenant_id == tenant_id && d.user_code == user_code)
                 .cloned())
+        }
+        async fn consume_approved_device_code(
+            &self,
+            tenant_id: TenantId,
+            device_code_hash: &str,
+            now: DateTime<Utc>,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            for d in self.device_codes.write().await.iter_mut() {
+                if d.tenant_id == tenant_id
+                    && d.device_code_hash == device_code_hash
+                    && d.status == DeviceCodeStatus::Approved
+                    && d.consumed_at.is_none()
+                    && d.expires_at > now
+                {
+                    d.consumed_at = Some(now);
+                    return Ok(Some(d.clone()));
+                }
+            }
+            Ok(None)
         }
         async fn update_device_code_poll(
             &self,
@@ -10618,5 +10678,1173 @@ tenants:
             tenants_after_json[0]["issuer"],
             "http://localhost:8080/t/dev"
         );
+    }
+
+    struct StubPasskeyProvider;
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::mfa::PasskeyProvider for StubPasskeyProvider {
+        async fn start_registration(
+            &self,
+            _rp_id: &str,
+            _rp_origin: &str,
+            _user_id: UserId,
+            _username: &str,
+            _exclude_passkeys: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((serde_json::json!({}), serde_json::json!({})))
+        }
+        async fn finish_registration(
+            &self,
+            _rp_id: &str,
+            _rp_origin: &str,
+            _response: serde_json::Value,
+            _state: serde_json::Value,
+        ) -> Result<(String, serde_json::Value), DomainError> {
+            Ok(("cred-1".into(), serde_json::json!({})))
+        }
+        async fn start_authentication(
+            &self,
+            _rp_id: &str,
+            _rp_origin: &str,
+            _passkeys: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((
+                serde_json::json!({"challenge": "abc"}),
+                serde_json::json!({"state": "ok"}),
+            ))
+        }
+        async fn finish_authentication(
+            &self,
+            _rp_id: &str,
+            _rp_origin: &str,
+            _response: serde_json::Value,
+            _state: serde_json::Value,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct SecurityTestHarness {
+        tenant: Tenant,
+        other_tenant: Tenant,
+        client: Client,
+        user: User,
+        other_user: User,
+        crypto: Arc<CryptoProvider>,
+        tenants_repo: Arc<InMemoryTenantRepo>,
+        user_repo: Arc<InMemoryUserRepo>,
+        session_repo: Arc<InMemorySessionRepo>,
+        token_repo: Arc<InMemoryTokenRepo>,
+        mfa_repo: Arc<InMemoryMfaRepo>,
+        keys: KeyManagerService,
+        admin: AdminService,
+        auth: AuthService,
+        mfa: MfaService,
+        auth_code_handler: AuthorizationCodeGrantHandler,
+        refresh_handler: RefreshTokenGrantHandler,
+        device_handler: DeviceCodeGrantHandler,
+        app: Router,
+    }
+
+    async fn setup_security_harness() -> SecurityTestHarness {
+        let now = Utc::now();
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let other_tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("other").unwrap(),
+            display_name: "Other".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/other").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let crypto = Arc::new(CryptoProvider::new());
+        let client_repo = Arc::new(InMemoryClientRepo::default());
+        let key_repo = Arc::new(InMemoryKeyRepo::default());
+        let user_repo = Arc::new(InMemoryUserRepo::default());
+        let session_repo = Arc::new(InMemorySessionRepo::default());
+        let token_repo = Arc::new(InMemoryTokenRepo::default());
+        let cimd = Arc::new(NoopCimdResolver);
+        let fed_repo = Arc::new(InMemoryFederationRepo::default());
+        let mfa_repo = Arc::new(InMemoryMfaRepo::default());
+        let email_sender = Arc::new(CapturingEmailSender::default());
+        let resource_repo = Arc::new(InMemoryResourceRepo::default());
+        let consent_repo = Arc::new(InMemoryConsentRepo::default());
+        let global_settings_repo = Arc::new(InMemoryGlobalSettingsRepo::default());
+        let auth_flow_repo = Arc::new(InMemoryAuthFlowRepo::default());
+        let auth_flow_session_repo = Arc::new(InMemoryAuthFlowSessionRepo::default());
+
+        let mut grants = BTreeSet::new();
+        grants.insert(GrantType::AuthorizationCode);
+        grants.insert(GrantType::RefreshToken);
+        grants.insert(GrantType::DeviceCode);
+        grants.insert(GrantType::ClientCredentials);
+
+        let client = Client {
+            id: ClientId::parse("dev-spa").unwrap(),
+            tenant_id: tenant.id,
+            name: "Dev SPA".into(),
+            kind: ClientKind::Public,
+            auth_method: ClientAuthMethod::None,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![RedirectUri::parse("http://localhost:3000/callback").unwrap()],
+            allowed_grants: grants,
+            allowed_scopes: ScopeSet::from_scopes([
+                Scope::parse("openid").unwrap(),
+                Scope::parse("profile").unwrap(),
+                Scope::parse("email").unwrap(),
+                Scope::parse("offline_access").unwrap(),
+                Scope::parse("rciam:admin:global").unwrap(),
+            ]),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: Default::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        client_repo.upsert(&client).await.unwrap();
+
+        let pw_hash = crypto
+            .hash_secret(&SecretString::from("password123".to_owned()))
+            .await
+            .unwrap();
+        let user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("alice@example.com").unwrap(),
+            email_verified: true,
+            display_name: Some("Alice".into()),
+            password_hash: Some(pw_hash.clone()),
+            attributes: serde_json::Map::new(),
+            tags: std::collections::BTreeMap::new(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        user_repo.upsert(&user).await.unwrap();
+
+        let other_user = User {
+            id: UserId::new(),
+            tenant_id: other_tenant.id,
+            email: EmailAddress::parse("bob@other.example").unwrap(),
+            email_verified: true,
+            display_name: Some("Bob".into()),
+            password_hash: Some(pw_hash),
+            attributes: serde_json::Map::new(),
+            tags: std::collections::BTreeMap::new(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        user_repo.upsert(&other_user).await.unwrap();
+
+        let keys = KeyManagerService::new(key_repo.clone(), crypto.clone());
+        keys.ensure_active_key(tenant.id).await.unwrap();
+        keys.ensure_active_key(other_tenant.id).await.unwrap();
+
+        let hooks = HookPipeline::new(Arc::new(QuickJsScriptEngine::new()))
+            .with_rest_client(Arc::new(HttpRestHookClient::new()))
+            .with_token_issuer(keys.clone(), crypto.clone());
+
+        let auth_code_handler = AuthorizationCodeGrantHandler::new(
+            token_repo.clone(),
+            user_repo.clone(),
+            keys.clone(),
+            crypto.clone(),
+            hooks.clone(),
+        )
+        .with_sessions(session_repo.clone());
+        let refresh_handler = RefreshTokenGrantHandler::new(
+            token_repo.clone(),
+            user_repo.clone(),
+            keys.clone(),
+            crypto.clone(),
+        )
+        .with_sessions(session_repo.clone());
+        let device_handler = DeviceCodeGrantHandler::new(
+            token_repo.clone(),
+            user_repo.clone(),
+            keys.clone(),
+            crypto.clone(),
+        )
+        .with_sessions(session_repo.clone());
+
+        let mut registry = GrantRegistry::new();
+        registry.register(Arc::new(auth_code_handler.clone()));
+        registry.register(Arc::new(refresh_handler.clone()));
+        registry.register(Arc::new(device_handler.clone()));
+
+        let tokens = TokenService::new(
+            client_repo.clone(),
+            cimd.clone(),
+            token_repo.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            registry,
+        )
+        .with_sessions(session_repo.clone())
+        .with_keys(keys.clone())
+        .with_resources(resource_repo.clone());
+
+        let auth = AuthService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            client_repo.clone(),
+            cimd,
+            token_repo.clone(),
+            keys.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            hooks.clone(),
+        )
+        .with_consents(consent_repo.clone())
+        .with_resources(resource_repo.clone());
+
+        let device = DeviceAuthorizationService::new(
+            client_repo.clone(),
+            session_repo.clone(),
+            token_repo.clone(),
+            crypto.clone(),
+        )
+        .with_users(user_repo.clone())
+        .with_consents(consent_repo)
+        .with_resources(resource_repo.clone());
+
+        let totp_adapter = Arc::new(TotpAdapter::new());
+        let passkey_provider: Arc<dyn rciam_domain::ports::mfa::PasskeyProvider> =
+            Arc::new(StubPasskeyProvider);
+        let mfa = MfaService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            totp_adapter.clone(),
+            email_sender.clone(),
+            passkey_provider.clone(),
+            crypto.clone(),
+            crypto.clone(),
+        )
+        .with_clients(client_repo.clone());
+
+        let tenants_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![
+            tenant.clone(),
+            other_tenant.clone(),
+        ])));
+        let base_url_repo =
+            rciam_application::BaseUrlTenantRepository::new(tenants_repo.clone(), None);
+        let tenant_repo_dyn: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
+        let tenants = TenantService::new(tenant_repo_dyn.clone());
+
+        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
+        let federation = FederationService::new(
+            fed_repo.clone(),
+            user_repo.clone(),
+            session_repo.clone(),
+            oidc_fed_client.clone(),
+            Arc::new(Saml2SpClient::new()),
+            hooks.clone(),
+        )
+        .with_tokens(token_repo.clone());
+
+        let auth_flow_engine = AuthFlowEngine::new(
+            auth_flow_repo.clone(),
+            auth_flow_session_repo,
+            client_repo.clone(),
+            user_repo.clone(),
+            session_repo.clone(),
+            federation.clone(),
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            totp_adapter,
+            email_sender.clone(),
+            passkey_provider,
+            crypto.clone(),
+            crypto.clone(),
+            hooks,
+        );
+
+        let admin = AdminService::new(
+            tenant_repo_dyn.clone(),
+            client_repo.clone(),
+            user_repo.clone(),
+            key_repo,
+            fed_repo,
+            keys.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            Arc::new(NoopCacheInvalidator),
+        )
+        .with_tenant_service(tenants.clone())
+        .with_global_settings(global_settings_repo, base_url_repo)
+        .with_resources(resource_repo.clone())
+        .with_session_repos(session_repo.clone(), token_repo.clone())
+        .with_oidc_client(oidc_fed_client)
+        .with_auth_flows(auth_flow_repo);
+
+        let registration = RegistrationService::new(
+            user_repo.clone(),
+            Arc::new(InMemoryEmailVerificationRepo::default()),
+            crypto.clone(),
+            email_sender,
+            Arc::new(rciam_adapters_outbound::HttpCaptchaVerifier::new()),
+        );
+        let dcr = DynamicClientRegistrationService::new(
+            tenant_repo_dyn,
+            client_repo,
+            keys.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            Arc::new(NoopCacheInvalidator),
+        )
+        .with_resources(resource_repo);
+
+        let app = build_router(TestState {
+            tenants,
+            keys: keys.clone(),
+            tokens,
+            auth: auth.clone(),
+            mfa: mfa.clone(),
+            device,
+            federation,
+            auth_flow_engine,
+            admin: admin.clone(),
+            dcr,
+            registration,
+            templates: TemplateEngine::new(None),
+        });
+
+        SecurityTestHarness {
+            tenant,
+            other_tenant,
+            client,
+            user,
+            other_user,
+            crypto,
+            tenants_repo,
+            user_repo,
+            session_repo,
+            token_repo,
+            mfa_repo,
+            keys,
+            admin,
+            auth,
+            mfa,
+            auth_code_handler,
+            refresh_handler,
+            device_handler,
+            app,
+        }
+    }
+
+    fn base_token_ctx(
+        tenant: &Tenant,
+        client: &Client,
+    ) -> rciam_application::grants::TokenRequestContext {
+        rciam_application::grants::TokenRequestContext {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            requested_scopes: None,
+            code: None,
+            redirect_uri: None,
+            code_verifier: None,
+            refresh_token: None,
+            device_code: None,
+            subject_token: None,
+            subject_token_type: None,
+            actor_token: None,
+            actor_token_type: None,
+            audience: None,
+            resources: Vec::new(),
+            resource_ttl_secs: None,
+            resource_token_contract: None,
+            assertion: None,
+            dpop_jkt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn car04_concurrent_refresh_token_rotation_detects_replay_and_revokes_family() {
+        let env = setup_security_harness().await;
+        let now = Utc::now();
+        let raw_rt = "refresh-token-concurrent-test";
+        let family_id = Uuid::new_v4();
+        let rt_record = RefreshTokenRecord {
+            id: Uuid::new_v4(),
+            family_id,
+            parent_id: None,
+            token_hash: env.crypto.sha256_hex(raw_rt),
+            tenant_id: env.tenant.id,
+            client_id: env.client.id.clone(),
+            user_id: Some(env.user.id),
+            session_id: None,
+            scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+            dpop_jkt: None,
+            resources: Vec::new(),
+            expires_at: now + chrono::Duration::hours(1),
+            used_at: None,
+            revoked_at: None,
+            created_at: now,
+        };
+        env.token_repo.save_refresh_token(&rt_record).await.unwrap();
+
+        let mut ctx1 = base_token_ctx(&env.tenant, &env.client);
+        ctx1.refresh_token = Some(raw_rt.to_owned());
+        let ctx2 = ctx1.clone();
+
+        let (res1, res2) = tokio::join!(
+            env.refresh_handler.handle(ctx1),
+            env.refresh_handler.handle(ctx2)
+        );
+
+        assert!(
+            res1.is_ok() ^ res2.is_ok(),
+            "expected exactly one concurrent refresh to succeed: res1={res1:?}, res2={res2:?}"
+        );
+        let (winner, loser) = if res1.is_ok() {
+            (res1.unwrap(), res2.unwrap_err())
+        } else {
+            (res2.unwrap(), res1.unwrap_err())
+        };
+
+        assert!(
+            matches!(
+                loser,
+                DomainError::TokenReplayDetected {
+                    family_id: fid
+                } if fid == family_id
+            ),
+            "expected TokenReplayDetected for family {family_id}, got {loser:?}"
+        );
+
+        // Entire token family — including the newly rotated refresh token — must now be revoked.
+        let rotated_raw = winner.refresh_token.unwrap();
+        let rotated_hash = env.crypto.sha256_hex(&rotated_raw);
+        let rotated_record = env
+            .token_repo
+            .find_refresh_token_by_hash(env.tenant.id, &rotated_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rotated_record.revoked_at.is_some());
+
+        let token_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=refresh_token&client_id=dev-spa&refresh_token={rotated_raw}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn car05_approved_device_code_is_single_use_and_checks_user_status() {
+        let env = setup_security_harness().await;
+        let now = Utc::now();
+        let raw_dc = "device-code-single-use-test";
+        let dc_record = DeviceCodeRecord {
+            id: Uuid::new_v4(),
+            device_code_hash: env.crypto.sha256_hex(raw_dc),
+            user_code: "BCDF-GHJK".into(),
+            tenant_id: env.tenant.id,
+            client_id: env.client.id.clone(),
+            scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+            resources: Vec::new(),
+            status: DeviceCodeStatus::Approved,
+            user_id: Some(env.user.id),
+            session_id: None,
+            expires_at: now + chrono::Duration::minutes(10),
+            last_polled_at: None,
+            consumed_at: None,
+            interval_secs: 5,
+            created_at: now,
+        };
+        env.token_repo.save_device_code(&dc_record).await.unwrap();
+
+        let mut ctx1 = base_token_ctx(&env.tenant, &env.client);
+        ctx1.device_code = Some(raw_dc.to_owned());
+        let ctx2 = ctx1.clone();
+
+        let (res1, res2) = tokio::join!(
+            env.device_handler.handle(ctx1.clone()),
+            env.device_handler.handle(ctx2)
+        );
+        assert!(
+            res1.is_ok() ^ res2.is_ok(),
+            "expected exactly one device_code redemption to succeed: res1={res1:?}, res2={res2:?}"
+        );
+        let loser = if res1.is_ok() {
+            res2.unwrap_err()
+        } else {
+            res1.unwrap_err()
+        };
+        assert!(matches!(
+            loser,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::InvalidGrant,
+                ..
+            }
+        ));
+
+        // Sequential replay via HTTP /oauth/token must also fail with invalid_grant.
+        let token_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=dev-spa&device_code={raw_dc}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::BAD_REQUEST);
+        let body_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(token_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_json["error"], "invalid_grant");
+
+        // Unverified email user cannot redeem an approved device code.
+        let mut unverified_user = env.user.clone();
+        unverified_user.id = UserId::new();
+        unverified_user.email = EmailAddress::parse("unverified@example.com").unwrap();
+        unverified_user.email_verified = false;
+        env.user_repo.upsert(&unverified_user).await.unwrap();
+
+        let raw_dc_unverified = "device-code-unverified-user";
+        env.token_repo
+            .save_device_code(&DeviceCodeRecord {
+                id: Uuid::new_v4(),
+                device_code_hash: env.crypto.sha256_hex(raw_dc_unverified),
+                user_code: "LMNP-QRST".into(),
+                tenant_id: env.tenant.id,
+                client_id: env.client.id.clone(),
+                scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                resources: Vec::new(),
+                status: DeviceCodeStatus::Approved,
+                user_id: Some(unverified_user.id),
+                session_id: None,
+                expires_at: now + chrono::Duration::minutes(10),
+                last_polled_at: None,
+                consumed_at: None,
+                interval_secs: 5,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let mut unverified_ctx = base_token_ctx(&env.tenant, &env.client);
+        unverified_ctx.device_code = Some(raw_dc_unverified.to_owned());
+        let err = env.device_handler.handle(unverified_ctx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sec01_cross_tenant_group_assignments_are_rejected() {
+        let env = setup_security_harness().await;
+        let group_a = env
+            .admin
+            .upsert_group(env.tenant.id, "engineering".into(), None)
+            .await
+            .unwrap();
+        let group_b = env
+            .admin
+            .upsert_group(env.other_tenant.id, "other-eng".into(), None)
+            .await
+            .unwrap();
+
+        // Cross-tenant group on set_user_groups.
+        let err = env
+            .admin
+            .set_user_groups(env.tenant.id, env.user.id, &[group_b.id])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // Cross-tenant user on set_user_groups.
+        let err = env
+            .admin
+            .set_user_groups(env.tenant.id, env.other_user.id, &[group_a.id])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // Cross-tenant member user on set_group_members.
+        let err = env
+            .admin
+            .set_group_members(env.tenant.id, group_a.id, &[env.other_user.id])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // Cross-tenant group on set_group_members.
+        let err = env
+            .admin
+            .set_group_members(env.tenant.id, group_b.id, &[env.user.id])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // Same-tenant assignments succeed.
+        env.admin
+            .set_user_groups(env.tenant.id, env.user.id, &[group_a.id])
+            .await
+            .unwrap();
+        env.admin
+            .set_group_members(env.tenant.id, group_a.id, &[env.user.id])
+            .await
+            .unwrap();
+        let groups = env
+            .user_repo
+            .list_groups_for_user(env.tenant.id, env.user.id)
+            .await
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, group_a.id);
+    }
+
+    #[tokio::test]
+    async fn sec05_disabled_issuing_tenant_rejected_at_authorize_with_dpop() {
+        let env = setup_security_harness().await;
+        // Disable other_tenant and mint a token signed by other_tenant's active key.
+        {
+            let mut guard = env.tenants_repo.0.write().await;
+            let other = guard
+                .iter_mut()
+                .find(|t| t.id == env.other_tenant.id)
+                .unwrap();
+            other.enabled = false;
+        }
+        let mut disabled_other = env.other_tenant.clone();
+        disabled_other.enabled = false;
+        let signing_key = env
+            .keys
+            .ensure_active_key_for_tenant(&disabled_other)
+            .await
+            .unwrap();
+        let now_ts = Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": disabled_other.issuer.as_str(),
+            "sub": env.other_user.id.as_uuid().to_string(),
+            "aud": disabled_other.issuer.as_str(),
+            "iat": now_ts,
+            "exp": now_ts + 300,
+            "scope": "rciam:admin:global",
+        });
+        let jwt = env.crypto.sign_jwt(&signing_key, &claims).await.unwrap();
+
+        let err = env
+            .admin
+            .authorize_with_dpop(
+                &env.tenant,
+                "Bearer",
+                &jwt,
+                None,
+                "GET",
+                "http://localhost:8080/t/dev/admin/tenants",
+                &rciam_domain::models::security::GLOBAL_ADMIN_POLICY,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::TenantDisabled));
+
+        let res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn sec05_disabling_user_revokes_sessions_refresh_tokens_and_blocks_all_endpoints() {
+        let env = setup_security_harness().await;
+        let now = Utc::now();
+
+        // Create an active session and refresh token for Alice before disabling her.
+        let session =
+            rciam_application::session::new_session(&env.tenant, env.user.id, vec!["pwd".into()]);
+        env.session_repo.create(&session).await.unwrap();
+
+        let raw_rt = "alice-active-rt";
+        env.token_repo
+            .save_refresh_token(&RefreshTokenRecord {
+                id: Uuid::new_v4(),
+                family_id: Uuid::new_v4(),
+                parent_id: None,
+                token_hash: env.crypto.sha256_hex(raw_rt),
+                tenant_id: env.tenant.id,
+                client_id: env.client.id.clone(),
+                user_id: Some(env.user.id),
+                session_id: Some(session.id),
+                scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                dpop_jkt: None,
+                resources: Vec::new(),
+                expires_at: now + chrono::Duration::hours(1),
+                used_at: None,
+                revoked_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        // Disable Alice via AdminService::update_user -> must revoke sessions and RT families.
+        let updated = env
+            .admin
+            .update_user(
+                env.tenant.id,
+                env.user.id,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!updated.enabled);
+        assert!(
+            env.session_repo
+                .find_active(env.tenant.id, session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rt_rec = env
+            .token_repo
+            .find_refresh_token_by_hash(env.tenant.id, &env.crypto.sha256_hex(raw_rt))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rt_rec.revoked_at.is_some());
+
+        // Even if fresh unrevoked artifacts exist for a disabled user, every endpoint rejects them.
+        let fresh_session =
+            rciam_application::session::new_session(&env.tenant, env.user.id, vec!["pwd".into()]);
+        env.session_repo.create(&fresh_session).await.unwrap();
+
+        // 1. AuthorizationCodeGrantHandler
+        let raw_code = "disabled-user-auth-code";
+        let pkce_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let pkce_challenge = rciam_domain::values::oauth::PkceChallenge::parse(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(pkce_verifier.as_bytes())),
+        )
+        .unwrap();
+        env.token_repo
+            .save_auth_code(&AuthorizationCode {
+                code_hash: env.crypto.sha256_hex(raw_code),
+                tenant_id: env.tenant.id,
+                client_id: env.client.id.clone(),
+                user_id: Some(env.user.id),
+                session_id: Some(fresh_session.id),
+                redirect_uri: RedirectUri::parse("http://localhost:3000/callback").unwrap(),
+                scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                code_challenge: Some(pkce_challenge),
+                nonce: None,
+                dpop_jkt: None,
+                resources: Vec::new(),
+                expires_at: now + chrono::Duration::minutes(5),
+                consumed_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let mut code_ctx = base_token_ctx(&env.tenant, &env.client);
+        code_ctx.code = Some(raw_code.to_owned());
+        code_ctx.redirect_uri = Some(RedirectUri::parse("http://localhost:3000/callback").unwrap());
+        code_ctx.code_verifier =
+            Some(rciam_domain::values::oauth::CodeVerifier::parse(pkce_verifier).unwrap());
+        let err = env.auth_code_handler.handle(code_ctx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ref description,
+            } if description.contains("disabled")
+        ));
+
+        // 2. RefreshTokenGrantHandler
+        let fresh_raw_rt = "disabled-user-fresh-rt";
+        env.token_repo
+            .save_refresh_token(&RefreshTokenRecord {
+                id: Uuid::new_v4(),
+                family_id: Uuid::new_v4(),
+                parent_id: None,
+                token_hash: env.crypto.sha256_hex(fresh_raw_rt),
+                tenant_id: env.tenant.id,
+                client_id: env.client.id.clone(),
+                user_id: Some(env.user.id),
+                session_id: Some(fresh_session.id),
+                scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                dpop_jkt: None,
+                resources: Vec::new(),
+                expires_at: now + chrono::Duration::hours(1),
+                used_at: None,
+                revoked_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let mut rt_ctx = base_token_ctx(&env.tenant, &env.client);
+        rt_ctx.refresh_token = Some(fresh_raw_rt.to_owned());
+        let err = env.refresh_handler.handle(rt_ctx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        // 3. DeviceCodeGrantHandler
+        let fresh_raw_dc = "disabled-user-fresh-dc";
+        env.token_repo
+            .save_device_code(&DeviceCodeRecord {
+                id: Uuid::new_v4(),
+                device_code_hash: env.crypto.sha256_hex(fresh_raw_dc),
+                user_code: "VWXZ-BCDF".into(),
+                tenant_id: env.tenant.id,
+                client_id: env.client.id.clone(),
+                scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                resources: Vec::new(),
+                status: DeviceCodeStatus::Approved,
+                user_id: Some(env.user.id),
+                session_id: Some(fresh_session.id),
+                expires_at: now + chrono::Duration::minutes(10),
+                last_polled_at: None,
+                consumed_at: None,
+                interval_secs: 5,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let mut dc_ctx = base_token_ctx(&env.tenant, &env.client);
+        dc_ctx.device_code = Some(fresh_raw_dc.to_owned());
+        let err = env.device_handler.handle(dc_ctx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        // 4. AuthService::authorize
+        let err = env
+            .auth
+            .authorize(
+                &env.tenant,
+                fresh_session.id,
+                rciam_application::AuthorizeInput {
+                    client_id: env.client.id.clone(),
+                    redirect_uri: RedirectUri::parse("http://localhost:3000/callback").unwrap(),
+                    scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
+                    state: Some("s1".into()),
+                    nonce: None,
+                    code_challenge: None,
+                    dpop_jkt: None,
+                    resources: Vec::new(),
+                    request_uri: None,
+                    max_age: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        // 5. AuthService::userinfo_with_dpop and HTTP /oauth/userinfo
+        let signing_key = env
+            .keys
+            .ensure_active_key_for_tenant(&env.tenant)
+            .await
+            .unwrap();
+        let now_ts = now.timestamp();
+        let userinfo_claims = serde_json::json!({
+            "iss": env.tenant.issuer.as_str(),
+            "sub": env.user.id.as_uuid().to_string(),
+            "aud": env.tenant.issuer.as_str(),
+            "iat": now_ts,
+            "exp": now_ts + 300,
+            "scope": "openid profile email",
+        });
+        let access_jwt = env
+            .crypto
+            .sign_jwt(&signing_key, &userinfo_claims)
+            .await
+            .unwrap();
+        let err = env
+            .auth
+            .userinfo_with_dpop(
+                &env.tenant,
+                "Bearer",
+                &access_jwt,
+                None,
+                "GET",
+                "http://localhost:8080/t/dev/oauth/userinfo",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+        let ui_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/userinfo")
+                    .header(AUTHORIZATION, format!("Bearer {access_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_res.status(), StatusCode::FORBIDDEN);
+
+        // 6. MfaService::complete_mfa_challenge
+        let pending_id = Uuid::new_v4();
+        let otp_code = "123456";
+        env.mfa_repo
+            .save_pending_mfa(&MfaPendingSession {
+                id: pending_id,
+                tenant_id: env.tenant.id,
+                user_id: env.user.id,
+                methods: vec![rciam_domain::models::mfa::MfaMethod::EmailOtp],
+                expires_at: now + chrono::Duration::minutes(5),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        env.mfa_repo
+            .save_email_otp(&EmailOtpChallenge {
+                id: Uuid::new_v4(),
+                tenant_id: env.tenant.id,
+                user_id: env.user.id,
+                code_hash: env.crypto.sha256_hex(otp_code),
+                expires_at: now + chrono::Duration::minutes(5),
+                consumed_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let err = env
+            .mfa
+            .complete_mfa_challenge(
+                &env.tenant,
+                pending_id,
+                rciam_domain::models::mfa::MfaMethod::EmailOtp,
+                otp_code,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        // 7. MfaService::start_passkey_login_for_client and finish_passkey_login
+        env.mfa_repo
+            .save_passkey(&PasskeyCredential {
+                id: Uuid::new_v4(),
+                tenant_id: env.tenant.id,
+                user_id: env.user.id,
+                credential_id: "cred-alice".into(),
+                label: "Alice key".into(),
+                passkey_json: serde_json::json!({"id": "cred-alice"}),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let err = env
+            .mfa
+            .start_passkey_login_for_client(
+                env.tenant.id,
+                &env.user.email,
+                Some(&env.client.id),
+                "localhost",
+                "http://localhost:8080",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        let ceremony_id = Uuid::new_v4();
+        env.mfa_repo
+            .save_ceremony(&WebAuthnCeremonyState {
+                id: ceremony_id,
+                tenant_id: env.tenant.id,
+                user_id: Some(env.user.id),
+                kind: "auth".into(),
+                state_json: serde_json::json!({"state": "ok"}),
+                expires_at: now + chrono::Duration::minutes(5),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let err = env
+            .mfa
+            .finish_passkey_login(
+                &env.tenant,
+                ceremony_id,
+                "localhost",
+                "http://localhost:8080",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        // Unverified email user is also rejected by passkey login start and finish.
+        let mut unverified = env.user.clone();
+        unverified.id = UserId::new();
+        unverified.email = EmailAddress::parse("unverified-passkey@example.com").unwrap();
+        unverified.enabled = true;
+        unverified.email_verified = false;
+        env.user_repo.upsert(&unverified).await.unwrap();
+        env.mfa_repo
+            .save_passkey(&PasskeyCredential {
+                id: Uuid::new_v4(),
+                tenant_id: env.tenant.id,
+                user_id: unverified.id,
+                credential_id: "cred-unverified".into(),
+                label: "Unverified key".into(),
+                passkey_json: serde_json::json!({"id": "cred-unverified"}),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let err = env
+            .mfa
+            .start_passkey_login_for_client(
+                env.tenant.id,
+                &unverified.email,
+                Some(&env.client.id),
+                "localhost",
+                "http://localhost:8080",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+
+        let unverified_ceremony_id = Uuid::new_v4();
+        env.mfa_repo
+            .save_ceremony(&WebAuthnCeremonyState {
+                id: unverified_ceremony_id,
+                tenant_id: env.tenant.id,
+                user_id: Some(unverified.id),
+                kind: "auth".into(),
+                state_json: serde_json::json!({"state": "ok"}),
+                expires_at: now + chrono::Duration::minutes(5),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let err = env
+            .mfa
+            .finish_passkey_login(
+                &env.tenant,
+                unverified_ceremony_id,
+                "localhost",
+                "http://localhost:8080",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
     }
 }

@@ -136,7 +136,20 @@ impl GrantHandler for RefreshTokenGrantHandler {
             });
         }
 
-        self.tokens.mark_refresh_token_used(record.id, now).await?;
+        // Atomically rotate: only one concurrent caller can flip `used_at`. A loser has
+        // presented an already-used token and is treated as replay (RFC 9700 §4.14).
+        if !self
+            .tokens
+            .consume_refresh_token(ctx.tenant.id, record.id, now)
+            .await?
+        {
+            self.tokens
+                .revoke_refresh_token_family(ctx.tenant.id, record.family_id)
+                .await?;
+            return Err(DomainError::TokenReplayDetected {
+                family_id: record.family_id,
+            });
+        }
 
         let (user, group_names, upstream_claims) = resolve_principal(
             self.users.as_ref(),

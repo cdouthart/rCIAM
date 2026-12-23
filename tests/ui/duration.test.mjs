@@ -69,6 +69,7 @@ describe("CLDR narrow duration parser (seconds)", () => {
     assert.deepEqual(parseDurationSecs("1m30s"), { ok: true, value: 90 });
     assert.deepEqual(parseDurationSecs("1d 12h 30m 5s"), { ok: true, value: 131405 });
     assert.deepEqual(parseDurationSecs("1d, 12h"), { ok: true, value: 129600 });
+    assert.deepEqual(parseDurationSecs("1d,12h"), { ok: true, value: 129600 });
     assert.deepEqual(parseDurationSecs("1w"), { ok: true, value: 604800 });
     assert.deepEqual(parseDurationSecs("1y"), { ok: true, value: 31536000 });
     assert.deepEqual(parseDurationSecs("1.5h"), { ok: true, value: 5400 });
@@ -93,6 +94,9 @@ describe("CLDR narrow duration parser (seconds)", () => {
     assert.equal(parseDurationSecs("500ms").ok, false);
     assert.equal(parseDurationSecs("1.5s").ok, false);
     assert.equal(parseDurationSecs("1d, ").ok, false);
+    assert.equal(parseDurationSecs("1d,").ok, false);
+    assert.equal(parseDurationSecs("1d,, 12h").ok, false);
+    assert.equal(parseDurationSecs("1d, , 12h").ok, false);
     assert.equal(parseDurationSecs("30s", { min: 60 }).ok, false);
     assert.equal(parseDurationSecs("8d", { max: 604800 }).ok, false);
     assert.deepEqual(parseDurationSecs("7d", { max: 604800 }), { ok: true, value: 604800 });

@@ -41,11 +41,11 @@ Navigate to **Customization → Tenant Settings** and scroll to **Token Exchange
 - **Allow Impersonation (no `act`)** (`polTeAllowImpersonation`, default: `false`): When disabled, public clients (`auth_method = none`) cannot perform token exchange without an explicit `actor_token`. Confidential clients automatically record their `client_id` in the `act` claim.
 - **Require `actor_token`** (`polTeRequireActorToken`, default: `false`): Requires an explicit `actor_token` parameter on every token exchange request.
 - **Max Delegation Depth** (`polTeMaxDepth`, default: `3`, range `1..10`): Maximum nesting depth of the `act` claim in multi-hop agent chains.
-- **Max Exchanged Token TTL (s)** (`polTeMaxTtl`, default: `300`): Upper bound (in seconds) on exchanged token lifetime. Effective TTL is `min(tenant.access_token_ttl_secs, max_ttl_secs, subject_token.exp - now)`.
+- **Max Exchanged Token TTL** (`polTeMaxTtl`, default: `5m` / `300`s): Upper bound on exchanged token lifetime (accepts CLDR narrow duration like `5m`, `1m 30s`, or raw seconds). Effective TTL is `min(tenant.access_token_ttl_secs, max_ttl_secs, subject_token.exp - now)`.
 - **Blocked Scopes (space-separated)** (`polTeBlockedScopes`, default: `rciam:admin rciam:admin:global offline_access`): Scopes that can never be issued via token exchange.
 - **Allowed Target Audiences (comma-separated)** (`polTeAllowedAudiences`, default: empty = any): Restricts the `audience` or `resource` values an exchanged token may target (the tenant issuer itself is always permitted).
 
-In the same **Tenant Settings** view, you can also configure **DPoP Proof-of-Possession Policy (RFC 9449)** (`DPoP Enabled`, `Require DPoP for Public Clients`, `Require DPoP-Nonce`, `Proof Max Age (s)`, `Allowed Algorithms`).
+In the same **Tenant Settings** view, you can also configure **DPoP Proof-of-Possession Policy (RFC 9449)** (`DPoP Enabled`, `Require DPoP for Public Clients`, `Require DPoP-Nonce`, `Proof Max Age`, `Allowed Algorithms`).
 
 ### 2. Per-Client Agentic OBO Policy
 

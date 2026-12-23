@@ -1,4 +1,4 @@
-# 8. Token Policies, Scopes & Resources (RFC 8707)
+# 8. Tenant Settings, Scopes & Resources (RFC 8707)
 
 ## Tenant Settings
 

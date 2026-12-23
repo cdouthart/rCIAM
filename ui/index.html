@@ -5,7 +5,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rCIAM Admin Console</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=20261223" />
 </head>
 
 <body>
@@ -522,7 +522,7 @@
               </div>
               <div>
                 <label for="polRegVerifTtl">Verification Token TTL</label>
-                <input id="polRegVerifTtl" type="text" data-duration-unit="s" value="1d" placeholder="1d"
+                <input id="polRegVerifTtl" type="text" data-duration-unit="s" data-duration-min="60" value="1d" placeholder="1d"
                   title="Unicode CLDR narrow duration (e.g. 1d, 12h, 15m, 1m 30s) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -534,7 +534,7 @@
               </div>
               <div>
                 <label for="polRegRateWindow">IP Throttle Window</label>
-                <input id="polRegRateWindow" type="text" data-duration-unit="s" value="5m" placeholder="5m"
+                <input id="polRegRateWindow" type="text" data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
                   title="Unicode CLDR narrow duration (e.g. 5m, 1m 30s, 1h) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -551,7 +551,7 @@
               </div>
               <div>
                 <label for="polRegBotMinSecs">Min Form Submit Time</label>
-                <input id="polRegBotMinSecs" type="text" data-duration-unit="s" value="2s" placeholder="2s"
+                <input id="polRegBotMinSecs" type="text" data-duration-unit="s" data-duration-min="0" value="2s" placeholder="2s"
                   title="Unicode CLDR narrow duration (e.g. 2s, 0s, 1m) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -978,37 +978,37 @@
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem;">
               <div>
                 <label for="polAccessTtl">Access Token TTL</label>
-                <input id="polAccessTtl" type="text" data-duration-unit="s" placeholder="15m"
+                <input id="polAccessTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="15m"
                   title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
               <div>
                 <label for="polIdTtl">ID Token TTL</label>
-                <input id="polIdTtl" type="text" data-duration-unit="s" placeholder="15m"
+                <input id="polIdTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="15m"
                   title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
               <div>
                 <label for="polRefreshTtl">Refresh Token TTL</label>
-                <input id="polRefreshTtl" type="text" data-duration-unit="s" placeholder="30d"
+                <input id="polRefreshTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="30d"
                   title="Unicode CLDR narrow duration (e.g. 30d, 7d, 12h) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
               <div>
                 <label for="polKeyGrace">Deactivated Key JWKS Grace</label>
-                <input id="polKeyGrace" type="text" data-duration-unit="s" placeholder="1d"
+                <input id="polKeyGrace" type="text" data-duration-unit="s" data-duration-min="0" placeholder="1d"
                   title="Unicode CLDR narrow duration (e.g. 1d, 12h, 0s) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
               <div>
                 <label for="polSessionMaxTtl">Session Max TTL</label>
-                <input id="polSessionMaxTtl" type="text" data-duration-unit="s" value="12h" placeholder="12h"
+                <input id="polSessionMaxTtl" type="text" data-duration-unit="s" data-duration-min="60" value="12h" placeholder="12h"
                   title="Unicode CLDR narrow duration (e.g. 12h, 1d, 30m) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
               <div>
                 <label for="polSessionInactivity">Session Inactivity Timeout (optional)</label>
-                <input id="polSessionInactivity" type="text" data-duration-unit="s" placeholder="Disabled (e.g. 30m)"
+                <input id="polSessionInactivity" type="text" data-duration-unit="s" data-duration-min="1" placeholder="Disabled (e.g. 30m)"
                   title="Unicode CLDR narrow duration (e.g. 30m, 1h) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -1046,7 +1046,7 @@
               </div>
               <div>
                 <label for="polTeMaxTtl">Max Exchanged Token TTL</label>
-                <input id="polTeMaxTtl" type="text" data-duration-unit="s" value="5m" placeholder="5m"
+                <input id="polTeMaxTtl" type="text" data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
                   title="Unicode CLDR narrow duration (e.g. 5m, 10m, 1m 30s) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -1075,7 +1075,7 @@
             <div class="row-2">
               <div>
                 <label for="polDpopMaxAge">Proof Max Age</label>
-                <input id="polDpopMaxAge" type="text" data-duration-unit="s" value="1m" placeholder="1m"
+                <input id="polDpopMaxAge" type="text" data-duration-unit="s" data-duration-min="5" value="1m" placeholder="1m"
                   title="Unicode CLDR narrow duration (e.g. 1m, 30s, 2m) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -1097,7 +1097,7 @@
             <div class="row-2">
               <div>
                 <label for="polParTtl">Request URI TTL</label>
-                <input id="polParTtl" type="text" data-duration-unit="s" value="1m 30s" placeholder="1m 30s"
+                <input id="polParTtl" type="text" data-duration-unit="s" data-duration-min="10" value="1m 30s" placeholder="1m 30s"
                   title="Unicode CLDR narrow duration (e.g. 1m 30s, 90s, 2m) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -1123,7 +1123,7 @@
               </div>
               <div>
                 <label for="polSecRotGrace">Previous Secret Grace Period (max 7d)</label>
-                <input id="polSecRotGrace" type="text" data-duration-unit="s" value="1d" placeholder="1d"
+                <input id="polSecRotGrace" type="text" data-duration-unit="s" data-duration-min="0" data-duration-max="604800" value="1d" placeholder="1d"
                   title="Unicode CLDR narrow duration (e.g. 0s, 12h, 1d, 7d) or raw seconds"
                   onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
               </div>
@@ -1135,14 +1135,14 @@
               </div>
               <div>
                 <label for="polSecRotWebhookUrl">Fallback Webhook URL (optional, <code>https://</code>)</label>
-                <input id="polSecRotWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" />
+                <input id="polSecRotWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" oninput="clearDurationInputError(this)" />
               </div>
             </div>
             <div style="margin-top:0.75rem;">
               <label for="polSecRotWebhookSecret">Fallback Webhook Signing Secret (HMAC-SHA256, optional)<span id="polSecRotWebhookSecretBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
-              <input id="polSecRotWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" />
+              <input id="polSecRotWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" oninput="syncWebhookSecretClearState('polSecRotWebhookSecret', 'polSecRotClearSecret', 'secret')" />
               <label id="polSecRotClearSecretWrap" class="checkbox-item" style="display:none;margin-top:0.4rem;">
-                <input id="polSecRotClearSecret" type="checkbox" /> Clear stored fallback signing secret
+                <input id="polSecRotClearSecret" type="checkbox" onchange="syncWebhookSecretClearState('polSecRotWebhookSecret', 'polSecRotClearSecret', 'clear')" /> Clear stored fallback signing secret
               </label>
             </div>
 
@@ -1279,7 +1279,7 @@
                 </div>
                 <div class="field">
                   <label for="restHookTimeout">Timeout</label>
-                  <input id="restHookTimeout" type="text" data-duration-unit="ms" placeholder="5s"
+                  <input id="restHookTimeout" type="text" data-duration-unit="ms" data-duration-min="1" placeholder="5s"
                     title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms"
                     onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
                 </div>
@@ -1535,7 +1535,7 @@
       <div class="row-2">
         <div>
           <label for="rTokenTtl">Token TTL Override (optional)</label>
-          <input id="rTokenTtl" type="text" data-duration-unit="s" placeholder="Inherit tenant (e.g. 15m)"
+          <input id="rTokenTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="Inherit tenant (e.g. 15m)"
             title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
             onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
         </div>
@@ -1884,7 +1884,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>Client Secret Rotation</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('clientSecretRotationModal')">✕</button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close client secret rotation" onclick="closeModal('clientSecretRotationModal')">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.75rem;">Client: <strong id="csrClientId"></strong></p>
 
@@ -1917,12 +1917,12 @@
       </div>
 
       <label for="csrWebhookUrl" style="margin-top:0.75rem;">Rotation Webhook URL (<code>https://</code>, optional)</label>
-      <input id="csrWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" />
+      <input id="csrWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" oninput="clearDurationInputError(this)" />
 
       <label for="csrWebhookSecret" style="margin-top:0.75rem;">Webhook Signing Secret (HMAC-SHA256, optional)<span id="csrWebhookSecretBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
-      <input id="csrWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" />
+      <input id="csrWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" oninput="syncWebhookSecretClearState('csrWebhookSecret', 'csrClearWebhookSecret', 'secret')" />
       <label id="csrClearWebhookSecretWrap" class="checkbox-item" style="display:none;margin-top:0.4rem;">
-        <input id="csrClearWebhookSecret" type="checkbox" /> Clear stored webhook signing secret
+        <input id="csrClearWebhookSecret" type="checkbox" onchange="syncWebhookSecretClearState('csrWebhookSecret', 'csrClearWebhookSecret', 'clear')" /> Clear stored webhook signing secret
       </label>
 
       <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.9rem;">
@@ -2015,7 +2015,7 @@
         </div>
         <div class="field">
           <label for="apiTimeoutMs">Timeout</label>
-          <input id="apiTimeoutMs" type="text" data-duration-unit="ms" placeholder="5s"
+          <input id="apiTimeoutMs" type="text" data-duration-unit="ms" data-duration-min="1" placeholder="5s"
             title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms"
             onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
         </div>
@@ -2052,7 +2052,7 @@
         <div class="field"><label>Scopes (space-separated)</label><input id="apiCcScopes" type="text"
             placeholder="hooks:write" /></div>
         <div class="field"><label for="apiCcTtl">Token TTL</label><input id="apiCcTtl" type="text"
-            data-duration-unit="s" value="5m" placeholder="5m"
+            data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
             title="Unicode CLDR narrow duration (e.g. 5m, 15m, 1h) or raw seconds"
             onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" /></div>
       </div>

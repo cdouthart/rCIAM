@@ -142,10 +142,6 @@
         const rest = str.slice(cursor);
         const sepMatch = SEP_RE.exec(rest);
         const sep = sepMatch ? sepMatch[0] : "";
-        if (sep.includes(",") && !/,\s/.test(sep)) {
-          return { ok: false, error: `Invalid separator in duration "${str}".` };
-        }
-        // Reject multiple commas or trailing separators.
         if ((sep.match(/,/g) || []).length > 1) {
           return { ok: false, error: `Invalid separator in duration "${str}".` };
         }

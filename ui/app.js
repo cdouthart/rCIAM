@@ -49,6 +49,36 @@ function clearDurationInputError(el) {
   if (typeof el.setCustomValidity === "function") el.setCustomValidity("");
 }
 
+function syncWebhookSecretClearState(secretInputId, clearCheckboxId, source) {
+  const secretEl = document.getElementById(secretInputId);
+  const clearEl = document.getElementById(clearCheckboxId);
+  if (!secretEl || !clearEl) return;
+  if (source === "secret" && secretEl.value) {
+    clearEl.checked = false;
+  } else if (source === "clear" && clearEl.checked) {
+    secretEl.value = "";
+  }
+}
+
+function validateWebhookSecretRequiresUrl(urlInputId, secretInputId, label) {
+  const urlEl = document.getElementById(urlInputId);
+  const secretEl = document.getElementById(secretInputId);
+  const urlVal = (urlEl?.value || "").trim();
+  const secretVal = secretEl?.value || "";
+  if (secretVal && !urlVal) {
+    const msg = `${label} is required when setting a webhook signing secret.`;
+    if (urlEl) {
+      urlEl.setAttribute("aria-invalid", "true");
+      if (typeof urlEl.setCustomValidity === "function") urlEl.setCustomValidity(msg);
+      urlEl.focus();
+    }
+    toast(msg, true);
+    return false;
+  }
+  clearDurationInputError(urlEl);
+  return true;
+}
+
 function normalizeDurationInput(el) {
   if (!el) return;
   const raw = (el.value || "").trim();
@@ -57,9 +87,18 @@ function normalizeDurationInput(el) {
     return;
   }
   const unit = el.dataset.durationUnit || "s";
+  const opts = { allowEmpty: true };
+  if (el.dataset.durationMin !== undefined && el.dataset.durationMin !== "") {
+    const min = Number(el.dataset.durationMin);
+    if (Number.isFinite(min)) opts.min = min;
+  }
+  if (el.dataset.durationMax !== undefined && el.dataset.durationMax !== "") {
+    const max = Number(el.dataset.durationMax);
+    if (Number.isFinite(max)) opts.max = max;
+  }
   const res = unit === "ms"
-    ? parseDurationMs(raw, { allowEmpty: true })
-    : parseDurationSecs(raw, { allowEmpty: true });
+    ? parseDurationMs(raw, opts)
+    : parseDurationSecs(raw, opts);
   if (res.ok && res.value !== null) {
     el.value = unit === "ms" ? formatDurationMs(res.value) : formatDurationSecs(res.value);
     clearDurationInputError(el);
@@ -431,6 +470,8 @@ function closeModal(id) {
   if (id === "clientSecretRotationModal") {
     clearRotatedClientSecret();
     hideRotateClientSecretConfirm();
+    state.editingClientSecretRotationId = null;
+    state.activeClientSecretRotationStatus = null;
   }
   if (id === "idpDryRunModal") {
     stopIdpDryRunPolling();
@@ -977,8 +1018,9 @@ function renderClients() {
     } else if (canRotateSecret) {
       const effectivePolicy = c.effective_secret_rotation_policy || "manual";
       const scopeNote = c.secret_rotation_policy ? "override" : "tenant";
-      const nextDate = c.client_secret_expires_at
-        ? ` · next ${new Date(c.client_secret_expires_at).toLocaleDateString()}`
+      const expDate = c.client_secret_expires_at ? new Date(c.client_secret_expires_at) : null;
+      const nextDate = expDate && !Number.isNaN(expDate.getTime())
+        ? ` · next ${expDate.toLocaleDateString()}`
         : "";
       authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">Rotation: ${esc(formatSecretRotationPolicy(effectivePolicy))} (${scopeNote})${esc(nextDate)}</div>`;
     } else {
@@ -1471,6 +1513,7 @@ function populateClientSecretRotationModal(status) {
   document.getElementById("csrPolicy").value = status.policy || "";
   document.getElementById("csrAdminEmail").value = status.admin_email || "";
   document.getElementById("csrWebhookUrl").value = status.webhook_url || "";
+  clearDurationInputError(document.getElementById("csrWebhookUrl"));
   const secretEl = document.getElementById("csrWebhookSecret");
   secretEl.value = "";
   secretEl.placeholder = status.webhook_has_secret
@@ -1505,6 +1548,9 @@ async function openClientSecretRotationModal(clientId) {
 async function saveClientSecretRotation() {
   const id = state.editingClientSecretRotationId;
   if (!id) return;
+  if (!validateWebhookSecretRequiresUrl("csrWebhookUrl", "csrWebhookSecret", "Rotation webhook URL")) {
+    return;
+  }
   const saveBtn = document.getElementById("csrSaveBtn");
   saveBtn.disabled = true;
   saveBtn.textContent = "Saving...";
@@ -1609,10 +1655,14 @@ async function confirmRotateClientSecret() {
     ];
     document.getElementById("csrRotatedSecretMeta").textContent = parts.join(" · ");
     document.getElementById("csrRotatedSecretBox").style.display = "block";
-    const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
-    populateClientSecretRotationModal(refreshed);
-    await refreshAll();
     toast("Client secret rotated. Copy the new secret now.");
+    try {
+      const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
+      populateClientSecretRotationModal(refreshed);
+      await refreshAll();
+    } catch (refreshErr) {
+      showError(refreshErr);
+    }
   } catch (err) {
     showError(err);
   } finally {
@@ -1836,6 +1886,7 @@ function renderPolicy() {
   setDurationField("polSecRotGrace", csr.grace_period_secs ?? 86400);
   document.getElementById("polSecRotAdminEmail").value = csr.default_admin_email || "";
   document.getElementById("polSecRotWebhookUrl").value = csr.default_webhook_url || "";
+  clearDurationInputError(document.getElementById("polSecRotWebhookUrl"));
   const csrSecretInput = document.getElementById("polSecRotWebhookSecret");
   csrSecretInput.value = "";
   csrSecretInput.placeholder = csr.default_webhook_has_secret
@@ -3907,6 +3958,9 @@ function openTokenPolicyReview() {
   if (!parTtl.ok) return;
   const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
   if (!secRotGrace.ok) return;
+  if (!validateWebhookSecretRequiresUrl("polSecRotWebhookUrl", "polSecRotWebhookSecret", "Fallback webhook URL")) {
+    return;
+  }
 
   const summary = [
     ["Access token TTL", formatDurationSecs(accessTtl.value)],
@@ -4009,6 +4063,9 @@ async function saveTenantPolicy(successMessage = "Tenant settings updated.") {
   if (!regRateWindow.ok) return false;
   const regBotMinSecs = readDurationField("polRegBotMinSecs", { min: 0, defaultValue: 0, label: "Min Form Submit Time" });
   if (!regBotMinSecs.ok) return false;
+  if (!validateWebhookSecretRequiresUrl("polSecRotWebhookUrl", "polSecRotWebhookSecret", "Fallback webhook URL")) {
+    return false;
+  }
 
   const secRotWebhookUrl = document.getElementById("polSecRotWebhookUrl").value.trim() || null;
   const secRotWebhookSecretInput = document.getElementById("polSecRotWebhookSecret").value;

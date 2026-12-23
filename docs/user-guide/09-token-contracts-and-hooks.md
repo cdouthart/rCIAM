@@ -35,7 +35,7 @@ Click **+ Add API Connection** (or **Edit** on an existing connection) to config
 
 ![External API Connection Modal](assets/09-api-connection-modal.png)
 
-- **Connection Name**, **Base URL**, and **Timeout (ms)**.
+- **Connection Name**, **Base URL**, and **Timeout** (CLDR narrow duration like `5s` or `500ms`, or raw milliseconds).
 - **Authentication Type**:
   - `None`
   - `Basic Auth` (Username & Password)
@@ -44,7 +44,7 @@ Click **+ Add API Connection** (or **Edit** on an existing connection) to config
 
 ### Hook Stages (`pre_auth`, `post_auth`, `pre_token_issue`)
 Select a stage tab to configure:
-1. **Optional External REST Webhook** (runs before the JS hook): Endpoint URL or relative path, External API Connection, Timeout (ms), and `Fail open on network/5xx error`.
+1. **Optional External REST Webhook** (runs before the JS hook): Endpoint URL or relative path, External API Connection, Timeout (CLDR narrow duration like `5s` or `500ms`, or raw milliseconds), and `Fail open on network/5xx error`.
 2. **JavaScript Hook (QuickJS)**: Mutate `ctx.access_token_claims`, `ctx.id_token_claims`, `ctx.groups`, or set `ctx.denied_reason = "..."`. Use `Insert Starter Template` for scaffolding and `rciam.api.get/post` or `rciam.http.request` examples.
 
 Click **Save All Hooks** to persist changes across all stages.

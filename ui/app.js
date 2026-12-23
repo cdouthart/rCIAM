@@ -8,6 +8,84 @@ const ALL_GRANTS = [
   "urn:ietf:params:oauth:grant-type:saml2-bearer",
 ];
 
+const SECRET_ROTATION_POLICY_LABELS = {
+  manual: "Manual only",
+  "30_days": "Every 30 days",
+  "60_days": "Every 60 days",
+  "90_days": "Every 90 days",
+  "180_days": "Every 180 days",
+  "365_days": "Every 365 days",
+};
+
+function formatSecretRotationPolicy(policy) {
+  return SECRET_ROTATION_POLICY_LABELS[policy] || policy || "Manual only";
+}
+
+function supportsClientSecretRotation(client) {
+  return (
+    client?.kind === "confidential" &&
+    (client.auth_method === "client_secret_basic" || client.auth_method === "client_secret_post")
+  );
+}
+
+function formatIsoTimestampText(iso, fallback = "—") {
+  if (!iso) return fallback;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+}
+
+function updateInheritPolicyOptionLabel(selectId) {
+  const select = document.getElementById(selectId);
+  if (!select) return;
+  const inheritOption = select.querySelector('option[value=""]');
+  if (!inheritOption) return;
+  const tenantPolicy = state.settings?.client_secret_rotation?.policy || "manual";
+  inheritOption.textContent = `Inherit tenant default (${formatSecretRotationPolicy(tenantPolicy)})`;
+}
+
+function clearDurationInputError(el) {
+  if (!el) return;
+  el.removeAttribute("aria-invalid");
+  if (typeof el.setCustomValidity === "function") el.setCustomValidity("");
+}
+
+function normalizeDurationInput(el) {
+  if (!el) return;
+  const raw = (el.value || "").trim();
+  if (!raw) {
+    clearDurationInputError(el);
+    return;
+  }
+  const unit = el.dataset.durationUnit || "s";
+  const res = unit === "ms"
+    ? parseDurationMs(raw, { allowEmpty: true })
+    : parseDurationSecs(raw, { allowEmpty: true });
+  if (res.ok && res.value !== null) {
+    el.value = unit === "ms" ? formatDurationMs(res.value) : formatDurationSecs(res.value);
+    clearDurationInputError(el);
+  } else if (!res.ok) {
+    el.setAttribute("aria-invalid", "true");
+    if (typeof el.setCustomValidity === "function") el.setCustomValidity(res.error);
+  }
+}
+
+function readDurationField(id, options = {}) {
+  const el = document.getElementById(id);
+  const { unit = "s", ...rest } = options;
+  const raw = el ? el.value : "";
+  const res = unit === "ms" ? parseDurationMs(raw, rest) : parseDurationSecs(raw, rest);
+  if (!res.ok) {
+    if (el) {
+      el.setAttribute("aria-invalid", "true");
+      if (typeof el.setCustomValidity === "function") el.setCustomValidity(res.error);
+    }
+    toast(res.error, true);
+    return { ok: false, error: res.error };
+  }
+  clearDurationInputError(el);
+  return { ok: true, value: res.value };
+}
+
 const state = {
   consoleMode: "global",
   routeTenant: null,
@@ -57,6 +135,9 @@ const state = {
   idpDryRunPopupBlocked: false,
   idpDryRunPollInFlight: false,
   idpDryRunImmediateRepoll: false,
+  editingClientSecretRotationId: null,
+  activeClientSecretRotationStatus: null,
+  lastRotatedClientSecret: null,
 };
 
 let toastTimer = null;
@@ -347,6 +428,10 @@ function closeModal(id) {
   if (id === "clientModal") {
     clearGeneratedClientKey();
   }
+  if (id === "clientSecretRotationModal") {
+    clearRotatedClientSecret();
+    hideRotateClientSecretConfirm();
+  }
   if (id === "idpDryRunModal") {
     stopIdpDryRunPolling();
   }
@@ -452,6 +537,9 @@ function openClientModal(existing = null) {
   document.getElementById("cSecret").placeholder = existing
     ? "Leave blank to keep existing secret"
     : "Optional";
+  updateInheritPolicyOptionLabel("cSecretRotationPolicy");
+  document.getElementById("cSecretRotationPolicy").value = existing?.secret_rotation_policy || "";
+  document.getElementById("cAdminEmail").value = existing?.admin_email || "";
   document.getElementById("cJwksUri").value = existing?.jwks_uri || "";
   document.getElementById("cJwks").value = existing?.jwks ? JSON.stringify(existing.jwks, null, 2) : "";
   renderClientJwksList();
@@ -866,7 +954,7 @@ function renderTenants() {
       <td>${caps.join(" ") || "-"}</td>
       <td><code>${Object.keys(s.attributes || {}).length ? JSON.stringify(s.attributes) : "-"}</code></td>
       <td><span class="badge ${t.enabled ? "badge-green" : "badge-slate"}">${t.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td>${s.access_token_ttl_secs ?? 900}s</td>
+      <td>${formatDurationSecs(s.access_token_ttl_secs ?? 900)}</td>
       <td style="white-space:nowrap;">
         <button class="btn btn-secondary btn-sm" onclick="editTenant('${t.slug}')">Edit</button>
         <button class="btn btn-secondary btn-sm" onclick="exportConfig('yaml', '${t.slug}')">YAML</button>
@@ -882,9 +970,20 @@ function renderClients() {
   const rows = state.clients.filter((c) => c.id.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
   document.getElementById("clientsTable").innerHTML = rows.map((c) => {
     const keyCount = c.jwks?.keys?.length || 0;
-    const authDetail = c.auth_method === "private_key_jwt"
-      ? `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`
-      : `<code>${c.auth_method}</code>`;
+    const canRotateSecret = supportsClientSecretRotation(c);
+    let authDetail;
+    if (c.auth_method === "private_key_jwt") {
+      authDetail = `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
+    } else if (canRotateSecret) {
+      const effectivePolicy = c.effective_secret_rotation_policy || "manual";
+      const scopeNote = c.secret_rotation_policy ? "override" : "tenant";
+      const nextDate = c.client_secret_expires_at
+        ? ` · next ${new Date(c.client_secret_expires_at).toLocaleDateString()}`
+        : "";
+      authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">Rotation: ${esc(formatSecretRotationPolicy(effectivePolicy))} (${scopeNote})${esc(nextDate)}</div>`;
+    } else {
+      authDetail = `<code>${esc(c.auth_method)}</code>`;
+    }
     const resPol = c.resource_policy || { mode: "inherit_tenant_default", rules: [] };
     const modeLabel = (resPol.mode || "inherit_tenant_default").replace(/_/g, " ");
     const rulesHtml = (resPol.rules || []).length
@@ -908,6 +1007,9 @@ function renderClients() {
     const accessBtn = supportsUserAssignments
       ? `<button class="btn btn-secondary btn-sm" onclick="openClientAssignmentsModal('${esc(c.id)}')">Access</button>`
       : "";
+    const rotationBtn = canRotateSecret
+      ? `<button class="btn btn-secondary btn-sm" onclick="openClientSecretRotationModal('${esc(c.id)}')">Secret Rotation</button>`
+      : "";
     return `
     <tr>
       <td><code>${esc(c.id)}</code></td>
@@ -920,7 +1022,7 @@ function renderClients() {
       <td>${resources}</td>
       <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
       <td>${flags.join(" ")}</td>
-      <td class="actions-col">${accessBtn}<button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
+      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
     </tr>
   `;
   }).join("");
@@ -1347,6 +1449,194 @@ async function submitClientAssignments() {
   toast("Client access assignments updated.");
 }
 
+function populateClientSecretRotationModal(status) {
+  state.activeClientSecretRotationStatus = status;
+  document.getElementById("csrClientId").textContent = status.client_id;
+  document.getElementById("csrEffectivePolicy").textContent =
+    `${formatSecretRotationPolicy(status.effective_policy)} (${status.policy ? "client override" : "inherited from tenant"})`;
+  const effectiveEmail = status.effective_admin_email;
+  document.getElementById("csrEffectiveAdminEmail").textContent = effectiveEmail
+    ? `${effectiveEmail}${status.admin_email ? "" : " (inherited from tenant)"}`
+    : "None configured";
+  document.getElementById("csrLastRotated").textContent = formatIsoTimestampText(status.client_secret_rotated_at);
+  document.getElementById("csrNextRotation").textContent = status.next_rotation_at
+    ? formatIsoTimestampText(status.next_rotation_at)
+    : "Manual / not scheduled";
+  document.getElementById("csrPrevSecretExpires").textContent = status.previous_secret_expires_at
+    ? formatIsoTimestampText(status.previous_secret_expires_at)
+    : "No active grace period";
+  document.getElementById("csrNotifiedAt").textContent = formatIsoTimestampText(status.rotation_notified_at);
+
+  updateInheritPolicyOptionLabel("csrPolicy");
+  document.getElementById("csrPolicy").value = status.policy || "";
+  document.getElementById("csrAdminEmail").value = status.admin_email || "";
+  document.getElementById("csrWebhookUrl").value = status.webhook_url || "";
+  const secretEl = document.getElementById("csrWebhookSecret");
+  secretEl.value = "";
+  secretEl.placeholder = status.webhook_has_secret
+    ? "Configured (leave blank to keep existing)"
+    : "Optional HMAC-SHA256 signing secret";
+  document.getElementById("csrWebhookSecretBadge").style.display = status.webhook_has_secret ? "inline-block" : "none";
+  document.getElementById("csrClearWebhookSecretWrap").style.display = status.webhook_has_secret ? "flex" : "none";
+  document.getElementById("csrClearWebhookSecret").checked = false;
+  document.getElementById("csrDeleteWebhookBtn").style.display = status.webhook_url ? "inline-block" : "none";
+
+  const graceSecs = state.settings?.client_secret_rotation?.grace_period_secs ?? 86400;
+  const graceDesc = graceSecs === 0
+    ? "0s (previous secret is invalidated immediately)"
+    : `${formatDuration(graceSecs)} (previous secret remains valid during the grace period)`;
+  document.getElementById("csrRotateDescription").textContent =
+    `Generate a new client secret immediately and notify any configured admin email and webhook. Tenant grace period: ${graceDesc}.`;
+}
+
+async function openClientSecretRotationModal(clientId) {
+  state.editingClientSecretRotationId = clientId;
+  clearRotatedClientSecret();
+  hideRotateClientSecretConfirm();
+  try {
+    const status = await api(`/clients/${encodeURIComponent(clientId)}/secret-rotation`);
+    populateClientSecretRotationModal(status);
+    openModal("clientSecretRotationModal");
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function saveClientSecretRotation() {
+  const id = state.editingClientSecretRotationId;
+  if (!id) return;
+  const saveBtn = document.getElementById("csrSaveBtn");
+  saveBtn.disabled = true;
+  saveBtn.textContent = "Saving...";
+  try {
+    const policyVal = document.getElementById("csrPolicy").value;
+    const adminEmail = document.getElementById("csrAdminEmail").value.trim();
+    const webhookUrl = document.getElementById("csrWebhookUrl").value.trim();
+    const webhookSecret = document.getElementById("csrWebhookSecret").value;
+    const clearWebhookSecret = document.getElementById("csrClearWebhookSecret").checked;
+    const payload = {
+      policy: policyVal || null,
+      admin_email: adminEmail || null,
+      webhook_url: webhookUrl || null,
+    };
+    if (webhookSecret) {
+      payload.webhook_secret = webhookSecret;
+    } else if (clearWebhookSecret) {
+      payload.webhook_secret = null;
+    }
+    const updated = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    populateClientSecretRotationModal(updated);
+    await refreshAll();
+    toast("Client secret rotation settings updated.");
+  } catch (err) {
+    showError(err);
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Save Rotation Config";
+  }
+}
+
+async function deleteClientSecretWebhook() {
+  const id = state.editingClientSecretRotationId;
+  if (!id) return;
+  const btn = document.getElementById("csrDeleteWebhookBtn");
+  btn.disabled = true;
+  btn.textContent = "Unregistering...";
+  try {
+    await api(`/clients/${encodeURIComponent(id)}/secret-rotation/webhook`, {
+      method: "DELETE",
+    });
+    const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
+    populateClientSecretRotationModal(refreshed);
+    await refreshAll();
+    toast("Rotation webhook unregistered.");
+  } catch (err) {
+    showError(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Unregister Webhook";
+  }
+}
+
+function showRotateClientSecretConfirm() {
+  document.getElementById("csrRotateConfirmBox").style.display = "block";
+  document.getElementById("csrStartRotateBtn").style.display = "none";
+}
+
+function hideRotateClientSecretConfirm() {
+  const box = document.getElementById("csrRotateConfirmBox");
+  const btn = document.getElementById("csrStartRotateBtn");
+  if (box) box.style.display = "none";
+  if (btn) btn.style.display = "inline-block";
+}
+
+function clearRotatedClientSecret() {
+  state.lastRotatedClientSecret = null;
+  const valEl = document.getElementById("csrNewSecretValue");
+  const metaEl = document.getElementById("csrRotatedSecretMeta");
+  const boxEl = document.getElementById("csrRotatedSecretBox");
+  if (valEl) valEl.value = "";
+  if (metaEl) metaEl.textContent = "";
+  if (boxEl) boxEl.style.display = "none";
+}
+
+async function confirmRotateClientSecret() {
+  const id = state.editingClientSecretRotationId;
+  if (!id) return;
+  const btn = document.getElementById("csrConfirmRotateBtn");
+  btn.disabled = true;
+  btn.textContent = "Rotating...";
+  try {
+    const res = await api(`/clients/${encodeURIComponent(id)}/rotate-secret`, {
+      method: "POST",
+    });
+    hideRotateClientSecretConfirm();
+    state.lastRotatedClientSecret = res.client_secret;
+    document.getElementById("csrNewSecretValue").value = res.client_secret;
+    const parts = [
+      `Rotated at: ${formatIsoTimestampText(res.rotated_at)}`,
+      res.previous_secret_expires_at
+        ? `Previous secret expires: ${formatIsoTimestampText(res.previous_secret_expires_at)}`
+        : "Previous secret invalidated immediately",
+      res.next_rotation_at
+        ? `Next rotation: ${formatIsoTimestampText(res.next_rotation_at)}`
+        : "Next rotation: manual",
+      `Email notified: ${res.email_notified ? "Yes" : "No"}`,
+      `Webhook dispatched: ${res.webhook_dispatched ? "Yes" : "No"}`,
+    ];
+    document.getElementById("csrRotatedSecretMeta").textContent = parts.join(" · ");
+    document.getElementById("csrRotatedSecretBox").style.display = "block";
+    const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
+    populateClientSecretRotationModal(refreshed);
+    await refreshAll();
+    toast("Client secret rotated. Copy the new secret now.");
+  } catch (err) {
+    showError(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Confirm Rotation";
+  }
+}
+
+async function copyRotatedClientSecret() {
+  const secret = state.lastRotatedClientSecret;
+  if (!secret) {
+    toast("No rotated client secret available.", true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(secret);
+    toast("Client secret copied to clipboard.");
+  } catch {
+    const el = document.getElementById("csrNewSecretValue");
+    el.select();
+    toast("Select and copy the client secret above.", true);
+  }
+}
+
 function formatSessionTs(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -1363,8 +1653,8 @@ function renderSessions() {
   if (summaryEl && state.settings) {
     const sp = state.settings.session_policy || {};
     const maxTtl = sp.max_ttl_secs ?? 43200;
-    const idle = sp.inactivity_timeout_secs ? `${sp.inactivity_timeout_secs}s` : "Disabled";
-    summaryEl.innerHTML = `Max TTL: <strong>${maxTtl}s</strong> (${(maxTtl / 3600).toFixed(1)}h) &nbsp;|&nbsp; Inactivity Timeout: <strong>${idle}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${state.sessions.length}</strong>`;
+    const idle = sp.inactivity_timeout_secs ? formatDurationSecs(sp.inactivity_timeout_secs) : "Disabled";
+    summaryEl.innerHTML = `Max TTL: <strong>${formatDurationSecs(maxTtl)}</strong> &nbsp;|&nbsp; Inactivity Timeout: <strong>${idle}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${state.sessions.length}</strong>`;
   }
   const tbody = document.getElementById("sessionsTable");
   if (!tbody) return;
@@ -1404,7 +1694,7 @@ async function extendSession(sessionId) {
     method: "POST",
     body: JSON.stringify({ extend_by_secs: secs }),
   });
-  toast(`Session extended by ${secs}s.`);
+  toast(`Session extended by ${formatDurationSecs(secs)}.`);
   await loadSessions();
 }
 
@@ -1484,13 +1774,21 @@ function renderIdps() {
 
 function renderPolicy() {
   if (!state.settings) return;
-  document.getElementById("polAccessTtl").value = state.settings.access_token_ttl_secs;
-  document.getElementById("polIdTtl").value = state.settings.id_token_ttl_secs;
-  document.getElementById("polRefreshTtl").value = state.settings.refresh_token_ttl_secs;
-  document.getElementById("polKeyGrace").value = state.settings.key_grace_period_secs ?? 86400;
+  const setDurationField = (id, value, unit = "s") => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.value = value === null || value === undefined
+      ? ""
+      : (unit === "ms" ? formatDurationMs(value) : formatDurationSecs(value));
+    clearDurationInputError(el);
+  };
+  setDurationField("polAccessTtl", state.settings.access_token_ttl_secs ?? 900);
+  setDurationField("polIdTtl", state.settings.id_token_ttl_secs ?? 900);
+  setDurationField("polRefreshTtl", state.settings.refresh_token_ttl_secs ?? 86400 * 30);
+  setDurationField("polKeyGrace", state.settings.key_grace_period_secs ?? 86400);
   const sp = state.settings.session_policy || {};
-  document.getElementById("polSessionMaxTtl").value = sp.max_ttl_secs ?? 43200;
-  document.getElementById("polSessionInactivity").value = sp.inactivity_timeout_secs ?? "";
+  setDurationField("polSessionMaxTtl", sp.max_ttl_secs ?? 43200);
+  setDurationField("polSessionInactivity", sp.inactivity_timeout_secs ?? null);
   document.getElementById("polRequirePkce").checked = state.settings.require_pkce_for_public_clients;
   document.getElementById("polGroupsAccess").checked = state.settings.include_groups_in_access_token ?? true;
   document.getElementById("polGroupsId").checked = state.settings.include_groups_in_id_token ?? true;
@@ -1516,7 +1814,7 @@ function renderPolicy() {
   document.getElementById("polTeAllowImpersonation").checked = te.allow_impersonation ?? false;
   document.getElementById("polTeRequireActorToken").checked = te.require_actor_token ?? false;
   document.getElementById("polTeMaxDepth").value = te.max_delegation_depth ?? 3;
-  document.getElementById("polTeMaxTtl").value = te.max_ttl_secs ?? 300;
+  setDurationField("polTeMaxTtl", te.max_ttl_secs ?? 300);
   document.getElementById("polTeBlockedScopes").value =
     (te.blocked_scopes || ["rciam:admin", "rciam:admin:global", "offline_access"]).join(" ");
   document.getElementById("polTeAllowedAudiences").value = (te.allowed_audiences || []).join(", ");
@@ -1525,13 +1823,28 @@ function renderPolicy() {
   document.getElementById("polDpopEnabled").checked = dpop.enabled ?? true;
   document.getElementById("polDpopRequirePublic").checked = dpop.require_dpop_for_public_clients ?? false;
   document.getElementById("polDpopRequireNonce").checked = dpop.require_nonce ?? false;
-  document.getElementById("polDpopMaxAge").value = dpop.proof_max_age_secs ?? 60;
+  setDurationField("polDpopMaxAge", dpop.proof_max_age_secs ?? 60);
   document.getElementById("polDpopAlgs").value = (dpop.allowed_algs || ["ES256", "ES384", "EdDSA", "RS256"]).join(" ");
 
   const par = state.settings.par || {};
   document.getElementById("polParEnabled").checked = par.enabled ?? true;
   document.getElementById("polParRequire").checked = par.require_pushed_authorization_requests ?? false;
-  document.getElementById("polParTtl").value = par.request_uri_ttl_secs ?? 90;
+  setDurationField("polParTtl", par.request_uri_ttl_secs ?? 90);
+
+  const csr = state.settings.client_secret_rotation || {};
+  document.getElementById("polSecRotPolicy").value = csr.policy || "manual";
+  setDurationField("polSecRotGrace", csr.grace_period_secs ?? 86400);
+  document.getElementById("polSecRotAdminEmail").value = csr.default_admin_email || "";
+  document.getElementById("polSecRotWebhookUrl").value = csr.default_webhook_url || "";
+  const csrSecretInput = document.getElementById("polSecRotWebhookSecret");
+  csrSecretInput.value = "";
+  csrSecretInput.placeholder = csr.default_webhook_has_secret
+    ? "Configured (leave blank to keep existing)"
+    : "Optional HMAC-SHA256 signing secret";
+  document.getElementById("polSecRotWebhookSecretBadge").style.display = csr.default_webhook_has_secret ? "inline-block" : "none";
+  document.getElementById("polSecRotClearSecretWrap").style.display = csr.default_webhook_has_secret ? "flex" : "none";
+  document.getElementById("polSecRotClearSecret").checked = false;
+
   const resPolicy = state.settings.resource_policy || {};
   document.getElementById("polResRequireRegistered").checked = resPolicy.require_registered_resources ?? true;
   document.getElementById("polResDefaultAccess").value = resPolicy.default_client_access || "deny_by_default";
@@ -1563,9 +1876,9 @@ function renderPolicy() {
   document.getElementById("polRegAllowedCidrs").value = (reg.allowed_ip_cidrs || []).join(", ");
   document.getElementById("polRegBlockedCidrs").value = (reg.blocked_ip_cidrs || []).join(", ");
   document.getElementById("polRegDefaultGroups").value = (reg.default_groups || []).join(", ");
-  document.getElementById("polRegVerifTtl").value = reg.verification_token_ttl_secs ?? 86400;
+  setDurationField("polRegVerifTtl", reg.verification_token_ttl_secs ?? 86400);
   document.getElementById("polRegRateMax").value = reg.rate_limit_max_requests ?? 10;
-  document.getElementById("polRegRateWindow").value = reg.rate_limit_window_secs ?? 300;
+  setDurationField("polRegRateWindow", reg.rate_limit_window_secs ?? 300);
   const regCap = reg.captcha || {};
   document.getElementById("polRegCaptchaEnabled").checked = regCap.enabled ?? false;
   document.getElementById("polRegCaptchaProvider").value = regCap.provider || "builtin";
@@ -1573,7 +1886,7 @@ function renderPolicy() {
   document.getElementById("polRegCaptchaSecretKey").value = regCap.secret_key || "";
   const regBot = reg.bot_detection || {};
   document.getElementById("polRegBotHoneypot").checked = regBot.honeypot_enabled ?? true;
-  document.getElementById("polRegBotMinSecs").value = regBot.min_submit_secs ?? 2;
+  setDurationField("polRegBotMinSecs", regBot.min_submit_secs ?? 2);
   document.getElementById("polRegBotUa").checked = regBot.block_suspicious_user_agents ?? true;
 
   const pw = state.settings.password_policy || {};
@@ -1899,21 +2212,34 @@ function captureCurrentHookStage() {
   state.hooks[stage] = document.getElementById("hookEditor").value;
   const restUrl = (document.getElementById("restHookUrl").value || "").trim();
   const restApi = document.getElementById("restHookApi").value || null;
-  const restTimeoutRaw = document.getElementById("restHookTimeout").value;
+  let restTimeoutMs = null;
+  if (restUrl) {
+    const timeoutRes = readDurationField("restHookTimeout", {
+      unit: "ms",
+      min: 1,
+      allowEmpty: true,
+      label: "REST webhook timeout",
+    });
+    if (!timeoutRes.ok) return false;
+    restTimeoutMs = timeoutRes.value;
+  } else {
+    clearDurationInputError(document.getElementById("restHookTimeout"));
+  }
   const restFailOpen = document.getElementById("restHookFailOpen").checked;
   state.hooks[`${stage}_rest`] = restUrl
     ? {
       url: restUrl,
       api_name: restApi,
-      timeout_ms: restTimeoutRaw ? Number(restTimeoutRaw) : null,
+      timeout_ms: restTimeoutMs,
       fail_open: restFailOpen,
     }
     : null;
+  return true;
 }
 
 function selectHookStage(stage, capturePrev = true) {
-  if (capturePrev) {
-    captureCurrentHookStage();
+  if (capturePrev && !captureCurrentHookStage()) {
+    return;
   }
   state.activeHookStage = stage;
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.stage === stage));
@@ -1922,7 +2248,9 @@ function selectHookStage(stage, capturePrev = true) {
   const rest = state.hooks[`${stage}_rest`] || null;
   document.getElementById("restHookUrl").value = rest?.url || "";
   document.getElementById("restHookApi").value = rest?.api_name || "";
-  document.getElementById("restHookTimeout").value = rest?.timeout_ms ?? "";
+  const restTimeoutEl = document.getElementById("restHookTimeout");
+  restTimeoutEl.value = rest?.timeout_ms != null ? formatDurationMs(rest.timeout_ms) : "";
+  clearDurationInputError(restTimeoutEl);
   document.getElementById("restHookFailOpen").checked = Boolean(rest?.fail_open);
 }
 
@@ -1937,7 +2265,7 @@ function renderExternalApis() {
         <td><strong>${a.name}</strong></td>
         <td><code>${a.base_url}</code></td>
         <td><span class="badge badge-slate">${a.auth?.type || "none"}</span></td>
-        <td>${a.timeout_ms ?? 5000}</td>
+        <td>${formatDurationMs(a.timeout_ms ?? 5000)}</td>
         <td>
           <button class="btn btn-secondary btn-sm" onclick="openApiModal('${a.name}')">Edit</button>
           <button class="btn btn-secondary btn-sm" onclick="deleteExternalApi('${a.name}')">Delete</button>
@@ -1967,7 +2295,9 @@ function openApiModal(name = null) {
   document.getElementById("apiName").value = existing?.name || "";
   document.getElementById("apiName").disabled = Boolean(existing);
   document.getElementById("apiBaseUrl").value = existing?.base_url || "";
-  document.getElementById("apiTimeoutMs").value = existing?.timeout_ms ?? 5000;
+  const apiTimeoutEl = document.getElementById("apiTimeoutMs");
+  apiTimeoutEl.value = formatDurationMs(existing?.timeout_ms ?? 5000);
+  clearDurationInputError(apiTimeoutEl);
 
   const auth = existing?.auth || { type: "none" };
   document.getElementById("apiAuthType").value = auth.type || "none";
@@ -1979,7 +2309,9 @@ function openApiModal(name = null) {
   document.getElementById("apiCcClientId").value = auth.client_id || "rciam-hook-client";
   document.getElementById("apiCcAud").value = auth.audience || "";
   document.getElementById("apiCcScopes").value = (auth.scopes || []).join(" ");
-  document.getElementById("apiCcTtl").value = auth.ttl_secs ?? 300;
+  const apiCcTtlEl = document.getElementById("apiCcTtl");
+  apiCcTtlEl.value = formatDurationSecs(auth.ttl_secs ?? 300);
+  clearDurationInputError(apiCcTtlEl);
   toggleApiAuthFields();
   openModal("apiModal");
 }
@@ -1987,8 +2319,15 @@ function openApiModal(name = null) {
 async function submitExternalApi() {
   const name = document.getElementById("apiName").value.trim();
   const base_url = document.getElementById("apiBaseUrl").value.trim();
-  const timeoutRaw = document.getElementById("apiTimeoutMs").value;
   if (!name || !base_url) { toast("Name and Base URL are required."); return; }
+
+  const timeoutRes = readDurationField("apiTimeoutMs", {
+    unit: "ms",
+    min: 1,
+    allowEmpty: true,
+    label: "API timeout",
+  });
+  if (!timeoutRes.ok) return;
 
   const authType = document.getElementById("apiAuthType").value;
   let auth = { type: "none" };
@@ -2006,20 +2345,27 @@ async function submitExternalApi() {
       api_key: document.getElementById("apiKeyValue").value,
     };
   } else if (authType === "client_credentials") {
+    const ccTtlRes = readDurationField("apiCcTtl", {
+      unit: "s",
+      min: 1,
+      defaultValue: 300,
+      label: "Client credentials Token TTL",
+    });
+    if (!ccTtlRes.ok) return;
     const scopes = document.getElementById("apiCcScopes").value.split(/\s+/).filter(Boolean);
     auth = {
       type: "client_credentials",
       client_id: document.getElementById("apiCcClientId").value.trim() || "rciam-hook-client",
       audience: document.getElementById("apiCcAud").value.trim() || null,
       scopes,
-      ttl_secs: Number(document.getElementById("apiCcTtl").value) || 300,
+      ttl_secs: ccTtlRes.value,
     };
   }
 
   const entry = {
     name,
     base_url,
-    timeout_ms: timeoutRaw ? Number(timeoutRaw) : null,
+    timeout_ms: timeoutRes.value,
     auth,
   };
   const apis = [...(state.settings.external_apis || [])];
@@ -2075,10 +2421,7 @@ async function rotateActiveKey() {
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return "the configured grace period";
-  if (seconds < 60) return `${seconds} seconds`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} minutes`;
-  if (seconds % 86400 === 0) return `${seconds / 86400} days`;
-  return `${Math.floor(seconds / 3600)} hours`;
+  return formatDurationSecs(seconds);
 }
 
 async function confirmKeyRotation() {
@@ -2524,32 +2867,37 @@ async function submitClient() {
     }
     jwksUri = document.getElementById("cJwksUri").value.trim() || null;
   }
+  const payload = {
+    id: document.getElementById("cId").value.trim(),
+    name: document.getElementById("cName").value.trim(),
+    kind: document.getElementById("cKind").value,
+    auth_method: authMethod,
+    secret,
+    jwks,
+    jwks_uri: jwksUri,
+    redirect_uris: redirects,
+    allowed_grants: getCheckedGrants("cGrantsGrid"),
+    allowed_scopes: document.getElementById("cScopes").value.trim(),
+    resource_policy: collectClientResourcePolicy(),
+    token_contract: document.getElementById("cTokenContract").value,
+    auth_flow_slug: document.getElementById("cAuthFlowSlug").value,
+    consent_required: document.getElementById("cConsentRequired").checked,
+    dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
+    enabled: document.getElementById("cEnabled").checked,
+    obo_policy: {
+      allow_impersonation: parseOptionalBool(document.getElementById("cOboAllowImpersonation").value),
+      require_actor_token: parseOptionalBool(document.getElementById("cOboRequireActorToken").value),
+      allowed_subject_clients: document.getElementById("cOboSubjectClients").value.split(",").map((s) => s.trim()).filter(Boolean),
+      allowed_audiences: document.getElementById("cOboAllowedAudiences").value.split(",").map((s) => s.trim()).filter(Boolean),
+    },
+  };
+  if (isSecret) {
+    payload.secret_rotation_policy = document.getElementById("cSecretRotationPolicy").value || null;
+    payload.admin_email = document.getElementById("cAdminEmail").value.trim();
+  }
   await api("/clients", {
     method: "POST",
-    body: JSON.stringify({
-      id: document.getElementById("cId").value.trim(),
-      name: document.getElementById("cName").value.trim(),
-      kind: document.getElementById("cKind").value,
-      auth_method: authMethod,
-      secret,
-      jwks,
-      jwks_uri: jwksUri,
-      redirect_uris: redirects,
-      allowed_grants: getCheckedGrants("cGrantsGrid"),
-      allowed_scopes: document.getElementById("cScopes").value.trim(),
-      resource_policy: collectClientResourcePolicy(),
-      token_contract: document.getElementById("cTokenContract").value,
-      auth_flow_slug: document.getElementById("cAuthFlowSlug").value,
-      consent_required: document.getElementById("cConsentRequired").checked,
-      dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
-      enabled: document.getElementById("cEnabled").checked,
-      obo_policy: {
-        allow_impersonation: parseOptionalBool(document.getElementById("cOboAllowImpersonation").value),
-        require_actor_token: parseOptionalBool(document.getElementById("cOboRequireActorToken").value),
-        allowed_subject_clients: document.getElementById("cOboSubjectClients").value.split(",").map((s) => s.trim()).filter(Boolean),
-        allowed_audiences: document.getElementById("cOboAllowedAudiences").value.split(",").map((s) => s.trim()).filter(Boolean),
-      },
-    }),
+    body: JSON.stringify(payload),
   });
   closeModal("clientModal");
   toast("Client saved.");
@@ -3539,11 +3887,36 @@ function openTokenPolicyReview() {
     }
   }
 
+  const accessTtl = readDurationField("polAccessTtl", { min: 1, label: "Access Token TTL" });
+  if (!accessTtl.ok) return;
+  const idTtl = readDurationField("polIdTtl", { min: 1, label: "ID Token TTL" });
+  if (!idTtl.ok) return;
+  const refreshTtl = readDurationField("polRefreshTtl", { min: 1, label: "Refresh Token TTL" });
+  if (!refreshTtl.ok) return;
+  const keyGrace = readDurationField("polKeyGrace", { min: 0, label: "Deactivated Key JWKS Grace" });
+  if (!keyGrace.ok) return;
+  const sessionMaxTtl = readDurationField("polSessionMaxTtl", { min: 60, defaultValue: 43200, label: "Session Max TTL" });
+  if (!sessionMaxTtl.ok) return;
+  const sessionInactivity = readDurationField("polSessionInactivity", { min: 1, allowEmpty: true, label: "Session Inactivity Timeout" });
+  if (!sessionInactivity.ok) return;
+  const teMaxTtl = readDurationField("polTeMaxTtl", { min: 1, defaultValue: 300, label: "Max Exchanged Token TTL" });
+  if (!teMaxTtl.ok) return;
+  const dpopMaxAge = readDurationField("polDpopMaxAge", { min: 5, defaultValue: 60, label: "DPoP Proof Max Age" });
+  if (!dpopMaxAge.ok) return;
+  const parTtl = readDurationField("polParTtl", { min: 10, defaultValue: 90, label: "PAR Request URI TTL" });
+  if (!parTtl.ok) return;
+  const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
+  if (!secRotGrace.ok) return;
+
   const summary = [
-    ["Access token TTL", `${document.getElementById("polAccessTtl").value || "0"} seconds`],
-    ["ID token TTL", `${document.getElementById("polIdTtl").value || "0"} seconds`],
-    ["Refresh token TTL", `${document.getElementById("polRefreshTtl").value || "0"} seconds`],
-    ["Signing key JWKS grace", `${document.getElementById("polKeyGrace").value || "0"} seconds`],
+    ["Access token TTL", formatDurationSecs(accessTtl.value)],
+    ["ID token TTL", formatDurationSecs(idTtl.value)],
+    ["Refresh token TTL", formatDurationSecs(refreshTtl.value)],
+    ["Signing key JWKS grace", formatDurationSecs(keyGrace.value)],
+    ["Session max TTL", formatDurationSecs(sessionMaxTtl.value)],
+    ["Session inactivity timeout", sessionInactivity.value != null ? formatDurationSecs(sessionInactivity.value) : "Disabled"],
+    ["Client secret rotation policy", formatSecretRotationPolicy(document.getElementById("polSecRotPolicy").value)],
+    ["Client secret rotation grace", formatDurationSecs(secRotGrace.value)],
     ["PKCE for public clients", document.getElementById("polRequirePkce").checked ? "Required" : "Not required"],
     ["Groups in access tokens", document.getElementById("polGroupsAccess").checked ? "Included" : "Not included"],
     ["Groups in ID tokens", document.getElementById("polGroupsId").checked ? "Included" : "Not included"],
@@ -3562,7 +3935,7 @@ async function confirmTenantPolicyReview() {
   button.disabled = true;
   button.textContent = "Applying...";
   try {
-    const saved = await saveTenantPolicy("Token policy updated.");
+    const saved = await saveTenantPolicy("Tenant settings updated.");
     if (saved) closeModal("tokenPolicyReviewModal");
   } catch (error) {
     showError(error);
@@ -3572,7 +3945,7 @@ async function confirmTenantPolicyReview() {
   }
 }
 
-async function saveTenantPolicy(successMessage = "Token policy updated.") {
+async function saveTenantPolicy(successMessage = "Tenant settings updated.") {
   let attributes = {};
   const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
   if (rawAttrs) {
@@ -3610,17 +3983,58 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
   if (!branding) {
     return false;
   }
-  const rawInactivity = document.getElementById("polSessionInactivity").value.trim();
+  const accessTtl = readDurationField("polAccessTtl", { min: 1, label: "Access Token TTL" });
+  if (!accessTtl.ok) return false;
+  const idTtl = readDurationField("polIdTtl", { min: 1, label: "ID Token TTL" });
+  if (!idTtl.ok) return false;
+  const refreshTtl = readDurationField("polRefreshTtl", { min: 1, label: "Refresh Token TTL" });
+  if (!refreshTtl.ok) return false;
+  const keyGrace = readDurationField("polKeyGrace", { min: 0, label: "Deactivated Key JWKS Grace" });
+  if (!keyGrace.ok) return false;
+  const sessionMaxTtl = readDurationField("polSessionMaxTtl", { min: 60, defaultValue: 43200, label: "Session Max TTL" });
+  if (!sessionMaxTtl.ok) return false;
+  const sessionInactivity = readDurationField("polSessionInactivity", { min: 1, allowEmpty: true, label: "Session Inactivity Timeout" });
+  if (!sessionInactivity.ok) return false;
+  const teMaxTtl = readDurationField("polTeMaxTtl", { min: 1, defaultValue: 300, label: "Max Exchanged Token TTL" });
+  if (!teMaxTtl.ok) return false;
+  const dpopMaxAge = readDurationField("polDpopMaxAge", { min: 5, defaultValue: 60, label: "DPoP Proof Max Age" });
+  if (!dpopMaxAge.ok) return false;
+  const parTtl = readDurationField("polParTtl", { min: 10, defaultValue: 90, label: "PAR Request URI TTL" });
+  if (!parTtl.ok) return false;
+  const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
+  if (!secRotGrace.ok) return false;
+  const regVerifTtl = readDurationField("polRegVerifTtl", { min: 60, defaultValue: 86400, label: "Verification Token TTL" });
+  if (!regVerifTtl.ok) return false;
+  const regRateWindow = readDurationField("polRegRateWindow", { min: 1, defaultValue: 300, label: "IP Throttle Window" });
+  if (!regRateWindow.ok) return false;
+  const regBotMinSecs = readDurationField("polRegBotMinSecs", { min: 0, defaultValue: 0, label: "Min Form Submit Time" });
+  if (!regBotMinSecs.ok) return false;
+
+  const secRotWebhookUrl = document.getElementById("polSecRotWebhookUrl").value.trim() || null;
+  const secRotWebhookSecretInput = document.getElementById("polSecRotWebhookSecret").value;
+  const secRotClearSecret = document.getElementById("polSecRotClearSecret").checked;
+  const clientSecretRotation = {
+    policy: document.getElementById("polSecRotPolicy").value || "manual",
+    grace_period_secs: secRotGrace.value,
+    default_admin_email: document.getElementById("polSecRotAdminEmail").value.trim() || null,
+    default_webhook_url: secRotWebhookUrl,
+  };
+  if (secRotWebhookSecretInput) {
+    clientSecretRotation.default_webhook_secret = secRotWebhookSecretInput;
+  } else if (secRotClearSecret) {
+    clientSecretRotation.default_webhook_secret = "";
+  }
   const updated = {
     ...(state.settings || {}),
-    access_token_ttl_secs: Number(document.getElementById("polAccessTtl").value),
-    id_token_ttl_secs: Number(document.getElementById("polIdTtl").value),
-    refresh_token_ttl_secs: Number(document.getElementById("polRefreshTtl").value),
-    key_grace_period_secs: Number(document.getElementById("polKeyGrace").value),
+    access_token_ttl_secs: accessTtl.value,
+    id_token_ttl_secs: idTtl.value,
+    refresh_token_ttl_secs: refreshTtl.value,
+    key_grace_period_secs: keyGrace.value,
     session_policy: {
-      max_ttl_secs: Number(document.getElementById("polSessionMaxTtl").value) || 43200,
-      inactivity_timeout_secs: rawInactivity ? Number(rawInactivity) : null,
+      max_ttl_secs: sessionMaxTtl.value,
+      inactivity_timeout_secs: sessionInactivity.value,
     },
+    client_secret_rotation: clientSecretRotation,
     require_pkce_for_public_clients: document.getElementById("polRequirePkce").checked,
     include_groups_in_access_token: document.getElementById("polGroupsAccess").checked,
     include_groups_in_id_token: document.getElementById("polGroupsId").checked,
@@ -3654,7 +4068,7 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       require_actor_token: document.getElementById("polTeRequireActorToken").checked,
       require_scope_downscoping: document.getElementById("polTeDownscope").checked,
       max_delegation_depth: Number(document.getElementById("polTeMaxDepth").value) || 3,
-      max_ttl_secs: Number(document.getElementById("polTeMaxTtl").value) || 300,
+      max_ttl_secs: teMaxTtl.value,
       blocked_scopes: document.getElementById("polTeBlockedScopes").value.split(/\s+/).filter(Boolean),
       allowed_audiences: document.getElementById("polTeAllowedAudiences").value.split(",").map((s) => s.trim()).filter(Boolean),
     },
@@ -3662,13 +4076,13 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       enabled: document.getElementById("polDpopEnabled").checked,
       require_dpop_for_public_clients: document.getElementById("polDpopRequirePublic").checked,
       require_nonce: document.getElementById("polDpopRequireNonce").checked,
-      proof_max_age_secs: Number(document.getElementById("polDpopMaxAge").value) || 60,
+      proof_max_age_secs: dpopMaxAge.value,
       allowed_algs: document.getElementById("polDpopAlgs").value.split(/\s+/).filter(Boolean),
     },
     par: {
       enabled: document.getElementById("polParEnabled").checked,
       require_pushed_authorization_requests: document.getElementById("polParRequire").checked,
-      request_uri_ttl_secs: Number(document.getElementById("polParTtl").value) || 90,
+      request_uri_ttl_secs: parTtl.value,
     },
     dcr: {
       ...(state.settings.dcr || {}),
@@ -3696,10 +4110,10 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       allowed_ip_cidrs: document.getElementById("polRegAllowedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
       blocked_ip_cidrs: document.getElementById("polRegBlockedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
       require_email_verification: document.getElementById("polRegRequireEmailVerif").checked,
-      verification_token_ttl_secs: Number(document.getElementById("polRegVerifTtl").value) || 86400,
+      verification_token_ttl_secs: regVerifTtl.value,
       default_groups: document.getElementById("polRegDefaultGroups").value.split(",").map((s) => s.trim()).filter(Boolean),
       rate_limit_max_requests: Number(document.getElementById("polRegRateMax").value) || 10,
-      rate_limit_window_secs: Number(document.getElementById("polRegRateWindow").value) || 300,
+      rate_limit_window_secs: regRateWindow.value,
       captcha: {
         enabled: document.getElementById("polRegCaptchaEnabled").checked,
         provider: document.getElementById("polRegCaptchaProvider").value || "builtin",
@@ -3708,7 +4122,7 @@ async function saveTenantPolicy(successMessage = "Token policy updated.") {
       },
       bot_detection: {
         honeypot_enabled: document.getElementById("polRegBotHoneypot").checked,
-        min_submit_secs: Number(document.getElementById("polRegBotMinSecs").value) || 0,
+        min_submit_secs: regBotMinSecs.value,
         block_suspicious_user_agents: document.getElementById("polRegBotUa").checked,
       },
     },
@@ -4186,7 +4600,7 @@ function triggerPreviewSignIn(customMsg = "Sign-in preview submitted") {
 }
 
 async function saveHooks() {
-  captureCurrentHookStage();
+  if (!captureCurrentHookStage()) return;
   await api("/hooks", {
     method: "PUT",
     body: JSON.stringify({
@@ -4673,7 +5087,7 @@ function renderResources() {
       <td><code>${r.identifier}</code></td>
       <td>${r.name || "-"}</td>
       <td><code>${r.allowed_scopes || "*"}</code></td>
-      <td>${r.token_ttl_secs ?? "Tenant default"}</td>
+      <td>${r.token_ttl_secs != null ? formatDurationSecs(r.token_ttl_secs) : "Tenant default"}</td>
       <td><code>${r.token_contract || "-"}</code></td>
       <td><span class="badge ${r.enabled ? "badge-green" : "badge-slate"}">${r.enabled ? "Enabled" : "Disabled"}</span></td>
       <td>
@@ -4709,7 +5123,9 @@ function openResourceModal(existing = null) {
   document.getElementById("rName").value = existing?.name || "";
   document.getElementById("rDescription").value = existing?.description || "";
   document.getElementById("rAllowedScopes").value = existing?.allowed_scopes || "";
-  document.getElementById("rTokenTtl").value = existing?.token_ttl_secs ?? "";
+  const rTokenTtlEl = document.getElementById("rTokenTtl");
+  rTokenTtlEl.value = existing?.token_ttl_secs != null ? formatDurationSecs(existing.token_ttl_secs) : "";
+  clearDurationInputError(rTokenTtlEl);
   populateResourceContractDropdown(existing?.token_contract || "");
   document.getElementById("rEnabled").checked = existing ? existing.enabled : true;
   openModal("resourceModal");
@@ -4722,14 +5138,20 @@ function editResource(id) {
 
 async function saveResource() {
   const id = document.getElementById("rId").value.trim() || null;
-  const ttlRaw = document.getElementById("rTokenTtl").value.trim();
+  const ttlRes = readDurationField("rTokenTtl", {
+    unit: "s",
+    min: 1,
+    allowEmpty: true,
+    label: "Resource Token TTL",
+  });
+  if (!ttlRes.ok) return;
   const payload = {
     id,
     identifier: document.getElementById("rIdentifier").value.trim(),
     name: document.getElementById("rName").value.trim(),
     description: document.getElementById("rDescription").value.trim(),
     allowed_scopes: document.getElementById("rAllowedScopes").value.trim(),
-    token_ttl_secs: ttlRaw ? Number(ttlRaw) : null,
+    token_ttl_secs: ttlRes.value,
     token_contract: document.getElementById("rTokenContract").value || null,
     enabled: document.getElementById("rEnabled").checked,
   };

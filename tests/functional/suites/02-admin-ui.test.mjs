@@ -156,28 +156,33 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
     });
   });
 
-  it("updates Token Policy access TTL and persists across reload", async () => {
+  it("updates Tenant Settings access TTL and persists across reload", async () => {
     await switchConsoleView(page, "policies");
     assert.equal(await page.isChecked("#polGroupsAccess"), true);
     assert.equal(await page.isChecked("#polGroupsId"), true);
-    assert.equal(await page.inputValue("#polAccessTtl"), "900");
+    assert.equal(await page.inputValue("#polAccessTtl"), "15m");
 
-    await page.fill("#polAccessTtl", "960");
-    await page.click('#view-policies button:has-text("Save Token Policy")');
+    await page.fill("#polAccessTtl", "16m");
+    await page.click('#view-policies button:has-text("Save Tenant Settings")');
     await page.waitForSelector("#tokenPolicyReviewModal.open");
+    const reviewSummary = await page.textContent("#tokenPolicyReviewSummary");
+    assert.ok(
+      reviewSummary.includes("16m"),
+      `expected 16m in review summary: ${reviewSummary}`,
+    );
     await page.click("#confirmTokenPolicyBtn");
     await page.waitForFunction(
       () =>
         document
           .getElementById("toast")
-          ?.textContent?.includes("Token policy updated."),
+          ?.textContent?.includes("Tenant settings updated."),
     );
 
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForSelector("#appShell", { state: "visible" });
     await switchAdminTenant(page, TENANTS.primary);
     await switchConsoleView(page, "policies");
-    assert.equal(await page.inputValue("#polAccessTtl"), "960");
+    assert.equal(await page.inputValue("#polAccessTtl"), "16m");
   });
 
   it("cancels signing key rotation without sending a rotation request", async () => {
@@ -303,5 +308,106 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
 
     await page.click('#idpModal button:has-text("Cancel")');
     await page.waitForSelector("#idpModal.open", { state: "hidden" });
+  });
+
+  it("updates tenant-level Client Secret Rotation Policy and persists across reload", async () => {
+    await switchConsoleView(page, "policies");
+    assert.equal(await page.inputValue("#polSecRotPolicy"), "manual");
+    assert.equal(await page.inputValue("#polSecRotGrace"), "1d");
+
+    await page.selectOption("#polSecRotPolicy", "90_days");
+    await page.fill("#polSecRotGrace", "12h");
+    await page.fill("#polSecRotAdminEmail", "secops@example.com");
+    await page.click('#view-policies button:has-text("Save Tenant Settings")');
+    await page.waitForSelector("#tokenPolicyReviewModal.open");
+    const summaryText = await page.textContent("#tokenPolicyReviewSummary");
+    assert.ok(
+      summaryText.includes("Every 90 days"),
+      `expected rotation policy in review summary: ${summaryText}`,
+    );
+    assert.ok(
+      summaryText.includes("12h"),
+      `expected 12h grace period in review summary: ${summaryText}`,
+    );
+    await page.click("#confirmTokenPolicyBtn");
+    await page.waitForFunction(
+      () =>
+        document
+          .getElementById("toast")
+          ?.textContent?.includes("Tenant settings updated."),
+    );
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#appShell", { state: "visible" });
+    await switchAdminTenant(page, TENANTS.primary);
+    await switchConsoleView(page, "policies");
+    assert.equal(await page.inputValue("#polSecRotPolicy"), "90_days");
+    assert.equal(await page.inputValue("#polSecRotGrace"), "12h");
+    assert.equal(await page.inputValue("#polSecRotAdminEmail"), "secops@example.com");
+  });
+
+  it("manages per-client secret rotation policy and performs manual rotation", async () => {
+    await switchConsoleView(page, "clients");
+    await page.click('#view-clients button:has-text("+ New Client")');
+    await page.waitForSelector("#clientModal.open");
+
+    await page.fill("#cId", "ft-ui-confidential");
+    await page.fill("#cName", "UI Confidential Client");
+    await page.selectOption("#cAuth", "client_secret_basic");
+    await page.selectOption("#cKind", "confidential");
+    await page.fill("#cSecret", "ft-ui-initial-secret");
+    assert.equal(await page.isVisible("#cSecretRotationPolicy"), true);
+    assert.equal(await page.isVisible("#cAdminEmail"), true);
+    await page.fill("#cRedirects", OAUTH_REDIRECT_URI);
+
+    await page.click('#clientModal button:has-text("Save Client")');
+    await page.waitForSelector("#clientModal.open", { state: "hidden" });
+    await page.waitForFunction(() =>
+      document.getElementById("clientsTable")?.textContent?.includes("ft-ui-confidential"),
+    );
+
+    const confRow = page.locator("#clientsTable tr", { hasText: "ft-ui-confidential" });
+    const basicRow = page.locator("#clientsTable tr", { hasText: CLIENTS.m2mBasic.id });
+    const spaRow = page.locator("#clientsTable tr", { hasText: "ft-ui-spa" });
+    const jwtRow = page.locator("#clientsTable tr", { hasText: CLIENTS.m2mJwt.id });
+
+    assert.equal(await confRow.locator('button:has-text("Secret Rotation")').count(), 1);
+    assert.equal(await basicRow.locator('button:has-text("Secret Rotation")').count(), 1);
+    assert.equal(await spaRow.locator('button:has-text("Secret Rotation")').count(), 0);
+    assert.equal(await jwtRow.locator('button:has-text("Secret Rotation")').count(), 0);
+
+    await confRow.locator('button:has-text("Secret Rotation")').click();
+    await page.waitForSelector("#clientSecretRotationModal.open");
+    const inheritedPolicy = await page.textContent("#csrEffectivePolicy");
+    assert.ok(
+      inheritedPolicy.includes("Every 90 days"),
+      `expected inherited policy Every 90 days, got: ${inheritedPolicy}`,
+    );
+
+    await page.selectOption("#csrPolicy", "30_days");
+    await page.fill("#csrAdminEmail", "app-owner@example.com");
+    await page.click("#csrSaveBtn");
+    await page.waitForFunction(() =>
+      document.getElementById("csrEffectivePolicy")?.textContent?.includes("Every 30 days"),
+    );
+    await page.waitForFunction(() =>
+      document
+        .getElementById("toast")
+        ?.textContent?.includes("Client secret rotation settings updated."),
+    );
+
+    await page.click("#csrStartRotateBtn");
+    await page.waitForSelector("#csrRotateConfirmBox", { state: "visible" });
+    await page.click("#csrConfirmRotateBtn");
+    await page.waitForSelector("#csrRotatedSecretBox", { state: "visible" });
+    const newSecret = await page.inputValue("#csrNewSecretValue");
+    assert.ok(
+      newSecret.startsWith("cs_") && newSecret.length > 10,
+      `expected generated cs_ secret, got length ${newSecret.length}`,
+    );
+
+    await page.click('#clientSecretRotationModal .modal-footer button:has-text("Close")');
+    await page.waitForSelector("#clientSecretRotationModal.open", { state: "hidden" });
+    assert.equal(await page.inputValue("#csrNewSecretValue"), "");
   });
 });

@@ -1876,6 +1876,92 @@ pub struct BootstrapImportSummaryDto {
     pub identity_providers: usize,
 }
 
+/// Global platform settings returned by `GET` and `PUT /t/{tenant_slug}/admin/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GlobalSettingsDto {
+    /// Persisted database value (may be overridden by `config_server_base_url`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_base_url: Option<String>,
+    /// Static override provided via config file or `RCIAM_SERVER__BASE_URL`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_server_base_url: Option<String>,
+    /// Active server base URL applied to tenant issuers, discovery metadata, and callbacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_server_base_url: Option<String>,
+    /// Source of the active value: `config`, `database`, or `unset`.
+    pub source: String,
+}
+
+/// Request body for `PUT /t/{tenant_slug}/admin/settings`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateGlobalSettingsRequest {
+    /// Externally reachable server base URL (`scheme://host[:port]`, no path).
+    /// Pass `null` or `""` to clear the persisted database override.
+    pub server_base_url: Option<String>,
+}
+
+/// Returns instance-wide platform settings (including the effective server base URL).
+///
+/// Requires `rciam:admin:global`.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/settings",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Global platform settings", body = GlobalSettingsDto),
+        (status = 403, description = "Forbidden (requires rciam:admin:global)", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_global_settings(
+    State(admin): State<AdminService>,
+    _auth: Authorized<GlobalAdmin>,
+) -> Result<Json<GlobalSettingsDto>, AppError> {
+    let view = admin.get_global_settings().await?;
+    Ok(Json(GlobalSettingsDto {
+        server_base_url: view.server_base_url,
+        config_server_base_url: view.config_server_base_url,
+        effective_server_base_url: view.effective_server_base_url,
+        source: view.source,
+    }))
+}
+
+/// Updates or clears the persisted global `server_base_url` setting.
+///
+/// If `RCIAM_SERVER__BASE_URL` is configured statically on the server, the static
+/// override continues to take precedence until removed.
+///
+/// Requires `rciam:admin:global`.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/settings",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
+    request_body = UpdateGlobalSettingsRequest,
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 200, description = "Updated global platform settings", body = GlobalSettingsDto),
+        (status = 400, description = "Invalid server_base_url", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden (requires rciam:admin:global)", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_global_settings(
+    State(admin): State<AdminService>,
+    auth: Authorized<GlobalAdmin>,
+    Json(body): Json<UpdateGlobalSettingsRequest>,
+) -> Result<Json<GlobalSettingsDto>, AppError> {
+    let view = admin
+        .update_global_settings(&auth.principal.subject, body.server_base_url)
+        .await?;
+    Ok(Json(GlobalSettingsDto {
+        server_base_url: view.server_base_url,
+        config_server_base_url: view.config_server_base_url,
+        effective_server_base_url: view.effective_server_base_url,
+        source: view.source,
+    }))
+}
+
 /// Bulk-imports platform configuration (global scopes, tenants, settings, groups, clients,
 /// users, and identity providers) from a JSON or YAML manifest.
 ///

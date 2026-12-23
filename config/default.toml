@@ -1,5 +1,8 @@
 [server]
 bind_addr = "127.0.0.1:8080"
+# Optional externally reachable base URL (`scheme://host[:port]`, no path).
+# Env override: RCIAM_SERVER__BASE_URL
+# base_url = "http://localhost:8080"
 
 [database]
 url = "postgres://postgres:postgres@localhost:5432/rciam"

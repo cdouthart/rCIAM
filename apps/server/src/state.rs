@@ -12,27 +12,28 @@ use rciam_adapters_outbound::{
     CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpOidcFederationClient,
     HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender, PostgresCacheInvalidator,
     PostgresClientRepository, PostgresConsentRepository, PostgresEmailVerificationRepository,
-    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresKeyRepository,
-    PostgresMfaRepository, PostgresResourceRepository, PostgresSessionRepository,
-    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
-    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, TotpAdapter,
-    WebAuthnPasskeyProvider,
+    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
+    PostgresKeyRepository, PostgresMfaRepository, PostgresResourceRepository,
+    PostgresSessionRepository, PostgresTenantRepository, PostgresTokenContractRepository,
+    PostgresTokenRepository, PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient,
+    TotpAdapter, WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
     AdminService, AuthFlowEngine, AuthService, AuthorizationCodeGrantHandler,
-    ClientCredentialsGrantHandler, ClientSecretRotationService, DeviceAuthorizationService,
-    DeviceCodeGrantHandler, DynamicClientRegistrationService, FederationService, GrantRegistry,
-    HookPipeline, JwtBearerGrantHandler, KeyManagerService, MfaService, RefreshTokenGrantHandler,
-    RegistrationService, Saml2BearerGrantHandler, TenantService, TokenContractService,
-    TokenExchangeGrantHandler, TokenService,
+    BaseUrlTenantRepository, ClientCredentialsGrantHandler, ClientSecretRotationService,
+    DeviceAuthorizationService, DeviceCodeGrantHandler, DynamicClientRegistrationService,
+    FederationService, GrantRegistry, HookPipeline, JwtBearerGrantHandler, KeyManagerService,
+    MfaService, RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
+    TenantService, TokenContractService, TokenExchangeGrantHandler, TokenService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::mfa::EmailSender;
 use rciam_domain::ports::repositories::{
-    CacheTopic, ClientRepository, FederationStateRepository, UserRepository,
+    CacheTopic, ClientRepository, FederationStateRepository, TenantRepository, UserRepository,
 };
+use rciam_domain::values::web::IssuerUrl;
 
 /// Application dependency-injection container shared across Axum handlers.
 #[derive(Clone, FromRef)]
@@ -98,8 +99,32 @@ impl AppState {
         email_sender: Arc<dyn EmailSender>,
         federation_state: Option<(Arc<dyn FederationStateRepository>, bool)>,
     ) -> Self {
-        let tenant_repo = Arc::new(PostgresTenantRepository::new(pool.clone()));
+        Self::new_with_options(
+            pool,
+            audit_publisher,
+            pii_hasher,
+            email_sender,
+            federation_state,
+            None,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_options(
+        pool: PgPool,
+        audit_publisher: Arc<dyn AuditPublisher>,
+        pii_hasher: Arc<dyn PiiHasher>,
+        email_sender: Arc<dyn EmailSender>,
+        federation_state: Option<(Arc<dyn FederationStateRepository>, bool)>,
+        config_base_url: Option<IssuerUrl>,
+    ) -> Self {
+        let base_url_repo = BaseUrlTenantRepository::new(
+            Arc::new(PostgresTenantRepository::new(pool.clone())),
+            config_base_url,
+        );
+        let tenant_repo: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
         let global_scope_repo = Arc::new(PostgresGlobalScopeRepository::new(pool.clone()));
+        let global_settings_repo = Arc::new(PostgresGlobalSettingsRepository::new(pool.clone()));
         let client_repo: Arc<dyn ClientRepository> =
             Arc::new(PostgresClientRepository::new(pool.clone()));
         let key_repo = Arc::new(PostgresKeyRepository::new(pool.clone()));
@@ -300,6 +325,7 @@ impl AppState {
         )
         .with_tenant_service(tenant_service.clone())
         .with_global_scope_repo(global_scope_repo)
+        .with_global_settings(global_settings_repo, base_url_repo)
         .with_token_contracts(contract_repo, token_contract_service.clone())
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo.clone(), token_repo.clone())
@@ -387,6 +413,9 @@ fn spawn_state_cache_invalidation_listener(
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
+            if let Err(err) = admin_service.reload_global_settings().await {
+                tracing::warn!(error = %err, "failed to reload global settings");
+            }
             tenant_service.invalidate_all();
             key_manager.invalidate_all();
             token_contract_service.invalidate_all();
@@ -409,6 +438,9 @@ fn spawn_state_cache_invalidation_listener(
                     Ok(payload) => {
                       match CacheTopic::from_wire(&payload.topic) {
                         Some(CacheTopic::Tenant) => {
+                            if let Err(err) = admin_service.reload_global_settings().await {
+                                tracing::warn!(error = %err, "failed to reload global settings");
+                            }
                             tenant_service.invalidate_all();
                             admin_service.invalidate_discovery();
                             tracing::debug!(tenant_id = %payload.tenant_id, "invalidated tenant cache");

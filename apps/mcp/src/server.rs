@@ -183,6 +183,12 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "get_global_settings",
+                "Fetch instance-wide server settings including the effective server base URL (requires rciam:admin:global).",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "get_tenant_settings",
                 "Fetch tenant OAuth, token exchange, CIMD, DPoP, DCR, and client secret rotation settings.",
                 Self::tenant_schema(),
@@ -546,6 +552,13 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "tenants"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_global_settings" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "settings"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_tenant_settings" => {
@@ -935,6 +948,7 @@ mod tests {
         let tools = server.build_tools();
         for name in [
             "list_clients",
+            "get_global_settings",
             "get_client_assignments",
             "get_client_secret_rotation",
             "list_global_contracts",
@@ -944,6 +958,7 @@ mod tests {
         }
         for name in [
             "upsert_client",
+            "update_global_settings",
             "set_client_assignments",
             "update_client_secret_rotation",
             "delete_client_secret_webhook",
@@ -997,6 +1012,7 @@ mod tests {
             );
         }
         assert!(!tools.iter().any(|t| t.name == "rotate_client_secret"));
+        assert!(!tools.iter().any(|t| t.name == "update_global_settings"));
     }
 
     #[tokio::test]
@@ -1253,6 +1269,10 @@ mod tests {
             .await
             .unwrap();
         server
+            .dispatch_tool("get_global_settings", None, &auth)
+            .await
+            .unwrap();
+        server
             .dispatch_tool(
                 "upsert_global_contract",
                 Some(&make_args(json!({
@@ -1307,6 +1327,12 @@ mod tests {
             Captured {
                 method: "GET".into(),
                 path_and_query: "/t/dev/admin/global-contracts".into(),
+                auth: Some("Bearer test-token".into()),
+                body: None,
+            },
+            Captured {
+                method: "GET".into(),
+                path_and_query: "/t/dev/admin/settings".into(),
                 auth: Some("Bearer test-token".into()),
                 body: None,
             },

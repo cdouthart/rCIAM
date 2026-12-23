@@ -86,6 +86,40 @@ impl IssuerUrl {
         self.0.as_str().trim_end_matches('/')
     }
 
+    /// Parses a validated server base URL (scheme, host, and optional port only — no path, query, or fragment).
+    ///
+    /// Used to override the origin advertised for tenant issuers, discovery metadata,
+    /// device verification URIs, federation callbacks, and JWT `iss` claims.
+    pub fn parse_base_url(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let trimmed = raw.as_ref().trim();
+        let parsed = Self::parse(trimmed)?;
+        if !parsed.0.username().is_empty() || parsed.0.password().is_some() {
+            return Err(DomainError::Validation(
+                "server base URL must not contain credentials (userinfo)".into(),
+            ));
+        }
+        let path = parsed.0.path().trim_end_matches('/');
+        if !path.is_empty() {
+            return Err(DomainError::Validation(format!(
+                "server base URL must not contain a path (got '{path}'); use scheme://host[:port]"
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// Returns a copy of this issuer URL with its scheme, host, and port replaced by
+    /// `base_url`'s origin, preserving the tenant's path (e.g. `/t/dev`).
+    pub fn with_base_url(&self, base_url: &IssuerUrl) -> Result<Self, DomainError> {
+        let path = self.0.path().trim_end_matches('/');
+        let base = base_url.as_str();
+        let combined = if path.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}{path}")
+        };
+        Self::parse(combined)
+    }
+
     /// Joins a relative endpoint path (e.g. `"/oauth/token"`) onto the issuer.
     #[must_use]
     pub fn endpoint(&self, suffix: &str) -> String {
@@ -229,5 +263,37 @@ mod tests {
         assert!(IssuerUrl::parse("https://auth.example.com?x=1").is_err());
         assert!(IssuerUrl::parse("http://auth.example.com").is_err());
         assert!(IssuerUrl::parse("http://localhost:8080/t/dev").is_ok());
+    }
+
+    #[test]
+    fn parse_base_url_and_rewrite_issuer() {
+        let base = IssuerUrl::parse_base_url("http://localhost:8081/").unwrap();
+        assert_eq!(base.as_str(), "http://localhost:8081");
+
+        let https_base = IssuerUrl::parse_base_url("https://auth.example.com:8443").unwrap();
+        assert_eq!(https_base.as_str(), "https://auth.example.com:8443");
+
+        let default_port = IssuerUrl::parse_base_url("https://auth.example.com:443").unwrap();
+        assert_eq!(default_port.as_str(), "https://auth.example.com");
+
+        assert!(IssuerUrl::parse_base_url("http://localhost:8081/t/dev").is_err());
+        assert!(IssuerUrl::parse_base_url("http://auth.example.com").is_err());
+        assert!(IssuerUrl::parse_base_url("https://auth.example.com?a=1").is_err());
+        assert!(IssuerUrl::parse_base_url("https://user:pass@auth.example.com").is_err());
+        assert!(IssuerUrl::parse_base_url("https://user@auth.example.com").is_err());
+
+        let orig = IssuerUrl::parse("http://localhost:8080/t/dev").unwrap();
+        assert_eq!(
+            orig.with_base_url(&base).unwrap().as_str(),
+            "http://localhost:8081/t/dev"
+        );
+        assert_eq!(
+            orig.with_base_url(&https_base).unwrap().as_str(),
+            "https://auth.example.com:8443/t/dev"
+        );
+        assert_eq!(
+            orig.with_base_url(&default_port).unwrap().as_str(),
+            "https://auth.example.com/t/dev"
+        );
     }
 }

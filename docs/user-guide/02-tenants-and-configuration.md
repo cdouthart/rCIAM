@@ -49,3 +49,31 @@ The Tenants toolbar provides declarative configuration management:
 2. Either upload a `.yaml`, `.yml`, or `.json` file or paste the manifest directly into **Manifest Payload**.
 3. Check **Overwrite existing entities** if you want imported records to update existing ones.
 4. Click **Import Configuration**.
+
+---
+
+## Server Settings (Global Base URL)
+
+Navigate to **Platform → Server Settings** (Global Admin mode only, `rciam:admin:global`) to manage instance-wide settings applied across all tenants.
+
+### Endpoints & Base URL
+
+The **Server Base URL** (`scheme://host[:port]`, without a path, query, fragment, or userinfo credentials) overrides the origin advertised for every tenant's:
+- Issuer URL (`issuer`) in tenant API responses and JWT `iss` claims
+- OIDC / OAuth discovery metadata endpoints
+- Device verification URIs
+- Federation callback and SAML ACS URLs
+
+Stored tenant issuer rows in PostgreSQL remain unchanged so clearing the override restores each tenant's original stored issuer.
+
+### Precedence
+
+1. **Static configuration override** (`server.base_url` in `config/*.toml` or `RCIAM_SERVER__BASE_URL` env var) — always takes precedence when set. The UI displays a **Config Override** badge and notice when active.
+2. **Database override** — managed via **Platform → Server Settings** (`GET` / `PUT /t/{tenant_slug}/admin/settings`). Displays a **Database** badge when active.
+3. **Unset** — each tenant advertises its own stored issuer URL.
+
+### Updating or Clearing
+
+- Enter a base URL (e.g., `http://localhost:8081` or `https://auth.example.com`) in **Persisted Override (Database)** and click **Save Server Settings**.
+- Click **Clear Override** (or submit an empty string / `null` via the API) to delete the persisted database value.
+- After a live base URL change, existing admin tokens issued under the previous origin are automatically refreshed by `rciam-bff` on the next request.

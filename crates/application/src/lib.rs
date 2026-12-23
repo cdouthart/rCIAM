@@ -22,7 +22,7 @@ pub mod secret_rotation;
 pub mod session;
 pub mod tenant;
 
-pub use admin::{AdminService, AdminSessionInfo};
+pub use admin::{AdminService, AdminSessionInfo, GlobalSettingsView, SERVER_BASE_URL_SETTING_KEY};
 pub use auth_flow::{
     AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt, PushAuthRequestInput,
     PushAuthRequestOutcome,
@@ -70,4 +70,4 @@ pub use secret_rotation::{
     generate_client_secret, supports_secret_rotation,
 };
 pub use session::{new_session, revoke_session_and_tokens, validate_and_touch_session};
-pub use tenant::TenantService;
+pub use tenant::{BaseUrlTenantRepository, TenantService};

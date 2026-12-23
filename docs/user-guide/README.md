@@ -22,7 +22,7 @@ The Admin Console supports two distinct operating modes depending on the URL you
 
 | Entry URL | Mode | Required Scope | Capabilities |
 | :--- | :--- | :--- | :--- |
-| `/` (redirects to `/console`) or `/console` | **Global Admin Console** | `rciam:admin:global` | Full platform access, including the **Tenants** view, **Global Scopes**, **Global Token Contracts**, **Bulk Import/Export**, and the Topbar **Tenant Switcher**. |
+| `/` (redirects to `/console`) or `/console` | **Global Admin Console** | `rciam:admin:global` | Full platform access, including the **Tenants** view, **Global Scopes**, **Global Token Contracts**, **Bulk Import/Export**, **Server Settings**, and the Topbar **Tenant Switcher**. |
 | `/t/{tenant}/console` | **Tenant-Scoped Admin Console** | Tenant admin scope | Locked to a single tenant (`{tenant}`). Global-only views and cards (`data-global-only="true"`) are hidden. |
 
 ### Login Gate
@@ -50,6 +50,7 @@ Once signed in, the console layout consists of:
   - **Identity & Access**: Tenants *(global-only)*, Applications / Clients, Dynamic Client Reg. (DCR), CIMD Policy, Users, User Sessions, User Registration, Groups
   - **Security & Federation**: Signing Keys (JWKS), Identity Providers, Authentication Flows
   - **Customization**: Branding & Theme, Token Policy, Scope Management, Resources (RFC 8707), Token Contracts, JS Lifecycle Hooks
+  - **Platform**: Server Settings *(global-only)*
 - **Topbar**:
   - **Active Tenant** badge (and **Tenant Switcher** dropdown in Global mode)
   - **OIDC Discovery** link (`/t/{tenant}/.well-known/openid-configuration`)

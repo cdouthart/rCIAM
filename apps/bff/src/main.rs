@@ -375,11 +375,14 @@ fn is_expired_access_token_response(status: StatusCode, body: &[u8]) -> bool {
         && let Ok(json) = serde_json::from_slice::<serde_json::Value>(body)
     {
         let is_access_denied = json.get("error").and_then(|v| v.as_str()) == Some("access_denied");
-        let desc_mentions_expired = json
+        let desc_requires_refresh = json
             .get("error_description")
             .and_then(|v| v.as_str())
-            .is_some_and(|d| d.to_ascii_lowercase().contains("expired"));
-        return is_access_denied && desc_mentions_expired;
+            .is_some_and(|d| {
+                let lower = d.to_ascii_lowercase();
+                lower.contains("expired") || lower.contains("unknown token issuer")
+            });
+        return is_access_denied && desc_requires_refresh;
     }
     false
 }
@@ -561,6 +564,8 @@ fn is_global_only_admin_subpath(subpath: &str) -> bool {
         || clean.starts_with("token-contracts/")
         || clean == "config/import"
         || clean == "config/export"
+        || clean == "settings"
+        || clean.starts_with("settings/")
 }
 
 fn resolve_proxy_target(
@@ -1251,8 +1256,10 @@ mod tests {
             "/bff/api/tenants",
             "/bff/api/scopes/global",
             "/bff/api/global-contracts",
+            "/bff/api/settings",
             "/bff/api/t/other/admin/clients",
             "/bff/api/t/acme/admin/tenants",
+            "/bff/api/t/acme/admin/settings",
         ] {
             let res = app
                 .clone()
@@ -1445,5 +1452,25 @@ mod tests {
             captured_accept.lock().unwrap().as_deref(),
             Some("application/yaml")
         );
+    }
+
+    #[test]
+    fn expired_or_unknown_issuer_triggers_bff_token_refresh() {
+        assert!(is_expired_access_token_response(
+            StatusCode::UNAUTHORIZED,
+            b""
+        ));
+        assert!(is_expired_access_token_response(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"access_denied","error_description":"invalid or expired bearer token"}"#
+        ));
+        assert!(is_expired_access_token_response(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"access_denied","error_description":"unknown token issuer"}"#
+        ));
+        assert!(!is_expired_access_token_response(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"access_denied","error_description":"missing required scope"}"#
+        ));
     }
 }

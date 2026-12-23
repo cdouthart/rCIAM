@@ -34,8 +34,8 @@ use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::federation::OidcFederationClient;
 use rciam_domain::ports::repositories::{
     AuthFlowRepository, CacheInvalidator, CacheTopic, ClientRepository, FederationRepository,
-    GlobalScopeRepository, KeyRepository, ResourceRepository, SessionRepository, TenantRepository,
-    TokenContractRepository, TokenRepository, UserRepository,
+    GlobalScopeRepository, GlobalSettingsRepository, KeyRepository, ResourceRepository,
+    SessionRepository, TenantRepository, TokenContractRepository, TokenRepository, UserRepository,
 };
 use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
@@ -47,7 +47,23 @@ use crate::contracts::{EvaluatedContractClaims, TokenContractService};
 use crate::discovery::{DiscoveryDocument, build_oidc_discovery_with_acr_values};
 use crate::keys::KeyManagerService;
 use crate::secret_rotation::ClientSecretRotationService;
-use crate::tenant::TenantService;
+use crate::tenant::{BaseUrlTenantRepository, TenantService};
+
+/// Global settings key for the externally advertised server base URL (`scheme://host[:port]`).
+pub const SERVER_BASE_URL_SETTING_KEY: &str = "server_base_url";
+
+/// Effective global platform settings returned by the global admin API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalSettingsView {
+    /// Persisted database value (may be overridden by `config_server_base_url`).
+    pub server_base_url: Option<String>,
+    /// Static override provided via config file or `RCIAM_SERVER__BASE_URL`.
+    pub config_server_base_url: Option<String>,
+    /// Active base URL applied to tenant issuers, metadata, and callbacks.
+    pub effective_server_base_url: Option<String>,
+    /// Origin of the active value: `"config"`, `"database"`, or `"unset"`.
+    pub source: String,
+}
 
 /// Enriched active session information for the tenant admin API / UI.
 #[derive(Debug, Clone)]
@@ -69,6 +85,8 @@ pub struct AdminService {
     pub(crate) key_manager: KeyManagerService,
     tenant_cache: Option<TenantService>,
     global_scopes: Option<Arc<dyn GlobalScopeRepository>>,
+    global_settings: Option<Arc<dyn GlobalSettingsRepository>>,
+    base_url_repo: Option<BaseUrlTenantRepository>,
     token_contracts: Option<Arc<dyn TokenContractRepository>>,
     contract_service: Option<TokenContractService>,
     resources: Option<Arc<dyn ResourceRepository>>,
@@ -107,6 +125,8 @@ impl AdminService {
             key_manager,
             tenant_cache: None,
             global_scopes: None,
+            global_settings: None,
+            base_url_repo: None,
             token_contracts: None,
             contract_service: None,
             resources: None,
@@ -139,6 +159,125 @@ impl AdminService {
     pub fn with_global_scope_repo(mut self, repo: Arc<dyn GlobalScopeRepository>) -> Self {
         self.global_scopes = Some(repo);
         self
+    }
+
+    #[must_use]
+    pub fn with_global_settings(
+        mut self,
+        repo: Arc<dyn GlobalSettingsRepository>,
+        base_url_repo: BaseUrlTenantRepository,
+    ) -> Self {
+        self.global_settings = Some(repo);
+        self.base_url_repo = Some(base_url_repo);
+        self
+    }
+
+    /// Reads the current global settings, combining the persisted database value
+    /// with any static `RCIAM_SERVER__BASE_URL` config override.
+    pub async fn get_global_settings(&self) -> Result<GlobalSettingsView, DomainError> {
+        let db_value = match &self.global_settings {
+            Some(repo) => repo.get(SERVER_BASE_URL_SETTING_KEY).await?.and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }),
+            None => self
+                .base_url_repo
+                .as_ref()
+                .and_then(BaseUrlTenantRepository::db_base_url)
+                .map(|u| u.as_str().to_owned()),
+        };
+        let config_value = self
+            .base_url_repo
+            .as_ref()
+            .and_then(BaseUrlTenantRepository::config_base_url)
+            .map(|u| u.as_str().to_owned());
+
+        let (effective, source) = if let Some(ref cfg) = config_value {
+            (Some(cfg.clone()), "config".to_owned())
+        } else if let Some(ref db) = db_value {
+            (Some(db.clone()), "database".to_owned())
+        } else {
+            (None, "unset".to_owned())
+        };
+
+        Ok(GlobalSettingsView {
+            server_base_url: db_value,
+            config_server_base_url: config_value,
+            effective_server_base_url: effective,
+            source,
+        })
+    }
+
+    /// Updates or clears the persisted global `server_base_url` setting and
+    /// invalidates tenant/discovery caches across replicas.
+    pub async fn update_global_settings(
+        &self,
+        actor: &str,
+        server_base_url: Option<String>,
+    ) -> Result<GlobalSettingsView, DomainError> {
+        let repo = self.global_settings.as_ref().ok_or_else(|| {
+            DomainError::Internal("global settings repository is not configured".into())
+        })?;
+        let parsed = match server_base_url.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => Some(IssuerUrl::parse_base_url(raw)?),
+        };
+
+        match &parsed {
+            Some(url) => {
+                repo.set(
+                    SERVER_BASE_URL_SETTING_KEY,
+                    &serde_json::Value::String(url.as_str().to_owned()),
+                )
+                .await?;
+            }
+            None => {
+                repo.delete(SERVER_BASE_URL_SETTING_KEY).await?;
+            }
+        }
+
+        if let Some(base_url_repo) = &self.base_url_repo {
+            base_url_repo.set_db_base_url(parsed.clone());
+        }
+        if let Some(tenant_cache) = &self.tenant_cache {
+            tenant_cache.invalidate_all();
+        }
+        self.invalidate_discovery();
+        self.invalidator
+            .notify(CacheTopic::Tenant, TenantId::from_uuid(uuid::Uuid::nil()))
+            .await?;
+
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::system(),
+            Some(ActorRef::admin(actor)),
+            AuditDetails::GlobalSettingsUpdated {
+                key: SERVER_BASE_URL_SETTING_KEY.to_owned(),
+                value: parsed.as_ref().map(|u| u.as_str().to_owned()),
+            },
+        ));
+
+        self.get_global_settings().await
+    }
+
+    /// Reloads the persisted `server_base_url` from the global settings store into
+    /// memory (called at server startup and on cluster cache invalidation).
+    pub async fn reload_global_settings(&self) -> Result<(), DomainError> {
+        let (Some(repo), Some(base_url_repo)) = (&self.global_settings, &self.base_url_repo) else {
+            return Ok(());
+        };
+        let raw = repo
+            .get(SERVER_BASE_URL_SETTING_KEY)
+            .await?
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let parsed = match raw.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(IssuerUrl::parse_base_url(s)?),
+        };
+        base_url_repo.set_db_base_url(parsed);
+        Ok(())
     }
 
     #[must_use]
@@ -542,6 +681,10 @@ impl AdminService {
             Some(ActorRef::admin("admin")),
             details,
         ));
+        let tenant = match &self.base_url_repo {
+            Some(repo) => repo.rewrite_tenant(tenant)?,
+            None => tenant,
+        };
         Ok(tenant)
     }
 
@@ -550,6 +693,11 @@ impl AdminService {
         mut tenant: Tenant,
         mut settings: TenantSettings,
     ) -> Result<TenantSettings, DomainError> {
+        if let Some(base_url_repo) = &self.base_url_repo
+            && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
+        {
+            tenant.issuer = raw.issuer;
+        }
         settings
             .password_policy
             .validate_policy()
@@ -1326,6 +1474,11 @@ impl AdminService {
         mut tenant: Tenant,
         hooks: TenantHookScripts,
     ) -> Result<TenantHookScripts, DomainError> {
+        if let Some(base_url_repo) = &self.base_url_repo
+            && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
+        {
+            tenant.issuer = raw.issuer;
+        }
         tenant.settings.hooks = hooks.clone();
         tenant.updated_at = Utc::now();
         self.tenants.upsert(&tenant).await?;

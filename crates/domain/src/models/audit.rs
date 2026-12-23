@@ -326,6 +326,8 @@ pub enum AuditEventType {
     GlobalScopeUpserted,
     #[serde(rename = "GlobalScope.Deleted")]
     GlobalScopeDeleted,
+    #[serde(rename = "GlobalSettings.Updated")]
+    GlobalSettingsUpdated,
     #[serde(rename = "Config.Imported")]
     ConfigImported,
 
@@ -400,6 +402,7 @@ impl AuditEventType {
             Self::HooksUpdated => "Hooks.Updated",
             Self::GlobalScopeUpserted => "GlobalScope.Upserted",
             Self::GlobalScopeDeleted => "GlobalScope.Deleted",
+            Self::GlobalSettingsUpdated => "GlobalSettings.Updated",
             Self::ConfigImported => "Config.Imported",
             Self::HookRejected => "Hook.Rejected",
             Self::RateLimitExceeded => "RateLimit.Exceeded",
@@ -476,6 +479,7 @@ impl AuditEventType {
             | Self::HooksUpdated
             | Self::GlobalScopeUpserted
             | Self::GlobalScopeDeleted
+            | Self::GlobalSettingsUpdated
             | Self::ConfigImported => AuditCategory::Admin,
 
             Self::HookRejected | Self::RateLimitExceeded => AuditCategory::Security,
@@ -825,6 +829,10 @@ pub enum AuditDetails {
     GlobalScopeDeleted {
         scope_name: String,
     },
+    GlobalSettingsUpdated {
+        key: String,
+        value: Option<String>,
+    },
     ConfigImported {
         tenants: usize,
         users: usize,
@@ -908,6 +916,7 @@ impl AuditDetails {
             Self::HooksUpdated { .. } => AuditEventType::HooksUpdated,
             Self::GlobalScopeUpserted { .. } => AuditEventType::GlobalScopeUpserted,
             Self::GlobalScopeDeleted { .. } => AuditEventType::GlobalScopeDeleted,
+            Self::GlobalSettingsUpdated { .. } => AuditEventType::GlobalSettingsUpdated,
             Self::ConfigImported { .. } => AuditEventType::ConfigImported,
             Self::HookRejected { .. } => AuditEventType::HookRejected,
             Self::RateLimitExceeded { .. } => AuditEventType::RateLimitExceeded,
@@ -1259,6 +1268,10 @@ mod tests {
             AuditDetails::GlobalScopeDeleted {
                 scope_name: "profile".into(),
             },
+            AuditDetails::GlobalSettingsUpdated {
+                key: "server_base_url".into(),
+                value: Some("https://auth.example.com".into()),
+            },
             AuditDetails::ConfigImported {
                 tenants: 1,
                 users: 2,
@@ -1274,7 +1287,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(all_details.len(), 60);
+        assert_eq!(all_details.len(), 61);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(

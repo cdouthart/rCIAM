@@ -20,7 +20,9 @@ use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
-use rciam_domain::ports::federation::{OidcFederationClient, SamlFederationClient};
+use rciam_domain::ports::federation::{
+    OidcFederationClient, SamlFederationClient, SamlResponseValidationContext,
+};
 use rciam_domain::ports::repositories::{
     FederationRepository, FederationStateRepository, SessionRepository, TokenRepository,
     UserRepository,
@@ -429,12 +431,22 @@ impl FederationService {
             .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
         let relay_state = self.new_state_value();
+        let acs_url = tenant
+            .issuer
+            .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
+        let authn_info = self.saml_client.build_authn_request_with_xml(
+            tenant.issuer.as_str(),
+            &acs_url,
+            &cfg,
+            &relay_state,
+        )?;
+
         let now = Utc::now();
         self.save_state(&FederationAuthState {
-            state: relay_state.clone(),
+            state: relay_state,
             tenant_id: tenant.id,
             idp_slug: idp.slug.clone(),
-            nonce: None,
+            nonce: authn_info.request_id,
             code_verifier: None,
             return_to,
             flow_session_id,
@@ -453,15 +465,7 @@ impl FederationService {
             },
         ));
 
-        let acs_url = tenant
-            .issuer
-            .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
-        self.saml_client.build_authn_request_url(
-            tenant.issuer.as_str(),
-            &acs_url,
-            &cfg,
-            &relay_state,
-        )
+        Ok(authn_info.redirect_url)
     }
 
     pub async fn finish_saml_login(
@@ -511,9 +515,17 @@ impl FederationService {
             .clone()
             .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
+        let acs_url = tenant
+            .issuer
+            .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
+        let validation_ctx = SamlResponseValidationContext {
+            expected_sp_entity_id: Some(tenant.issuer.as_str()),
+            expected_acs_url: Some(&acs_url),
+            expected_in_response_to: auth_state.nonce.as_deref(),
+        };
         let ident = match self
             .saml_client
-            .parse_saml_response(saml_response_b64, &cfg)
+            .parse_saml_response_with_context(saml_response_b64, &cfg, &validation_ctx)
             .await
         {
             Ok(ident) => ident,
@@ -1257,18 +1269,24 @@ impl FederationService {
             .saml
             .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
 
-        if let Some(cookie_sid) = cookie_session_id {
-            crate::session::revoke_session_and_tokens(
-                self.sessions.as_ref(),
-                self.tokens.as_deref(),
-                tenant.id,
-                cookie_sid,
-            )
-            .await?;
-        }
-
         if let Some(req_b64) = saml_request {
-            let data = self.saml_client.parse_saml_logout_request(req_b64)?;
+            let expected_slo_url = tenant
+                .issuer
+                .endpoint(&format!("/federation/saml/{}/slo", idp.slug));
+            let data = self.saml_client.verify_and_parse_saml_logout_request(
+                req_b64,
+                &cfg,
+                Some(&expected_slo_url),
+            )?;
+            if let Some(cookie_sid) = cookie_session_id {
+                crate::session::revoke_session_and_tokens(
+                    self.sessions.as_ref(),
+                    self.tokens.as_deref(),
+                    tenant.id,
+                    cookie_sid,
+                )
+                .await?;
+            }
             self.revoke_upstream_sessions(
                 tenant.id,
                 idp_slug,
@@ -1298,6 +1316,15 @@ impl FederationService {
         }
 
         if saml_response.is_some() {
+            if let Some(cookie_sid) = cookie_session_id {
+                crate::session::revoke_session_and_tokens(
+                    self.sessions.as_ref(),
+                    self.tokens.as_deref(),
+                    tenant.id,
+                    cookie_sid,
+                )
+                .await?;
+            }
             return Ok(None);
         }
 

@@ -2509,10 +2509,13 @@ mod tests {
             keys.clone(),
             crypto.clone(),
         )));
-        registry.register(Arc::new(Saml2BearerGrantHandler::new(
-            keys.clone(),
-            crypto.clone(),
-        )));
+        let fed_repo = Arc::new(InMemoryFederationRepo::default());
+        let saml_fed_client = Arc::new(Saml2SpClient::new());
+        registry.register(Arc::new(
+            Saml2BearerGrantHandler::new(keys.clone(), crypto.clone())
+                .with_saml_verifier(saml_fed_client.clone())
+                .with_federation_repo(fed_repo.clone()),
+        ));
 
         let resource_repo = Arc::new(InMemoryResourceRepo::default());
         let tokens = TokenService::new(
@@ -2565,7 +2568,10 @@ mod tests {
             crypto.clone(),
         )
         .with_clients(client_repo.clone());
-        let fed_repo = Arc::new(InMemoryFederationRepo::default());
+        let test_saml_cert_pem =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer()
+                .cert_pem()
+                .to_owned();
         fed_repo
             .upsert_idp(&IdentityProvider {
                 id: Uuid::new_v4(),
@@ -2578,7 +2584,7 @@ mod tests {
                     entity_id: "https://idp.corp.example.com".into(),
                     sso_url: "https://idp.corp.example.com/sso".into(),
                     slo_url: None,
-                    idp_certificate_pem: String::new(),
+                    idp_certificate_pem: test_saml_cert_pem,
                 }),
                 attribute_mapping: vec![AttributeMappingRule {
                     source_claim: "department".into(),
@@ -2602,7 +2608,7 @@ mod tests {
             user_repo.clone(),
             session_repo.clone(),
             oidc_fed_client.clone(),
-            Arc::new(Saml2SpClient::new()),
+            saml_fed_client,
             hooks.clone(),
         )
         .with_tokens(token_repo.clone());
@@ -3168,13 +3174,54 @@ mod tests {
             .unwrap();
         assert_eq!(ex_res.status(), StatusCode::OK);
 
-        // 5. SAML 2.0 Bearer assertion grant
-        let saml_xml = format!(
-            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Subject><saml:NameID>saml-user@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{}" /></saml:Assertion>"#,
+        // 5. SAML 2.0 Bearer assertion grant (unsigned must fail closed; signed must succeed)
+        let saml_signer =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer();
+        let unsigned_saml_xml = format!(
+            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_bearer_assert_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID>saml-user@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev/oauth/token</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>"#,
             (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339()
         );
-        let saml_b64 = URL_SAFE_NO_PAD.encode(saml_xml.as_bytes());
+        let unsigned_b64 = URL_SAFE_NO_PAD.encode(unsigned_saml_xml.as_bytes());
+        let unsigned_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, &auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&assertion={unsigned_b64}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsigned_res.status(), StatusCode::BAD_REQUEST);
+
+        let signed_saml_xml = saml_signer
+            .sign_enveloped_default(&unsigned_saml_xml, "_bearer_assert_1")
+            .unwrap();
+        let saml_b64 = URL_SAFE_NO_PAD.encode(signed_saml_xml.as_bytes());
         let saml_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, &auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=urn:ietf:params:oauth:grant-type:saml2-bearer&assertion={saml_b64}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saml_res.status(), StatusCode::OK);
+
+        // Replaying the exact same SAML bearer assertion ID must fail closed
+        let replay_res = app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -3188,13 +3235,27 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(saml_res.status(), StatusCode::OK);
+        assert_eq!(replay_res.status(), StatusCode::BAD_REQUEST);
         let _ = (tenant, crypto);
+    }
+
+    fn extract_saml_request_id(redirect_url: &str) -> String {
+        let url = Url::parse(redirect_url).unwrap();
+        let saml_req_b64 = url
+            .query_pairs()
+            .find(|(k, _)| k == "SAMLRequest")
+            .unwrap()
+            .1;
+        let xml = String::from_utf8(STANDARD.decode(saml_req_b64.as_ref()).unwrap()).unwrap();
+        let doc = rciam_adapters_outbound::federation::xmldsig::parse_xml(&xml).unwrap();
+        doc.root.attr("ID").unwrap().to_owned()
     }
 
     #[tokio::test]
     async fn saml_federation_login_acs_and_metadata_work() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let saml_signer =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer();
 
         let meta_res = app
             .clone()
@@ -3220,6 +3281,7 @@ mod tests {
             .unwrap();
         assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
         let loc = login_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let req_id = extract_saml_request_id(loc);
         let url = Url::parse(loc).unwrap();
         let relay_state = url
             .query_pairs()
@@ -3229,9 +3291,12 @@ mod tests {
             .into_owned();
 
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        let resp_xml = format!(
-            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-bob@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /><saml:AttributeStatement><saml:Attribute Name="department"><saml:AttributeValue>platform</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
+        let unsigned_resp_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_fed_bob" InResponseTo="{req_id}" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert_fed_bob" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID>fed-bob@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="department"><saml:AttributeValue>platform</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
         );
+        let resp_xml = saml_signer
+            .sign_enveloped_default(&unsigned_resp_xml, "_assert_fed_bob")
+            .unwrap();
         let saml_b64 = STANDARD.encode(resp_xml.as_bytes());
         let body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLResponse", &saml_b64)
@@ -7399,7 +7464,10 @@ tenants:
             )
             .await
             .unwrap();
+        let saml_signer =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer();
         let loc = login_res.headers().get(LOCATION).unwrap().to_str().unwrap();
+        let req_id = extract_saml_request_id(loc);
         let relay_state = Url::parse(loc)
             .unwrap()
             .query_pairs()
@@ -7408,9 +7476,12 @@ tenants:
             .1
             .into_owned();
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        let resp_xml = format!(
-            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-slo@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /><saml:AuthnStatement SessionIndex="saml-sess-77" /></saml:Assertion></samlp:Response>"#
+        let unsigned_resp_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_slo_1" InResponseTo="{req_id}" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert_slo_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID>fed-slo@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement SessionIndex="saml-sess-77" /></saml:Assertion></samlp:Response>"#
         );
+        let resp_xml = saml_signer
+            .sign_enveloped_default(&unsigned_resp_xml, "_assert_slo_1")
+            .unwrap();
         let saml_b64 = STANDARD.encode(resp_xml.as_bytes());
         let acs_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLResponse", &saml_b64)
@@ -7477,8 +7548,29 @@ tenants:
         .unwrap();
         assert_eq!(arr1.as_array().unwrap().len(), 1);
 
-        // 4. Incoming SAML LogoutRequest revokes the federated session
-        let logout_xml = r#"<samlp:LogoutRequest ID="_idp_slo_1"><saml:NameID>fed-slo@example.com</saml:NameID><samlp:SessionIndex>saml-sess-77</samlp:SessionIndex></samlp:LogoutRequest>"#;
+        // 4. Unsigned SAML LogoutRequest is rejected; signed LogoutRequest revokes the federated session
+        let unsigned_logout_xml = r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_idp_slo_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/slo"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:NameID>fed-slo@example.com</saml:NameID><samlp:SessionIndex>saml-sess-77</samlp:SessionIndex></samlp:LogoutRequest>"#;
+        let unsigned_logout_b64 = STANDARD.encode(unsigned_logout_xml.as_bytes());
+        let unsigned_slo_qs = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLRequest", &unsigned_logout_b64)
+            .finish();
+        let unsigned_slo_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/federation/saml/corp-saml/slo?{unsigned_slo_qs}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsigned_slo_res.status(), StatusCode::BAD_REQUEST);
+
+        let logout_xml = saml_signer
+            .sign_enveloped_default(unsigned_logout_xml, "_idp_slo_1")
+            .unwrap();
         let logout_b64 = STANDARD.encode(logout_xml.as_bytes());
         let slo_qs = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLRequest", &logout_b64)
@@ -8232,10 +8324,16 @@ tenants:
             .into_owned();
 
         // 4. SAML ACS callback completes without prompting for local MFA.
+        let saml_signer =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer();
+        let req_id = extract_saml_request_id(idp_url.as_str());
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        let resp_xml = format!(
-            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-mfa@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /></saml:Assertion></samlp:Response>"#
+        let unsigned_resp_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_mfa_1" InResponseTo="{req_id}" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert_mfa_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID>fed-mfa@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion></samlp:Response>"#
         );
+        let resp_xml = saml_signer
+            .sign_enveloped_default(&unsigned_resp_xml, "_assert_mfa_1")
+            .unwrap();
         let saml_b64 = STANDARD.encode(resp_xml.as_bytes());
         let acs_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLResponse", &saml_b64)
@@ -9319,11 +9417,16 @@ tenants:
             .unwrap()
             .to_owned();
 
-        // 2. Post SAML assertion missing 'department' (sending 'DepartmentName' instead) to existing ACS
+        // 2. Post signed SAML assertion missing 'department' (sending 'DepartmentName' instead) to existing ACS
+        let saml_signer =
+            rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer();
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        let saml_xml = format!(
-            r#"<samlp:Response ID="_resp1" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">saml.dryrun@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement SessionIndex="idx-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name="DepartmentName"><saml:AttributeValue>Security</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
+        let unsigned_saml_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp1" Destination="http://localhost:8080/t/dev/federation/saml/corp-saml/acs"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">saml.dryrun@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement SessionIndex="idx-1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name="DepartmentName"><saml:AttributeValue>Security</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
         );
+        let saml_xml = saml_signer
+            .sign_enveloped_default(&unsigned_saml_xml, "_assert1")
+            .unwrap();
         let form_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLResponse", &STANDARD.encode(saml_xml.as_bytes()))
             .append_pair("RelayState", &relay_state)
@@ -9344,7 +9447,7 @@ tenants:
         assert_eq!(acs_res.status(), StatusCode::OK);
         assert!(acs_res.headers().get(SET_COOKIE).is_none());
 
-        // 3. Fetch report and inspect decoded SAML assertion & missing attribute advice
+        // 3. Fetch report and inspect cryptographically verified SAML assertion & missing attribute advice
         let report_json: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(
                 app.clone()
@@ -9364,15 +9467,15 @@ tenants:
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(report_json["status"], "failed");
-        assert_eq!(report_json["result"]["success"], false);
+        assert_eq!(report_json["status"], "completed");
+        assert_eq!(report_json["result"]["success"], true);
         assert_eq!(
-            report_json["result"]["error_stage"],
-            "saml_response_validation"
+            report_json["result"]["saml"]["assertion"]["signature_verified"],
+            true
         );
         assert_eq!(
-            report_json["result"]["error"]["code"],
-            "signature_not_verified"
+            report_json["result"]["saml"]["assertion"]["certificate_matches_config"],
+            true
         );
         assert_eq!(
             report_json["result"]["saml"]["assertion"]["subject_name_id"],
@@ -9413,7 +9516,7 @@ tenants:
         let err_relay = err_start_json["request_details"]["relay_state"]
             .as_str()
             .unwrap();
-        let err_xml = r#"<samlp:Response ID="_err1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"/><samlp:StatusMessage>Unknown SP EntityID</samlp:StatusMessage></samlp:Status></samlp:Response>"#;
+        let err_xml = r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_err1"><saml:Issuer>https://idp.corp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"/><samlp:StatusMessage>Unknown SP EntityID</samlp:StatusMessage></samlp:Status></samlp:Response>"#;
         let err_form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("SAMLResponse", &STANDARD.encode(err_xml.as_bytes()))
             .append_pair("RelayState", err_relay)

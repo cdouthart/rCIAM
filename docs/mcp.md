@@ -85,10 +85,10 @@ Callers pass their own `Authorization: Bearer <token>` header on every request. 
 
 ### Read-Only & Diagnostic Tools (always enabled)
 
-`get_discovery`, `get_protected_resource_metadata`, `list_tenants`, `get_tenant_settings`, `list_effective_scopes`, `list_clients`, `list_resources`, `list_users`, `get_user`, `list_groups`, `list_sessions`, `list_idps`, `discover_oidc_idp`, `list_keys` (public metadata only), `list_contracts`, `test_contract`, `list_auth_flows`, `get_auth_flow`.
+`get_discovery`, `get_protected_resource_metadata`, `list_tenants`, `get_tenant_settings`, `list_effective_scopes`, `list_clients`, `get_client_assignments`, `get_client_secret_rotation`, `list_resources`, `list_users` (supports optional `limit`/`offset` pagination), `get_user`, `list_groups`, `list_sessions` (transient federated sessions have a nil `user_id` and set `upstream_idp_slug`), `list_idps`, `discover_oidc_idp`, `list_keys` (public metadata only), `list_contracts`, `list_global_contracts`, `test_contract`, `list_auth_flows`, `get_auth_flow`.
 
 ### Curated Write Tools (only when `--allow-writes` / `MCP_ALLOW_WRITES=true`)
 
-`upsert_client`, `upsert_resource`, `upsert_group`, `revoke_session`, `extend_session`, `upsert_contract`, `update_tenant_settings`.
+`upsert_client`, `set_client_assignments`, `update_client_secret_rotation`, `delete_client_secret_webhook`, `upsert_resource`, `upsert_group`, `revoke_session`, `extend_session`, `upsert_contract`, `upsert_global_contract`, `update_tenant_settings`.
 
-High-risk operations (signing key rotation/deactivation, JavaScript hook deployment, raw config import/export, and bulk destructive deletes) are intentionally excluded from `rciam-mcp`.
+High-risk operations (manual client secret rotation via `POST /admin/clients/{client_id}/rotate-secret` which rotates live credentials and returns plaintext secrets, signing key rotation/deactivation, JavaScript hook deployment, raw config import/export, and bulk destructive deletes) are intentionally excluded from `rciam-mcp`.

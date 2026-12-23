@@ -40,6 +40,35 @@ pub fn validate_slug<'a>(label: &str, value: &'a str) -> Result<&'a str, String>
     Ok(trimmed)
 }
 
+/// Validates a `client_id` path parameter.
+///
+/// Rejects empty or overly long values, `.` / `..` segments, `..` substrings, path separators
+/// (`/`, `\`), query/fragment delimiters (`?`, `#`), percent-encoding (`%`), whitespace, and
+/// control characters. Allows ASCII alphanumeric characters plus `-`, `_`, `.`, `:`, `@`, and `+`.
+pub fn validate_client_id<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid {label}: must not be empty"));
+    }
+    if trimmed.len() > 2048 {
+        return Err(format!("invalid {label}: exceeds 2048 characters"));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!(
+            "invalid {label} '{trimmed}': must not contain '..'"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+'))
+    {
+        return Err(format!(
+            "invalid {label} '{trimmed}': only ASCII alphanumeric, '-', '_', '.', ':', '@', and '+' are allowed"
+        ));
+    }
+    Ok(trimmed)
+}
+
 /// Validates a UUID path parameter and returns its canonical hyphenated representation.
 pub fn validate_uuid(label: &str, value: &str) -> Result<String, String> {
     let trimmed = value.trim();
@@ -69,6 +98,16 @@ impl RciamClient {
     /// Builds a tenant-scoped URL (`/t/{tenant_slug}/{segments...}`) using safe path-segment
     /// insertion so traversal (`..`), query (`?`), and fragment (`#`) injection are impossible.
     pub fn build_tenant_url(&self, tenant_slug: &str, segments: &[&str]) -> Result<String, String> {
+        self.build_tenant_url_with_query(tenant_slug, segments, &[])
+    }
+
+    /// Builds a tenant-scoped URL with properly encoded query parameters.
+    pub fn build_tenant_url_with_query(
+        &self,
+        tenant_slug: &str,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<String, String> {
         let tenant = validate_slug("tenant_slug", tenant_slug)?;
         let mut url =
             Url::parse(&self.base_url).map_err(|e| format!("invalid rCIAM base URL: {e}"))?;
@@ -88,6 +127,12 @@ impl RciamClient {
                     return Err(format!("invalid URL path segment '{seg}'"));
                 }
                 path.push(seg);
+            }
+        }
+        if !query.is_empty() {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in query {
+                qp.append_pair(k, v);
             }
         }
         Ok(url.into())
@@ -237,5 +282,52 @@ mod tests {
         );
         assert!(validate_uuid("user_id", "not-a-uuid").is_err());
         assert!(validate_uuid("user_id", "00000000-0000-0000-0000-000000000001").is_ok());
+    }
+
+    #[test]
+    fn validate_client_id_accepts_standard_ids_and_rejects_injection() {
+        for ok in ["my-app", "com.example.web", "urn:rciam:svc_1", "app@prod+1"] {
+            assert_eq!(validate_client_id("client_id", ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a..b",
+            "../keys",
+            "foo/bar",
+            "foo\\bar",
+            "foo?a=1",
+            "foo#frag",
+            "foo%2fbar",
+            "has space",
+        ] {
+            assert!(
+                validate_client_id("client_id", bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_tenant_url_with_query_encodes_query_params() {
+        let client = RciamClient::new("http://127.0.0.1:8080/".to_owned(), None).unwrap();
+        let url = client
+            .build_tenant_url_with_query(
+                "dev",
+                &["admin", "users"],
+                &[("limit", "25".to_owned()), ("offset", "50".to_owned())],
+            )
+            .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:8080/t/dev/admin/users?limit=25&offset=50"
+        );
+
+        let no_query = client
+            .build_tenant_url_with_query("dev", &["admin", "users"], &[])
+            .unwrap();
+        assert_eq!(no_query, "http://127.0.0.1:8080/t/dev/admin/users");
     }
 }

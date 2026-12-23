@@ -2636,6 +2636,7 @@ mod tests {
         )
         .with_tenant_service(tenants.clone())
         .with_global_settings(global_settings_repo, base_url_repo)
+        .with_global_admin_tenant(tenant.slug.clone())
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo, token_repo)
         .with_oidc_client(oidc_fed_client)
@@ -10618,5 +10619,390 @@ tenants:
             tenants_after_json[0]["issuer"],
             "http://localhost:8080/t/dev"
         );
+    }
+
+    #[tokio::test]
+    async fn non_control_plane_tenant_cannot_mint_accepted_global_admin_token() {
+        let (app, _dev_tenant, crypto, client_repo) = setup_app().await;
+
+        let dev_global_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(
+                        AUTHORIZATION,
+                        format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret")),
+                    )
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin:global",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_global_res.status(), StatusCode::OK);
+        let dev_global_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_global_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dev_global_token = dev_global_json["access_token"].as_str().unwrap();
+
+        let create_other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, format!("Bearer {dev_global_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "other",
+                            "display_name": "Other Tenant",
+                            "issuer": "http://localhost:8080/t/other",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_other.status(), StatusCode::CREATED);
+        let other_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_other.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let other_tenant_id =
+            TenantId::from_uuid(Uuid::parse_str(other_json["id"].as_str().unwrap()).unwrap());
+
+        // Seed a client directly in the non-control-plane tenant with rciam:admin:global
+        // to test defense-in-depth at AdminService::authorize_with_dpop.
+        let now = Utc::now();
+        let secret_hash = crypto
+            .hash_secret(&SecretString::from("other-secret".to_owned()))
+            .await
+            .unwrap();
+        let rogue_client = Client {
+            id: ClientId::parse("other-rogue").unwrap(),
+            tenant_id: other_tenant_id,
+            name: "Other Rogue Client".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: Some(secret_hash),
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::from([GrantType::ClientCredentials]),
+            allowed_scopes: ScopeSet::from_scopes([
+                Scope::parse("rciam:admin").unwrap(),
+                Scope::parse("rciam:admin:global").unwrap(),
+            ]),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: rciam_domain::models::client::ClientOboPolicy::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        client_repo.upsert(&rogue_client).await.unwrap();
+
+        let other_global_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/other/oauth/token")
+                    .header(
+                        AUTHORIZATION,
+                        format!("Basic {}", STANDARD.encode("other-rogue:other-secret")),
+                    )
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin:global",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_global_res.status(), StatusCode::OK);
+        let other_global_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(other_global_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let other_global_token = other_global_json["access_token"].as_str().unwrap();
+
+        // A token claiming rciam:admin:global issued by a non-control-plane tenant
+        // must be rejected on both global and tenant-scoped admin routes.
+        for uri in [
+            "/t/other/admin/tenants",
+            "/t/dev/admin/tenants",
+            "/t/dev/admin/clients",
+            "/t/other/admin/clients",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(AUTHORIZATION, format!("Bearer {other_global_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for non-control-plane global token on {uri}"
+            );
+        }
+
+        // A regular tenant-scoped rciam:admin token from `other` still works on `other`.
+        let other_admin_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/other/oauth/token")
+                    .header(
+                        AUTHORIZATION,
+                        format!("Basic {}", STANDARD.encode("other-rogue:other-secret")),
+                    )
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_admin_res.status(), StatusCode::OK);
+        let other_admin_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(other_admin_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let other_admin_token = other_admin_json["access_token"].as_str().unwrap();
+
+        let other_clients_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/other/admin/clients")
+                    .header(AUTHORIZATION, format!("Bearer {other_admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_clients_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_service_enforces_caller_scope_dominance_for_clients_and_settings() {
+        let (app, _dev_tenant, _crypto, _client_repo) = setup_app().await;
+
+        let issue_token = |scope: &str| {
+            let app = app.clone();
+            let scope = scope.to_owned();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/oauth/token")
+                            .header(
+                                AUTHORIZATION,
+                                format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret")),
+                            )
+                            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(format!(
+                                "grant_type=client_credentials&scope={scope}"
+                            )))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(res.into_body(), 16_384).await.unwrap(),
+                )
+                .unwrap();
+                json["access_token"].as_str().unwrap().to_owned()
+            }
+        };
+
+        let tenant_admin_token = issue_token("rciam:admin").await;
+        let global_admin_token = issue_token("rciam:admin:global").await;
+
+        // Create a non-control-plane tenant `other`.
+        let create_other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, format!("Bearer {global_admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "other",
+                            "display_name": "Other Tenant",
+                            "issuer": "http://localhost:8080/t/other",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_other.status(), StatusCode::CREATED);
+
+        let global_client_body = serde_json::json!({
+            "id": "escalated-client",
+            "name": "Escalated Client",
+            "kind": "confidential",
+            "auth_method": "client_secret_basic",
+            "secret": "top-secret-123",
+            "allowed_grants": ["client_credentials"],
+            "allowed_scopes": "rciam:admin:global",
+            "enabled": true
+        })
+        .to_string();
+
+        // 1. Tenant-scoped admin cannot assign rciam:admin:global even in the control-plane tenant.
+        let non_global_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(global_client_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_global_res.status(), StatusCode::FORBIDDEN);
+
+        // 2. Global admin cannot assign rciam:admin:global to a client in a non-control-plane tenant.
+        let non_cp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/other/admin/clients")
+                    .header(AUTHORIZATION, format!("Bearer {global_admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(global_client_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_cp_res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Global admin CAN assign rciam:admin:global to a client in the control-plane tenant.
+        let cp_ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, format!("Bearer {global_admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(global_client_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cp_ok_res.status(), StatusCode::CREATED);
+
+        // 4. Non-global admin cannot remove rciam:admin:global from dcr, token_exchange, or cimd blocked_scopes.
+        let get_settings_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_settings_res.status(), StatusCode::OK);
+        let settings_summary: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_settings_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let base_settings = settings_summary["settings"].clone();
+
+        for policy_key in ["dcr", "token_exchange", "cimd"] {
+            let mut tampered = base_settings.clone();
+            tampered[policy_key]["blocked_scopes"] = serde_json::json!(["rciam:admin"]);
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/t/dev/admin/tenant/settings")
+                        .header(AUTHORIZATION, format!("Bearer {tenant_admin_token}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(tampered.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "non-global caller must not remove rciam:admin:global from {policy_key}.blocked_scopes"
+            );
+        }
+
+        // Updating settings while keeping rciam:admin:global blocked succeeds for a tenant admin.
+        let mut valid_settings = base_settings;
+        valid_settings["access_token_ttl_secs"] = serde_json::json!(600);
+        let valid_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_admin_token}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_settings.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid_res.status(), StatusCode::OK);
     }
 }

@@ -82,6 +82,14 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_cimd_blocked_scopes() -> Vec<String> {
+    vec![
+        "rciam:admin".into(),
+        "rciam:admin:global".into(),
+        "rciam:dcr".into(),
+    ]
+}
+
 /// Per-tenant policy governing OAuth Client ID Metadata Documents (CIMD).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CimdPolicy {
@@ -93,6 +101,8 @@ pub struct CimdPolicy {
     pub blocked_domains: Vec<String>,
     #[serde(default)]
     pub allowed_scopes: Vec<String>,
+    #[serde(default = "default_cimd_blocked_scopes")]
+    pub blocked_scopes: Vec<String>,
     #[serde(default)]
     pub allowed_grants: Vec<GrantType>,
     #[serde(default = "default_true")]
@@ -110,6 +120,7 @@ impl Default for CimdPolicy {
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
             allowed_scopes: Vec::new(),
+            blocked_scopes: default_cimd_blocked_scopes(),
             allowed_grants: Vec::new(),
             block_private_networks: true,
             require_private_key_jwt_for_obo: true,

@@ -1707,9 +1707,8 @@ pub async fn get_tenant_settings(
     )
 )]
 pub async fn update_tenant_settings(
-    TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
+    auth: Authorized<TenantAdmin>,
     Json(settings): Json<TenantSettings>,
 ) -> Result<Json<TenantSettings>, AppError> {
     if settings.allowed_grants.is_empty() {
@@ -1722,7 +1721,9 @@ pub async fn update_tenant_settings(
         .branding
         .validate()
         .map_err(DomainError::Validation)?;
-    let updated = admin.update_tenant_settings(tenant, settings).await?;
+    let updated = admin
+        .update_tenant_settings(&auth.context(), settings)
+        .await?;
     Ok(Json(updated.redacted_for_api()))
 }
 

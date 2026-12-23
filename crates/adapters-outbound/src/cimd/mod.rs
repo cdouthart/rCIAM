@@ -290,10 +290,16 @@ impl HttpCimdResolver {
             policy.allowed_scopes.iter().cloned().collect()
         };
 
+        let blocked_scope_names: BTreeSet<&str> =
+            policy.blocked_scopes.iter().map(String::as_str).collect();
+
         let allowed_scopes = ScopeSet::from_scopes(
             requested_scopes
                 .iter()
-                .filter(|s| permitted_scope_names.contains(s.as_str()))
+                .filter(|s| {
+                    let name = s.as_str();
+                    permitted_scope_names.contains(name) && !blocked_scope_names.contains(name)
+                })
                 .cloned(),
         );
 
@@ -562,6 +568,70 @@ mod tests {
             !client
                 .allowed_scopes
                 .contains(&Scope::parse("admin:all").unwrap())
+        );
+    }
+
+    #[test]
+    fn cimd_parse_document_always_excludes_blocked_scopes() {
+        // Default policy has empty allowed_scopes (falls back to all tenant/global scopes)
+        // and blocks rciam:admin, rciam:admin:global, and rciam:dcr.
+        let tenant = sample_tenant(CimdPolicy::default());
+        let cid = ClientId::parse("https://untrusted.example.com/client.json").unwrap();
+        let doc = CimdDocument {
+            client_id: cid.as_str().to_owned(),
+            client_name: Some("Untrusted CIMD".into()),
+            redirect_uris: vec!["https://untrusted.example.com/cb".into()],
+            grant_types: vec!["authorization_code".into()],
+            scope: Some("openid profile rciam:admin rciam:admin:global rciam:dcr".into()),
+            token_endpoint_auth_method: Some("none".into()),
+            jwks: None,
+            jwks_uri: None,
+            resources: Vec::new(),
+        };
+
+        let client = HttpCimdResolver::parse_document(&tenant, &cid, doc.clone()).unwrap();
+        assert!(
+            client
+                .allowed_scopes
+                .contains(&Scope::parse("openid").unwrap())
+        );
+        assert!(
+            client
+                .allowed_scopes
+                .contains(&Scope::parse("profile").unwrap())
+        );
+        assert!(
+            !client
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin").unwrap())
+        );
+        assert!(
+            !client
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin:global").unwrap())
+        );
+        assert!(
+            !client
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:dcr").unwrap())
+        );
+
+        // Even if allowed_scopes explicitly lists a blocked scope, blocked_scopes wins.
+        let explicit_tenant = sample_tenant(CimdPolicy {
+            allowed_scopes: vec!["openid".into(), "rciam:admin:global".into()],
+            ..Default::default()
+        });
+        let explicit_client =
+            HttpCimdResolver::parse_document(&explicit_tenant, &cid, doc).unwrap();
+        assert!(
+            explicit_client
+                .allowed_scopes
+                .contains(&Scope::parse("openid").unwrap())
+        );
+        assert!(
+            !explicit_client
+                .allowed_scopes
+                .contains(&Scope::parse("rciam:admin:global").unwrap())
         );
     }
 

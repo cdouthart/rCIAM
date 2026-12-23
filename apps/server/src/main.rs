@@ -22,7 +22,7 @@ use rciam_domain::ports::audit::{
     AuditPublisher, AuditTransportConsumer, AuditTransportPublisher, PiiHasher,
 };
 use rciam_domain::ports::mfa::EmailSender;
-use rciam_domain::values::web::IssuerUrl;
+use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 use secrecy::SecretString;
 
 use crate::config::{
@@ -54,9 +54,17 @@ async fn main() -> anyhow::Result<()> {
         .map(IssuerUrl::parse_base_url)
         .transpose()
         .context("invalid server.base_url (RCIAM_SERVER__BASE_URL)")?;
+    let global_admin_tenant = cfg
+        .server
+        .global_admin_tenant
+        .as_deref()
+        .map(TenantSlug::parse)
+        .transpose()
+        .context("invalid server.global_admin_tenant (RCIAM_SERVER__GLOBAL_ADMIN_TENANT)")?;
     tracing::info!(
         bind_addr = %cfg.server.bind_addr,
         base_url = ?config_base_url.as_ref().map(IssuerUrl::as_str),
+        global_admin_tenant = ?global_admin_tenant.as_ref().map(TenantSlug::as_str),
         "starting rCIAM server"
     );
 
@@ -93,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
         email_sender,
         federation_state.map(|store| (store, write_valkey_state)),
         config_base_url,
+        global_admin_tenant,
     );
     state
         .admin_service

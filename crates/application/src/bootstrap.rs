@@ -1593,7 +1593,7 @@ mod tests {
                     display_name: "Global Base".into(),
                     extends: None,
                     claims: vec![ContractClaimRule {
-                        name: "tenant_slug".into(),
+                        name: "org_slug".into(),
                         target: TokenTarget::AccessToken,
                         claim_type: ClaimType::String,
                         required: false,
@@ -1796,7 +1796,17 @@ mod tests {
         // update_tenant_settings and update_hooks preserve raw stored issuer.
         let mut s = created.settings.clone();
         s.access_token_ttl_secs = 600;
-        block_on(admin.update_tenant_settings(created.clone(), s)).unwrap();
+        let ctx = rciam_domain::models::security::RequestContext::new(
+            created.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "admin",
+                "iss": created.issuer.as_str(),
+                "tenant_id": created.id.as_uuid().to_string(),
+                "tenant_slug": created.slug.as_str(),
+                "scope": "rciam:admin"
+            })),
+        );
+        block_on(admin.update_tenant_settings(&ctx, s)).unwrap();
         assert_eq!(
             block_on(raw_tenants.find_by_slug(&slug))
                 .unwrap()

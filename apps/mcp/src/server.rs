@@ -183,6 +183,12 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "get_global_settings",
+                "Fetch instance-wide server settings including the effective server base URL (requires rciam:admin:global).",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "get_tenant_settings",
                 "Fetch tenant OAuth, token exchange, CIMD, DPoP, DCR, and client secret rotation settings.",
                 Self::tenant_schema(),
@@ -546,6 +552,13 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "tenants"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_global_settings" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "settings"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_tenant_settings" => {

@@ -24,6 +24,28 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
+    /// Optional externally reachable server base URL (`scheme://host[:port]`, no path),
+    /// e.g. `http://localhost:8081` or `https://auth.example.com`.
+    /// Env override: `RCIAM_SERVER__BASE_URL`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub base_url: Option<String>,
+}
+
+fn deserialize_optional_non_empty_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -565,5 +587,41 @@ dir = "config/bootstrap.d"
             .map(|(_, m)| m.tenants[0].slug.as_str())
             .collect();
         assert_eq!(loaded_slugs, vec!["pre", "base", "local"]);
+    }
+
+    #[test]
+    fn server_base_url_treats_empty_string_as_none() {
+        let toml_empty = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+base_url = "   "
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_empty))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.base_url, None);
+
+        let toml_set = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+base_url = "http://localhost:8081"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_set))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            cfg.server.base_url.as_deref(),
+            Some("http://localhost:8081")
+        );
     }
 }

@@ -48,6 +48,14 @@ pub trait GlobalScopeRepository: Send + Sync {
     async fn delete(&self, name: &str) -> Result<bool, DomainError>;
 }
 
+/// Outbound persistence port for instance-wide platform settings.
+#[async_trait]
+pub trait GlobalSettingsRepository: Send + Sync {
+    async fn get(&self, key: &str) -> Result<Option<serde_json::Value>, DomainError>;
+    async fn set(&self, key: &str, value: &serde_json::Value) -> Result<(), DomainError>;
+    async fn delete(&self, key: &str) -> Result<bool, DomainError>;
+}
+
 /// Outbound persistence port for tenant-scoped OAuth/OIDC clients.
 #[async_trait]
 pub trait ClientRepository: Send + Sync {

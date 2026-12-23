@@ -30,6 +30,7 @@ pub use postgres::clustering::{
 pub use postgres::consent_repo::PostgresConsentRepository;
 pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;
 pub use postgres::federation_repo::PostgresFederationRepository;
+pub use postgres::global_settings_repo::PostgresGlobalSettingsRepository;
 pub use postgres::key_repo::PostgresKeyRepository;
 pub use postgres::mfa_repo::PostgresMfaRepository;
 pub use postgres::resource_repo::PostgresResourceRepository;

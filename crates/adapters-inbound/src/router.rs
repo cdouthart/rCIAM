@@ -18,13 +18,14 @@ use crate::dto::{
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
     AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSecretRotationStatusDto,
-    ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
-    IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
-    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, RotateClientSecretResponse, SessionSummaryDto,
-    SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
-    TestTokenContractResponse, TokenContractDto, UpdateClientSecretRotationRequest,
-    UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest,
-    UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
+    ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest,
+    GlobalSettingsDto, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto,
+    KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto, OidcIdpSummaryDto,
+    RotateClientSecretResponse, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
+    TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
+    UpdateClientSecretRotationRequest, UpdateGlobalSettingsRequest, UpsertAuthFlowRequest,
+    UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest, UpsertIdpRequest,
+    UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
 };
 use crate::handlers::auth_flow::{
     FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
@@ -128,6 +129,8 @@ impl Modify for SecurityAddon {
         admin::delete_global_scope,
         admin::import_config,
         admin::export_config,
+        admin::get_global_settings,
+        admin::update_global_settings,
         admin::list_contracts,
         admin::list_global_contracts,
         admin::upsert_contract,
@@ -200,6 +203,8 @@ impl Modify for SecurityAddon {
         UpsertGlobalScopeRequest,
         EffectiveScopesDto,
         BootstrapImportSummaryDto,
+        GlobalSettingsDto,
+        UpdateGlobalSettingsRequest,
         TokenContractDto,
         UpsertTokenContractRequest,
         TestTokenContractRequest,
@@ -468,6 +473,10 @@ where
         )
         .route("/admin/config/import", post(admin::import_config))
         .route("/admin/config/export", get(admin::export_config))
+        .route(
+            "/admin/settings",
+            get(admin::get_global_settings).put(admin::update_global_settings),
+        )
         .route("/admin/contracts", get(admin::list_contracts))
         .route(
             "/admin/contracts/{slug}",
@@ -761,6 +770,10 @@ where
         .route(
             "/t/{tenant_slug}/admin/config/export",
             get(admin::export_config),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/settings",
+            get(admin::get_global_settings).put(admin::update_global_settings),
         )
         .route(
             "/t/{tenant_slug}/admin/auth-flows",

@@ -52,6 +52,9 @@
       <button class="nav-item" data-view="resources" onclick="switchView('resources')">Resources (RFC 8707)</button>
       <button class="nav-item" data-view="contracts" onclick="switchView('contracts')">Token Contracts</button>
       <button class="nav-item" data-view="hooks" onclick="switchView('hooks')">JS Lifecycle Hooks</button>
+
+      <div class="nav-section" data-global-only="true">Platform</div>
+      <button class="nav-item" data-view="server-settings" data-global-only="true" onclick="switchView('server-settings')">Server Settings</button>
     </aside>
 
     <div class="main">
@@ -120,6 +123,43 @@
               <code>rciam-bff</code> with server-side Bearer tokens.
             </p>
             <div id="quickEndpoints" style="font-size:0.86rem;line-height:1.9;"></div>
+          </div>
+        </section>
+
+        <!-- Server Settings (Global Admin Only) -->
+        <section id="view-server-settings" class="view" style="display:none;">
+          <div class="view-header">
+            <h2>Server Settings</h2>
+            <span class="badge badge-blue">Global Admin Only</span>
+          </div>
+          <p style="color:var(--muted);font-size:0.88rem;margin-top:0;">
+            Instance-wide settings applied across all tenants. Additional platform configuration sections can be added here as the server grows.
+          </p>
+          <div id="serverSettingsCards">
+            <div class="card" data-settings-section="endpoints">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+                <h3 style="margin:0;">Endpoints &amp; Base URL</h3>
+                <span id="serverBaseUrlSourceBadge" class="badge badge-gray">Unset</span>
+              </div>
+              <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+                Externally reachable base URL (<code>scheme://host[:port]</code>, no path) advertised in tenant issuer URLs, OIDC/OAuth discovery metadata, device verification URIs, federation callback/ACS URLs, and JWT <code>iss</code> claims.
+              </p>
+              <div id="serverBaseUrlConfigNotice" class="card" style="display:none;margin-bottom:0.85rem;padding:0.75rem;border-color:var(--accent);background:var(--surface-2, rgba(59,130,246,0.08));font-size:0.84rem;"></div>
+              <div class="row-2" style="margin-bottom:0.85rem;">
+                <div>
+                  <label>Effective Server Base URL</label>
+                  <input id="effectiveServerBaseUrl" type="text" readonly placeholder="(Using each tenant's stored issuer URL)" />
+                </div>
+                <div>
+                  <label>Persisted Override (Database)</label>
+                  <input id="serverBaseUrlInput" type="text" placeholder="http://localhost:8080 or https://auth.example.com" />
+                </div>
+              </div>
+              <div class="toolbar">
+                <button class="btn" onclick="saveServerSettings()">Save Server Settings</button>
+                <button class="btn btn-secondary" onclick="clearServerBaseUrl()">Clear Override</button>
+              </div>
+            </div>
           </div>
         </section>
 

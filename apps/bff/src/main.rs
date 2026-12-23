@@ -561,6 +561,8 @@ fn is_global_only_admin_subpath(subpath: &str) -> bool {
         || clean.starts_with("token-contracts/")
         || clean == "config/import"
         || clean == "config/export"
+        || clean == "settings"
+        || clean.starts_with("settings/")
 }
 
 fn resolve_proxy_target(

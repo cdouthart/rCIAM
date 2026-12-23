@@ -22,6 +22,7 @@ use rciam_domain::ports::audit::{
     AuditPublisher, AuditTransportConsumer, AuditTransportPublisher, PiiHasher,
 };
 use rciam_domain::ports::mfa::EmailSender;
+use rciam_domain::values::web::IssuerUrl;
 use secrecy::SecretString;
 
 use crate::config::{
@@ -46,7 +47,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::load()?;
-    tracing::info!(bind_addr = %cfg.server.bind_addr, "starting rCIAM server");
+    let config_base_url = cfg
+        .server
+        .base_url
+        .as_deref()
+        .map(IssuerUrl::parse_base_url)
+        .transpose()
+        .context("invalid server.base_url (RCIAM_SERVER__BASE_URL)")?;
+    tracing::info!(
+        bind_addr = %cfg.server.bind_addr,
+        base_url = ?config_base_url.as_ref().map(IssuerUrl::as_str),
+        "starting rCIAM server"
+    );
 
     let pool = connect_with_retry(&cfg.database.url, cfg.database.max_connections).await?;
 
@@ -74,13 +86,19 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let state = AppState::new_with_federation_state(
+    let state = AppState::new_with_options(
         pool.clone(),
         audit_publisher,
         pii_hasher,
         email_sender,
         federation_state.map(|store| (store, write_valkey_state)),
+        config_base_url,
     );
+    state
+        .admin_service
+        .reload_global_settings()
+        .await
+        .context("failed to load persisted global settings")?;
     let worker_handles = workers::spawn_workers(
         pool,
         audit_workers,

@@ -696,8 +696,9 @@ function renderTenantSwitcher() {
 
 async function refreshAll() {
   const isGlobal = state.consoleMode === "global";
-  const [tenants, clients, resources, users, sessions, groups, keys, idps, authFlows, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
+  const [tenants, serverSettings, clients, resources, users, sessions, groups, keys, idps, authFlows, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
     isGlobal ? api("/tenants") : Promise.resolve([]),
+    isGlobal ? api("/settings").catch(() => null) : Promise.resolve(null),
     api("/clients"),
     api("/resources").catch(() => []),
     api("/users"),
@@ -712,7 +713,9 @@ async function refreshAll() {
     isGlobal ? api("/global-contracts").catch(() => []) : Promise.resolve([]),
   ]);
   state.tenants = tenants;
+  state.serverSettings = serverSettings;
   renderTenantSwitcher();
+  renderServerSettings();
   state.clients = clients;
   state.resources = resources || [];
   state.users = users;
@@ -776,6 +779,67 @@ function renderDashboard() {
     <div><strong>Authorize:</strong> <code>/t/${t}/oauth/authorize</code></div>
     <div><strong>PAR:</strong> <code>/t/${t}/oauth/par</code></div>
   `;
+}
+
+function renderServerSettings() {
+  const effectiveEl = document.getElementById("effectiveServerBaseUrl");
+  const inputEl = document.getElementById("serverBaseUrlInput");
+  const badgeEl = document.getElementById("serverBaseUrlSourceBadge");
+  const noticeEl = document.getElementById("serverBaseUrlConfigNotice");
+  if (!effectiveEl || !inputEl || !badgeEl || !noticeEl) return;
+
+  const settings = state.serverSettings;
+  if (!settings) {
+    effectiveEl.value = "";
+    inputEl.value = "";
+    badgeEl.textContent = "Unset";
+    badgeEl.className = "badge badge-gray";
+    noticeEl.style.display = "none";
+    return;
+  }
+
+  effectiveEl.value = settings.effective_server_base_url || "";
+  inputEl.value = settings.server_base_url || "";
+
+  if (settings.source === "config") {
+    badgeEl.textContent = "Config Override";
+    badgeEl.className = "badge badge-blue";
+    noticeEl.style.display = "block";
+    noticeEl.textContent =
+      `Active value is overridden by server configuration (RCIAM_SERVER__BASE_URL = ${settings.config_server_base_url}). Remove the static override to use the persisted database value.`;
+  } else if (settings.source === "database") {
+    badgeEl.textContent = "Database";
+    badgeEl.className = "badge badge-green";
+    noticeEl.style.display = "none";
+  } else {
+    badgeEl.textContent = "Unset";
+    badgeEl.className = "badge badge-gray";
+    noticeEl.style.display = "none";
+  }
+}
+
+async function saveServerSettings() {
+  const raw = document.getElementById("serverBaseUrlInput")?.value.trim() || "";
+  try {
+    const updated = await api("/settings", {
+      method: "PUT",
+      body: JSON.stringify({ server_base_url: raw || null }),
+    });
+    state.serverSettings = updated;
+    renderServerSettings();
+    const tenants = await api("/tenants");
+    state.tenants = tenants;
+    renderTenants();
+    toast("Server settings saved.");
+  } catch (err) {
+    toast(err?.message || "Failed to save server settings.");
+  }
+}
+
+async function clearServerBaseUrl() {
+  const inputEl = document.getElementById("serverBaseUrlInput");
+  if (inputEl) inputEl.value = "";
+  await saveServerSettings();
 }
 
 function renderTenants() {

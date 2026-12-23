@@ -4,6 +4,7 @@ pub mod clustering;
 pub mod consent_repo;
 pub mod email_verification_repo;
 pub mod federation_repo;
+pub mod global_settings_repo;
 pub mod key_repo;
 pub mod mfa_repo;
 pub mod resource_repo;

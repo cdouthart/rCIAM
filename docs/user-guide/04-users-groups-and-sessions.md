@@ -35,8 +35,8 @@ Navigate to **Identity & Access → User Registration** to configure self-servic
 
 ### User Self-Registration Policy
 - **Toggles**: `Self-Registration Enabled`, `Require Email Verification`, `Require CAPTCHA`, `Honeypot Bot Trap`, `Block Suspicious User-Agents`.
-- **Restrictions**: Allowed/Blocked Email Domains, Allowed/Blocked IP CIDRs, Default Groups, Verification Token TTL (secs).
-- **Rate Limiting & Bot Protection**: IP Throttle Max Requests & Window (secs), Min Form Submit Time (secs).
+- **Restrictions**: Allowed/Blocked Email Domains, Allowed/Blocked IP CIDRs, Default Groups, Verification Token TTL (CLDR narrow duration like `1d`, `12h`, or raw seconds).
+- **Rate Limiting & Bot Protection**: IP Throttle Max Requests & Window, Min Form Submit Time (CLDR narrow durations like `5m`, `2s`, or raw seconds).
 - **CAPTCHA Provider**: `Built-in Challenge`, `Cloudflare Turnstile`, `hCaptcha`, or `Google reCAPTCHA` with Site Key and Secret Key.
 
 ### Password Complexity Policy
@@ -54,6 +54,6 @@ Navigate to **Identity & Access → User Sessions** to monitor and control live 
 
 ![Active User Sessions](assets/04-active-sessions.png)
 
-- **Session Policy Summary**: Displays the tenant's Max TTL and Inactivity Timeout, with a **Configure Session Policy** shortcut to **Token Policy**.
+- **Session Policy Summary**: Displays the tenant's Max TTL and Inactivity Timeout, with a **Configure Session Policy** shortcut to **Tenant Settings**.
 - **Search & Refresh**: Filter by user email, display name, or session ID, or click **Refresh**.
 - **Extend / Revoke**: Choose an extension duration (`+30m`, `+1h`, `+4h`, `+12h`) and click **Extend** on a session row, or click **Revoke** to terminate the session and invalidate its linked refresh tokens.

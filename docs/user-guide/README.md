@@ -11,7 +11,7 @@ Welcome to the **rCIAM Admin Console** user guide. This guide covers every admin
 5. [Signing Keys (JWKS) & Identity Providers](05-security-keys-and-federation.md) — Tenant JWKS key rotation, client credential public keys, and external OIDC / SAML 2.0 federation.
 6. [Authentication Flows & Visual Flow Builder](06-authentication-flows.md) — Configuring tenant defaults, cloning built-in flows, and building multi-stage login/MFA journeys visually or via `FlowNode` JSON.
 7. [Branding & Theme Customization](07-branding-and-themes.md) — Customizing tenant sign-in identity, layout presets, color tokens, and testing with the Live Sign-In Preview.
-8. [Token Policies, Scopes & Resources (RFC 8707)](08-tokens-scopes-and-resources.md) — Token & session TTLs, PKCE, OBO, DPoP, PAR, global/tenant scopes, and RFC 8707 resource servers.
+8. [Tenant Settings, Scopes & Resources (RFC 8707)](08-tokens-scopes-and-resources.md) — Token & session TTLs, PKCE, OBO, DPoP, PAR, client secret rotation, global/tenant scopes, and RFC 8707 resource servers.
 9. [Token Contracts & JS Lifecycle Hooks](09-token-contracts-and-hooks.md) — Native `path` & CEL token contracts, dry-run testing, external REST API connections, and QuickJS lifecycle hooks.
 
 ---
@@ -49,7 +49,7 @@ Once signed in, the console layout consists of:
   - **Overview**: Dashboard
   - **Identity & Access**: Tenants *(global-only)*, Applications / Clients, Dynamic Client Reg. (DCR), CIMD Policy, Users, User Sessions, User Registration, Groups
   - **Security & Federation**: Signing Keys (JWKS), Identity Providers, Authentication Flows
-  - **Customization**: Branding & Theme, Token Policy, Scope Management, Resources (RFC 8707), Token Contracts, JS Lifecycle Hooks
+  - **Customization**: Branding & Theme, Tenant Settings, Scope Management, Resources (RFC 8707), Token Contracts, JS Lifecycle Hooks
   - **Platform**: Server Settings *(global-only)*
 - **Topbar**:
   - **Active Tenant** badge (and **Tenant Switcher** dropdown in Global mode)

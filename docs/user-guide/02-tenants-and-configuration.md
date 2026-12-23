@@ -15,7 +15,7 @@ Each row displays:
 - **Capabilities**: Active protocol badges (`DPoP`, `PAR`, `DCR`, `CIMD`, `OBO`).
 - **Attributes**: Custom JSON key-value attributes exposed to lifecycle hooks (`ctx.tenant.attributes`).
 - **Status**: `Enabled` or `Disabled`.
-- **Access TTL**: Default access token lifetime in seconds.
+- **Access TTL**: Default access token lifetime (displayed in CLDR narrow duration format, e.g., `15m`).
 - **Actions**: `Edit`, `YAML` (export single tenant), `JSON` (export single tenant).
 
 ---

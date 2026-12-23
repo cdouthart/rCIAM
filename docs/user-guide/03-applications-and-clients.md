@@ -20,6 +20,7 @@ available and unchanged in Edit mode.
 - **Client Type**: `public` (e.g., SPAs, mobile apps) or `confidential` (backend services).
 - **Auth Method**: `none (public)`, `client_secret_basic`, `client_secret_post`, or `private_key_jwt`.
 - **Client Secret**: Shown for secret-based confidential clients.
+- **Secret Rotation Policy** & **Client Admin Email (rotation alerts, optional)**: Shown for secret-based confidential clients to override the tenant default rotation interval and notification email.
 - **Redirect URIs**: One URI per line.
 - **Allowed Scopes**: Space-delimited scope list (e.g., `openid profile email offline_access`).
 - **Token Contract (optional)**: Override the tenant/global default token contract for this client.
@@ -84,6 +85,17 @@ curl -s -X PUT http://localhost:8080/t/my-tenant/admin/clients/my-app/assignment
   -H "Content-Type: application/json" \
   -d '{ "user_ids": [], "group_ids": [] }'
 ```
+
+### Client Secret Rotation
+
+For confidential clients using `client_secret_basic` or `client_secret_post`, click **Secret Rotation** next to **Edit** in **Identity & Access → Applications / Clients** to open the **Client Secret Rotation** modal.
+
+- **Status Summary**: Displays the client's effective rotation policy (client override or inherited from tenant), effective admin email, last rotation timestamp, next scheduled rotation, previous secret grace expiry, and whether the 7-day advance rotation notice has been sent.
+- **Policy & Notification Overrides**:
+  - **Rotation Policy Override**: Choose `Inherit tenant default`, `Manual only`, or an automatic interval (`Every 30 days`, `Every 60 days`, `Every 90 days`, `Every 180 days`, or `Every 365 days`).
+  - **Client Admin Email (optional)**: Override the tenant fallback email for advance warnings and rotation notifications.
+  - **Rotation Webhook URL (`https://`, optional)** & **Webhook Signing Secret (HMAC-SHA256, optional)**: Register a webhook notified on secret rotation. Leave the signing secret blank to keep the existing stored secret, or check **Clear stored webhook signing secret** to remove it. Click **Unregister Webhook** to delete the client webhook URL and signing secret.
+- **Manual Rotation**: Click **Rotate Secret Now** and then **Confirm Rotation** to immediately generate a new `client_secret`. The plaintext secret is displayed **once** with a **Copy Secret** button and cleared when the modal closes. The previous secret remains valid during the tenant's configured grace period (or is invalidated immediately when the grace period is `0`).
 
 ---
 

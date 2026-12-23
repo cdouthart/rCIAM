@@ -70,7 +70,7 @@ endif
 .PHONY: help \
 	build build-release release run-server run-bff run-mcp \
 	check fmt fmt-check clippy msrv deny audit ci openapi \
-	test test-doc test-integration test-functional test-conformance \
+	test test-ui test-doc test-integration test-functional test-conformance \
 	install-targets build-target build-all \
 	build-linux-amd64 build-linux-arm64 \
 	dist dist-target checksums \
@@ -148,6 +148,9 @@ test: ## Run workspace unit and integration tests (uses nextest if available)
 	else \
 		$(CARGO) test --workspace $(CARGO_FLAGS); \
 	fi
+
+test-ui: ## Run Admin UI JavaScript unit tests
+	node --test tests/ui/*.test.mjs
 
 test-doc: ## Run Rust documentation tests
 	$(CARGO) test --doc --workspace $(CARGO_FLAGS)

@@ -658,6 +658,13 @@ impl ClientSecretRotationService {
             }
             client.secret_rotation_webhook_url = normalized;
         }
+        if matches!(webhook_secret, Some(Some(ref s)) if !s.is_empty())
+            && client.secret_rotation_webhook_url.is_none()
+        {
+            return Err(DomainError::Validation(
+                "webhook_url is required when setting webhook_secret".into(),
+            ));
+        }
         if let Some(secret) = webhook_secret {
             client.secret_rotation_webhook_secret =
                 secret.filter(|s| !s.is_empty()).map(SecretString::from);
@@ -1197,6 +1204,58 @@ mod tests {
             .unwrap();
         assert_eq!(s.warnings_sent, 0);
         assert_eq!(s.secrets_rotated, 0);
+    }
+
+    #[tokio::test]
+    async fn update_client_rotation_config_rejects_webhook_secret_without_url() {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let tenant = make_tenant(ClientSecretRotationPolicy::Manual, base);
+        let mut client = make_client(tenant.id, base);
+        client.secret_rotation_webhook_url = None;
+        client.secret_rotation_webhook_secret = None;
+
+        let tenants = Arc::new(MemTenants(Mutex::new(vec![tenant.clone()])));
+        let clients = Arc::new(MemClients(Mutex::new(HashMap::from([(
+            (tenant.id, client.id.clone()),
+            client.clone(),
+        )]))));
+
+        let svc = ClientSecretRotationService::new(
+            tenants,
+            clients.clone(),
+            Arc::new(FakeHasher),
+            Arc::new(NoopInvalidator),
+        );
+
+        let err = svc
+            .update_client_rotation_config(
+                &tenant,
+                &client.id,
+                None,
+                None,
+                None,
+                Some(Some("whsec_orphan".into())),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        let err_clear = svc
+            .update_client_rotation_config(
+                &tenant,
+                &client.id,
+                None,
+                None,
+                Some(None),
+                Some(Some("whsec_orphan".into())),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_clear, DomainError::Validation(_)));
+
+        let stored = clients.find(tenant.id, &client.id).await.unwrap().unwrap();
+        assert_eq!(stored.secret_rotation_webhook_url, None);
+        assert!(stored.secret_rotation_webhook_secret.is_none());
     }
 
     #[test]

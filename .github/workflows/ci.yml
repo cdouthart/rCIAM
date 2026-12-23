@@ -178,6 +178,14 @@ jobs:
       - name: Run Rust documentation tests
         run: cargo test --doc --workspace --locked
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Run Admin UI unit tests
+        run: node --test tests/ui/*.test.mjs
+
       - name: Verify OpenAPI 3.1 document generation
         run: |
           cargo run --locked --bin rciam-server -- --print-openapi > /tmp/openapi.json

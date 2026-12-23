@@ -137,28 +137,35 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
 
 /// Runs a callback while holding a cluster-wide PostgreSQL advisory lock so that
 /// only one replica performs the `client_secret` rotation sweep at a time.
+///
+/// Uses a dedicated connection (not returned to the pool) so that even if the future
+/// is cancelled or panics mid-sweep, closing the connection immediately releases the
+/// session-level advisory lock in PostgreSQL.
 pub async fn with_secret_rotation_lock<F, Fut>(pool: &PgPool, f: F) -> Result<bool, DomainError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), DomainError>>,
 {
+    use sqlx::Connection;
+
     let lock_key = 0x5243_4941_4d52_4f54_i64;
-    let mut conn = pool
-        .acquire()
+    let mut conn = sqlx::PgConnection::connect_with(&*pool.connect_options())
         .await
-        .map_err(|e| DomainError::Internal(format!("rotation lock acquire failed: {e}")))?;
+        .map_err(|e| DomainError::Internal(format!("rotation lock connect failed: {e}")))?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(lock_key)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut conn)
         .await
         .map_err(|e| DomainError::Internal(format!("rotation lock failed: {e}")))?;
     if !acquired {
+        let _ = conn.close().await;
         return Ok(false);
     }
     let result = f().await;
     let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(lock_key)
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await;
+    let _ = conn.close().await;
     result.map(|()| true)
 }

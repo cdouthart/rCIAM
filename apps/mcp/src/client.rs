@@ -4,15 +4,48 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Method};
 use serde::Serialize;
 use serde_json::Value;
+use url::Url;
 use uuid::Uuid;
 
 /// Per-request auth credentials forwarded verbatim to rCIAM.
+///
+/// Only `Authorization: Bearer <token>` is forwarded; DPoP proofs are intentionally
+/// not passed through verbatim because RFC 9449 binds `htm`/`htu` to the downstream URL.
 #[derive(Debug, Clone, Default)]
 pub struct ForwardedAuth {
-    /// Full `Authorization` header value (e.g. `Bearer <jwt>` or `DPoP <jwt>`).
+    /// Full `Authorization` header value (e.g. `Bearer <jwt>`).
     pub authorization: Option<String>,
-    /// Optional `DPoP` proof header value for sender-constrained tokens.
-    pub dpop: Option<String>,
+}
+
+/// Validates a path slug (`tenant_slug`, contract `slug`, auth-flow `slug`).
+///
+/// Rejects path traversal (`..`), separators (`/`, `\`), query/fragment delimiters
+/// (`?`, `#`), percent-encoding (`%`), and whitespace.
+pub fn validate_slug<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid {label}: must not be empty"));
+    }
+    if trimmed.len() > 128 {
+        return Err(format!("invalid {label}: exceeds 128 characters"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid {label} '{trimmed}': only ASCII alphanumeric, '-', and '_' are allowed"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validates a UUID path parameter and returns its canonical hyphenated representation.
+pub fn validate_uuid(label: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    Uuid::parse_str(trimmed)
+        .map(|u| u.to_string())
+        .map_err(|_| format!("invalid {label} '{trimmed}': expected a valid UUID"))
 }
 
 /// Thin HTTP client for invoking rCIAM's REST API with pass-through auth and correlation IDs.
@@ -33,14 +66,31 @@ impl RciamClient {
         })
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    /// Builds a tenant-scoped URL (`/t/{tenant_slug}/{path}`).
-    pub fn tenant_url(&self, tenant_slug: &str, path: &str) -> String {
-        let path = path.trim_start_matches('/');
-        format!("{}/t/{tenant_slug}/{path}", self.base_url)
+    /// Builds a tenant-scoped URL (`/t/{tenant_slug}/{segments...}`) using safe path-segment
+    /// insertion so traversal (`..`), query (`?`), and fragment (`#`) injection are impossible.
+    pub fn build_tenant_url(&self, tenant_slug: &str, segments: &[&str]) -> Result<String, String> {
+        let tenant = validate_slug("tenant_slug", tenant_slug)?;
+        let mut url =
+            Url::parse(&self.base_url).map_err(|e| format!("invalid rCIAM base URL: {e}"))?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|()| "rCIAM base URL cannot be a base".to_owned())?;
+            path.pop_if_empty();
+            path.push("t");
+            path.push(tenant);
+            for seg in segments {
+                if seg.is_empty()
+                    || *seg == "."
+                    || *seg == ".."
+                    || seg.contains(['/', '\\', '?', '#'])
+                {
+                    return Err(format!("invalid URL path segment '{seg}'"));
+                }
+                path.push(seg);
+            }
+        }
+        Ok(url.into())
     }
 
     /// Sends a GET request returning parsed JSON (or a formatted error string).
@@ -69,7 +119,7 @@ impl RciamClient {
         self.request_json(Method::PUT, url, auth, Some(body)).await
     }
 
-    /// Sends a DELETE request returning parsed JSON or `{ "deleted": true }`.
+    /// Sends a DELETE request returning parsed JSON, or `{ "ok": true, "status": <u16> }` for empty bodies.
     pub async fn delete_json(&self, url: &str, auth: &ForwardedAuth) -> Result<Value, String> {
         self.request_json(Method::DELETE, url, auth, Option::<&Value>::None)
             .await
@@ -107,12 +157,6 @@ impl RciamClient {
             headers.insert(AUTHORIZATION, hv);
         }
 
-        if let Some(dpop) = auth.dpop.as_deref().filter(|s| !s.trim().is_empty()) {
-            let hv =
-                HeaderValue::from_str(dpop).map_err(|_| "invalid DPoP header value".to_owned())?;
-            headers.insert("DPoP", hv);
-        }
-
         let mut req = self.http.request(method, url).headers(headers);
         if let Some(payload) = body {
             req = req.json(payload);
@@ -137,5 +181,61 @@ impl RciamClient {
         }
 
         serde_json::from_str(&text).map_err(|e| format!("failed to parse rCIAM JSON response: {e}"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_slug_rejects_traversal_and_special_chars() {
+        assert_eq!(validate_slug("slug", "my-flow_1").unwrap(), "my-flow_1");
+        for bad in [
+            "",
+            "   ",
+            "../../keys/rotate#",
+            "../clients",
+            "foo/bar",
+            "foo\\bar",
+            "foo?bar=1",
+            "foo#bar",
+            "foo%2fbar",
+            "has space",
+            "dot.slug",
+        ] {
+            assert!(
+                validate_slug("slug", bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_tenant_url_constructs_safe_urls_and_blocks_injection() {
+        let client = RciamClient::new("http://127.0.0.1:8080/".to_owned(), None).unwrap();
+        let url = client
+            .build_tenant_url("admin", &["admin", "contracts", "default", "test"])
+            .unwrap();
+        assert_eq!(
+            url,
+            "http://127.0.0.1:8080/t/admin/admin/contracts/default/test"
+        );
+        assert!(
+            client
+                .build_tenant_url(
+                    "admin",
+                    &["admin", "contracts", "../../keys/rotate#", "test"]
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .build_tenant_url("../../admin", &["admin", "clients"])
+                .is_err()
+        );
+        assert!(validate_uuid("user_id", "not-a-uuid").is_err());
+        assert!(validate_uuid("user_id", "00000000-0000-0000-0000-000000000001").is_ok());
     }
 }

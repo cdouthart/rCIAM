@@ -809,12 +809,25 @@ impl TenantBranding {
     }
 }
 
+/// Default grace period (24 hours) during which the previous `client_secret` remains valid after rotation.
+pub const DEFAULT_SECRET_ROTATION_GRACE_PERIOD_SECS: u64 = 86_400;
+
+/// Maximum configurable grace period (7 days) for `client_secret` rotation overlap.
+pub const MAX_SECRET_ROTATION_GRACE_PERIOD_SECS: u64 = 7 * 86_400;
+
+const fn default_secret_rotation_grace_period_secs() -> u64 {
+    DEFAULT_SECRET_ROTATION_GRACE_PERIOD_SECS
+}
+
 /// Per-tenant default policy for automatic `client_secret` rotation and notifications.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientSecretRotationTenantPolicy {
     /// Default rotation policy applied to confidential clients unless overridden per client.
     #[serde(default)]
     pub policy: ClientSecretRotationPolicy,
+    /// Grace period in seconds during which the previous secret remains valid after rotation.
+    #[serde(default = "default_secret_rotation_grace_period_secs")]
+    pub grace_period_secs: u64,
     /// Fallback client admin email for rotation warnings and notifications.
     #[serde(default)]
     pub default_admin_email: Option<String>,
@@ -822,8 +835,72 @@ pub struct ClientSecretRotationTenantPolicy {
     #[serde(default)]
     pub default_webhook_url: Option<String>,
     /// Fallback HMAC-SHA256 signing secret for rotation webhook deliveries.
-    #[serde(default)]
+    /// Redacted in API responses and config exports; use `default_webhook_has_secret` to check presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_webhook_secret: Option<String>,
+    /// Indicates whether a tenant-level fallback webhook signing secret is configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_webhook_has_secret: bool,
+}
+
+impl std::fmt::Debug for ClientSecretRotationTenantPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientSecretRotationTenantPolicy")
+            .field("policy", &self.policy)
+            .field("grace_period_secs", &self.grace_period_secs)
+            .field("default_admin_email", &self.default_admin_email)
+            .field("default_webhook_url", &self.default_webhook_url)
+            .field(
+                "default_webhook_secret",
+                &self.default_webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "default_webhook_has_secret",
+                &self.default_webhook_has_secret,
+            )
+            .finish()
+    }
+}
+
+impl Default for ClientSecretRotationTenantPolicy {
+    fn default() -> Self {
+        Self {
+            policy: ClientSecretRotationPolicy::default(),
+            grace_period_secs: DEFAULT_SECRET_ROTATION_GRACE_PERIOD_SECS,
+            default_admin_email: None,
+            default_webhook_url: None,
+            default_webhook_secret: None,
+            default_webhook_has_secret: false,
+        }
+    }
+}
+
+impl ClientSecretRotationTenantPolicy {
+    /// Validates tenant-level secret rotation policy bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.grace_period_secs > MAX_SECRET_ROTATION_GRACE_PERIOD_SECS {
+            return Err(format!(
+                "client_secret_rotation.grace_period_secs must be <= {MAX_SECRET_ROTATION_GRACE_PERIOD_SECS}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns a redacted copy safe for HTTP API responses and config exports.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            policy: self.policy,
+            grace_period_secs: self.grace_period_secs,
+            default_admin_email: self.default_admin_email.clone(),
+            default_webhook_url: self.default_webhook_url.clone(),
+            default_webhook_secret: None,
+            default_webhook_has_secret: self
+                .default_webhook_secret
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +999,15 @@ impl Default for TenantSettings {
 }
 
 impl TenantSettings {
+    /// Returns a copy of these settings with sensitive fields (such as the tenant's
+    /// default secret-rotation webhook signing secret) redacted for API responses and exports.
+    #[must_use]
+    pub fn redacted_for_api(&self) -> Self {
+        let mut copy = self.clone();
+        copy.client_secret_rotation = self.client_secret_rotation.redacted();
+        copy
+    }
+
     /// Returns all effective scopes for this tenant: all `global_scopes` plus
     /// tenant-specific custom scopes (deduplicated by name, global scopes first).
     #[must_use]

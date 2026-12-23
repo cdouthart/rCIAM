@@ -209,7 +209,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
             session_policy: Some(s.session_policy),
-            client_secret_rotation: Some(s.client_secret_rotation),
+            client_secret_rotation: Some(s.client_secret_rotation.redacted()),
             default_token_contract: s.default_token_contract,
             attributes: Some(s.attributes),
         }
@@ -569,6 +569,12 @@ impl AdminService {
                     secret_rotation_webhook_secret: existing
                         .as_ref()
                         .and_then(|ex| ex.secret_rotation_webhook_secret.clone()),
+                    previous_secret_hash: existing
+                        .as_ref()
+                        .and_then(|ex| ex.previous_secret_hash.clone()),
+                    previous_secret_expires_at: existing
+                        .as_ref()
+                        .and_then(|ex| ex.previous_secret_expires_at),
                     client_secret_rotated_at: existing
                         .as_ref()
                         .and_then(|ex| ex.client_secret_rotated_at),

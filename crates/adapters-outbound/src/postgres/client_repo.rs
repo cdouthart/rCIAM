@@ -43,6 +43,8 @@ struct ClientRow {
     secret_rotation_policy: Option<String>,
     secret_rotation_webhook_url: Option<String>,
     secret_rotation_webhook_secret: Option<String>,
+    previous_secret_hash: Option<String>,
+    previous_secret_expires_at: Option<DateTime<Utc>>,
     client_secret_rotated_at: Option<DateTime<Utc>>,
     client_secret_expires_at: Option<DateTime<Utc>>,
     client_secret_rotation_notified_at: Option<DateTime<Utc>>,
@@ -113,6 +115,8 @@ impl TryFrom<ClientRow> for Client {
             secret_rotation_webhook_secret: row
                 .secret_rotation_webhook_secret
                 .map(SecretString::from),
+            previous_secret_hash: row.previous_secret_hash.map(SecretString::from),
+            previous_secret_expires_at: row.previous_secret_expires_at,
             client_secret_rotated_at: row.client_secret_rotated_at,
             client_secret_expires_at: row.client_secret_expires_at,
             client_secret_rotation_notified_at: row.client_secret_rotation_notified_at,
@@ -143,7 +147,7 @@ impl ClientRepository for PostgresClientRepository {
     ) -> Result<Option<Client>, DomainError> {
         let row: Option<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -158,7 +162,7 @@ impl ClientRepository for PostgresClientRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
         let rows: Vec<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -199,8 +203,8 @@ impl ClientRepository for PostgresClientRepository {
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                name = EXCLUDED.name, \
                kind = EXCLUDED.kind, \
@@ -223,6 +227,8 @@ impl ClientRepository for PostgresClientRepository {
                secret_rotation_policy = EXCLUDED.secret_rotation_policy, \
                secret_rotation_webhook_url = EXCLUDED.secret_rotation_webhook_url, \
                secret_rotation_webhook_secret = EXCLUDED.secret_rotation_webhook_secret, \
+               previous_secret_hash = EXCLUDED.previous_secret_hash, \
+               previous_secret_expires_at = EXCLUDED.previous_secret_expires_at, \
                client_secret_rotated_at = EXCLUDED.client_secret_rotated_at, \
                client_secret_expires_at = EXCLUDED.client_secret_expires_at, \
                client_secret_rotation_notified_at = EXCLUDED.client_secret_rotation_notified_at, \
@@ -256,6 +262,13 @@ impl ClientRepository for PostgresClientRepository {
                 .as_ref()
                 .map(|s| s.expose_secret().to_owned()),
         )
+        .bind(
+            client
+                .previous_secret_hash
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        )
+        .bind(client.previous_secret_expires_at)
         .bind(client.client_secret_rotated_at)
         .bind(client.client_secret_expires_at)
         .bind(client.client_secret_rotation_notified_at)

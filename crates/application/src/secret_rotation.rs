@@ -39,6 +39,7 @@ pub struct SecretRotationResult {
     pub policy: ClientSecretRotationPolicy,
     pub trigger: String,
     pub rotated_at: DateTime<Utc>,
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
     pub next_rotation_at: Option<DateTime<Utc>>,
     pub email_notified: bool,
     pub webhook_dispatched: bool,
@@ -77,9 +78,6 @@ pub fn compute_next_rotation_at(tenant: &Tenant, client: &Client) -> Option<Date
     }
     let policy = effective_rotation_policy(tenant, client);
     policy.days()?;
-    if let Some(expires_at) = client.client_secret_expires_at {
-        return Some(expires_at);
-    }
     let base = client.client_secret_rotated_at.unwrap_or(client.created_at);
     policy.next_rotation_from(base)
 }
@@ -108,23 +106,33 @@ fn effective_admin_email<'a>(tenant: &'a Tenant, client: &'a Client) -> Option<&
         })
 }
 
-/// Resolves the webhook URL and optional signing secret for a client rotation event.
+/// Resolves the webhook URL and optional signing secret as a single pair from the same scope.
+///
+/// If the client configures its own webhook URL, its signing secret is ONLY taken from the client
+/// (never from the tenant's fallback secret), preventing cross-scope secret disclosure/confusion.
 fn effective_webhook(tenant: &Tenant, client: &Client) -> (Option<String>, Option<SecretString>) {
-    let url = client
+    if let Some(url) = client
         .secret_rotation_webhook_url
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            tenant
-                .settings
-                .client_secret_rotation
-                .default_webhook_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (
+            Some(url.to_owned()),
+            client.secret_rotation_webhook_secret.clone(),
+        );
+    }
+
+    let url = tenant
+        .settings
+        .client_secret_rotation
+        .default_webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let secret = client.secret_rotation_webhook_secret.clone().or_else(|| {
+    let secret = url.as_ref().and_then(|_| {
         tenant
             .settings
             .client_secret_rotation
@@ -241,6 +249,15 @@ impl ClientSecretRotationService {
             )));
         }
 
+        let (webhook_url, _) = effective_webhook(tenant, client);
+        let has_webhook_target = webhook_url.is_some() && self.webhook_dispatcher.is_some();
+        if trigger == "scheduled" && !has_webhook_target {
+            return Err(DomainError::Validation(format!(
+                "scheduled secret rotation skipped for client '{}': no rotation webhook configured",
+                client.id
+            )));
+        }
+
         let policy = effective_rotation_policy(tenant, client);
         let new_plain = generate_client_secret()?;
         let new_hash = self
@@ -248,6 +265,28 @@ impl ClientSecretRotationService {
             .hash_secret(&SecretString::from(new_plain.clone()))
             .await?;
         let next_rotation_at = policy.next_rotation_from(now);
+
+        // Snapshot pre-rotation state so scheduled rotations can roll back if webhook delivery fails.
+        let prev_secret_hash_snap = client.secret_hash.clone();
+        let prev_grace_hash_snap = client.previous_secret_hash.clone();
+        let prev_grace_expires_snap = client.previous_secret_expires_at;
+        let prev_rotated_at_snap = client.client_secret_rotated_at;
+        let prev_expires_at_snap = client.client_secret_expires_at;
+        let prev_notified_at_snap = client.client_secret_rotation_notified_at;
+        let prev_updated_at_snap = client.updated_at;
+
+        let grace_secs = i64::try_from(tenant.settings.client_secret_rotation.grace_period_secs)
+            .unwrap_or(i64::MAX);
+        let previous_secret_expires_at = if grace_secs > 0 && prev_secret_hash_snap.is_some() {
+            client.previous_secret_hash = prev_secret_hash_snap.clone();
+            let exp = now + Duration::seconds(grace_secs);
+            client.previous_secret_expires_at = Some(exp);
+            Some(exp)
+        } else {
+            client.previous_secret_hash = None;
+            client.previous_secret_expires_at = None;
+            None
+        };
 
         client.secret_hash = Some(new_hash);
         client.client_secret_rotated_at = Some(now);
@@ -260,20 +299,64 @@ impl ClientSecretRotationService {
             .notify(CacheTopic::Clients, tenant.id)
             .await?;
 
-        let email_notified = self
-            .send_rotated_email(tenant, client, now, next_rotation_at, policy, trigger)
-            .await;
-
-        let webhook_dispatched = self
+        let webhook_result = self
             .dispatch_rotated_webhook(
                 tenant,
                 client,
                 &new_plain,
                 now,
+                previous_secret_expires_at,
                 next_rotation_at,
                 policy,
                 trigger,
             )
+            .await;
+
+        let webhook_dispatched = match webhook_result {
+            Ok(dispatched) => dispatched,
+            Err(err) => {
+                if trigger == "scheduled" {
+                    // Roll back the rotated secret so clients are never permanently locked out
+                    // when a scheduled webhook delivery fails.
+                    client.secret_hash = prev_secret_hash_snap;
+                    client.previous_secret_hash = prev_grace_hash_snap;
+                    client.previous_secret_expires_at = prev_grace_expires_snap;
+                    client.client_secret_rotated_at = prev_rotated_at_snap;
+                    client.client_secret_expires_at = prev_expires_at_snap;
+                    client.client_secret_rotation_notified_at = prev_notified_at_snap;
+                    client.updated_at = prev_updated_at_snap;
+                    let _ = self.clients.upsert(client).await;
+                    let _ = self
+                        .invalidator
+                        .notify(CacheTopic::Clients, tenant.id)
+                        .await;
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                        Some(actor),
+                        AuditDetails::ClientSecretRotated {
+                            client_id: client.id.clone(),
+                            policy: policy.as_str().to_owned(),
+                            trigger: trigger.to_owned(),
+                            next_rotation_at: prev_expires_at_snap,
+                            webhook_dispatched: false,
+                            email_notified: false,
+                        },
+                    ));
+                    return Err(err);
+                }
+                tracing::warn!(
+                    tenant = %tenant.slug,
+                    client_id = %client.id,
+                    error = %err,
+                    "failed to dispatch client_secret rotation webhook for manual rotation"
+                );
+                false
+            }
+        };
+
+        let email_notified = self
+            .send_rotated_email(tenant, client, now, next_rotation_at, policy, trigger)
             .await;
 
         self.audit.publish(AuditEventDraft::new(
@@ -296,6 +379,7 @@ impl ClientSecretRotationService {
             policy,
             trigger: trigger.to_owned(),
             rotated_at: now,
+            previous_secret_expires_at,
             next_rotation_at,
             email_notified,
             webhook_dispatched,
@@ -359,15 +443,16 @@ impl ClientSecretRotationService {
         client: &Client,
         new_plain_secret: &str,
         rotated_at: DateTime<Utc>,
+        previous_secret_expires_at: Option<DateTime<Utc>>,
         next_rotation_at: Option<DateTime<Utc>>,
         policy: ClientSecretRotationPolicy,
         trigger: &str,
-    ) -> bool {
+    ) -> Result<bool, DomainError> {
         let Some(dispatcher) = &self.webhook_dispatcher else {
-            return false;
+            return Ok(false);
         };
         let (Some(url), signing_secret) = effective_webhook(tenant, client) else {
-            return false;
+            return Ok(false);
         };
         let payload = ClientSecretWebhookPayload {
             event: WEBHOOK_EVENT_SECRET_ROTATED.to_owned(),
@@ -379,24 +464,13 @@ impl ClientSecretRotationService {
             policy: policy.as_str().to_owned(),
             trigger: trigger.to_owned(),
             rotated_at,
+            previous_secret_expires_at,
             next_rotation_at,
         };
-        match dispatcher
+        dispatcher
             .dispatch(&url, signing_secret.as_ref(), &payload)
             .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(
-                    tenant = %tenant.slug,
-                    client_id = %client.id,
-                    webhook_url = %url,
-                    error = %e,
-                    "failed to dispatch client_secret rotation webhook"
-                );
-                false
-            }
-        }
+            .map(|()| true)
     }
 
     /// Sweeps all enabled tenants and clients to send 7-day rotation warnings and
@@ -443,6 +517,14 @@ impl ClientSecretRotationService {
                                 client_id = %client.id,
                                 policy = %policy,
                                 "automatically rotated client_secret"
+                            );
+                        }
+                        Err(DomainError::Validation(msg)) => {
+                            tracing::warn!(
+                                tenant = %tenant.slug,
+                                client_id = %client.id,
+                                reason = %msg,
+                                "skipped automatic client_secret rotation"
                             );
                         }
                         Err(e) => {
@@ -535,12 +617,15 @@ impl ClientSecretRotationService {
     }
 
     /// Updates the client's rotation policy, admin email, and optional webhook registration.
+    ///
+    /// Each field is tri-state: `None` leaves the existing value unchanged, `Some(None)` clears
+    /// it (for `policy`, resets back to inheriting the tenant policy), and `Some(Some(val))` sets it.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_client_rotation_config(
         &self,
         tenant: &Tenant,
         client_id: &ClientId,
-        policy: Option<ClientSecretRotationPolicy>,
+        policy: Option<Option<ClientSecretRotationPolicy>>,
         admin_email: Option<Option<String>>,
         webhook_url: Option<Option<String>>,
         webhook_secret: Option<Option<String>>,
@@ -559,16 +644,25 @@ impl ClientSecretRotationService {
             .ok_or(DomainError::ClientNotFound)?;
 
         let now = Utc::now();
-        client.secret_rotation_policy = policy;
+        if let Some(p) = policy {
+            client.secret_rotation_policy = p;
+        }
         if let Some(email) = admin_email {
             client.admin_email = email.filter(|s| !s.trim().is_empty());
         }
+        let mut webhook_cleared = false;
         if let Some(url) = webhook_url {
-            client.secret_rotation_webhook_url = url.filter(|s| !s.trim().is_empty());
+            let normalized = url.filter(|s| !s.trim().is_empty());
+            if normalized.is_none() {
+                webhook_cleared = true;
+            }
+            client.secret_rotation_webhook_url = normalized;
         }
         if let Some(secret) = webhook_secret {
             client.secret_rotation_webhook_secret =
                 secret.filter(|s| !s.is_empty()).map(SecretString::from);
+        } else if webhook_cleared {
+            client.secret_rotation_webhook_secret = None;
         }
 
         // Recompute next rotation timestamp based on the new effective policy.
@@ -786,6 +880,7 @@ mod tests {
     #[derive(Default)]
     struct SpyWebhook {
         calls: Mutex<Vec<(String, Option<String>, ClientSecretWebhookPayload)>>,
+        fail: Mutex<bool>,
     }
     #[async_trait]
     impl ClientSecretWebhookDispatcher for SpyWebhook {
@@ -800,6 +895,9 @@ mod tests {
                 signing_secret.map(|s| s.expose_secret().to_owned()),
                 payload.clone(),
             ));
+            if *self.fail.lock().unwrap() {
+                return Err(DomainError::Internal("simulated webhook outage".into()));
+            }
             Ok(())
         }
     }
@@ -844,6 +942,8 @@ mod tests {
             secret_rotation_policy: None,
             secret_rotation_webhook_url: Some("https://hooks.acme.example/secret-rotated".into()),
             secret_rotation_webhook_secret: Some(SecretString::from("whsec_test")),
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
             client_secret_rotated_at: Some(now),
             client_secret_expires_at: None,
             client_secret_rotation_notified_at: None,
@@ -933,6 +1033,141 @@ mod tests {
         assert_eq!(
             updated.client_secret_expires_at,
             Some(base + Duration::days(60))
+        );
+        assert_eq!(
+            updated.previous_secret_hash.unwrap().expose_secret(),
+            "hash:initial-secret"
+        );
+        assert_eq!(
+            updated.previous_secret_expires_at,
+            Some(
+                base + Duration::days(30)
+                    + Duration::seconds(
+                        rciam_domain::models::tenant::DEFAULT_SECRET_ROTATION_GRACE_PERIOD_SECS
+                            as i64
+                    )
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_rotation_rolls_back_on_webhook_failure() {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let tenant = make_tenant(ClientSecretRotationPolicy::Days30, base);
+        let client = make_client(tenant.id, base);
+
+        let tenants = Arc::new(MemTenants(Mutex::new(vec![tenant.clone()])));
+        let clients = Arc::new(MemClients(Mutex::new(HashMap::from([(
+            (tenant.id, client.id.clone()),
+            client.clone(),
+        )]))));
+        let webhook = Arc::new(SpyWebhook::default());
+        *webhook.fail.lock().unwrap() = true;
+
+        let svc = ClientSecretRotationService::new(
+            tenants,
+            clients.clone(),
+            Arc::new(FakeHasher),
+            Arc::new(NoopInvalidator),
+        )
+        .with_webhook_dispatcher(webhook.clone());
+
+        let summary = svc
+            .run_scheduled_sweep(base + Duration::days(30))
+            .await
+            .unwrap();
+        assert_eq!(summary.secrets_rotated, 0);
+        assert_eq!(webhook.calls.lock().unwrap().len(), 1);
+
+        let after = clients.find(tenant.id, &client.id).await.unwrap().unwrap();
+        assert_eq!(
+            after.secret_hash.unwrap().expose_secret(),
+            "hash:initial-secret"
+        );
+        assert!(after.previous_secret_hash.is_none());
+        assert!(after.previous_secret_expires_at.is_none());
+        assert_eq!(after.client_secret_rotated_at, Some(base));
+    }
+
+    #[tokio::test]
+    async fn scheduled_rotation_skips_client_without_webhook() {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let tenant = make_tenant(ClientSecretRotationPolicy::Days30, base);
+        let mut client = make_client(tenant.id, base);
+        client.secret_rotation_webhook_url = None;
+        client.secret_rotation_webhook_secret = None;
+
+        let tenants = Arc::new(MemTenants(Mutex::new(vec![tenant.clone()])));
+        let clients = Arc::new(MemClients(Mutex::new(HashMap::from([(
+            (tenant.id, client.id.clone()),
+            client.clone(),
+        )]))));
+        let webhook = Arc::new(SpyWebhook::default());
+
+        let svc = ClientSecretRotationService::new(
+            tenants,
+            clients.clone(),
+            Arc::new(FakeHasher),
+            Arc::new(NoopInvalidator),
+        )
+        .with_webhook_dispatcher(webhook);
+
+        let summary = svc
+            .run_scheduled_sweep(base + Duration::days(30))
+            .await
+            .unwrap();
+        assert_eq!(summary.secrets_rotated, 0);
+
+        let after = clients.find(tenant.id, &client.id).await.unwrap().unwrap();
+        assert_eq!(
+            after.secret_hash.unwrap().expose_secret(),
+            "hash:initial-secret"
+        );
+    }
+
+    #[test]
+    fn effective_webhook_does_not_cross_wire_client_and_tenant_secrets() {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut tenant = make_tenant(ClientSecretRotationPolicy::Days30, base);
+        tenant.settings.client_secret_rotation.default_webhook_url =
+            Some("https://tenant.example/hook".into());
+        tenant
+            .settings
+            .client_secret_rotation
+            .default_webhook_secret = Some("tenant-secret".into());
+
+        // Case 1: client sets URL without secret -> must NOT inherit tenant signing secret.
+        let mut c1 = make_client(tenant.id, base);
+        c1.secret_rotation_webhook_url = Some("https://client.example/hook".into());
+        c1.secret_rotation_webhook_secret = None;
+        let (url1, sec1) = effective_webhook(&tenant, &c1);
+        assert_eq!(url1.as_deref(), Some("https://client.example/hook"));
+        assert!(sec1.is_none());
+
+        // Case 2: client has orphaned secret with no URL -> must NOT send client secret to tenant URL.
+        let mut c2 = make_client(tenant.id, base);
+        c2.secret_rotation_webhook_url = None;
+        c2.secret_rotation_webhook_secret = Some(SecretString::from("client-secret"));
+        let (url2, sec2) = effective_webhook(&tenant, &c2);
+        assert_eq!(url2.as_deref(), Some("https://tenant.example/hook"));
+        assert_eq!(
+            sec2.as_ref().map(ExposeSecret::expose_secret),
+            Some("tenant-secret")
+        );
+    }
+
+    #[test]
+    fn compute_next_rotation_at_reflects_tenant_policy_change_over_stale_expiry() {
+        let base = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let tenant = make_tenant(ClientSecretRotationPolicy::Days30, base);
+        let mut client = make_client(tenant.id, base);
+        client.secret_rotation_policy = None;
+        // Stale persisted expiry from an older 365_days policy
+        client.client_secret_expires_at = Some(base + Duration::days(365));
+
+        assert_eq!(
+            compute_next_rotation_at(&tenant, &client),
+            Some(base + Duration::days(30))
         );
     }
 

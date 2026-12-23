@@ -2,7 +2,7 @@
 
 `rciam-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for inspecting and (optionally) managing **rCIAM** tenants, OAuth 2.0/OIDC clients, scopes, resources, users, groups, sessions, identity providers, public signing keys, token contracts, and authentication flows.
 
-It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, talks exclusively to rCIAM's REST API over HTTP, and forwards caller `Authorization` and `DPoP` headers verbatim so all tenant isolation, rate limits, and audit events remain enforced by `rciam-server`.
+It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, talks exclusively to rCIAM's REST API over HTTP, and forwards caller `Authorization: Bearer <token>` headers verbatim so all tenant isolation, rate limits, and audit events remain enforced by `rciam-server`.
 
 ## RFC 9728 Protected Resource Metadata
 
@@ -11,7 +11,12 @@ It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, 
 - `GET /.well-known/oauth-protected-resource`
 - `GET /t/{tenant_slug}/.well-known/oauth-protected-resource`
 
-In Streamable HTTP mode, `rciam-mcp` also exposes its own `GET /.well-known/oauth-protected-resource` endpoint and responds to unauthenticated `/mcp` requests with `401 Unauthorized` and a `WWW-Authenticate: Bearer resource_metadata="..."` header so MCP clients can automatically discover the rCIAM authorization server.
+In Streamable HTTP mode, `rciam-mcp` exposes its own RFC 9728 metadata at both:
+
+- `GET /.well-known/oauth-protected-resource`
+- `GET /.well-known/oauth-protected-resource/mcp`
+
+and responds to unauthenticated `/mcp` requests with `401 Unauthorized` and a `WWW-Authenticate: Bearer resource_metadata="..."` header so MCP clients can automatically discover the rCIAM authorization server.
 
 ## Modes & Transports
 
@@ -56,7 +61,7 @@ cargo run --bin rciam-mcp -- \
   --tenant admin
 ```
 
-Callers pass their own `Authorization: Bearer <token>` (or `DPoP <token>` + `DPoP: <proof>`) header on every request. For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
+Callers pass their own `Authorization: Bearer <token>` header on every request. (Sender-constrained `DPoP` proofs cannot be forwarded verbatim across HTTP hops because RFC 9449 binds `htm`/`htu` to the downstream URL; `rciam-mcp` rejects `DPoP` headers with `401 Unauthorized`.) For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
 
 ## Configuration
 

@@ -75,23 +75,116 @@ impl fmt::Display for ClientSecretRotationPolicy {
     }
 }
 
-/// Validates a client secret rotation webhook URL (requires `https://`, or `http://localhost` / `http://127.0.0.1`).
+/// Returns `true` if `ip` is a loopback, private, link-local, unspecified, broadcast, or multicast address.
+#[must_use]
+pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                })
+        }
+    }
+}
+
+/// Validates a client secret rotation webhook URL with strict SSRF protection
+/// (requires `https://` and blocks loopback, private, link-local, unspecified,
+/// multicast, and internal hostnames).
 pub fn validate_webhook_url(value: &str) -> Result<(), String> {
+    validate_webhook_url_with_options(value, false)
+}
+
+/// Validates a client secret rotation webhook URL.
+///
+/// When `allow_localhost` is `false` (the default), only public `https://` hosts
+/// are permitted. When `allow_localhost` is `true` (for local development / tests),
+/// `http://localhost`, `http://127.0.0.1`, and `https://localhost`/`https://127.0.0.1`
+/// are also allowed.
+pub fn validate_webhook_url_with_options(value: &str, allow_localhost: bool) -> Result<(), String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err("webhook_url must not be empty or whitespace".into());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|_| {
-        "webhook_url must be a valid https:// URL or http://localhost URL".to_owned()
-    })?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "webhook_url must be a valid https:// URL".to_owned())?;
+    let host = parsed
+        .host()
+        .ok_or_else(|| "webhook_url must include a host".to_owned())?;
+
+    let is_localhost_host = match &host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+
     match parsed.scheme() {
-        "https" if parsed.has_host() => Ok(()),
-        "http" => match parsed.host() {
-            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost") => Ok(()),
-            Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => Ok(()),
-            _ => Err("webhook_url only allows http:// for localhost or 127.0.0.1".into()),
-        },
-        scheme => Err(format!("webhook_url has disallowed URL scheme '{scheme}'")),
+        "https" => {}
+        "http" if allow_localhost && is_localhost_host => return Ok(()),
+        "http" if allow_localhost => {
+            return Err("webhook_url only allows http:// for localhost or 127.0.0.1".into());
+        }
+        scheme => return Err(format!("webhook_url has disallowed URL scheme '{scheme}'")),
+    }
+
+    if allow_localhost && is_localhost_host {
+        return Ok(());
+    }
+
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err(format!(
+                    "webhook_url host '{domain}' is blocked by private network SSRF policy"
+                ));
+            }
+            if let Ok(ip) = lower.parse::<std::net::IpAddr>()
+                && is_non_public_ip(ip)
+            {
+                return Err(format!(
+                    "webhook_url IP '{ip}' is blocked by private network SSRF policy"
+                ));
+            }
+            Ok(())
+        }
+        url::Host::Ipv4(ip) => {
+            if is_non_public_ip(std::net::IpAddr::V4(ip)) {
+                return Err(format!(
+                    "webhook_url IP '{ip}' is blocked by private network SSRF policy"
+                ));
+            }
+            Ok(())
+        }
+        url::Host::Ipv6(ip) => {
+            if is_non_public_ip(std::net::IpAddr::V6(ip)) {
+                return Err(format!(
+                    "webhook_url IP '{ip}' is blocked by private network SSRF policy"
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -156,6 +249,10 @@ pub struct Client {
     pub secret_rotation_webhook_url: Option<String>,
     /// Optional HMAC-SHA256 signing secret for rotation webhook deliveries.
     pub secret_rotation_webhook_secret: Option<SecretString>,
+    /// Previous `client_secret` hash retained temporarily during a rotation grace period.
+    pub previous_secret_hash: Option<SecretString>,
+    /// Expiry timestamp for `previous_secret_hash` during a rotation grace period.
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
     /// Timestamp when the current `client_secret` was created or last rotated.
     pub client_secret_rotated_at: Option<DateTime<Utc>>,
     pub client_secret_expires_at: Option<DateTime<Utc>>,

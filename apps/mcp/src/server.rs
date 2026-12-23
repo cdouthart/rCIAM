@@ -13,7 +13,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
-use crate::client::{ForwardedAuth, RciamClient};
+use crate::client::{ForwardedAuth, RciamClient, validate_slug, validate_uuid};
 
 /// MCP server exposing rCIAM management, diagnostic, and discovery operations.
 #[derive(Clone)]
@@ -33,17 +33,19 @@ impl RciamMcpServer {
     }
 
     fn resolve_tenant(&self, args: Option<&JsonObject>) -> Result<String, String> {
-        if let Some(slug) = args
+        let raw = if let Some(slug) = args
             .and_then(|m| m.get("tenant_slug"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Ok(slug.to_owned());
-        }
-        self.default_tenant.clone().ok_or_else(|| {
-            "missing tenant_slug parameter (and no default MCP_TENANT configured)".to_owned()
-        })
+            slug.to_owned()
+        } else {
+            self.default_tenant.clone().ok_or_else(|| {
+                "missing tenant_slug parameter (and no default MCP_TENANT configured)".to_owned()
+            })?
+        };
+        validate_slug("tenant_slug", &raw).map(str::to_owned)
     }
 
     fn require_string(args: Option<&JsonObject>, key: &str) -> Result<String, String> {
@@ -53,6 +55,16 @@ impl RciamMcpServer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| format!("missing required string parameter: {key}"))
+    }
+
+    fn require_slug(args: Option<&JsonObject>, key: &str) -> Result<String, String> {
+        let raw = Self::require_string(args, key)?;
+        validate_slug(key, &raw).map(str::to_owned)
+    }
+
+    fn require_uuid(args: Option<&JsonObject>, key: &str) -> Result<String, String> {
+        let raw = Self::require_string(args, key)?;
+        validate_uuid(key, &raw)
     }
 
     fn require_object(args: Option<&JsonObject>, key: &str) -> Result<Value, String> {
@@ -71,15 +83,7 @@ impl RciamMcpServer {
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let dpop = parts
-            .headers
-            .get("DPoP")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        ForwardedAuth {
-            authorization,
-            dpop,
-        }
+        ForwardedAuth { authorization }
     }
 
     fn json_ok(value: &Value) -> CallToolResult {
@@ -158,7 +162,7 @@ impl RciamMcpServer {
             Self::make_tool(
                 "list_tenants",
                 "List tenants visible to the caller's bearer token (requires rciam:admin:global).",
-                json!({ "type": "object", "properties": {} }),
+                Self::tenant_schema(),
                 ro.clone(),
             ),
             Self::make_tool(
@@ -394,157 +398,186 @@ impl RciamMcpServer {
                 let tenant = self.resolve_tenant(args)?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, ".well-known/openid-configuration");
+                    .build_tenant_url(&tenant, &[".well-known", "openid-configuration"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_protected_resource_metadata" => {
                 let tenant = self.resolve_tenant(args)?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, ".well-known/oauth-protected-resource");
+                    .build_tenant_url(&tenant, &[".well-known", "oauth-protected-resource"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_tenants" => {
-                let url = format!("{}/admin/tenants", self.client.base_url());
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "tenants"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_tenant_settings" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/tenant/settings");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "tenant", "settings"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_effective_scopes" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/scopes");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "scopes"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_clients" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/clients");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "clients"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_resources" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/resources");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "resources"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_users" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/users");
+                let url = self.client.build_tenant_url(&tenant, &["admin", "users"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_user" => {
                 let tenant = self.resolve_tenant(args)?;
-                let user_id = Self::require_string(args, "user_id")?;
+                let user_id = Self::require_uuid(args, "user_id")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/users/{user_id}"));
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id])?;
                 self.client.get_json(&url, auth).await
             }
             "list_groups" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/groups");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_sessions" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/sessions");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "sessions"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_idps" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/idps");
+                let url = self.client.build_tenant_url(&tenant, &["admin", "idps"])?;
                 self.client.get_json(&url, auth).await
             }
             "discover_oidc_idp" => {
                 let tenant = self.resolve_tenant(args)?;
                 let issuer_url = Self::require_string(args, "issuer_url")?;
-                let url = self.client.tenant_url(&tenant, "admin/idps/oidc/discover");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "idps", "oidc", "discover"])?;
                 self.client
                     .post_json(&url, auth, &json!({ "issuer_url": issuer_url }))
                     .await
             }
             "list_keys" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/keys");
+                let url = self.client.build_tenant_url(&tenant, &["admin", "keys"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_contracts" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/contracts");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "contracts"])?;
                 self.client.get_json(&url, auth).await
             }
             "test_contract" => {
                 let tenant = self.resolve_tenant(args)?;
-                let slug = Self::require_string(args, "slug")?;
+                let slug = Self::require_slug(args, "slug")?;
                 let payload = Self::require_object(args, "payload")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/contracts/{slug}/test"));
+                    .build_tenant_url(&tenant, &["admin", "contracts", &slug, "test"])?;
                 self.client.post_json(&url, auth, &payload).await
             }
             "list_auth_flows" => {
                 let tenant = self.resolve_tenant(args)?;
-                let url = self.client.tenant_url(&tenant, "admin/auth-flows");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "auth-flows"])?;
                 self.client.get_json(&url, auth).await
             }
             "get_auth_flow" => {
                 let tenant = self.resolve_tenant(args)?;
-                let slug = Self::require_string(args, "slug")?;
+                let slug = Self::require_slug(args, "slug")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/auth-flows/{slug}"));
+                    .build_tenant_url(&tenant, &["admin", "auth-flows", &slug])?;
                 self.client.get_json(&url, auth).await
             }
             // Write tools (only enabled with --allow-writes / MCP_ALLOW_WRITES=true)
             "upsert_client" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
-                let url = self.client.tenant_url(&tenant, "admin/clients");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "clients"])?;
                 self.client.post_json(&url, auth, &payload).await
             }
             "upsert_resource" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
-                let url = self.client.tenant_url(&tenant, "admin/resources");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "resources"])?;
                 self.client.post_json(&url, auth, &payload).await
             }
             "upsert_group" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
-                let url = self.client.tenant_url(&tenant, "admin/groups");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups"])?;
                 self.client.post_json(&url, auth, &payload).await
             }
             "revoke_session" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
-                let session_id = Self::require_string(args, "session_id")?;
+                let session_id = Self::require_uuid(args, "session_id")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/sessions/{session_id}"));
+                    .build_tenant_url(&tenant, &["admin", "sessions", &session_id])?;
                 self.client.delete_json(&url, auth).await
             }
             "extend_session" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
-                let session_id = Self::require_string(args, "session_id")?;
+                let session_id = Self::require_uuid(args, "session_id")?;
                 let payload = Self::require_object(args, "payload")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/sessions/{session_id}/extend"));
+                    .build_tenant_url(&tenant, &["admin", "sessions", &session_id, "extend"])?;
                 self.client.post_json(&url, auth, &payload).await
             }
             "upsert_contract" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
-                let slug = Self::require_string(args, "slug")?;
+                let slug = Self::require_slug(args, "slug")?;
                 let payload = Self::require_object(args, "payload")?;
                 let url = self
                     .client
-                    .tenant_url(&tenant, &format!("admin/contracts/{slug}"));
+                    .build_tenant_url(&tenant, &["admin", "contracts", &slug])?;
                 self.client.put_json(&url, auth, &payload).await
             }
             "update_tenant_settings" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
-                let url = self.client.tenant_url(&tenant, "admin/tenant/settings");
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "tenant", "settings"])?;
                 self.client.put_json(&url, auth, &payload).await
             }
             other if !self.allow_writes => Err(format!(
@@ -552,6 +585,31 @@ impl RciamMcpServer {
             )),
             other => Err(format!("unknown tool: {other}")),
         }
+    }
+
+    async fn resolve_resource_url(&self, uri: &str) -> Result<String, McpError> {
+        let rest = uri
+            .strip_prefix("rciam://")
+            .ok_or_else(|| McpError::invalid_params("URI must start with rciam://", None))?;
+        let (raw_tenant, resource) = rest.split_once('/').ok_or_else(|| {
+            McpError::invalid_params("expected rciam://{tenant}/{resource}", None)
+        })?;
+        let tenant = validate_slug("tenant_slug", raw_tenant)
+            .map_err(|e| McpError::invalid_params(e, None))?;
+        let segments: &[&str] = match resource {
+            "discovery" => &[".well-known", "openid-configuration"],
+            "settings" => &["admin", "tenant", "settings"],
+            "scopes" => &["admin", "scopes"],
+            other => {
+                return Err(McpError::resource_not_found(
+                    format!("unknown resource '{other}'"),
+                    None,
+                ));
+            }
+        };
+        self.client
+            .build_tenant_url(tenant, segments)
+            .map_err(|e| McpError::invalid_params(e, None))
     }
 }
 
@@ -642,26 +700,8 @@ impl ServerHandler for RciamMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let uri = request.uri.as_str();
-        let rest = uri
-            .strip_prefix("rciam://")
-            .ok_or_else(|| McpError::invalid_params("URI must start with rciam://", None))?;
-        let (tenant, resource) = rest.split_once('/').ok_or_else(|| {
-            McpError::invalid_params("expected rciam://{tenant}/{resource}", None)
-        })?;
-        let path = match resource {
-            "discovery" => ".well-known/openid-configuration",
-            "settings" => "admin/tenant/settings",
-            "scopes" => "admin/scopes",
-            other => {
-                return Err(McpError::resource_not_found(
-                    format!("unknown resource '{other}'"),
-                    None,
-                ));
-            }
-        };
+        let url = self.resolve_resource_url(request.uri.as_str()).await?;
         let auth = Self::extract_auth(&context);
-        let url = self.client.tenant_url(tenant, path);
         let value = self
             .client
             .get_json(&url, &auth)
@@ -726,6 +766,77 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("read-only mode"));
+    }
+
+    #[tokio::test]
+    async fn path_traversal_and_fragment_injection_are_rejected() {
+        let server = test_server(Some("dev"), true);
+
+        let mut contract_args = JsonObject::new();
+        contract_args.insert("slug".into(), json!("../../keys/rotate#"));
+        contract_args.insert("payload".into(), json!({}));
+        let err = server
+            .dispatch_tool(
+                "test_contract",
+                Some(&contract_args),
+                &ForwardedAuth::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid slug"));
+
+        let mut user_args = JsonObject::new();
+        user_args.insert("user_id".into(), json!("../../admin/config/export"));
+        let err = server
+            .dispatch_tool("get_user", Some(&user_args), &ForwardedAuth::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("expected a valid UUID"));
+
+        let mut session_args = JsonObject::new();
+        session_args.insert("session_id".into(), json!("../keys/rotate"));
+        let err = server
+            .dispatch_tool(
+                "revoke_session",
+                Some(&session_args),
+                &ForwardedAuth::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("expected a valid UUID"));
+
+        assert!(
+            server
+                .resolve_resource_url("rciam://../../admin/config/export/settings")
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .resolve_resource_url("rciam://dev#frag/settings")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            server
+                .resolve_resource_url("rciam://dev/settings")
+                .await
+                .unwrap(),
+            "http://127.0.0.1:8080/t/dev/admin/tenant/settings"
+        );
+    }
+
+    #[test]
+    fn list_tenants_accepts_tenant_slug() {
+        let server = test_server(Some("dev"), false);
+        let tools = server.build_tools();
+        let lt = tools.iter().find(|t| t.name == "list_tenants").unwrap();
+        assert!(
+            lt.input_schema
+                .get("properties")
+                .and_then(|p| p.get("tenant_slug"))
+                .is_some()
+        );
     }
 
     #[test]

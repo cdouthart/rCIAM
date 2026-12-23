@@ -18,6 +18,8 @@ pub struct ClientSecretWebhookPayload {
     pub trigger: String,
     pub rotated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_rotation_at: Option<DateTime<Utc>>,
 }
 

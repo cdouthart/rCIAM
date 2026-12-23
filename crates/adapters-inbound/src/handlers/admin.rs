@@ -104,6 +104,15 @@ pub struct ClientSummaryDto {
     pub client_secret_rotation_notified_at: Option<DateTime<Utc>>,
 }
 
+/// Deserializes a tri-state JSON field: omitted -> `None`, explicit `null` -> `Some(None)`, value -> `Some(Some(v))`.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpsertClientRequest {
     pub id: String,
@@ -140,9 +149,9 @@ pub struct UpsertClientRequest {
     pub jwks_uri: Option<String>,
     #[serde(default)]
     pub admin_email: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
-    pub secret_rotation_policy: Option<ClientSecretRotationPolicy>,
+    pub secret_rotation_policy: Option<Option<ClientSecretRotationPolicy>>,
     #[serde(default)]
     pub secret_rotation_webhook_url: Option<String>,
     #[serde(default)]
@@ -256,14 +265,21 @@ pub async fn upsert_client(
         Some(_) => None,
         None => existing.as_ref().and_then(|c| c.admin_email.clone()),
     };
-    let policy_changed = body.secret_rotation_policy.is_some()
-        && body.secret_rotation_policy != existing.as_ref().and_then(|c| c.secret_rotation_policy);
-    let secret_rotation_policy = body
-        .secret_rotation_policy
-        .or_else(|| existing.as_ref().and_then(|c| c.secret_rotation_policy));
+    let policy_changed = match body.secret_rotation_policy {
+        Some(new_policy) => new_policy != existing.as_ref().and_then(|c| c.secret_rotation_policy),
+        None => false,
+    };
+    let secret_rotation_policy = match body.secret_rotation_policy {
+        Some(new_policy) => new_policy,
+        None => existing.as_ref().and_then(|c| c.secret_rotation_policy),
+    };
+    let mut webhook_cleared = false;
     let secret_rotation_webhook_url = match body.secret_rotation_webhook_url {
         Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
-        Some(_) => None,
+        Some(_) => {
+            webhook_cleared = true;
+            None
+        }
         None => existing
             .as_ref()
             .and_then(|c| c.secret_rotation_webhook_url.clone()),
@@ -271,9 +287,20 @@ pub async fn upsert_client(
     let secret_rotation_webhook_secret = match body.secret_rotation_webhook_secret {
         Some(raw) if !raw.is_empty() => Some(SecretString::from(raw)),
         Some(_) => None,
+        None if webhook_cleared => None,
         None => existing
             .as_ref()
             .and_then(|c| c.secret_rotation_webhook_secret.clone()),
+    };
+    let (previous_secret_hash, previous_secret_expires_at) = if secret_changed {
+        (None, None)
+    } else {
+        (
+            existing
+                .as_ref()
+                .and_then(|c| c.previous_secret_hash.clone()),
+            existing.as_ref().and_then(|c| c.previous_secret_expires_at),
+        )
     };
     let effective_policy =
         secret_rotation_policy.unwrap_or(tenant.settings.client_secret_rotation.policy);
@@ -335,6 +362,8 @@ pub async fn upsert_client(
         secret_rotation_policy,
         secret_rotation_webhook_url,
         secret_rotation_webhook_secret,
+        previous_secret_hash,
+        previous_secret_expires_at,
         client_secret_rotated_at,
         client_secret_expires_at,
         client_secret_rotation_notified_at,
@@ -437,25 +466,29 @@ pub struct ClientSecretRotationStatusDto {
     pub webhook_url: Option<String>,
     pub webhook_has_secret: bool,
     pub client_secret_rotated_at: Option<DateTime<Utc>>,
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
     pub next_rotation_at: Option<DateTime<Utc>>,
     pub rotation_notified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateClientSecretRotationRequest {
-    /// Per-client rotation policy (`null` inherits the tenant policy).
-    #[serde(default)]
+    /// Per-client rotation policy (`null` resets to inheriting the tenant policy; omit to keep current).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<String>)]
-    pub policy: Option<ClientSecretRotationPolicy>,
-    /// Client admin email notified 7 days prior and upon rotation.
-    #[serde(default)]
-    pub admin_email: Option<String>,
-    /// Webhook URL invoked on secret rotation (`https://` or `http://localhost`).
-    #[serde(default)]
-    pub webhook_url: Option<String>,
-    /// Optional HMAC-SHA256 signing secret for webhook requests.
-    #[serde(default)]
-    pub webhook_secret: Option<String>,
+    pub policy: Option<Option<ClientSecretRotationPolicy>>,
+    /// Client admin email notified 7 days prior and upon rotation (`null` clears; omit to keep current).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub admin_email: Option<Option<String>>,
+    /// Webhook URL invoked on secret rotation (`https://` only by default; `null` clears URL and secret; omit to keep current).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub webhook_url: Option<Option<String>>,
+    /// Optional HMAC-SHA256 signing secret for webhook requests (`null` clears; omit to keep current).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub webhook_secret: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -466,6 +499,7 @@ pub struct RotateClientSecretResponse {
     pub policy: ClientSecretRotationPolicy,
     pub trigger: String,
     pub rotated_at: DateTime<Utc>,
+    pub previous_secret_expires_at: Option<DateTime<Utc>>,
     pub next_rotation_at: Option<DateTime<Utc>>,
     pub email_notified: bool,
     pub webhook_dispatched: bool,
@@ -499,6 +533,7 @@ fn build_rotation_status(
         webhook_url: client.secret_rotation_webhook_url.clone(),
         webhook_has_secret: client.secret_rotation_webhook_secret.is_some(),
         client_secret_rotated_at: client.client_secret_rotated_at,
+        previous_secret_expires_at: client.previous_secret_expires_at,
         next_rotation_at,
         rotation_notified_at: client.client_secret_rotation_notified_at,
     }
@@ -568,9 +603,9 @@ pub async fn update_client_secret_rotation(
             &auth.tenant,
             &client_id,
             body.policy,
-            Some(body.admin_email),
-            Some(body.webhook_url),
-            body.webhook_secret.map(Some),
+            body.admin_email,
+            body.webhook_url,
+            body.webhook_secret,
         )
         .await?;
     Ok(Json(build_rotation_status(&auth.tenant, &client)))
@@ -617,6 +652,7 @@ pub async fn rotate_client_secret(
         policy: res.policy,
         trigger: res.trigger,
         rotated_at: res.rotated_at,
+        previous_secret_expires_at: res.previous_secret_expires_at,
         next_rotation_at: res.next_rotation_at,
         email_notified: res.email_notified,
         webhook_dispatched: res.webhook_dispatched,
@@ -1575,7 +1611,7 @@ pub async fn list_tenants(
                 display_name: t.display_name,
                 issuer: t.issuer.as_str().to_owned(),
                 enabled: t.enabled,
-                settings: t.settings,
+                settings: t.settings.redacted_for_api(),
             })
             .collect(),
     ))
@@ -1625,7 +1661,7 @@ pub async fn upsert_tenant(
             display_name: t.display_name,
             issuer: t.issuer.as_str().to_owned(),
             enabled: t.enabled,
-            settings: t.settings,
+            settings: t.settings.redacted_for_api(),
         }),
     ))
 }
@@ -1652,7 +1688,7 @@ pub async fn get_tenant_settings(
         display_name: tenant.display_name,
         issuer: tenant.issuer.as_str().to_owned(),
         enabled: tenant.enabled,
-        settings: tenant.settings,
+        settings: tenant.settings.redacted_for_api(),
     }))
 }
 
@@ -1687,7 +1723,7 @@ pub async fn update_tenant_settings(
         .validate()
         .map_err(DomainError::Validation)?;
     let updated = admin.update_tenant_settings(tenant, settings).await?;
-    Ok(Json(updated))
+    Ok(Json(updated.redacted_for_api()))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]

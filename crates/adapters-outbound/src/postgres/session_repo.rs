@@ -4,7 +4,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::session::Session;
+use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::SessionPolicy;
 use rciam_domain::ports::repositories::SessionRepository;
 use rciam_domain::values::ids::{SessionId, TenantId, UserId};
@@ -13,7 +13,8 @@ use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 struct SessionRow {
     id: Uuid,
     tenant_id: Uuid,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
+    federated_identity: Option<serde_json::Value>,
     amr: Vec<String>,
     acr: Option<String>,
     upstream_idp_slug: Option<String>,
@@ -26,12 +27,21 @@ struct SessionRow {
     created_at: DateTime<Utc>,
 }
 
-impl From<SessionRow> for Session {
-    fn from(row: SessionRow) -> Self {
-        Self {
+impl TryFrom<SessionRow> for Session {
+    type Error = DomainError;
+
+    fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
+        let federated_identity = row
+            .federated_identity
+            .map(serde_json::from_value::<TransientFederatedUser>)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("corrupt federated_identity: {e}")))?
+            .map(Box::new);
+        Ok(Self {
             id: SessionId::from_uuid(row.id),
             tenant_id: TenantId::from_uuid(row.tenant_id),
-            user_id: UserId::from_uuid(row.user_id),
+            user_id: row.user_id.map(UserId::from_uuid),
+            federated_identity,
             amr: row.amr,
             acr: row.acr,
             upstream_idp_slug: row.upstream_idp_slug,
@@ -42,7 +52,7 @@ impl From<SessionRow> for Session {
             last_activity_at: row.last_activity_at,
             revoked_at: row.revoked_at,
             created_at: row.created_at,
-        }
+        })
     }
 }
 
@@ -61,13 +71,20 @@ impl PostgresSessionRepository {
 #[async_trait]
 impl SessionRepository for PostgresSessionRepository {
     async fn create(&self, session: &Session) -> Result<(), DomainError> {
+        let federated_identity = session
+            .federated_identity
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DomainError::Internal(format!("serialize federated_identity: {e}")))?;
         sqlx::query(
-            "INSERT INTO sessions (id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO sessions (id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(session.id.as_uuid())
         .bind(session.tenant_id.as_uuid())
-        .bind(session.user_id.as_uuid())
+        .bind(session.user_id.map(|u| u.as_uuid()))
+        .bind(federated_identity)
         .bind(&session.amr)
         .bind(&session.acr)
         .bind(&session.upstream_idp_slug)
@@ -91,7 +108,7 @@ impl SessionRepository for PostgresSessionRepository {
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > NOW()",
         )
@@ -101,7 +118,7 @@ impl SessionRepository for PostgresSessionRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(row.map(Session::from))
+        row.map(Session::try_from).transpose()
     }
 
     async fn find_by_id(
@@ -110,7 +127,7 @@ impl SessionRepository for PostgresSessionRepository {
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -120,7 +137,7 @@ impl SessionRepository for PostgresSessionRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(row.map(Session::from))
+        row.map(Session::try_from).transpose()
     }
 
     async fn list_active_for_tenant(
@@ -128,7 +145,7 @@ impl SessionRepository for PostgresSessionRepository {
         tenant_id: TenantId,
     ) -> Result<Vec<Session>, DomainError> {
         let rows: Vec<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() \
              ORDER BY last_activity_at DESC",
@@ -138,7 +155,7 @@ impl SessionRepository for PostgresSessionRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(rows.into_iter().map(Session::from).collect())
+        rows.into_iter().map(Session::try_from).collect()
     }
 
     async fn find_active_by_upstream(
@@ -151,7 +168,7 @@ impl SessionRepository for PostgresSessionRepository {
         let rows: Vec<SessionRow> = match (upstream_sid, upstream_subject) {
             (Some(sid), _) => {
                 sqlx::query_as(
-                    "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
                      FROM sessions \
                      WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_sid = $3 \
                        AND revoked_at IS NULL AND expires_at > NOW()",
@@ -165,7 +182,7 @@ impl SessionRepository for PostgresSessionRepository {
             }
             (None, Some(sub)) => {
                 sqlx::query_as(
-                    "SELECT id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
                      FROM sessions \
                      WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_subject = $3 \
                        AND revoked_at IS NULL AND expires_at > NOW()",
@@ -180,7 +197,7 @@ impl SessionRepository for PostgresSessionRepository {
             (None, None) => Vec::new(),
         };
 
-        Ok(rows.into_iter().map(Session::from).collect())
+        rows.into_iter().map(Session::try_from).collect()
     }
 
     async fn touch_activity(
@@ -227,7 +244,7 @@ impl SessionRepository for PostgresSessionRepository {
             "UPDATE sessions SET last_activity_at = GREATEST(last_activity_at, $3) \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > $3 \
                AND ($4::timestamptz IS NULL OR last_activity_at > $4) \
-             RETURNING id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id.as_uuid())
@@ -237,7 +254,7 @@ impl SessionRepository for PostgresSessionRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(row.map(Session::from))
+        row.map(Session::try_from).transpose()
     }
 
     async fn extend(
@@ -251,7 +268,7 @@ impl SessionRepository for PostgresSessionRepository {
             "UPDATE sessions \
              SET expires_at = $3, last_activity_at = $4 \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL \
-             RETURNING id, tenant_id, user_id, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id.as_uuid())
@@ -261,7 +278,7 @@ impl SessionRepository for PostgresSessionRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(row.map(Session::from))
+        row.map(Session::try_from).transpose()
     }
 
     async fn revoke(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError> {

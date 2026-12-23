@@ -8,12 +8,13 @@ use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::client::{
-    Client, ClientAuthMethod, ClientKind, ClientOboPolicy, ClientSecretRotationPolicy,
+    Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
+    ClientSecretRotationPolicy,
 };
 use rciam_domain::models::resource::ClientResourcePolicy;
 use rciam_domain::models::token_contract::ContractRef;
 use rciam_domain::ports::repositories::ClientRepository;
-use rciam_domain::values::ids::{ClientId, TenantId};
+use rciam_domain::values::ids::{ClientId, GroupId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
@@ -264,6 +265,95 @@ impl ClientRepository for PostgresClientRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
+        Ok(())
+    }
+
+    async fn get_assignments(
+        &self,
+        tenant_id: TenantId,
+        client_id: &ClientId,
+    ) -> Result<ClientAssignments, DomainError> {
+        let user_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM client_users \
+             WHERE tenant_id = $1 AND client_id = $2 ORDER BY user_id ASC",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(client_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        let group_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT group_id FROM client_groups \
+             WHERE tenant_id = $1 AND client_id = $2 ORDER BY group_id ASC",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(client_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(ClientAssignments {
+            user_ids: user_ids.into_iter().map(UserId::from_uuid).collect(),
+            group_ids: group_ids.into_iter().map(GroupId::from_uuid).collect(),
+        })
+    }
+
+    async fn set_assignments(
+        &self,
+        tenant_id: TenantId,
+        client_id: &ClientId,
+        assignments: &ClientAssignments,
+    ) -> Result<(), DomainError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        sqlx::query("DELETE FROM client_users WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant_id.as_uuid())
+            .bind(client_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        sqlx::query("DELETE FROM client_groups WHERE tenant_id = $1 AND client_id = $2")
+            .bind(tenant_id.as_uuid())
+            .bind(client_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        for uid in &assignments.user_ids {
+            sqlx::query(
+                "INSERT INTO client_users (tenant_id, client_id, user_id) VALUES ($1, $2, $3) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(client_id.as_str())
+            .bind(uid.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        for gid in &assignments.group_ids {
+            sqlx::query(
+                "INSERT INTO client_groups (tenant_id, client_id, group_id) VALUES ($1, $2, $3) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(client_id.as_str())
+            .bind(gid.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
         Ok(())
     }
 }

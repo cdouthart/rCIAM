@@ -314,12 +314,13 @@ impl AuthService {
         )
         .await?;
         if let Some(session) = existing {
+            let principal_id = session.principal_id().unwrap_or_else(UserId::new);
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::by_id(tenant_id),
-                Some(ActorRef::user(session.user_id)),
+                Some(ActorRef::user(principal_id)),
                 AuditDetails::LogoutSuccess {
-                    user_id: session.user_id,
+                    user_id: principal_id,
                     session_id: Some(session_id),
                     scope: LogoutScope::Local,
                 },
@@ -327,10 +328,10 @@ impl AuthService {
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::by_id(tenant_id),
-                Some(ActorRef::user(session.user_id)),
+                Some(ActorRef::user(principal_id)),
                 AuditDetails::SessionRevoked {
                     session_id,
-                    user_id: session.user_id,
+                    user_id: principal_id,
                     revoked_by: SessionRevokedBy::User,
                 },
             ));
@@ -614,40 +615,26 @@ impl AuthService {
             }
         }
 
-        let user = self.users.find_by_id(tenant.id, session.user_id).await?;
-        if let Some(ref u) = user
-            && !u.email_verified
-        {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "email address must be verified before tokens can be issued".into(),
-            });
-        }
-        let groups = self
-            .users
-            .list_groups_for_user(tenant.id, session.user_id)
-            .await?
-            .into_iter()
-            .map(|g| g.name)
-            .collect();
-        let post_ctx = HookPipeline::build_context(
-            tenant,
-            HookStage::PostAuth,
-            input.client_id.as_str(),
-            Some("authorization_code"),
-            scopes_vec,
-            user.as_ref(),
-            groups,
-        );
-        self.hooks
-            .run_if_configured(tenant, HookStage::PostAuth, post_ctx)
-            .await?;
-
         let client = self.resolve_client(tenant, &input.client_id).await?;
         if !client.enabled {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
                 description: "client is disabled".into(),
+            });
+        }
+
+        if !crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant.id,
+            &client.id,
+            session.user_id,
+        )
+        .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
             });
         }
 
@@ -660,6 +647,44 @@ impl AuthService {
                 description: "client is not authorized for authorization_code".into(),
             });
         }
+
+        let (user, groups, upstream_claims) = if let Some(uid) = session.user_id {
+            let u = self.users.find_by_id(tenant.id, uid).await?;
+            let g = self
+                .users
+                .list_groups_for_user(tenant.id, uid)
+                .await?
+                .into_iter()
+                .map(|g| g.name)
+                .collect();
+            (u, g, None)
+        } else if let Some(ref fed) = session.federated_identity {
+            let up = (!fed.upstream_claims.is_empty()).then(|| fed.upstream_claims.clone());
+            (fed.to_transient_user(tenant.id), Vec::new(), up)
+        } else {
+            (None, Vec::new(), None)
+        };
+        if let Some(ref u) = user
+            && !u.email_verified
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before tokens can be issued".into(),
+            });
+        }
+        let mut post_ctx = HookPipeline::build_context(
+            tenant,
+            HookStage::PostAuth,
+            input.client_id.as_str(),
+            Some("authorization_code"),
+            scopes_vec,
+            user.as_ref(),
+            groups,
+        );
+        post_ctx.upstream_claims = upstream_claims;
+        self.hooks
+            .run_if_configured(tenant, HookStage::PostAuth, post_ctx)
+            .await?;
 
         if !client.redirect_uris.contains(&input.redirect_uri) {
             return Err(DomainError::OAuth {
@@ -703,9 +728,9 @@ impl AuthService {
         };
 
         if client.consent_required {
-            let already_consented = match &self.consents {
-                Some(repo) => repo
-                    .find_by_user_and_client(tenant.id, session.user_id, &client.id)
+            let already_consented = match (&self.consents, session.user_id) {
+                (Some(repo), Some(local_uid)) => repo
+                    .find_by_user_and_client(tenant.id, local_uid, &client.id)
                     .await?
                     .is_some_and(|c| {
                         c.decision == ConsentDecision::Approved
@@ -715,7 +740,7 @@ impl AuthService {
                                 .iter()
                                 .all(|r| c.granted_resources.contains(r))
                     }),
-                None => false,
+                _ => false,
             };
             if !already_consented {
                 return Ok(AuthorizeOutcome::ConsentRequired(Box::new(ConsentPrompt {
@@ -736,8 +761,18 @@ impl AuthService {
         self.consume_par_if_present(tenant, input.request_uri.as_deref())
             .await?;
 
+        let principal_id = session
+            .principal_id()
+            .ok_or_else(|| DomainError::Internal("session missing principal identity".into()))?;
         let redirect_url = self
-            .issue_auth_code_redirect(tenant, session.user_id, Some(session.id), &client, input)
+            .issue_auth_code_redirect(
+                tenant,
+                session.user_id,
+                principal_id,
+                Some(session.id),
+                &client,
+                input,
+            )
             .await?;
         Ok(AuthorizeOutcome::Redirect(redirect_url))
     }
@@ -779,6 +814,21 @@ impl AuthService {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
                 description: "client is disabled".into(),
+            });
+        }
+
+        if !crate::session::is_user_assigned_to_client(
+            self.clients.as_ref(),
+            self.users.as_ref(),
+            tenant.id,
+            &client.id,
+            session.user_id,
+        )
+        .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
             });
         }
         if !client
@@ -829,12 +879,12 @@ impl AuthService {
             ..input
         };
 
-        if let Some(repo) = &self.consents {
+        if let (Some(repo), Some(local_uid)) = (&self.consents, session.user_id) {
             let now = Utc::now();
             let consent = UserConsent {
                 id: Uuid::new_v4(),
                 tenant_id: tenant.id,
-                user_id: session.user_id,
+                user_id: local_uid,
                 client_id: client.id.clone(),
                 granted_scopes: if approved {
                     input.scope.clone()
@@ -860,11 +910,21 @@ impl AuthService {
         self.consume_par_if_present(tenant, input.request_uri.as_deref())
             .await?;
 
+        let principal_id = session
+            .principal_id()
+            .ok_or_else(|| DomainError::Internal("session missing principal identity".into()))?;
         if approved {
             let url = self
-                .issue_auth_code_redirect(tenant, session.user_id, Some(session.id), &client, input)
+                .issue_auth_code_redirect(
+                    tenant,
+                    session.user_id,
+                    principal_id,
+                    Some(session.id),
+                    &client,
+                    input,
+                )
                 .await?;
-            return Ok((session.user_id, url));
+            return Ok((principal_id, url));
         }
 
         let mut redirect = Url::parse(input.redirect_uri.as_str()).map_err(|e| {
@@ -878,13 +938,14 @@ impl AuthService {
                 pairs.append_pair("state", state);
             }
         }
-        Ok((session.user_id, redirect.into()))
+        Ok((principal_id, redirect.into()))
     }
 
     async fn issue_auth_code_redirect(
         &self,
         tenant: &Tenant,
-        user_id: UserId,
+        user_id: Option<UserId>,
+        principal_id: UserId,
         session_id: Option<SessionId>,
         client: &Client,
         input: AuthorizeInput,
@@ -913,10 +974,10 @@ impl AuthService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::user(user_id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::AuthorizationCodeIssued {
                 client_id: record.client_id.clone(),
-                user_id,
+                user_id: principal_id,
                 scopes: record.scope.iter().map(ToString::to_string).collect(),
                 pkce_used: record.code_challenge.is_some(),
                 dpop_used: record.dpop_jkt.is_some(),
@@ -997,37 +1058,55 @@ impl AuthService {
                 description: "token sub is not a user".into(),
             })?;
 
+        let mut active_session = None;
         if let Some(sid_str) = claims.get("sid").and_then(|v| v.as_str())
             && let Ok(sid_uuid) = Uuid::parse_str(sid_str)
         {
             let sid = SessionId::from_uuid(sid_uuid);
-            if crate::session::validate_and_touch_session(
+            let session = crate::session::validate_and_touch_session(
                 self.sessions.as_ref(),
                 Some(self.tokens.as_ref()),
                 tenant,
                 sid,
             )
             .await?
-            .is_none()
-            {
-                return Err(DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "session expired or revoked".into(),
-                });
-            }
-        }
-
-        let user = self
-            .users
-            .find_by_id(tenant.id, user_id)
-            .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: "user not found".into(),
+                description: "session expired or revoked".into(),
             })?;
+            active_session = Some(session);
+        }
 
-        let groups = self.users.list_groups_for_user(tenant.id, user.id).await?;
-        let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
+        let (user, group_names) = if let Some(fed) = active_session
+            .as_ref()
+            .and_then(|s| s.federated_identity.as_ref())
+            .filter(|f| f.principal_id == user_id)
+        {
+            let u = fed
+                .to_transient_user(tenant.id)
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "invalid federated user identity".into(),
+                })?;
+            (u, Vec::new())
+        } else {
+            let u = self
+                .users
+                .find_by_id(tenant.id, user_id)
+                .await?
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "user not found".into(),
+                })?;
+            let groups = self
+                .users
+                .list_groups_for_user(tenant.id, u.id)
+                .await?
+                .into_iter()
+                .map(|g| g.name)
+                .collect();
+            (u, groups)
+        };
 
         let scopes: std::collections::BTreeSet<&str> = claims
             .get("scope")
@@ -1396,7 +1475,7 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
-            _: UserId,
+            _: Option<UserId>,
             _: Option<SessionId>,
             _: bool,
         ) -> Result<bool, DomainError> {
@@ -1743,7 +1822,8 @@ mod tests {
         let session = Session {
             id: SessionId::new(),
             tenant_id: tenant.id,
-            user_id,
+            user_id: Some(user_id),
+            federated_identity: None,
             amr: vec!["pwd".into()],
             acr: None,
             upstream_idp_slug: None,

@@ -34,7 +34,8 @@ pub use auth_flow_engine::{
 };
 pub use bootstrap::{
     BootstrapClient, BootstrapGroup, BootstrapIdp, BootstrapImportSummary, BootstrapManifest,
-    BootstrapOidcIdpConfig, BootstrapTenant, BootstrapTenantSettings, BootstrapUser,
+    BootstrapOidcIdpConfig, BootstrapTenant, BootstrapTenantSettings, BootstrapTokenContract,
+    BootstrapUser,
 };
 pub use cache::TtlCache;
 pub use contracts::{EvaluatedContractClaims, TokenContractService};

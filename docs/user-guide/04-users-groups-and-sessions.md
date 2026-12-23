@@ -21,6 +21,8 @@ On any user row, click **Groups** or **Tags** to update group memberships or key
 
 Navigate to **Identity & Access → Groups** to view tenant groups and click **+ New Group** to create a group with a **Group Name** and optional **Description**.
 
+Groups can also be used for optional per-client access control on applications that support user-based grants (`authorization_code` or `device_code`). See [Client User & Group Assignments](03-applications-and-clients.md#client-user--group-assignments-optional-access-control) for details.
+
 ![Groups List](assets/04-groups-list.png)
 
 ---

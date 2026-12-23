@@ -14,8 +14,8 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
 use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
-    downscope_resources, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
+    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
 };
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
@@ -152,14 +152,15 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             });
         }
 
-        let user = self
-            .users
-            .find_by_id(ctx.tenant.id, auth_code.user_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "user not found".into(),
-            })?;
+        let (user, group_names, upstream_claims) = resolve_principal(
+            self.users.as_ref(),
+            self.sessions.as_deref(),
+            Some(self.tokens.as_ref()),
+            &ctx.tenant,
+            auth_code.user_id,
+            auth_code.session_id,
+        )
+        .await?;
 
         if !user.email_verified {
             return Err(DomainError::OAuth {
@@ -168,18 +169,12 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             });
         }
 
-        let groups = self
-            .users
-            .list_groups_for_user(ctx.tenant.id, user.id)
-            .await?;
-        let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
-
         let scope_list: Vec<String> = auth_code
             .scope
             .iter()
             .map(|s| s.as_str().to_owned())
             .collect();
-        let hook_ctx = HookPipeline::build_context(
+        let mut hook_ctx = HookPipeline::build_context(
             &ctx.tenant,
             HookStage::PreTokenIssue,
             ctx.client.id.as_str(),
@@ -188,6 +183,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             Some(&user),
             group_names,
         );
+        hook_ctx.upstream_claims = upstream_claims.clone();
         let hook_out = self
             .hooks
             .run_if_configured(&ctx.tenant, HookStage::PreTokenIssue, hook_ctx)
@@ -258,7 +254,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             None
         };
 
-        apply_token_contract(
+        apply_token_contract_with_upstream(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -266,6 +262,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             &scope_list,
             Some(&user),
             &hook_out.groups,
+            upstream_claims,
             &mut access_claims,
             maybe_id_claims.as_mut(),
         )
@@ -302,7 +299,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
                 token_hash: self.signer.sha256_hex(&raw_rt),
                 tenant_id: ctx.tenant.id,
                 client_id: ctx.client.id,
-                user_id: user.id,
+                user_id: auth_code.user_id,
                 session_id: auth_code.session_id,
                 scope: auth_code.scope,
                 dpop_jkt: ctx.dpop_jkt.clone(),

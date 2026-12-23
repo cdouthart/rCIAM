@@ -1,0 +1,222 @@
+name: Publish WIP Container Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Floating tag to apply to the latest WIP multi-arch images"
+        required: false
+        default: "wip"
+        type: string
+
+concurrency:
+  group: wip-images
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  meta:
+    name: Compute WIP Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      owner_lc: ${{ steps.info.outputs.owner_lc }}
+      tag: ${{ steps.info.outputs.tag }}
+    steps:
+      - name: Compute owner and tag
+        id: info
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          owner_lc="${GITHUB_REPOSITORY_OWNER,,}"
+          tag="${INPUT_TAG:-wip}"
+          if [[ ! "${tag}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "Invalid image tag: ${tag}" >&2
+            exit 1
+          fi
+          echo "owner_lc=${owner_lc}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  build-containers:
+    name: Build WIP (${{ matrix.target.image }} / ${{ matrix.platform.arch }})
+    needs:
+      - meta
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+        target:
+          - image: rciam-server
+            dockerfile: Dockerfile
+          - image: rciam-bff
+            dockerfile: docker/bff.Dockerfile
+          - image: rciam-ui
+            dockerfile: docker/ui.Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI labels
+        id: oci
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.meta.outputs.owner_lc }}/${{ matrix.target.image }}-wip
+
+      - name: Build and push WIP image by digest
+        id: build_push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.target.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
+          labels: ${{ steps.oci.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.meta.outputs.owner_lc }}/${{ matrix.target.image }}-wip,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=wip-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=wip-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+
+      - name: Export pushed image digest
+        env:
+          DIGEST: ${{ steps.build_push.outputs.digest }}
+          IMAGE: ${{ matrix.target.image }}
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          mkdir -p "/tmp/digests/${IMAGE}"
+          digest_hex="${DIGEST#sha256:}"
+          touch "/tmp/digests/${IMAGE}/${digest_hex}"
+          echo "Built ${IMAGE}-wip (${ARCH}): ${DIGEST}"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wip-digests-${{ matrix.target.image }}-${{ matrix.platform.arch }}
+          path: /tmp/digests/${{ matrix.target.image }}/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-and-prune:
+    name: Publish Manifest & Prune Old WIP (${{ matrix.image }})
+    needs:
+      - meta
+      - build-containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - rciam-server
+          - rciam-bff
+          - rciam-ui
+    steps:
+      - name: Download per-arch digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wip-digests-${{ matrix.image }}-*
+          merge-multiple: true
+          path: /tmp/digests/${{ matrix.image }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch WIP manifest index
+        id: manifest
+        env:
+          PACKAGE_NAME: ${{ matrix.image }}-wip
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ needs.meta.outputs.owner_lc }}/${{ matrix.image }}-wip
+          WIP_TAG: ${{ needs.meta.outputs.tag }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          sha_tag="sha-${SHORT_SHA:0:7}"
+          src_args=()
+          for digest_file in "/tmp/digests/${{ matrix.image }}"/*; do
+            digest_hex="$(basename "${digest_file}")"
+            src_args+=("${IMAGE_REPO}@sha256:${digest_hex}")
+          done
+
+          docker buildx imagetools create \
+            -t "${IMAGE_REPO}:${WIP_TAG}" \
+            -t "${IMAGE_REPO}:${sha_tag}" \
+            "${src_args[@]}"
+
+          index_digest="$(docker buildx imagetools inspect "${IMAGE_REPO}:${WIP_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
+
+          # Collect the index digest plus all child manifest digests (platform images & attestations)
+          # so older versions can be deleted without breaking the newly published multi-arch image.
+          {
+            echo "${index_digest}"
+            for digest_file in "/tmp/digests/${{ matrix.image }}"/*; do
+              echo "sha256:$(basename "${digest_file}")"
+            done
+            docker buildx imagetools inspect "${IMAGE_REPO}@${index_digest}" --raw \
+              | jq -r '.manifests[]?.digest // empty'
+          } | sort -u > /tmp/keep-digests.txt
+
+          echo "Published \`${IMAGE_REPO}:${WIP_TAG}\` (\`${IMAGE_REPO}:${sha_tag}\`, \`${index_digest}\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prune previous WIP package versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE_NAME: ${{ matrix.image }}-wip
+        run: |
+          if gh api "/orgs/${OWNER}/packages/container/${PACKAGE_NAME}" >/dev/null 2>&1; then
+            api_base="/orgs/${OWNER}/packages/container/${PACKAGE_NAME}/versions"
+          else
+            api_base="/users/${OWNER}/packages/container/${PACKAGE_NAME}/versions"
+          fi
+
+          # Fetch all package versions (paginated) and remove any digest not in /tmp/keep-digests.txt.
+          deleted=0
+          kept=0
+          versions_json="$(gh api --paginate "${api_base}?per_page=100" | jq -s 'add // []')"
+          while IFS=$'\t' read -r version_id digest; do
+            [[ -z "${version_id}" ]] && continue
+            if grep -Fxq "${digest}" /tmp/keep-digests.txt; then
+              kept=$((kept + 1))
+              echo "Keeping ${PACKAGE_NAME} version ${version_id} (${digest})"
+            else
+              echo "Deleting ${PACKAGE_NAME} version ${version_id} (${digest})"
+              gh api -X DELETE "${api_base}/${version_id}"
+              deleted=$((deleted + 1))
+            fi
+          done < <(jq -r '.[] | "\(.id)\t\(.name)"' <<< "${versions_json}")
+
+          echo "Pruned ${deleted} old version(s), kept ${kept} current version(s) for \`${PACKAGE_NAME}\`." >> "$GITHUB_STEP_SUMMARY"
+

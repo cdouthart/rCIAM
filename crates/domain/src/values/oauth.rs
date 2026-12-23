@@ -118,6 +118,13 @@ impl GrantType {
             Self::Saml2Bearer => "urn:ietf:params:oauth:grant-type:saml2-bearer",
         }
     }
+
+    /// Returns `true` if this grant supports interactive user login and therefore
+    /// per-client local user/group assignment restrictions.
+    #[must_use]
+    pub const fn supports_user_assignments(&self) -> bool {
+        matches!(self, Self::AuthorizationCode | Self::DeviceCode)
+    }
 }
 
 impl fmt::Display for GrantType {

@@ -1,0 +1,112 @@
+# Run a published rCIAM release locally using images from GHCR.
+#
+# Usage:
+#   docker compose -f docker-compose.release.yml up -d
+#
+# Override the release tag if needed:
+#   RCIAM_VERSION=v0.0.1 docker compose -f docker-compose.release.yml up -d
+#
+# Access:
+#   Management console (BFF + UI): http://localhost:3000
+#   rCIAM server health:           http://localhost:8080/healthz
+#   OpenAPI 3.1 spec:              http://localhost:8080/openapi.json
+#   Admin tenant discovery:        http://localhost:8080/t/admin/.well-known/openid-configuration
+#   Mailpit web UI:                http://localhost:8025
+#
+# Note: The mounted admin bootstrap manifest contains local-only development
+# credentials. Do not expose this stack or reuse its secrets outside an
+# isolated local environment.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-rciam}
+    ports:
+      - "5432:5432"
+    volumes:
+      - rciam_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-rciam}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - rciam_valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    volumes:
+      - rciam_mailpit_data:/data
+    environment:
+      MP_DATABASE: /data/mailpit.db
+
+  rciam:
+    image: ghcr.io/cdouthart/rciam-server:${RCIAM_VERSION:-v0.0.1}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      RCIAM_SERVER__BIND_ADDR: "0.0.0.0:8080"
+      RCIAM_DATABASE__URL: "postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-rciam}"
+      RCIAM_DATABASE__MAX_CONNECTIONS: "30"
+      RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d"
+      RCIAM_AUDIT__VALKEY__URL: "redis://valkey:6379"
+      RCIAM_EMAIL__TRANSPORT: "smtp"
+      RCIAM_EMAIL__FROM_ADDRESS: "noreply@rciam.local"
+      RCIAM_EMAIL__FROM_NAME: "rCIAM"
+      RCIAM_EMAIL__SMTP__HOST: "mailpit"
+      RCIAM_EMAIL__SMTP__PORT: "1025"
+      RCIAM_EMAIL__SMTP__TLS: "none"
+      RUST_LOG: ${RUST_LOG:-info,rciam_server=info}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config/admin-bootstrap.yaml:/app/config/bootstrap.d/01-admin-bootstrap.yaml:ro,Z
+
+  bff:
+    image: ghcr.io/cdouthart/rciam-bff:${RCIAM_VERSION:-v0.0.1}
+    restart: unless-stopped
+    depends_on:
+      rciam:
+        condition: service_healthy
+    environment:
+      BFF_BIND_ADDR: "0.0.0.0:3000"
+      BFF_RCIAM_INTERNAL_URL: "http://rciam:8080"
+      BFF_PUBLIC_URL: "http://localhost:3000"
+      BFF_CLIENT_ID: "rciam-admin-bff"
+      BFF_CLIENT_SECRET: "bff-dev-secret"
+      BFF_UI_DIR: "/app/ui"
+      BFF_GLOBAL_TENANT: "admin"
+    ports:
+      - "3000:3000"
+
+volumes:
+  rciam_pg_data:
+  rciam_valkey_data:
+  rciam_mailpit_data:
+

@@ -833,6 +833,12 @@ function renderClients() {
     const authFlowLabel = c.auth_flow_slug
       ? `<span class="badge badge-blue">${esc(c.auth_flow_slug)}</span>`
       : `<span class="badge badge-slate">Tenant default</span>`;
+    const supportsUserAssignments = (c.allowed_grants || []).some(
+      (g) => g === "authorization_code" || g === "urn:ietf:params:oauth:grant-type:device_code"
+    );
+    const accessBtn = supportsUserAssignments
+      ? `<button class="btn btn-secondary btn-sm" onclick="openClientAssignmentsModal('${esc(c.id)}')">Access</button>`
+      : "";
     return `
     <tr>
       <td><code>${esc(c.id)}</code></td>
@@ -845,7 +851,7 @@ function renderClients() {
       <td>${resources}</td>
       <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
       <td>${flags.join(" ")}</td>
-      <td class="actions-col"><button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
+      <td class="actions-col">${accessBtn}<button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
     </tr>
   `;
   }).join("");
@@ -1221,6 +1227,55 @@ async function submitUserGroups() {
   closeModal("userGroupsModal");
   toast("User groups updated.");
   await refreshAll();
+}
+
+async function openClientAssignmentsModal(clientId) {
+  state.editingClientAssignmentsId = clientId;
+  document.getElementById("caClientId").textContent = clientId;
+  const current = await api(`/clients/${encodeURIComponent(clientId)}/assignments`);
+  const selectedUsers = new Set(current.user_ids || []);
+  const selectedGroups = new Set(current.group_ids || []);
+
+  const groupsEl = document.getElementById("caGroupsList");
+  if (!state.groups.length) {
+    groupsEl.innerHTML = `<span class="subtitle">No groups defined for this tenant yet.</span>`;
+  } else {
+    groupsEl.innerHTML = state.groups.map((g) => `
+      <label class="checkbox-item">
+        <input type="checkbox" value="${esc(g.id)}" ${selectedGroups.has(g.id) ? "checked" : ""} /> ${esc(g.name)}
+      </label>
+    `).join("");
+  }
+
+  const usersEl = document.getElementById("caUsersList");
+  if (!state.users.length) {
+    usersEl.innerHTML = `<span class="subtitle">No local users defined for this tenant yet.</span>`;
+  } else {
+    usersEl.innerHTML = state.users.map((u) => `
+      <label class="checkbox-item">
+        <input type="checkbox" value="${esc(u.id)}" ${selectedUsers.has(u.id) ? "checked" : ""} /> ${esc(u.email)}
+      </label>
+    `).join("");
+  }
+
+  openModal("clientAssignmentsModal");
+}
+
+function clearClientAssignments() {
+  document.querySelectorAll("#caGroupsList input[type=checkbox], #caUsersList input[type=checkbox]")
+    .forEach((cb) => { cb.checked = false; });
+}
+
+async function submitClientAssignments() {
+  if (!state.editingClientAssignmentsId) return;
+  const group_ids = Array.from(document.querySelectorAll("#caGroupsList input[type=checkbox]:checked")).map((cb) => cb.value);
+  const user_ids = Array.from(document.querySelectorAll("#caUsersList input[type=checkbox]:checked")).map((cb) => cb.value);
+  await api(`/clients/${encodeURIComponent(state.editingClientAssignmentsId)}/assignments`, {
+    method: "PUT",
+    body: JSON.stringify({ user_ids, group_ids }),
+  });
+  closeModal("clientAssignmentsModal");
+  toast("Client access assignments updated.");
 }
 
 function formatSessionTs(iso) {

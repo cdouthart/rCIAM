@@ -521,6 +521,7 @@ async fn send_admin_request(
     target: &str,
     access_token: &str,
     content_type: Option<&str>,
+    accept: Option<&str>,
     body_bytes: axum::body::Bytes,
 ) -> Result<(StatusCode, Option<HeaderValue>, axum::body::Bytes), (StatusCode, String)> {
     let mut builder = st
@@ -529,6 +530,9 @@ async fn send_admin_request(
         .header(AUTHORIZATION, format!("Bearer {access_token}"));
     if let Some(ct) = content_type {
         builder = builder.header(CONTENT_TYPE, ct);
+    }
+    if let Some(acc) = accept {
+        builder = builder.header(axum::http::header::ACCEPT, acc);
     }
     let upstream = builder
         .body(body_bytes)
@@ -625,12 +629,23 @@ async fn bff_api_proxy(
         ));
     };
 
-    let target = resolve_proxy_target(&st.cfg.rciam_internal_url, &sess, &path)?;
+    let mut target = resolve_proxy_target(&st.cfg.rciam_internal_url, &sess, &path)?;
+    if let Some(query) = req.uri().query()
+        && !query.is_empty()
+    {
+        target.push('?');
+        target.push_str(query);
+    }
 
     let method = req.method().clone();
     let content_type = req
         .headers()
         .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let body_bytes = axum::body::to_bytes(req.into_body(), 1_048_576)
@@ -643,6 +658,7 @@ async fn bff_api_proxy(
         &target,
         &sess.access_token,
         content_type.as_deref(),
+        accept.as_deref(),
         body_bytes.clone(),
     )
     .await?;
@@ -656,6 +672,7 @@ async fn bff_api_proxy(
                     &target,
                     &new_access_token,
                     content_type.as_deref(),
+                    accept.as_deref(),
                     body_bytes,
                 )
                 .await?;
@@ -1347,6 +1364,86 @@ mod tests {
             set_cookies
                 .iter()
                 .any(|c| c.starts_with("rciam_sid=;") && c.contains("Max-Age=0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn bff_api_proxy_forwards_query_string_and_accept_header() {
+        use std::sync::Mutex;
+
+        let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_accept: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let query_ref = Arc::clone(&captured_query);
+        let accept_ref = Arc::clone(&captured_accept);
+
+        let mock_app = Router::new().route(
+            "/t/dev/admin/config/export",
+            get(move |req: Request| {
+                let query_ref = Arc::clone(&query_ref);
+                let accept_ref = Arc::clone(&accept_ref);
+                async move {
+                    *query_ref.lock().unwrap() = req.uri().query().map(ToOwned::to_owned);
+                    *accept_ref.lock().unwrap() = req
+                        .headers()
+                        .get(axum::http::header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/yaml")],
+                        "tenants: []\n",
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let state = test_bff_state(format!("http://{addr}"));
+        let sid = Uuid::new_v4();
+        state.sessions.write().await.insert(
+            sid,
+            BffSession {
+                mode: ConsoleMode::Global,
+                tenant: "dev".into(),
+                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
+                access_token: "tok".into(),
+                refresh_token: None,
+                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            },
+        );
+        let app = build_router(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/bff/api/t/dev/admin/config/export?format=yaml&tenant=acme")
+                    .header(COOKIE, format!("{BFF_SID_COOKIE}={sid}"))
+                    .header(axum::http::header::ACCEPT, "application/yaml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/yaml")
+        );
+        assert_eq!(
+            captured_query.lock().unwrap().as_deref(),
+            Some("format=yaml&tenant=acme")
+        );
+        assert_eq!(
+            captured_accept.lock().unwrap().as_deref(),
+            Some("application/yaml")
         );
     }
 }

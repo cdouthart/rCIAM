@@ -162,6 +162,7 @@ impl AppState {
                 key_manager.clone(),
                 crypto.clone(),
             )
+            .with_sessions(session_repo.clone())
             .with_token_contracts(token_contract_service.clone()),
         ));
         registry.register(Arc::new(
@@ -217,6 +218,7 @@ impl AppState {
             crypto.clone(),
             crypto.clone(),
         )
+        .with_clients(client_repo.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
@@ -235,6 +237,7 @@ impl AppState {
             token_repo.clone(),
             crypto.clone(),
         )
+        .with_users(user_repo.clone())
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone())
         .with_audit_publisher(audit_publisher.clone());

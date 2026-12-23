@@ -18,9 +18,9 @@ use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
 use rciam_domain::ports::repositories::{
-    MfaRepository, PasskeyRepository, SessionRepository, UserRepository,
+    ClientRepository, MfaRepository, PasskeyRepository, SessionRepository, UserRepository,
 };
-use rciam_domain::values::ids::{SessionId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
 
 use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
@@ -36,6 +36,7 @@ pub enum LoginOutcome {
 #[derive(Clone)]
 pub struct MfaService {
     users: Arc<dyn UserRepository>,
+    clients: Option<Arc<dyn ClientRepository>>,
     sessions: Arc<dyn SessionRepository>,
     mfa_repo: Arc<dyn MfaRepository>,
     passkey_repo: Arc<dyn PasskeyRepository>,
@@ -64,6 +65,7 @@ impl MfaService {
     ) -> Self {
         Self {
             users,
+            clients: None,
             sessions,
             mfa_repo,
             passkey_repo,
@@ -75,6 +77,12 @@ impl MfaService {
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
         }
+    }
+
+    #[must_use]
+    pub fn with_clients(mut self, clients: Arc<dyn ClientRepository>) -> Self {
+        self.clients = Some(clients);
+        self
     }
 
     #[must_use]
@@ -296,9 +304,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local password management is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant_id, session.user_id)
+            .find_by_id(tenant_id, local_user_id)
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -341,9 +353,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local MFA enrollment is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant.id, session.user_id)
+            .find_by_id(tenant.id, local_user_id)
             .await?
             .ok_or(DomainError::TenantNotFound)?;
 
@@ -380,9 +396,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local TOTP enrollment is not available for federated users".into(),
+        })?;
         let enrollment = self
             .mfa_repo
-            .find_totp_for_user(tenant_id, session.user_id)
+            .find_totp_for_user(tenant_id, local_user_id)
             .await?
             .ok_or_else(|| DomainError::Validation("no pending TOTP enrollment".into()))?;
 
@@ -400,9 +420,9 @@ impl MfaService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(local_user_id)),
             AuditDetails::MfaEnrolled {
-                user_id: session.user_id,
+                user_id: local_user_id,
                 factor: MfaFactor::Totp,
             },
         ));
@@ -562,9 +582,13 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local MFA enrollment is not available for federated users".into(),
+        })?;
         let user = self
             .users
-            .find_by_id(tenant.id, session.user_id)
+            .find_by_id(tenant.id, local_user_id)
             .await?
             .ok_or(DomainError::TenantNotFound)?;
 
@@ -617,13 +641,17 @@ impl MfaService {
                 description: "active session required".into(),
             })?;
 
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local passkey enrollment is not available for federated users".into(),
+        })?;
         let ceremony = self
             .passkey_repo
             .consume_ceremony(tenant_id, ceremony_id, "reg")
             .await?
             .ok_or_else(|| DomainError::Validation("passkey ceremony expired or invalid".into()))?;
 
-        if ceremony.user_id != Some(session.user_id) {
+        if ceremony.user_id != Some(local_user_id) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "passkey ceremony user mismatch".into(),
@@ -639,7 +667,7 @@ impl MfaService {
             .save_passkey(&PasskeyCredential {
                 id: Uuid::new_v4(),
                 tenant_id,
-                user_id: session.user_id,
+                user_id: local_user_id,
                 credential_id,
                 label,
                 passkey_json,
@@ -649,9 +677,9 @@ impl MfaService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(local_user_id)),
             AuditDetails::MfaEnrolled {
-                user_id: session.user_id,
+                user_id: local_user_id,
                 factor: MfaFactor::Passkey,
             },
         ));
@@ -666,6 +694,21 @@ impl MfaService {
         rp_id: &str,
         rp_origin: &str,
     ) -> Result<(Uuid, serde_json::Value), DomainError> {
+        self.start_passkey_login_for_client(tenant_id, email, None, rp_id, rp_origin)
+            .await
+    }
+
+    /// Starts passwordless WebAuthn passkey authentication for a user by email,
+    /// enforcing optional per-client user/group assignment restrictions when `client_id`
+    /// is provided so unassigned users receive the same error as unknown users.
+    pub async fn start_passkey_login_for_client(
+        &self,
+        tenant_id: TenantId,
+        email: &EmailAddress,
+        client_id: Option<&ClientId>,
+        rp_id: &str,
+        rp_origin: &str,
+    ) -> Result<(Uuid, serde_json::Value), DomainError> {
         let user = self
             .users
             .find_by_email(tenant_id, email)
@@ -674,6 +717,22 @@ impl MfaService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "user not found".into(),
             })?;
+
+        if let (Some(cid), Some(clients)) = (client_id, self.clients.as_ref())
+            && !crate::session::is_user_assigned_to_client(
+                clients.as_ref(),
+                self.users.as_ref(),
+                tenant_id,
+                cid,
+                Some(user.id),
+            )
+            .await?
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            });
+        }
 
         let creds = self
             .passkey_repo

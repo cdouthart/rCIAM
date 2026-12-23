@@ -24,8 +24,8 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 use crate::audit::NoopAuditPublisher;
 use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
-    downscope_resources, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
+    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
 };
 use crate::keys::KeyManagerService;
 use crate::resources::ResourcePolicyService;
@@ -56,6 +56,7 @@ pub struct DeviceAuthorizationService {
     clients: Arc<dyn ClientRepository>,
     sessions: Arc<dyn SessionRepository>,
     tokens: Arc<dyn TokenRepository>,
+    users: Option<Arc<dyn UserRepository>>,
     consents: Option<Arc<dyn ConsentRepository>>,
     resources: Option<Arc<dyn ResourceRepository>>,
     signer: Arc<dyn TokenSigner>,
@@ -74,11 +75,18 @@ impl DeviceAuthorizationService {
             clients,
             sessions,
             tokens,
+            users: None,
             consents: None,
             resources: None,
             signer,
             audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_users(mut self, users: Arc<dyn UserRepository>) -> Self {
+        self.users = Some(users);
+        self
     }
 
     #[must_use]
@@ -241,6 +249,40 @@ impl DeviceAuthorizationService {
             .find_device_code_by_user_code(tenant.id, &normalized)
             .await?;
 
+        if approved && let Some(ref rec) = record {
+            let assigned = match &self.users {
+                Some(users) => {
+                    crate::session::is_user_assigned_to_client(
+                        self.clients.as_ref(),
+                        users.as_ref(),
+                        tenant.id,
+                        &rec.client_id,
+                        session.user_id,
+                    )
+                    .await?
+                }
+                None => {
+                    let assignments = self
+                        .clients
+                        .get_assignments(tenant.id, &rec.client_id)
+                        .await?;
+                    !assignments.is_restricted()
+                        || session
+                            .user_id
+                            .is_some_and(|uid| assignments.user_ids.contains(&uid))
+                }
+            };
+            if !assigned {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "user not found".into(),
+                });
+            }
+        }
+
+        let principal_id = session
+            .principal_id()
+            .ok_or_else(|| DomainError::Internal("session missing principal identity".into()))?;
         let updated = self
             .tokens
             .authorize_device_code(
@@ -260,12 +302,12 @@ impl DeviceAuthorizationService {
 
         let (client_id, scope) = match record {
             Some(rec) => {
-                if let Some(repo) = &self.consents {
+                if let (Some(repo), Some(local_uid)) = (&self.consents, session.user_id) {
                     let now = Utc::now();
                     let consent = UserConsent {
                         id: Uuid::new_v4(),
                         tenant_id: tenant.id,
-                        user_id: session.user_id,
+                        user_id: local_uid,
                         client_id: rec.client_id.clone(),
                         granted_scopes: if approved {
                             rec.scope.clone()
@@ -299,15 +341,15 @@ impl DeviceAuthorizationService {
                 AuditOutcome::Denied
             },
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(principal_id)),
             AuditDetails::DeviceCodeAuthorized {
                 client_id: client_id.clone(),
-                user_id: session.user_id,
+                user_id: principal_id,
             },
         ));
 
         Ok(DeviceConsentOutcome {
-            user_id: session.user_id,
+            user_id: principal_id,
             client_id,
             scope,
             approved,
@@ -334,6 +376,7 @@ fn format_user_code(uuid: &Uuid) -> String {
 pub struct DeviceCodeGrantHandler {
     tokens: Arc<dyn TokenRepository>,
     users: Arc<dyn UserRepository>,
+    sessions: Option<Arc<dyn SessionRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
@@ -350,10 +393,17 @@ impl DeviceCodeGrantHandler {
         Self {
             tokens,
             users,
+            sessions: None,
             keys,
             signer,
             contracts: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     #[must_use]
@@ -431,27 +481,15 @@ impl GrantHandler for DeviceCodeGrantHandler {
             DeviceCodeStatus::Approved => {}
         }
 
-        let user_id = record.user_id.ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: "device_code missing authorized user".into(),
-        })?;
-
-        let user = self
-            .users
-            .find_by_id(ctx.tenant.id, user_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "user not found".into(),
-            })?;
-
-        let group_names: Vec<String> = self
-            .users
-            .list_groups_for_user(ctx.tenant.id, user.id)
-            .await?
-            .into_iter()
-            .map(|g| g.name)
-            .collect();
+        let (user, group_names, upstream_claims) = resolve_principal(
+            self.users.as_ref(),
+            self.sessions.as_deref(),
+            Some(self.tokens.as_ref()),
+            &ctx.tenant,
+            record.user_id,
+            record.session_id,
+        )
+        .await?;
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
@@ -484,7 +522,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             obj.insert("groups".into(), serde_json::json!(group_names));
         }
         let scope_list: Vec<String> = record.scope.iter().map(|s| s.as_str().to_owned()).collect();
-        apply_token_contract(
+        apply_token_contract_with_upstream(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -492,6 +530,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             &scope_list,
             Some(&user),
             &group_names,
+            upstream_claims,
             &mut access_claims,
             None,
         )
@@ -512,7 +551,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
                     token_hash: self.signer.sha256_hex(&raw_rt),
                     tenant_id: ctx.tenant.id,
                     client_id: ctx.client.id,
-                    user_id: user.id,
+                    user_id: record.user_id,
                     session_id: record.session_id,
                     scope: record.scope,
                     dpop_jkt: ctx.dpop_jkt,

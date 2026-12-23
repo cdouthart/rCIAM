@@ -17,8 +17,8 @@ use crate::dto::{
 };
 use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
-    AuthFlowDto, BootstrapImportSummaryDto, ClientSecretRotationStatusDto, ClientSummaryDto,
-    CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
+    AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSecretRotationStatusDto,
+    ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest, GroupSummaryDto,
     IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
     OidcDiscoveryMetadataDto, OidcIdpSummaryDto, RotateClientSecretResponse, SessionSummaryDto,
     SetUserGroupsRequest, SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest,
@@ -93,6 +93,8 @@ impl Modify for SecurityAddon {
         admin::update_client_secret_rotation,
         admin::rotate_client_secret,
         admin::delete_client_secret_webhook,
+        admin::get_client_assignments,
+        admin::set_client_assignments,
         admin::list_users,
         admin::create_user,
         admin::get_user,
@@ -171,6 +173,7 @@ impl Modify for SecurityAddon {
         DynamicClientRegistrationResponse,
         TokenResponseDto,
         ErrorResponseBody,
+        ClientAssignmentsDto,
         ClientSummaryDto,
         UpsertClientRequest,
         ClientSecretRotationStatusDto,
@@ -387,6 +390,10 @@ where
         .route(
             "/admin/clients/{client_id}/rotate-secret",
             post(admin::rotate_client_secret),
+        )
+        .route(
+            "/admin/clients/{client_id}/assignments",
+            get(admin::get_client_assignments).put(admin::set_client_assignments),
         )
         .route(
             "/admin/users",
@@ -630,6 +637,10 @@ where
             post(admin::rotate_client_secret),
         )
         .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/assignments",
+            get(admin::get_client_assignments).put(admin::set_client_assignments),
+        )
+        .route(
             "/t/{tenant_slug}/admin/users",
             get(admin::list_users).post(admin::create_user),
         )
@@ -706,6 +717,14 @@ where
         .route(
             "/t/{tenant_slug}/admin/contracts/{slug}/test",
             post(admin::test_contract),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/global-contracts",
+            get(admin::list_global_contracts),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/global-contracts/{slug}",
+            axum::routing::put(admin::upsert_global_contract),
         )
         .route(
             "/t/{tenant_slug}/admin/resources",
@@ -1116,7 +1135,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct InMemoryClientRepo(RwLock<HashMap<(TenantId, String), Client>>);
+    struct InMemoryClientRepo {
+        clients: RwLock<HashMap<(TenantId, String), Client>>,
+        assignments:
+            RwLock<HashMap<(TenantId, String), rciam_domain::models::client::ClientAssignments>>,
+    }
 
     #[async_trait::async_trait]
     impl ClientRepository for InMemoryClientRepo {
@@ -1126,7 +1149,7 @@ mod tests {
             client_id: &ClientId,
         ) -> Result<Option<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .read()
                 .await
                 .get(&(tenant_id, client_id.as_str().to_owned()))
@@ -1134,7 +1157,7 @@ mod tests {
         }
         async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
             Ok(self
-                .0
+                .clients
                 .read()
                 .await
                 .values()
@@ -1143,9 +1166,34 @@ mod tests {
                 .collect())
         }
         async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
-            self.0.write().await.insert(
+            self.clients.write().await.insert(
                 (client.tenant_id, client.id.as_str().to_owned()),
                 client.clone(),
+            );
+            Ok(())
+        }
+        async fn get_assignments(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+        ) -> Result<rciam_domain::models::client::ClientAssignments, DomainError> {
+            Ok(self
+                .assignments
+                .read()
+                .await
+                .get(&(tenant_id, client_id.as_str().to_owned()))
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn set_assignments(
+            &self,
+            tenant_id: TenantId,
+            client_id: &ClientId,
+            assignments: &rciam_domain::models::client::ClientAssignments,
+        ) -> Result<(), DomainError> {
+            self.assignments.write().await.insert(
+                (tenant_id, client_id.as_str().to_owned()),
+                assignments.clone(),
             );
             Ok(())
         }
@@ -1768,7 +1816,7 @@ mod tests {
             &self,
             tenant_id: TenantId,
             user_code: &str,
-            user_id: UserId,
+            user_id: Option<UserId>,
             session_id: Option<SessionId>,
             approved: bool,
         ) -> Result<bool, DomainError> {
@@ -1782,7 +1830,7 @@ mod tests {
                     } else {
                         DeviceCodeStatus::Denied
                     };
-                    d.user_id = Some(user_id);
+                    d.user_id = user_id;
                     d.session_id = session_id;
                     return Ok(true);
                 }
@@ -2463,6 +2511,7 @@ mod tests {
             token_repo.clone(),
             crypto.clone(),
         )
+        .with_users(user_repo.clone())
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone());
         let mfa_repo = Arc::new(InMemoryMfaRepo::default());
@@ -2479,7 +2528,8 @@ mod tests {
             passkey_provider.clone(),
             crypto.clone(),
             crypto.clone(),
-        );
+        )
+        .with_clients(client_repo.clone());
         let fed_repo = Arc::new(InMemoryFederationRepo::default());
         fed_repo
             .upsert_idp(&IdentityProvider {
@@ -6879,6 +6929,132 @@ tenants:
     }
 
     #[tokio::test]
+    async fn federated_refresh_introspection_requires_active_session_and_returns_subject() {
+        let (_, mut tenant, crypto, clients) = setup_app().await;
+        tenant.settings.session_policy.inactivity_timeout_secs = Some(60);
+        let sessions = Arc::new(InMemorySessionRepo::default());
+        let tokens = Arc::new(InMemoryTokenRepo::default());
+        let service = TokenService::new(
+            clients.clone(),
+            Arc::new(NoopCimdResolver),
+            tokens.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            GrantRegistry::new(),
+        )
+        .with_sessions(sessions.clone());
+        let principal = UserId::new();
+        let identity = rciam_domain::models::session::TransientFederatedUser {
+            idp_id: Uuid::new_v4(),
+            idp_slug: "corp".into(),
+            subject: "subject".into(),
+            principal_id: principal,
+            email: None,
+            email_verified: true,
+            display_name: None,
+            attributes: Default::default(),
+            tags: Default::default(),
+            upstream_claims: Default::default(),
+        };
+        let mut session =
+            rciam_application::session::new_federated_session(&tenant, identity, vec![]);
+        sessions.create(&session).await.unwrap();
+        let now = Utc::now();
+        let mut record = RefreshTokenRecord {
+            id: Uuid::new_v4(),
+            family_id: Uuid::new_v4(),
+            parent_id: None,
+            token_hash: crypto.sha256_hex("refresh"),
+            tenant_id: tenant.id,
+            client_id: ClientId::parse("dev-spa").unwrap(),
+            user_id: None,
+            session_id: Some(session.id),
+            scope: ScopeSet::default(),
+            dpop_jkt: None,
+            resources: vec![],
+            expires_at: now + chrono::Duration::minutes(10),
+            used_at: None,
+            revoked_at: None,
+            created_at: now,
+        };
+        tokens.save_refresh_token(&record).await.unwrap();
+        let client_id = ClientId::parse("dev-confidential").unwrap();
+        let secret = SecretString::from("dev-secret".to_owned());
+        let introspect = || {
+            service.introspect_token(
+                &tenant,
+                &client_id,
+                Some(&secret),
+                None,
+                None,
+                "refresh",
+                Some("refresh_token"),
+            )
+        };
+        let active = introspect().await.unwrap();
+        assert!(active.active);
+        assert_eq!(
+            active.sub.as_deref(),
+            Some(principal.as_uuid().to_string().as_str())
+        );
+        let no_sessions = TokenService::new(
+            clients,
+            Arc::new(NoopCimdResolver),
+            tokens.clone(),
+            crypto.clone(),
+            crypto.clone(),
+            GrantRegistry::new(),
+        );
+        assert!(
+            !no_sessions
+                .introspect_token(
+                    &tenant,
+                    &client_id,
+                    Some(&secret),
+                    None,
+                    None,
+                    "refresh",
+                    Some("refresh_token"),
+                )
+                .await
+                .unwrap()
+                .active
+        );
+
+        record.session_id = None;
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        assert!(!introspect().await.unwrap().active);
+        record.session_id = Some(session.id);
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        sessions.0.write().await.remove(&session.id);
+        assert!(!introspect().await.unwrap().active);
+
+        let identity = session.federated_identity.take();
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+        session.revoked_at = Some(now);
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+
+        session.revoked_at = None;
+        session.federated_identity = identity;
+        session.last_activity_at = now - chrono::Duration::seconds(120);
+        tokens.refresh_tokens.write().await[0] = record.clone();
+        sessions.0.write().await.insert(session.id, session.clone());
+        assert!(!introspect().await.unwrap().active);
+
+        record.user_id = Some(principal);
+        record.session_id = None;
+        tokens.refresh_tokens.write().await[0] = record;
+        let local = introspect().await.unwrap();
+        assert!(local.active);
+        assert_eq!(
+            local.sub.as_deref(),
+            Some(principal.as_uuid().to_string().as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn session_lifecycle_introspection_extend_and_revoke_revokes_refresh_families() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
 
@@ -7897,7 +8073,7 @@ tenants:
     }
 
     #[tokio::test]
-    async fn federation_callback_resumes_into_mfa_and_completes_flow() {
+    async fn federation_callback_skips_local_mfa_and_completes_flow() {
         let (app, _tenant, _crypto, _clients) = setup_app().await;
 
         let admin_token =
@@ -7932,6 +8108,24 @@ tenants:
                                         "kind": "identity_provider",
                                         "requirement": "required",
                                         "config": {}
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "totp",
+                                        "kind": "totp",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
+                                    },
+                                    {
+                                        "type": "authenticator",
+                                        "id": "email-otp",
+                                        "kind": "email_otp",
+                                        "requirement": "required",
+                                        "config": {
+                                            "mfa_enforcement": "required_with_inline_enrollment"
+                                        }
                                     },
                                     {
                                         "type": "authenticator",
@@ -7996,7 +8190,7 @@ tenants:
             .1
             .into_owned();
 
-        // 4. SAML ACS callback -> resumes flow into MFA enrollment and redirects to /t/dev/auth/login
+        // 4. SAML ACS callback completes without prompting for local MFA.
         let exp = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
         let resp_xml = format!(
             r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-mfa@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /></saml:Assertion></samlp:Response>"#
@@ -8021,68 +8215,8 @@ tenants:
             .unwrap();
         assert_eq!(acs_res.status(), StatusCode::SEE_OTHER);
         let next_loc = acs_res.headers().get(LOCATION).unwrap().to_str().unwrap();
-        assert!(next_loc.starts_with("/t/dev/auth/login"));
-        assert!(extract_cookie_value(acs_res.headers(), "rciam_sid").is_none());
-
-        // 5. GET /t/dev/auth/login -> renders mfa_enroll.html with otpauth_uri
-        let enroll_page_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(next_loc)
-                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(enroll_page_res.status(), StatusCode::OK);
-        let enroll_html = String::from_utf8(
-            axum::body::to_bytes(enroll_page_res.into_body(), 131_072)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(enroll_html.contains("Set Up Two-Factor Authentication"));
-        let uri_start = enroll_html.find("otpauth:").unwrap();
-        let uri_end = enroll_html[uri_start..].find('<').unwrap() + uri_start;
-        let otpauth_uri = enroll_html[uri_start..uri_end]
-            .replace("&#x2f;", "/")
-            .replace("&amp;", "&");
-        let code = generate_totp_from_uri(&otpauth_uri);
-
-        // 6. POST /t/dev/auth/mfa/enroll -> completes flow, sets rciam_sid, redirects to return_to
-        let enroll_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("action", "confirm")
-            .append_pair("code", &code)
-            .append_pair("return_to", "/t/dev/account/security")
-            .finish();
-        let enroll_res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/t/dev/auth/mfa/enroll")
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header(COOKIE, format!("rciam_flow_sid={flow_sid}"))
-                    .body(Body::from(enroll_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(enroll_res.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            enroll_res
-                .headers()
-                .get(LOCATION)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "/t/dev/account/security"
-        );
-        assert!(
-            extract_cookie_value(enroll_res.headers(), "rciam_sid").is_some_and(|v| !v.is_empty())
-        );
+        assert_eq!(next_loc, "/t/dev/account/security");
+        assert!(extract_cookie_value(acs_res.headers(), "rciam_sid").is_some());
     }
 
     #[tokio::test]
@@ -9468,5 +9602,414 @@ tenants:
             serde_json::json!(["header"])
         );
         assert!(json["scopes_supported"].is_array());
+    }
+
+    #[tokio::test]
+    async fn admin_client_assignments_crud_validation_and_authorize_device_enforcement() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let admin_token =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_token}");
+
+        // 1. GET unknown client -> 404
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients/does-not-exist/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // 2. Create a client supporting auth_code + device_code and a cc-only client
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "restricted-app",
+                            "name": "Restricted App",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "redirect_uris": ["https://app.example.com/cb"],
+                            "allowed_grants": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"],
+                            "allowed_scopes": "openid profile",
+                            "consent_required": false,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "cc-only",
+                            "name": "CC Only",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic",
+                            "secret": "cc-secret",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "rciam:admin",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        // 3. Create group and two users
+        let group_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/groups")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "allowed-grp" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(group_res.status(), StatusCode::CREATED);
+        let group_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(group_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let group_id = group_json["id"].as_str().unwrap().to_owned();
+
+        let create_user = |email: &str| {
+            let app = app.clone();
+            let admin_bearer = admin_bearer.clone();
+            let email = email.to_owned();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/admin/users")
+                            .header(AUTHORIZATION, &admin_bearer)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "email": email,
+                                    "password": "Password123!",
+                                    "email_verified": true,
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::CREATED);
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(res.into_body(), 16_384).await.unwrap(),
+                )
+                .unwrap();
+                json["id"].as_str().unwrap().to_owned()
+            }
+        };
+
+        let allowed_user_id = create_user("allowed-assign@example.com").await;
+        let outsider_user_id = create_user("outsider-assign@example.com").await;
+
+        // 4. PUT non-empty assignments on cc-only client -> 400
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/cc-only/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_ids": [allowed_user_id],
+                            "group_ids": [],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 5. PUT duplicate IDs on restricted-app -> 200 deduplicated
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_ids": [allowed_user_id, allowed_user_id],
+                            "group_ids": [group_id, group_id],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(saved["user_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["group_ids"].as_array().unwrap().len(), 1);
+
+        // 6. GET returns saved assignments
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let fetched: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(fetched["user_ids"][0], allowed_user_id);
+        assert_eq!(fetched["group_ids"][0], group_id);
+
+        // 7. Removing all user-based grants while restricted -> 400
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "restricted-app",
+                            "name": "Restricted App",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic",
+                            "secret": "s",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "openid",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Helper to log in and return session cookie header
+        let login_cookie = |email: &str| {
+            let app = app.clone();
+            let email = email.to_owned();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/t/dev/auth/login")
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "email": email,
+                                    "password": "Password123!",
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                res.headers()
+                    .get("set-cookie")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let allowed_cookie = login_cookie("allowed-assign@example.com").await;
+        let outsider_cookie = login_cookie("outsider-assign@example.com").await;
+
+        // 8. /oauth/authorize denies outsider, allows assigned user
+        let auth_uri = "/t/dev/oauth/authorize?response_type=code&client_id=restricted-app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&scope=openid&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+        let outsider_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_auth.status(), StatusCode::FORBIDDEN);
+        let err_body = axum::body::to_bytes(outsider_auth.into_body(), 16_384)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&err_body).contains("user not found"));
+
+        let allowed_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &allowed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_auth.status(), StatusCode::SEE_OTHER);
+
+        // 9. /oauth/device denies outsider, allows assigned user
+        let dev_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device_authorization")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("client_id=restricted-app&scope=openid"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_res.status(), StatusCode::OK);
+        let dev_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let user_code = dev_json["user_code"].as_str().unwrap();
+
+        let outsider_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_dev.status(), StatusCode::OK);
+        let outsider_dev_html = String::from_utf8_lossy(
+            &axum::body::to_bytes(outsider_dev.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(outsider_dev_html.contains("user not found"));
+
+        let allowed_dev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(COOKIE, &allowed_cookie)
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_dev.status(), StatusCode::OK);
+        let allowed_dev_html = String::from_utf8_lossy(
+            &axum::body::to_bytes(allowed_dev.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(allowed_dev_html.contains("Device authorized"));
+
+        // 10. Clearing assignments restores access for outsider
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/clients/restricted-app/assignments")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "user_ids": [], "group_ids": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = outsider_user_id;
+
+        let outsider_auth_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(auth_uri)
+                    .header(ACCEPT, "application/json")
+                    .header(COOKIE, &outsider_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outsider_auth_after.status(), StatusCode::SEE_OTHER);
     }
 }

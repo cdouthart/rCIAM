@@ -4,15 +4,17 @@ use rciam_domain::error::DomainError;
 use rciam_domain::models::audit::{
     ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, SessionRevokedBy, TenantRef,
 };
-use rciam_domain::models::session::Session;
+use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::ports::audit::AuditPublisher;
-use rciam_domain::ports::repositories::{SessionRepository, TokenRepository};
-use rciam_domain::values::ids::{SessionId, TenantId, UserId};
+use rciam_domain::ports::repositories::{
+    ClientRepository, SessionRepository, TokenRepository, UserRepository,
+};
+use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 
 use crate::audit::NoopAuditPublisher;
 
-/// Constructs a new `Session` bounded by the tenant's `session_policy.max_ttl_secs`.
+/// Constructs a new local-user `Session` bounded by the tenant's `session_policy.max_ttl_secs`.
 #[must_use]
 pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Session {
     let now = Utc::now();
@@ -20,7 +22,35 @@ pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Sessio
     Session {
         id: SessionId::new(),
         tenant_id: tenant.id,
-        user_id,
+        user_id: Some(user_id),
+        federated_identity: None,
+        amr,
+        acr: None,
+        upstream_idp_slug: None,
+        upstream_subject: None,
+        upstream_sid: None,
+        upstream_id_token: None,
+        expires_at: now + Duration::seconds(max_ttl),
+        last_activity_at: now,
+        revoked_at: None,
+        created_at: now,
+    }
+}
+
+/// Constructs a new transient federated `Session` with no local `users` row.
+#[must_use]
+pub fn new_federated_session(
+    tenant: &Tenant,
+    federated_identity: TransientFederatedUser,
+    amr: Vec<String>,
+) -> Session {
+    let now = Utc::now();
+    let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    Session {
+        id: SessionId::new(),
+        tenant_id: tenant.id,
+        user_id: None,
+        federated_identity: Some(Box::new(federated_identity)),
         amr,
         acr: None,
         upstream_idp_slug: None,
@@ -76,13 +106,14 @@ pub async fn validate_and_touch_session_with_audit(
 
     if session.revoked_at.is_none() {
         sessions.revoke(tenant.id, session_id).await?;
+        let principal = session.principal_id().unwrap_or_else(UserId::new);
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(principal)),
             AuditDetails::SessionRevoked {
                 session_id,
-                user_id: session.user_id,
+                user_id: principal,
                 revoked_by: SessionRevokedBy::Security,
             },
         ));
@@ -130,18 +161,50 @@ pub async fn revoke_session_and_tokens_with_audit(
             .await?;
     }
     if let Some(session) = existing {
+        let principal = session.principal_id().unwrap_or_else(UserId::new);
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(session.user_id)),
+            Some(ActorRef::user(principal)),
             AuditDetails::SessionRevoked {
                 session_id,
-                user_id: session.user_id,
+                user_id: principal,
                 revoked_by,
             },
         ));
     }
     Ok(())
+}
+
+/// Checks whether a principal is permitted to complete a login flow for `client_id`.
+///
+/// - When the client has no local user or group assignments configured, returns `Ok(true)`.
+/// - When assignments are configured, returns `Ok(true)` only if `user_id` is `Some(uid)`
+///   and either `uid` is directly assigned or belongs to an assigned group.
+/// - Transient federated principals (`user_id = None`) are denied whenever assignments
+///   are configured.
+pub async fn is_user_assigned_to_client(
+    clients: &dyn ClientRepository,
+    users: &dyn UserRepository,
+    tenant_id: TenantId,
+    client_id: &ClientId,
+    user_id: Option<UserId>,
+) -> Result<bool, DomainError> {
+    let assignments = clients.get_assignments(tenant_id, client_id).await?;
+    if !assignments.is_restricted() {
+        return Ok(true);
+    }
+    let Some(uid) = user_id else {
+        return Ok(false);
+    };
+    if assignments.user_ids.contains(&uid) {
+        return Ok(true);
+    }
+    if assignments.group_ids.is_empty() {
+        return Ok(false);
+    }
+    let groups = users.list_groups_for_user(tenant_id, uid).await?;
+    Ok(groups.iter().any(|g| assignments.group_ids.contains(&g.id)))
 }
 
 #[cfg(test)]
@@ -334,7 +397,7 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
-            _: UserId,
+            _: Option<UserId>,
             _: Option<SessionId>,
             _: bool,
         ) -> Result<bool, DomainError> {
@@ -431,5 +494,262 @@ mod tests {
                 .is_some()
         );
         assert_eq!(*tokens.revoked_sessions.lock().unwrap(), vec![sid]);
+    }
+
+    struct MemClientsForAssign {
+        assignments: Mutex<rciam_domain::models::client::ClientAssignments>,
+    }
+
+    #[async_trait]
+    impl ClientRepository for MemClientsForAssign {
+        async fn find(
+            &self,
+            _: TenantId,
+            _: &ClientId,
+        ) -> Result<Option<rciam_domain::models::client::Client>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<rciam_domain::models::client::Client>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(
+            &self,
+            _: &rciam_domain::models::client::Client,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn get_assignments(
+            &self,
+            _: TenantId,
+            _: &ClientId,
+        ) -> Result<rciam_domain::models::client::ClientAssignments, DomainError> {
+            Ok(self.assignments.lock().unwrap().clone())
+        }
+        async fn set_assignments(
+            &self,
+            _: TenantId,
+            _: &ClientId,
+            assignments: &rciam_domain::models::client::ClientAssignments,
+        ) -> Result<(), DomainError> {
+            *self.assignments.lock().unwrap() = assignments.clone();
+            Ok(())
+        }
+    }
+
+    struct MemUsersForAssign {
+        groups: Vec<rciam_domain::models::user::Group>,
+    }
+
+    #[async_trait]
+    impl UserRepository for MemUsersForAssign {
+        async fn find_by_id(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Option<rciam_domain::models::user::User>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_email(
+            &self,
+            _: TenantId,
+            _: &rciam_domain::values::web::EmailAddress,
+        ) -> Result<Option<rciam_domain::models::user::User>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<rciam_domain::models::user::User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &rciam_domain::models::user::User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_user(
+            &self,
+            _: &rciam_domain::models::user::User,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: secrecy::SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<rciam_domain::models::user::Group>, DomainError> {
+            Ok(self.groups.clone())
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<
+            std::collections::HashMap<UserId, Vec<rciam_domain::models::user::Group>>,
+            DomainError,
+        > {
+            Ok(std::collections::HashMap::new())
+        }
+        async fn list_groups(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<rciam_domain::models::user::Group>, DomainError> {
+            Ok(self.groups.clone())
+        }
+        async fn count_group_members(
+            &self,
+            _: TenantId,
+        ) -> Result<std::collections::HashMap<rciam_domain::values::ids::GroupId, usize>, DomainError>
+        {
+            Ok(std::collections::HashMap::new())
+        }
+        async fn upsert_group(
+            &self,
+            _: &rciam_domain::models::user::Group,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[rciam_domain::values::ids::GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _: TenantId,
+            _: rciam_domain::values::ids::GroupId,
+            _: &[UserId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn client_assignments_allow_all_when_empty_and_enforce_users_and_groups() {
+        let tenant_id = TenantId::new();
+        let client_id = ClientId::parse("app-1").unwrap();
+        let allowed_user = UserId::new();
+        let group_member = UserId::new();
+        let outsider = UserId::new();
+        let allowed_group = rciam_domain::models::user::Group {
+            id: rciam_domain::values::ids::GroupId::new(),
+            tenant_id,
+            name: "staff".into(),
+            description: None,
+            created_at: Utc::now(),
+        };
+        let other_group = rciam_domain::models::user::Group {
+            id: rciam_domain::values::ids::GroupId::new(),
+            tenant_id,
+            name: "guests".into(),
+            description: None,
+            created_at: Utc::now(),
+        };
+
+        let clients = MemClientsForAssign {
+            assignments: Mutex::new(rciam_domain::models::client::ClientAssignments::default()),
+        };
+        let users_in_staff = MemUsersForAssign {
+            groups: vec![allowed_group.clone()],
+        };
+        let users_in_guests = MemUsersForAssign {
+            groups: vec![other_group],
+        };
+
+        // Empty assignments: everyone (including transient federated user_id = None) is allowed.
+        assert!(
+            block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_guests,
+                tenant_id,
+                &client_id,
+                Some(outsider),
+            ))
+            .unwrap()
+        );
+        assert!(
+            block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_guests,
+                tenant_id,
+                &client_id,
+                None,
+            ))
+            .unwrap()
+        );
+
+        // Restrict to allowed_user and allowed_group.
+        *clients.assignments.lock().unwrap() = rciam_domain::models::client::ClientAssignments {
+            user_ids: vec![allowed_user],
+            group_ids: vec![allowed_group.id],
+        };
+
+        assert!(
+            block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_guests,
+                tenant_id,
+                &client_id,
+                Some(allowed_user),
+            ))
+            .unwrap()
+        );
+        assert!(
+            block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_staff,
+                tenant_id,
+                &client_id,
+                Some(group_member),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_guests,
+                tenant_id,
+                &client_id,
+                Some(outsider),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !block_on(is_user_assigned_to_client(
+                &clients,
+                &users_in_staff,
+                tenant_id,
+                &client_id,
+                None,
+            ))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn grant_type_supports_user_assignments_only_for_interactive_grants() {
+        use rciam_domain::values::oauth::GrantType;
+        assert!(GrantType::AuthorizationCode.supports_user_assignments());
+        assert!(GrantType::DeviceCode.supports_user_assignments());
+        assert!(!GrantType::ClientCredentials.supports_user_assignments());
+        assert!(!GrantType::RefreshToken.supports_user_assignments());
+        assert!(!GrantType::TokenExchange.supports_user_assignments());
+        assert!(!GrantType::JwtBearer.supports_user_assignments());
+        assert!(!GrantType::Saml2Bearer.supports_user_assignments());
     }
 }

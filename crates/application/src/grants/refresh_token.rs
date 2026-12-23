@@ -12,8 +12,8 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 
 use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
-    downscope_resources, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
+    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
 };
 use crate::keys::KeyManagerService;
 
@@ -138,14 +138,15 @@ impl GrantHandler for RefreshTokenGrantHandler {
 
         self.tokens.mark_refresh_token_used(record.id, now).await?;
 
-        let user = self
-            .users
-            .find_by_id(ctx.tenant.id, record.user_id)
-            .await?
-            .ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "user not found".into(),
-            })?;
+        let (user, group_names, upstream_claims) = resolve_principal(
+            self.users.as_ref(),
+            self.sessions.as_deref(),
+            Some(self.tokens.as_ref()),
+            &ctx.tenant,
+            record.user_id,
+            record.session_id,
+        )
+        .await?;
 
         if !user.email_verified {
             return Err(DomainError::OAuth {
@@ -153,12 +154,6 @@ impl GrantHandler for RefreshTokenGrantHandler {
                 description: "email address must be verified before tokens can be issued".into(),
             });
         }
-
-        let groups = self
-            .users
-            .list_groups_for_user(ctx.tenant.id, user.id)
-            .await?;
-        let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
@@ -220,7 +215,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
         };
 
         let scope_list: Vec<String> = record.scope.iter().map(|s| s.as_str().to_owned()).collect();
-        apply_token_contract(
+        apply_token_contract_with_upstream(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -228,6 +223,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             &scope_list,
             Some(&user),
             &group_names,
+            upstream_claims,
             &mut access_claims,
             maybe_id_claims.as_mut(),
         )
@@ -259,7 +255,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             token_hash: self.signer.sha256_hex(&next_raw_rt),
             tenant_id: ctx.tenant.id,
             client_id: ctx.client.id,
-            user_id: user.id,
+            user_id: record.user_id,
             session_id: record.session_id,
             scope: record.scope,
             dpop_jkt: record.dpop_jkt.or(ctx.dpop_jkt),

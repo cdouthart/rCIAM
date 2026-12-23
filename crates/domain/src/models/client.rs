@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::resource::ClientResourcePolicy;
 use crate::models::token_contract::ContractRef;
-use crate::values::ids::{ClientId, TenantId};
+use crate::values::ids::{ClientId, GroupId, TenantId, UserId};
 use crate::values::oauth::{GrantType, ScopeSet};
 use crate::values::web::RedirectUri;
 
@@ -163,4 +163,34 @@ pub struct Client {
     pub client_secret_rotation_notified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Client {
+    /// Returns `true` if this client allows any interactive user-based grant type
+    /// (`authorization_code` or `device_code`).
+    #[must_use]
+    pub fn supports_user_assignments(&self) -> bool {
+        self.allowed_grants
+            .iter()
+            .any(GrantType::supports_user_assignments)
+    }
+}
+
+/// Local user and group assignments restricting login access to a client.
+///
+/// When both `user_ids` and `group_ids` are empty, access is unrestricted.
+/// When either is non-empty, only the listed local users (or local users belonging
+/// to any listed group) may complete a login flow for the client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientAssignments {
+    pub user_ids: Vec<UserId>,
+    pub group_ids: Vec<GroupId>,
+}
+
+impl ClientAssignments {
+    /// Returns `true` if at least one local user or group is assigned.
+    #[must_use]
+    pub fn is_restricted(&self) -> bool {
+        !self.user_ids.is_empty() || !self.group_ids.is_empty()
+    }
 }

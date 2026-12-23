@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::error::DomainError;
 use crate::models::auth_flow::{AuthFlow, AuthFlowSession};
-use crate::models::client::Client;
+use crate::models::client::{Client, ClientAssignments};
 use crate::models::consent::UserConsent;
 use crate::models::federation::{
     FederationAuthState, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
@@ -58,6 +58,27 @@ pub trait ClientRepository: Send + Sync {
     ) -> Result<Option<Client>, DomainError>;
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError>;
     async fn upsert(&self, client: &Client) -> Result<(), DomainError>;
+
+    /// Returns the optional local user and group assignments restricting login to `client_id`.
+    /// Empty assignments mean access is unrestricted (all tenant users may log in).
+    async fn get_assignments(
+        &self,
+        _tenant_id: TenantId,
+        _client_id: &ClientId,
+    ) -> Result<ClientAssignments, DomainError> {
+        Ok(ClientAssignments::default())
+    }
+
+    /// Replaces local user and group assignments restricting login to `client_id`.
+    /// Passing empty vectors removes all restrictions.
+    async fn set_assignments(
+        &self,
+        _tenant_id: TenantId,
+        _client_id: &ClientId,
+        _assignments: &ClientAssignments,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 }
 
 /// Outbound persistence port for per-tenant signing keys.
@@ -307,7 +328,7 @@ pub trait TokenRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         user_code: &str,
-        user_id: UserId,
+        user_id: Option<UserId>,
         session_id: Option<SessionId>,
         approved: bool,
     ) -> Result<bool, DomainError>;

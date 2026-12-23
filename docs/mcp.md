@@ -22,7 +22,7 @@ and responds to unauthenticated `/mcp` requests with `401 Unauthorized` and a `W
 
 ### 1. Local `stdio` Mode (default)
 
-Ideal for local IDEs, desktop clients, and CLI agents. Logs are written to `stderr` so `stdout` remains pure JSON-RPC.
+Ideal for local IDEs, desktop clients, and CLI agents. Logs are written to `stderr` so `stdout` remains pure JSON-RPC. Native release binaries target Linux (`x86_64` and `aarch64`); on macOS, Windows, or other non-Linux platforms, run `rciam-mcp` in `stdio` mode inside a container with `docker run -i --rm` or `podman run -i --rm`.
 
 ```bash
 export MCP_RCIAM_URL="http://127.0.0.1:8080"
@@ -30,6 +30,16 @@ export MCP_TENANT="admin"
 export MCP_BEARER_TOKEN="<access-token>"
 
 cargo run --bin rciam-mcp
+```
+
+Example container invocation for non-Linux hosts (replace `docker` with `podman` if preferred):
+
+```bash
+docker run -i --rm \
+  -e MCP_RCIAM_URL="http://host.docker.internal:8080" \
+  -e MCP_TENANT="admin" \
+  -e MCP_BEARER_TOKEN="<access-token>" \
+  rciam-mcp:local
 ```
 
 Example MCP client configuration:
@@ -63,14 +73,16 @@ cargo run --bin rciam-mcp -- \
 
 Callers pass their own `Authorization: Bearer <token>` header on every request. (Sender-constrained `DPoP` proofs cannot be forwarded verbatim across HTTP hops because RFC 9449 binds `htm`/`htu` to the downstream URL; `rciam-mcp` rejects `DPoP` headers with `401 Unauthorized`.) For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
 
-### 3. Docker & Local Compose
+### 3. Containers (Docker / Podman) & Local Compose
 
-`rciam-mcp` is included in the workspace `Makefile`, container builds, and Docker Compose stacks:
+Native builds target Linux (`x86_64` and `aarch64`). On macOS, Windows, and other non-Linux platforms, run `rciam-mcp` via Docker or Podman containers.
 
-- `make build` builds `rciam-server`, `rciam-bff`, and `rciam-mcp`.
+`rciam-mcp` is included in the workspace `Makefile`, multi-arch Linux container builds (`linux/amd64`, `linux/arm64`), and Compose stacks:
+
+- `make build` builds `rciam-server`, `rciam-bff`, and `rciam-mcp` (Linux native).
 - `make run-mcp` runs `rciam-mcp` locally.
-- `make docker-build-mcp` builds the `rciam-mcp:local` image from `docker/mcp.Dockerfile`.
-- `docker compose up --build` starts `rciam-mcp` in Streamable HTTP mode at `http://localhost:8090/mcp` (health check at `http://localhost:8090/healthz`).
+- `make docker-build-mcp` builds the `rciam-mcp:local` image from `docker/mcp.Dockerfile` (override with `DOCKER=podman` for Podman).
+- `docker compose up --build` (or `podman compose up --build`) starts `rciam-mcp` in Streamable HTTP mode at `http://localhost:8090/mcp` (health check at `http://localhost:8090/healthz`).
 
 ## Configuration
 

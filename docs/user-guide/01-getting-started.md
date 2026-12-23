@@ -2,6 +2,8 @@
 
 ## Signing In
 
+Start the local stack with `docker compose up --build` (or `podman compose up --build`). Native binary builds target Linux only, so Docker or Podman containers are the supported way to run rCIAM on macOS, Windows, and other non-Linux platforms.
+
 1. Open the Global Admin Console at `http://localhost:3000` (or a tenant-specific console at `http://localhost:3000/t/{tenant}/console`).
 2. Click **Sign in to administer rCIAM** in Global mode, or **Sign in to administer {tenant}** in Tenant mode.
 3. You are redirected to the rCIAM OIDC authorization endpoint via `rciam-bff`. Enter your administrator credentials and approve consent if prompted.

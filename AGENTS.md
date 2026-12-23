@@ -362,16 +362,20 @@ cargo test tenant::create_should -- --exact
 
 ### Local Development Server
 
+Release builds produce Linux binaries (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and multi-arch Linux containers (`linux/amd64`, `linux/arm64`). On macOS, Windows, and other non-Linux hosts, run rCIAM using Docker or Podman.
+
 ```bash
 # Start full local stack (Postgres, Valkey, Mailpit, server, BFF/UI, MCP)
 docker compose up --build
+# Or with Podman:
+podman compose up --build
 
-# Or run individual workspace binaries
+# Or run individual workspace binaries (Linux)
 cargo run --bin rciam-server
 cargo run --bin rciam-bff
 cargo run --bin rciam-mcp
 
-# Common Makefile shortcuts
+# Common Makefile shortcuts (override DOCKER=podman for container/compose targets)
 make build     # Build rciam-server, rciam-bff, and rciam-mcp
 make openapi   # Generate openapi.json from rciam-server
 make ci        # Run fmt-check, clippy, test, and test-doc

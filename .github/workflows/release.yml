@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build multi-arch binaries and container images without pushing to GHCR or creating a GitHub Release"
+        description: "Build multi-arch Linux binaries and container images without pushing to GHCR or creating a GitHub Release"
         required: false
         default: true
         type: boolean
@@ -101,12 +101,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             export_openapi: false
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            export_openapi: false
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            export_openapi: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,11 +131,7 @@ jobs:
           cp "target/${TARGET}/release/rciam-server" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-bff" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-mcp" "${stage_dir}/"
-          if [[ "${TARGET}" == *apple-darwin* ]]; then
-            strip -x "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp"
-          else
-            strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp"
-          fi
+          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp"
           cp LICENSE README.md "${stage_dir}/"
           cp config/default.toml config/bootstrap.example.yaml "${stage_dir}/config/"
           cp -r migrations "${stage_dir}/migrations"

@@ -454,6 +454,23 @@ pub struct CaptchaPolicy {
     pub site_key: Option<String>,
     #[serde(default)]
     pub secret_key: Option<String>,
+    #[serde(default)]
+    pub secret_key_configured: bool,
+}
+
+impl CaptchaPolicy {
+    /// Returns a redacted copy safe for HTTP API responses and configuration exports.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            provider: self.provider,
+            site_key: self.site_key.clone(),
+            secret_key: None,
+            secret_key_configured: self.secret_key_configured
+                || self.secret_key.as_deref().is_some_and(|s| !s.is_empty()),
+        }
+    }
 }
 
 const fn default_min_submit_secs() -> u64 {
@@ -906,10 +923,11 @@ impl ClientSecretRotationTenantPolicy {
             default_admin_email: self.default_admin_email.clone(),
             default_webhook_url: self.default_webhook_url.clone(),
             default_webhook_secret: None,
-            default_webhook_has_secret: self
-                .default_webhook_secret
-                .as_deref()
-                .is_some_and(|s| !s.is_empty()),
+            default_webhook_has_secret: self.default_webhook_has_secret
+                || self
+                    .default_webhook_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
         }
     }
 }
@@ -1010,12 +1028,19 @@ impl Default for TenantSettings {
 }
 
 impl TenantSettings {
-    /// Returns a copy of these settings with sensitive fields (such as the tenant's
-    /// default secret-rotation webhook signing secret) redacted for API responses and exports.
+    /// Returns a copy of these settings with sensitive fields (default secret-rotation
+    /// webhook signing secret, external API credentials, and CAPTCHA secret key) redacted
+    /// for HTTP API responses and configuration exports.
     #[must_use]
     pub fn redacted_for_api(&self) -> Self {
         let mut copy = self.clone();
         copy.client_secret_rotation = self.client_secret_rotation.redacted();
+        copy.external_apis = self
+            .external_apis
+            .iter()
+            .map(ExternalApiConfig::redacted)
+            .collect();
+        copy.self_registration.captcha = self.self_registration.captcha.redacted();
         copy
     }
 
@@ -1181,5 +1206,167 @@ mod tests {
                 "expected error for color '{bad_color}'"
             );
         }
+    }
+
+    #[test]
+    fn tenant_settings_redacted_for_api_strips_all_secrets_and_is_idempotent() {
+        use crate::models::auth_context::{ExternalApiAuth, ExternalApiConfig};
+
+        let settings = TenantSettings {
+            external_apis: vec![
+                ExternalApiConfig {
+                    name: "crm".into(),
+                    base_url: "https://crm.example.com".into(),
+                    timeout_ms: Some(3_000),
+                    auth: ExternalApiAuth::Basic {
+                        username: "svc".into(),
+                        password: "basic-secret-password".into(),
+                        password_configured: false,
+                    },
+                },
+                ExternalApiConfig {
+                    name: "crm-empty".into(),
+                    base_url: "https://crm2.example.com".into(),
+                    timeout_ms: None,
+                    auth: ExternalApiAuth::Basic {
+                        username: "svc2".into(),
+                        password: String::new(),
+                        password_configured: false,
+                    },
+                },
+                ExternalApiConfig {
+                    name: "risk".into(),
+                    base_url: "https://risk.example.com".into(),
+                    timeout_ms: Some(2_000),
+                    auth: ExternalApiAuth::ApiKey {
+                        header_name: "X-Risk-Key".into(),
+                        prefix: Some("Token".into()),
+                        api_key: "risk-secret-key".into(),
+                        api_key_configured: false,
+                    },
+                },
+                ExternalApiConfig {
+                    name: "risk-empty".into(),
+                    base_url: "https://risk2.example.com".into(),
+                    timeout_ms: None,
+                    auth: ExternalApiAuth::ApiKey {
+                        header_name: "X-Risk-Key".into(),
+                        prefix: None,
+                        api_key: String::new(),
+                        api_key_configured: false,
+                    },
+                },
+                ExternalApiConfig {
+                    name: "cc".into(),
+                    base_url: "https://cc.example.com".into(),
+                    timeout_ms: None,
+                    auth: ExternalApiAuth::ClientCredentials {
+                        client_id: "hook-cli".into(),
+                        audience: Some("https://cc.example.com".into()),
+                        scopes: vec!["hooks:read".into()],
+                        ttl_secs: 120,
+                    },
+                },
+            ],
+            self_registration: SelfRegistrationPolicy {
+                captcha: CaptchaPolicy {
+                    enabled: true,
+                    provider: CaptchaProvider::Turnstile,
+                    site_key: Some("site-pub-key".into()),
+                    secret_key: Some("turnstile-super-secret".into()),
+                    secret_key_configured: false,
+                },
+                ..SelfRegistrationPolicy::default()
+            },
+            client_secret_rotation: ClientSecretRotationTenantPolicy {
+                default_webhook_url: Some("https://hooks.example.com/rotate".into()),
+                default_webhook_secret: Some("webhook-hmac-secret".into()),
+                ..ClientSecretRotationTenantPolicy::default()
+            },
+            ..TenantSettings::default()
+        };
+
+        let redacted = settings.redacted_for_api();
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("basic-secret-password"));
+        assert!(!serialized.contains("risk-secret-key"));
+        assert!(!serialized.contains("turnstile-super-secret"));
+        assert!(!serialized.contains("webhook-hmac-secret"));
+
+        assert_eq!(
+            redacted.external_apis[0].auth,
+            ExternalApiAuth::Basic {
+                username: "svc".into(),
+                password: String::new(),
+                password_configured: true,
+            }
+        );
+        assert_eq!(
+            redacted.external_apis[1].auth,
+            ExternalApiAuth::Basic {
+                username: "svc2".into(),
+                password: String::new(),
+                password_configured: false,
+            }
+        );
+        assert_eq!(
+            redacted.external_apis[2].auth,
+            ExternalApiAuth::ApiKey {
+                header_name: "X-Risk-Key".into(),
+                prefix: Some("Token".into()),
+                api_key: String::new(),
+                api_key_configured: true,
+            }
+        );
+        assert_eq!(
+            redacted.external_apis[3].auth,
+            ExternalApiAuth::ApiKey {
+                header_name: "X-Risk-Key".into(),
+                prefix: None,
+                api_key: String::new(),
+                api_key_configured: false,
+            }
+        );
+        assert_eq!(redacted.self_registration.captcha.secret_key, None);
+        assert!(redacted.self_registration.captcha.secret_key_configured);
+        assert_eq!(
+            redacted.self_registration.captcha.site_key.as_deref(),
+            Some("site-pub-key")
+        );
+        assert_eq!(redacted.client_secret_rotation.default_webhook_secret, None);
+        assert!(redacted.client_secret_rotation.default_webhook_has_secret);
+
+        // Redacting an already-redacted copy preserves all `*_configured` flags.
+        let redacted_again = redacted.redacted_for_api();
+        assert_eq!(redacted_again, redacted);
+
+        // Backward-compatible deserialization of legacy DB JSON without `*_configured` fields
+        // and incoming API payloads that omit secret fields.
+        let legacy_basic: ExternalApiAuth =
+            serde_json::from_str(r#"{"type":"basic","username":"svc"}"#).unwrap();
+        assert_eq!(
+            legacy_basic,
+            ExternalApiAuth::Basic {
+                username: "svc".into(),
+                password: String::new(),
+                password_configured: false,
+            }
+        );
+        let legacy_apikey: ExternalApiAuth =
+            serde_json::from_str(r#"{"type":"api_key","header_name":"X-Key"}"#).unwrap();
+        assert_eq!(
+            legacy_apikey,
+            ExternalApiAuth::ApiKey {
+                header_name: "X-Key".into(),
+                prefix: None,
+                api_key: String::new(),
+                api_key_configured: false,
+            }
+        );
+        let legacy_captcha: CaptchaPolicy =
+            serde_json::from_str(r#"{"enabled":true,"provider":"hcaptcha","site_key":"pub"}"#)
+                .unwrap();
+        assert!(!legacy_captcha.secret_key_configured);
+        assert_eq!(legacy_captcha.secret_key, None);
     }
 }

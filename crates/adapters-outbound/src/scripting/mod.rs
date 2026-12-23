@@ -120,13 +120,16 @@ async fn execute_http_request(
     if let Some(api) = matched_api {
         match &api.config.auth {
             ExternalApiAuth::None => {}
-            ExternalApiAuth::Basic { username, password } => {
+            ExternalApiAuth::Basic {
+                username, password, ..
+            } => {
                 builder = builder.basic_auth(username, Some(password));
             }
             ExternalApiAuth::ApiKey {
                 header_name,
                 prefix,
                 api_key,
+                ..
             } => {
                 let value = match prefix.as_deref() {
                     Some(p) if !p.trim().is_empty() => format!("{} {api_key}", p.trim()),
@@ -722,6 +725,7 @@ mod tests {
                 auth: ExternalApiAuth::Basic {
                     username: "svc".into(),
                     password: "secret".into(),
+                    password_configured: false,
                 },
             },
             minted_bearer_token: None,
@@ -763,6 +767,7 @@ mod tests {
                     header_name: "X-Risk-Key".into(),
                     prefix: Some("ApiKey".into()),
                     api_key: "top-secret-key".into(),
+                    api_key_configured: false,
                 },
             },
             minted_bearer_token: None,

@@ -10848,7 +10848,17 @@ tenants:
         auth_code_handler: AuthorizationCodeGrantHandler,
         refresh_handler: RefreshTokenGrantHandler,
         device_handler: DeviceCodeGrantHandler,
+        audit: Arc<CapturingAudit>,
         app: Router,
+    }
+
+    #[derive(Default)]
+    struct CapturingAudit(std::sync::Mutex<Vec<rciam_domain::models::audit::AuditEventDraft>>);
+
+    impl rciam_domain::ports::audit::AuditPublisher for CapturingAudit {
+        fn publish(&self, event: rciam_domain::models::audit::AuditEventDraft) {
+            self.0.lock().unwrap().push(event);
+        }
     }
 
     async fn setup_security_harness() -> SecurityTestHarness {
@@ -11095,6 +11105,7 @@ tenants:
             hooks,
         );
 
+        let audit = Arc::new(CapturingAudit::default());
         let admin = AdminService::new(
             tenant_repo_dyn.clone(),
             client_repo.clone(),
@@ -11106,6 +11117,7 @@ tenants:
             crypto.clone(),
             Arc::new(NoopCacheInvalidator),
         )
+        .with_audit_publisher(audit.clone())
         .with_tenant_service(tenants.clone())
         .with_global_settings(global_settings_repo, base_url_repo)
         .with_global_admin_tenant(tenant.slug.clone())
@@ -11165,6 +11177,7 @@ tenants:
             auth_code_handler,
             refresh_handler,
             device_handler,
+            audit,
             app,
         }
     }
@@ -11396,21 +11409,41 @@ tenants:
     #[tokio::test]
     async fn sec01_cross_tenant_group_assignments_are_rejected() {
         let env = setup_security_harness().await;
+        let tenant_ctx = rciam_domain::models::security::RequestContext::new(
+            env.tenant.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "sec01-admin-a",
+                "iss": env.tenant.issuer.as_str(),
+                "tenant_id": env.tenant.id.as_uuid().to_string(),
+                "tenant_slug": env.tenant.slug.as_str(),
+                "scope": "rciam:admin"
+            })),
+        );
+        let other_ctx = rciam_domain::models::security::RequestContext::new(
+            env.other_tenant.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "sec01-admin-b",
+                "iss": env.other_tenant.issuer.as_str(),
+                "tenant_id": env.other_tenant.id.as_uuid().to_string(),
+                "tenant_slug": env.other_tenant.slug.as_str(),
+                "scope": "rciam:admin"
+            })),
+        );
         let group_a = env
             .admin
-            .upsert_group(env.tenant.id, "engineering".into(), None)
+            .upsert_group(&tenant_ctx, "engineering".into(), None)
             .await
             .unwrap();
         let group_b = env
             .admin
-            .upsert_group(env.other_tenant.id, "other-eng".into(), None)
+            .upsert_group(&other_ctx, "other-eng".into(), None)
             .await
             .unwrap();
 
         // Cross-tenant group on set_user_groups.
         let err = env
             .admin
-            .set_user_groups(env.tenant.id, env.user.id, &[group_b.id])
+            .set_user_groups(&tenant_ctx, env.user.id, &[group_b.id])
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
@@ -11418,7 +11451,7 @@ tenants:
         // Cross-tenant user on set_user_groups.
         let err = env
             .admin
-            .set_user_groups(env.tenant.id, env.other_user.id, &[group_a.id])
+            .set_user_groups(&tenant_ctx, env.other_user.id, &[group_a.id])
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
@@ -11426,7 +11459,7 @@ tenants:
         // Cross-tenant member user on set_group_members.
         let err = env
             .admin
-            .set_group_members(env.tenant.id, group_a.id, &[env.other_user.id])
+            .set_group_members(&tenant_ctx, group_a.id, &[env.other_user.id])
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
@@ -11434,18 +11467,18 @@ tenants:
         // Cross-tenant group on set_group_members.
         let err = env
             .admin
-            .set_group_members(env.tenant.id, group_b.id, &[env.user.id])
+            .set_group_members(&tenant_ctx, group_b.id, &[env.user.id])
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::Validation(_)));
 
         // Same-tenant assignments succeed.
         env.admin
-            .set_user_groups(env.tenant.id, env.user.id, &[group_a.id])
+            .set_user_groups(&tenant_ctx, env.user.id, &[group_a.id])
             .await
             .unwrap();
         env.admin
-            .set_group_members(env.tenant.id, group_a.id, &[env.user.id])
+            .set_group_members(&tenant_ctx, group_a.id, &[env.user.id])
             .await
             .unwrap();
         let groups = env
@@ -11550,10 +11583,20 @@ tenants:
             .unwrap();
 
         // Disable Alice via AdminService::update_user -> must revoke sessions and RT families.
+        let admin_ctx = rciam_domain::models::security::RequestContext::new(
+            env.tenant.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "sec05-admin",
+                "iss": env.tenant.issuer.as_str(),
+                "tenant_id": env.tenant.id.as_uuid().to_string(),
+                "tenant_slug": env.tenant.slug.as_str(),
+                "scope": "rciam:admin"
+            })),
+        );
         let updated = env
             .admin
             .update_user(
-                env.tenant.id,
+                &admin_ctx,
                 env.user.id,
                 None,
                 None,
@@ -12336,5 +12379,775 @@ tenants:
             .await
             .unwrap();
         assert_eq!(valid_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn car06_settings_redaction_export_and_secret_preservation_over_http() {
+        let (app, _dev_tenant, _crypto, _client_repo) = setup_app().await;
+
+        let token_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(
+                        AUTHORIZATION,
+                        format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret")),
+                    )
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=rciam:admin rciam:admin:global",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token_res.status(), StatusCode::OK);
+        let token_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(token_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let bearer = format!("Bearer {}", token_json["access_token"].as_str().unwrap());
+
+        // 1. Seed secrets via PUT /t/dev/admin/tenant/settings.
+        let put_body = serde_json::json!({
+            "access_token_ttl_secs": 900,
+            "id_token_ttl_secs": 900,
+            "refresh_token_ttl_secs": 2592000,
+            "require_pkce_for_public_clients": true,
+            "allowed_grants": ["authorization_code", "client_credentials", "refresh_token"],
+            "external_apis": [
+                {
+                    "name": "crm-basic",
+                    "base_url": "https://crm.example.com",
+                    "timeout_ms": 2000,
+                    "auth": {
+                        "type": "basic",
+                        "username": "crm-svc",
+                        "password": "super-secret-basic-pw"
+                    }
+                },
+                {
+                    "name": "risk-apikey",
+                    "base_url": "https://risk.example.com",
+                    "timeout_ms": 2000,
+                    "auth": {
+                        "type": "api_key",
+                        "header_name": "X-Risk-Key",
+                        "prefix": "Token",
+                        "api_key": "super-secret-api-key"
+                    }
+                }
+            ],
+            "self_registration": {
+                "enabled": true,
+                "captcha": {
+                    "enabled": true,
+                    "provider": "turnstile",
+                    "site_key": "site-pub-key",
+                    "secret_key": "super-secret-captcha-key"
+                }
+            }
+        });
+
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(put_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let put_raw = String::from_utf8(
+            axum::body::to_bytes(put_res.into_body(), 65_536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for secret in [
+            "super-secret-basic-pw",
+            "super-secret-api-key",
+            "super-secret-captcha-key",
+        ] {
+            assert!(
+                !put_raw.contains(secret),
+                "PUT response leaked secret {secret}"
+            );
+        }
+        let put_json: serde_json::Value = serde_json::from_str(&put_raw).unwrap();
+        assert_eq!(put_json["external_apis"][0]["auth"]["password"], "");
+        assert_eq!(
+            put_json["external_apis"][0]["auth"]["password_configured"],
+            true
+        );
+        assert_eq!(put_json["external_apis"][1]["auth"]["api_key"], "");
+        assert_eq!(
+            put_json["external_apis"][1]["auth"]["api_key_configured"],
+            true
+        );
+        assert!(put_json["self_registration"]["captcha"]["secret_key"].is_null());
+        assert_eq!(
+            put_json["self_registration"]["captcha"]["secret_key_configured"],
+            true
+        );
+
+        // 2. GET /t/dev/admin/tenant/settings, GET /t/dev/admin/tenants, and GET /t/dev/admin/config/export
+        // must all strip plaintext secrets and report `*_configured: true`.
+        for uri in [
+            "/t/dev/admin/tenant/settings",
+            "/t/dev/admin/tenants",
+            "/t/dev/admin/config/export?tenant=dev",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "GET {uri} failed");
+            let body_str = String::from_utf8(
+                axum::body::to_bytes(res.into_body(), 65_536)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            for secret in [
+                "super-secret-basic-pw",
+                "super-secret-api-key",
+                "super-secret-captcha-key",
+            ] {
+                assert!(
+                    !body_str.contains(secret),
+                    "GET {uri} leaked plaintext secret {secret}"
+                );
+            }
+            assert!(
+                body_str.contains("\"password_configured\": true")
+                    || body_str.contains("\"password_configured\":true"),
+                "GET {uri} missing password_configured=true"
+            );
+            assert!(
+                body_str.contains("\"api_key_configured\": true")
+                    || body_str.contains("\"api_key_configured\":true"),
+                "GET {uri} missing api_key_configured=true"
+            );
+            assert!(
+                body_str.contains("\"secret_key_configured\": true")
+                    || body_str.contains("\"secret_key_configured\":true"),
+                "GET {uri} missing secret_key_configured=true"
+            );
+        }
+
+        // 3. Re-submit redacted payload with omitted/empty secrets -> stored secrets must be preserved.
+        let mut update_omitted = put_json;
+        update_omitted["access_token_ttl_secs"] = serde_json::json!(600);
+        update_omitted["external_apis"][0]["auth"]
+            .as_object_mut()
+            .unwrap()
+            .remove("password");
+        update_omitted["external_apis"][1]["auth"]["api_key"] = serde_json::json!("");
+        update_omitted["self_registration"]["captcha"]
+            .as_object_mut()
+            .unwrap()
+            .remove("secret_key");
+
+        let preserve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/tenant/settings")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(update_omitted.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserve_res.status(), StatusCode::OK);
+        let preserved_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(preserve_res.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preserved_json["access_token_ttl_secs"], 600);
+        assert_eq!(
+            preserved_json["external_apis"][0]["auth"]["password_configured"],
+            true
+        );
+        assert_eq!(
+            preserved_json["external_apis"][1]["auth"]["api_key_configured"],
+            true
+        );
+        assert_eq!(
+            preserved_json["self_registration"]["captcha"]["secret_key_configured"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn sec08_cookies_set_secure_attribute_for_https_issuer_and_omit_for_http() {
+        let env = setup_security_harness().await;
+
+        // Add an HTTPS tenant with a user alongside the HTTP `dev` tenant.
+        let now = Utc::now();
+        let https_tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("secure-t").unwrap(),
+            display_name: "Secure Tenant".into(),
+            issuer: IssuerUrl::parse("https://auth.example.com/t/secure-t").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        env.tenants_repo.0.write().await.push(https_tenant.clone());
+        env.keys.ensure_active_key(https_tenant.id).await.unwrap();
+        let pw_hash = env
+            .crypto
+            .hash_secret(&SecretString::from("password123".to_owned()))
+            .await
+            .unwrap();
+        env.user_repo
+            .upsert(&User {
+                id: UserId::new(),
+                tenant_id: https_tenant.id,
+                email: EmailAddress::parse("alice@example.com").unwrap(),
+                email_verified: true,
+                display_name: Some("Alice".into()),
+                password_hash: Some(pw_hash),
+                attributes: serde_json::Map::new(),
+                tags: std::collections::BTreeMap::new(),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        for (slug, expect_secure) in [("secure-t", true), ("dev", false)] {
+            // 1. GET /auth/login sets rciam_flow_sid.
+            let page_res = env
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/t/{slug}/auth/login"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page_res.status(), StatusCode::OK);
+            let flow_cookies: Vec<String> = page_res
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                flow_cookies
+                    .iter()
+                    .any(|c| c.starts_with("rciam_flow_sid=")),
+                "missing rciam_flow_sid for {slug}"
+            );
+            for c in &flow_cookies {
+                assert_eq!(
+                    c.contains("Secure"),
+                    expect_secure,
+                    "unexpected Secure flag on {slug} login page cookie: {c}"
+                );
+            }
+
+            // 2. POST /auth/login sets rciam_sid.
+            let login_res = env
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/t/{slug}/auth/login"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"email":"alice@example.com","password":"password123"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(login_res.status(), StatusCode::OK);
+            let sid_cookies: Vec<String> = login_res
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                sid_cookies.iter().any(|c| c.starts_with("rciam_sid=")),
+                "missing rciam_sid for {slug}"
+            );
+            for c in &sid_cookies {
+                assert_eq!(
+                    c.contains("Secure"),
+                    expect_secure,
+                    "unexpected Secure flag on {slug} login cookie: {c}"
+                );
+            }
+
+            // 3. POST /auth/logout with the active session cookie clears rciam_sid with matching Secure attribute.
+            let sid_val = extract_cookie_value(login_res.headers(), "rciam_sid").unwrap();
+            let logout_res = env
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/t/{slug}/auth/logout"))
+                        .header(COOKIE, format!("rciam_sid={sid_val}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(logout_res.status(), StatusCode::NO_CONTENT);
+            let logout_cookies: Vec<String> = logout_res
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_owned())
+                .collect();
+            assert!(
+                logout_cookies.iter().any(|c| c.starts_with("rciam_sid=")),
+                "missing rciam_sid removal cookie for {slug}: {logout_cookies:?}"
+            );
+            for c in &logout_cookies {
+                assert_eq!(
+                    c.contains("Secure"),
+                    expect_secure,
+                    "unexpected Secure flag on {slug} logout cookie: {c}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sec08_admin_mutations_record_real_caller_subject_in_audit_events() {
+        use rciam_domain::models::audit::{ActorRef, AuditEventType};
+
+        let env = setup_security_harness().await;
+        let now = Utc::now().timestamp();
+        let active_key = env.keys.ensure_active_key(env.tenant.id).await.unwrap();
+        let caller_sub = "ops-admin-42";
+        let admin_jwt = env
+            .crypto
+            .sign_jwt(
+                &active_key,
+                &serde_json::json!({
+                    "iss": env.tenant.issuer.as_str(),
+                    "sub": caller_sub,
+                    "aud": env.tenant.issuer.as_str(),
+                    "tenant_id": env.tenant.id.as_uuid().to_string(),
+                    "tenant_slug": env.tenant.slug.as_str(),
+                    "scope": "rciam:admin rciam:admin:global",
+                    "iat": now,
+                    "exp": now + 600
+                }),
+            )
+            .await
+            .unwrap();
+        let bearer = format!("Bearer {admin_jwt}");
+
+        // 1. Create user
+        let create_user = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/users")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"newbie@example.com","display_name":"Newbie","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_user.status(), StatusCode::CREATED);
+        let user_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_user.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let new_uid = user_json["id"].as_str().unwrap();
+
+        // 2. Update user & tags
+        let update_user = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/users/{new_uid}"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"display_name":"Updated Newbie"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_user.status(), StatusCode::OK);
+
+        let set_tags = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/users/{new_uid}/tags"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tags":{"team":["sec"]}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_tags.status(), StatusCode::NO_CONTENT);
+
+        // 3. Create group, set user groups, set group members
+        let create_group = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/groups")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"security-ops"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_group.status(), StatusCode::CREATED);
+        let group_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_group.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let gid = group_json["id"].as_str().unwrap();
+
+        let set_ug = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/users/{new_uid}/groups"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"group_ids":["{gid}"]}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_ug.status(), StatusCode::NO_CONTENT);
+
+        let set_gm = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/groups/{gid}/members"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"user_ids":["{new_uid}"]}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_gm.status(), StatusCode::NO_CONTENT);
+
+        // 4. Keys generate & rotate
+        let gen_key = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/keys/generate")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_key.status(), StatusCode::CREATED);
+
+        let rot_key = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/keys/rotate")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot_key.status(), StatusCode::OK);
+
+        // 5. Update hooks, create tenant, upsert global scope
+        let hooks_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/hooks")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hooks_res.status(), StatusCode::OK);
+
+        let tenant_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/tenants")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"slug":"audited","display_name":"Audited","issuer":"https://auth.example.com/t/audited","enabled":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tenant_res.status(), StatusCode::CREATED);
+
+        let scope_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/scopes/global")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"audit:test","description":"Audit test scope"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_res.status(), StatusCode::CREATED);
+
+        // 6. Session extend and revoke
+        let session =
+            rciam_application::session::new_session(&env.tenant, env.user.id, vec!["pwd".into()]);
+        env.session_repo.create(&session).await.unwrap();
+        let extend_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/t/dev/admin/sessions/{}/extend",
+                        session.id.as_uuid()
+                    ))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"extend_by_secs":3600}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(extend_res.status(), StatusCode::OK);
+
+        let revoke_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/t/dev/admin/sessions/{}", session.id.as_uuid()))
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+        // 7. Auth flow create/update/delete
+        let flow_body = serde_json::json!({
+            "slug": "audited-flow",
+            "display_name": "Audited Flow",
+            "root": {
+                "type": "authenticator",
+                "id": "pwd",
+                "kind": "password"
+            }
+        });
+        let create_flow = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/auth-flows")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(flow_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_flow.status(), StatusCode::CREATED);
+
+        let update_flow = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/auth-flows/audited-flow")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(flow_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_flow.status(), StatusCode::OK);
+
+        let delete_flow = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/auth-flows/audited-flow")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_flow.status(), StatusCode::NO_CONTENT);
+
+        // Assert every emitted admin audit event carries the real caller subject (never `"admin"`).
+        let events = env.audit.0.lock().unwrap();
+        assert!(
+            events.len() >= 15,
+            "expected at least 15 audit events, got {}",
+            events.len()
+        );
+        let expected_actor = Some(ActorRef::admin(caller_sub));
+        for event in events.iter() {
+            assert_eq!(
+                event.actor, expected_actor,
+                "audit event {:?} recorded wrong actor {:?}",
+                event.event_type, event.actor
+            );
+            assert_ne!(
+                event.actor.as_ref().map(|a| a.actor_id.as_str()),
+                Some("admin"),
+                "audit event {:?} must not hardcode 'admin'",
+                event.event_type
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::UserCreated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::GroupCreated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::KeyGenerated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::KeyRotated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::HooksUpdated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::TenantCreated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::GlobalScopeUpserted)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::SessionExtended)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::SessionRevoked)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::AuthFlowConfigCreated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::AuthFlowConfigUpdated)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == AuditEventType::AuthFlowConfigDeleted)
+        );
     }
 }

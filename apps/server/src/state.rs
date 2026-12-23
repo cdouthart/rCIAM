@@ -601,9 +601,19 @@ mod tests {
                 .scopes_supported
                 .contains(&scope)
         );
+        let admin_ctx = rciam_domain::models::security::RequestContext::new(
+            tenant.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "invalidation-test-admin",
+                "iss": tenant.issuer.as_str(),
+                "tenant_id": tenant.id.as_uuid().to_string(),
+                "tenant_slug": tenant.slug.as_str(),
+                "scope": "rciam:admin:global"
+            })),
+        );
         first
             .admin_service
-            .upsert_global_scope(scope.clone(), String::new())
+            .upsert_global_scope(&admin_ctx, scope.clone(), String::new())
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -646,12 +656,12 @@ mod tests {
         );
         first
             .admin_service
-            .delete_global_scope(&scope)
+            .delete_global_scope(&admin_ctx, &scope)
             .await
             .unwrap();
         first
             .admin_service
-            .delete_global_scope(&missed_scope)
+            .delete_global_scope(&admin_ctx, &missed_scope)
             .await
             .unwrap();
     }

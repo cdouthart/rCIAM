@@ -16,12 +16,13 @@ use rciam_application::{
     StepSubmission,
 };
 use rciam_domain::error::DomainError;
+use rciam_domain::models::tenant::Tenant;
 use rciam_domain::values::ids::ClientId;
 use rciam_domain::values::web::EmailAddress;
 
 use crate::error::AppError;
 use crate::extractors::TenantContext;
-use crate::handlers::auth_ui::build_session_cookie;
+use crate::handlers::auth_ui::{build_session_cookie, is_https_issuer};
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct StartFlowRequest {
@@ -110,6 +111,7 @@ pub enum FlowOutcomeResponse {
 }
 
 fn outcome_to_response(
+    tenant: &Tenant,
     jar: CookieJar,
     outcome: FlowStepOutcome,
 ) -> (CookieJar, (StatusCode, Json<FlowOutcomeResponse>)) {
@@ -126,7 +128,7 @@ fn outcome_to_response(
             ),
         ),
         FlowStepOutcome::Completed(session) => {
-            let jar = jar.add(build_session_cookie(session.id));
+            let jar = jar.add(build_session_cookie(session.id, is_https_issuer(tenant)));
             (
                 jar,
                 (
@@ -182,7 +184,7 @@ pub async fn start_flow(
         )
         .await?;
 
-    Ok(outcome_to_response(jar, outcome))
+    Ok(outcome_to_response(&tenant, jar, outcome))
 }
 
 /// Returns the current prompt for an active authentication flow session.
@@ -207,7 +209,7 @@ pub async fn get_flow_prompt(
 ) -> Result<impl IntoResponse, AppError> {
     enrich_correlation(|c| c.flow_id = Some(flow_session_id));
     let outcome = engine.get_prompt(&tenant, flow_session_id).await?;
-    Ok(outcome_to_response(jar, outcome))
+    Ok(outcome_to_response(&tenant, jar, outcome))
 }
 
 /// Submits user input for the current step of an authentication flow session.
@@ -286,5 +288,5 @@ pub async fn submit_flow_step(
         )
         .await?;
 
-    Ok(outcome_to_response(jar, outcome))
+    Ok(outcome_to_response(&tenant, jar, outcome))
 }

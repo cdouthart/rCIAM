@@ -153,6 +153,23 @@ pub async fn revoke_session_and_tokens_with_audit(
     revoked_by: SessionRevokedBy,
     audit: &dyn AuditPublisher,
 ) -> Result<(), DomainError> {
+    revoke_session_and_tokens_with_actor(
+        sessions, tokens, tenant_id, session_id, revoked_by, None, audit,
+    )
+    .await
+}
+
+/// Revokes a session and all refresh token families linked to it, emitting `Session.Revoked`
+/// attributed to `actor` (defaulting to the session's principal when `None`).
+pub async fn revoke_session_and_tokens_with_actor(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant_id: TenantId,
+    session_id: SessionId,
+    revoked_by: SessionRevokedBy,
+    actor: Option<ActorRef>,
+    audit: &dyn AuditPublisher,
+) -> Result<(), DomainError> {
     let existing = sessions.find_by_id(tenant_id, session_id).await?;
     sessions.revoke(tenant_id, session_id).await?;
     if let Some(token_repo) = tokens {
@@ -162,10 +179,11 @@ pub async fn revoke_session_and_tokens_with_audit(
     }
     if let Some(session) = existing {
         let principal = session.principal_id().unwrap_or_else(UserId::new);
+        let audit_actor = actor.unwrap_or_else(|| ActorRef::user(principal));
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(principal)),
+            Some(audit_actor),
             AuditDetails::SessionRevoked {
                 session_id,
                 user_id: principal,

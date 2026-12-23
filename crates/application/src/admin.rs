@@ -10,7 +10,7 @@ use rciam_domain::models::audit::{
     ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, ClientCreationSource, SessionRevokedBy,
     TenantRef, UserCreationSource,
 };
-use rciam_domain::models::auth_context::{AuthContext, TenantHookScripts};
+use rciam_domain::models::auth_context::{AuthContext, ExternalApiAuth, TenantHookScripts};
 use rciam_domain::models::auth_flow::AuthFlow;
 use rciam_domain::models::client::{
     Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
@@ -402,8 +402,23 @@ impl AdminService {
 
     pub async fn upsert_global_scope(
         &self,
+        ctx: &RequestContext,
         name: String,
         description: String,
+    ) -> Result<ScopeDefinition, DomainError> {
+        self.upsert_global_scope_with_actor(
+            name,
+            description,
+            ActorRef::admin(&ctx.principal.subject),
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_global_scope_with_actor(
+        &self,
+        name: String,
+        description: String,
+        actor: ActorRef,
     ) -> Result<ScopeDefinition, DomainError> {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
@@ -434,7 +449,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::system(),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             AuditDetails::GlobalScopeUpserted {
                 scope_name: scope.name.clone(),
             },
@@ -442,7 +457,11 @@ impl AdminService {
         Ok(scope)
     }
 
-    pub async fn delete_global_scope(&self, name: &str) -> Result<bool, DomainError> {
+    pub async fn delete_global_scope(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Result<bool, DomainError> {
         let existing = self.list_global_scopes().await?;
         if existing.iter().any(|s| s.name == name && s.standard) {
             return Err(DomainError::Validation(format!(
@@ -464,7 +483,7 @@ impl AdminService {
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::system(),
-                Some(ActorRef::admin("admin")),
+                Some(ActorRef::admin(&ctx.principal.subject)),
                 AuditDetails::GlobalScopeDeleted {
                     scope_name: name.to_owned(),
                 },
@@ -589,8 +608,10 @@ impl AdminService {
         self.tenants.list_all().await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_tenant(
         &self,
+        ctx: &RequestContext,
         slug: TenantSlug,
         display_name: String,
         issuer: IssuerUrl,
@@ -606,6 +627,7 @@ impl AdminService {
             settings,
             attributes,
             true,
+            ActorRef::admin(&ctx.principal.subject),
         )
         .await
     }
@@ -620,6 +642,7 @@ impl AdminService {
         settings: Option<TenantSettings>,
         attributes: Option<serde_json::Map<String, serde_json::Value>>,
         auto_provision_bff: bool,
+        actor: ActorRef,
     ) -> Result<Tenant, DomainError> {
         let now = Utc::now();
         let existing = self.tenants.find_by_slug(&slug).await?;
@@ -645,35 +668,10 @@ impl AdminService {
                 .default_webhook_url
                 .as_deref(),
         )?;
-        // Normalize webhook secret: preserve existing if omitted while URL remains set; clear if URL cleared or empty string sent.
-        let prev_secret = existing.as_ref().and_then(|t| {
-            t.settings
-                .client_secret_rotation
-                .default_webhook_secret
-                .clone()
-        });
-        let has_url = resolved_settings
-            .client_secret_rotation
-            .default_webhook_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        resolved_settings
-            .client_secret_rotation
-            .default_webhook_secret = if !has_url {
-            None
-        } else {
-            match resolved_settings
-                .client_secret_rotation
-                .default_webhook_secret
-            {
-                Some(s) if s.is_empty() => None,
-                Some(s) => Some(s),
-                None => prev_secret,
-            }
-        };
-        resolved_settings
-            .client_secret_rotation
-            .default_webhook_has_secret = false;
+        normalize_and_preserve_tenant_secrets(
+            existing.as_ref().map(|t| &t.settings),
+            &mut resolved_settings,
+        );
         let tenant = Tenant {
             id: existing.as_ref().map_or_else(TenantId::new, |t| t.id),
             slug,
@@ -710,7 +708,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             details,
         ));
         let tenant = match &self.base_url_repo {
@@ -782,26 +780,7 @@ impl AdminService {
             validate_cidr(cidr).map_err(DomainError::Validation)?;
         }
         let old_rotation_policy = tenant.settings.client_secret_rotation.policy;
-        let prev_secret = tenant
-            .settings
-            .client_secret_rotation
-            .default_webhook_secret
-            .clone();
-        let has_url = settings
-            .client_secret_rotation
-            .default_webhook_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        settings.client_secret_rotation.default_webhook_secret = if !has_url {
-            None
-        } else {
-            match settings.client_secret_rotation.default_webhook_secret {
-                Some(s) if s.is_empty() => None,
-                Some(s) => Some(s),
-                None => prev_secret,
-            }
-        };
-        settings.client_secret_rotation.default_webhook_has_secret = false;
+        normalize_and_preserve_tenant_secrets(Some(&tenant.settings), &mut settings);
         let new_rotation_policy = settings.client_secret_rotation.policy;
         let now = Utc::now();
         tenant.settings = settings.clone();
@@ -1054,7 +1033,7 @@ impl AdminService {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_user(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         email: EmailAddress,
         display_name: Option<String>,
         password: Option<SecretString>,
@@ -1063,6 +1042,7 @@ impl AdminService {
         email_verified: Option<bool>,
         enabled: Option<bool>,
     ) -> Result<User, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let password_hash = match password {
             Some(p) => Some(self.hasher.hash_secret(&p).await?),
             None => None,
@@ -1085,7 +1065,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::UserCreated {
                 user_id: user.id,
                 source: UserCreationSource::Admin,
@@ -1098,7 +1078,7 @@ impl AdminService {
     #[allow(clippy::too_many_arguments)]
     pub async fn update_user(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         user_id: UserId,
         email: Option<EmailAddress>,
         display_name: Option<Option<String>>,
@@ -1108,6 +1088,7 @@ impl AdminService {
         tags: Option<rciam_domain::models::TagMap>,
         attributes: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<User, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let mut user = self
             .users
             .find_by_id(tenant_id, user_id)
@@ -1172,7 +1153,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::UserUpdated {
                 user_id: user.id,
                 changed_fields,
@@ -1183,10 +1164,11 @@ impl AdminService {
 
     pub async fn set_user_tags(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         user_id: UserId,
         tags: rciam_domain::models::TagMap,
     ) -> Result<User, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let mut user = self
             .users
             .find_by_id(tenant_id, user_id)
@@ -1198,7 +1180,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::UserUpdated {
                 user_id: user.id,
                 changed_fields: vec!["tags".into()],
@@ -1220,9 +1202,25 @@ impl AdminService {
 
     pub async fn upsert_group(
         &self,
+        ctx: &RequestContext,
+        name: String,
+        description: Option<String>,
+    ) -> Result<Group, DomainError> {
+        self.upsert_group_with_actor(
+            ctx.tenant.id,
+            name,
+            description,
+            ActorRef::admin(&ctx.principal.subject),
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_group_with_actor(
+        &self,
         tenant_id: TenantId,
         name: String,
         description: Option<String>,
+        actor: ActorRef,
     ) -> Result<Group, DomainError> {
         if name.trim().is_empty() {
             return Err(DomainError::Validation("group name is required".into()));
@@ -1238,7 +1236,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             AuditDetails::GroupCreated {
                 group_id: group.id,
                 group_name: group.name.clone(),
@@ -1265,9 +1263,25 @@ impl AdminService {
 
     pub async fn set_user_groups(
         &self,
+        ctx: &RequestContext,
+        user_id: UserId,
+        group_ids: &[GroupId],
+    ) -> Result<(), DomainError> {
+        self.set_user_groups_with_actor(
+            ctx.tenant.id,
+            user_id,
+            group_ids,
+            ActorRef::admin(&ctx.principal.subject),
+        )
+        .await
+    }
+
+    pub(crate) async fn set_user_groups_with_actor(
+        &self,
         tenant_id: TenantId,
         user_id: UserId,
         group_ids: &[GroupId],
+        actor: ActorRef,
     ) -> Result<(), DomainError> {
         if self.users.find_by_id(tenant_id, user_id).await?.is_none() {
             return Err(DomainError::Validation("user not found".into()));
@@ -1295,7 +1309,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             AuditDetails::UserGroupsUpdated {
                 user_id,
                 group_ids: group_ids.to_vec(),
@@ -1306,10 +1320,11 @@ impl AdminService {
 
     pub async fn set_group_members(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         group_id: GroupId,
         user_ids: &[UserId],
     ) -> Result<(), DomainError> {
+        let tenant_id = ctx.tenant.id;
         let groups = self.users.list_groups(tenant_id).await?;
         let group = groups
             .into_iter()
@@ -1329,7 +1344,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::GroupUpdated {
                 group_id,
                 group_name: group.name,
@@ -1349,13 +1364,14 @@ impl AdminService {
         self.keys_repo.list_valid_encryption_keys(tenant_id).await
     }
 
-    pub async fn generate_key(&self, tenant_id: TenantId) -> Result<SigningKey, DomainError> {
+    pub async fn generate_key(&self, ctx: &RequestContext) -> Result<SigningKey, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let key = self.key_manager.generate_active_key(tenant_id).await?;
         self.invalidator.notify(CacheTopic::Jwks, tenant_id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyGenerated {
                 key_id: key.id.clone(),
                 key_use: "sig".into(),
@@ -1367,9 +1383,10 @@ impl AdminService {
 
     pub async fn generate_key_with_algorithm(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         algorithm: SigningAlgorithm,
     ) -> Result<SigningKey, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let key = self
             .key_manager
             .generate_active_key_with_algorithm(tenant_id, algorithm)
@@ -1378,7 +1395,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyGenerated {
                 key_id: key.id.clone(),
                 key_use: "sig".into(),
@@ -1390,9 +1407,10 @@ impl AdminService {
 
     pub async fn generate_encryption_key(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         algorithm: EncryptionAlgorithm,
     ) -> Result<EncryptionKey, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let key = self
             .key_manager
             .generate_encryption_key(tenant_id, algorithm)
@@ -1401,7 +1419,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyGenerated {
                 key_id: key.id.clone(),
                 key_use: "enc".into(),
@@ -1411,13 +1429,18 @@ impl AdminService {
         Ok(key)
     }
 
-    pub async fn deactivate_key(&self, tenant: &Tenant, key_id: &KeyId) -> Result<(), DomainError> {
+    pub async fn deactivate_key(
+        &self,
+        ctx: &RequestContext,
+        key_id: &KeyId,
+    ) -> Result<(), DomainError> {
+        let tenant = &ctx.tenant;
         self.key_manager.deactivate_key(tenant, key_id).await?;
         self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyDeactivated {
                 key_id: key_id.clone(),
                 key_use: "sig".into(),
@@ -1427,13 +1450,14 @@ impl AdminService {
         Ok(())
     }
 
-    pub async fn rotate_key(&self, tenant: &Tenant) -> Result<SigningKey, DomainError> {
+    pub async fn rotate_key(&self, ctx: &RequestContext) -> Result<SigningKey, DomainError> {
+        let tenant = &ctx.tenant;
         let key = self.key_manager.rotate_key(tenant).await?;
         self.invalidator.notify(CacheTopic::Jwks, tenant.id).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyRotated {
                 key_id: key.id.clone(),
                 key_use: "sig".into(),
@@ -1445,9 +1469,10 @@ impl AdminService {
 
     pub async fn rotate_key_with_algorithm(
         &self,
-        tenant: &Tenant,
+        ctx: &RequestContext,
         algorithm: SigningAlgorithm,
     ) -> Result<SigningKey, DomainError> {
+        let tenant = &ctx.tenant;
         let key = self
             .key_manager
             .rotate_key_with_algorithm(tenant, algorithm)
@@ -1456,7 +1481,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyRotated {
                 key_id: key.id.clone(),
                 key_use: "sig".into(),
@@ -1468,9 +1493,10 @@ impl AdminService {
 
     pub async fn rotate_encryption_key(
         &self,
-        tenant: &Tenant,
+        ctx: &RequestContext,
         algorithm: EncryptionAlgorithm,
     ) -> Result<EncryptionKey, DomainError> {
+        let tenant = &ctx.tenant;
         let key = self
             .key_manager
             .rotate_encryption_key(tenant, algorithm)
@@ -1479,7 +1505,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::KeyRotated {
                 key_id: key.id.clone(),
                 key_use: "enc".into(),
@@ -1514,7 +1540,20 @@ impl AdminService {
         client.discover_metadata(issuer_url).await
     }
 
-    pub async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
+    pub async fn upsert_idp(
+        &self,
+        ctx: &RequestContext,
+        idp: &IdentityProvider,
+    ) -> Result<(), DomainError> {
+        self.upsert_idp_with_actor(idp, ActorRef::admin(&ctx.principal.subject))
+            .await
+    }
+
+    pub(crate) async fn upsert_idp_with_actor(
+        &self,
+        idp: &IdentityProvider,
+        actor: ActorRef,
+    ) -> Result<(), DomainError> {
         let mut idp = idp.clone();
         if let Some(ref mut oidc) = idp.oidc {
             let needs_discovery = oidc.authorization_endpoint.trim().is_empty()
@@ -1584,7 +1623,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(idp.tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             details,
         ));
         Ok(())
@@ -1592,9 +1631,10 @@ impl AdminService {
 
     pub async fn update_hooks(
         &self,
-        mut tenant: Tenant,
+        ctx: &RequestContext,
         hooks: TenantHookScripts,
     ) -> Result<TenantHookScripts, DomainError> {
+        let mut tenant = ctx.tenant.clone();
         if let Some(base_url_repo) = &self.base_url_repo
             && let Some(raw) = base_url_repo.find_raw_by_slug(&tenant.slug).await?
         {
@@ -1613,7 +1653,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::HooksUpdated {
                 tenant_id: tenant.id,
             },
@@ -1658,7 +1698,17 @@ impl AdminService {
 
     pub async fn upsert_contract(
         &self,
+        ctx: &RequestContext,
         contract: TokenContract,
+    ) -> Result<TokenContract, DomainError> {
+        self.upsert_contract_with_actor(contract, ActorRef::admin(&ctx.principal.subject))
+            .await
+    }
+
+    pub(crate) async fn upsert_contract_with_actor(
+        &self,
+        contract: TokenContract,
+        actor: ActorRef,
     ) -> Result<TokenContract, DomainError> {
         let repo = self.require_contract_repo()?;
         let parent = match &contract.extends {
@@ -1694,7 +1744,7 @@ impl AdminService {
             saved
                 .tenant_id
                 .map_or_else(TenantRef::system, TenantRef::by_id),
-            Some(ActorRef::admin("admin")),
+            Some(actor),
             AuditDetails::TokenContractUpserted {
                 contract_id: saved.slug.clone(),
             },
@@ -1704,6 +1754,7 @@ impl AdminService {
 
     pub async fn delete_contract(
         &self,
+        ctx: &RequestContext,
         tenant_id: Option<TenantId>,
         slug: &str,
     ) -> Result<bool, DomainError> {
@@ -1723,7 +1774,7 @@ impl AdminService {
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 tenant_id.map_or_else(TenantRef::system, TenantRef::by_id),
-                Some(ActorRef::admin("admin")),
+                Some(ActorRef::admin(&ctx.principal.subject)),
                 AuditDetails::TokenContractDeleted {
                     contract_id: slug.to_owned(),
                 },
@@ -1860,16 +1911,17 @@ impl AdminService {
     /// Revokes an active user session and all linked refresh token families.
     pub async fn revoke_session(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         session_id: SessionId,
     ) -> Result<(), DomainError> {
         let sessions_repo = self.require_session_repo()?;
-        crate::session::revoke_session_and_tokens_with_audit(
+        crate::session::revoke_session_and_tokens_with_actor(
             sessions_repo.as_ref(),
             self.tokens.as_deref(),
-            tenant_id,
+            ctx.tenant.id,
             session_id,
             SessionRevokedBy::Admin,
+            Some(ActorRef::admin(&ctx.principal.subject)),
             self.audit.as_ref(),
         )
         .await
@@ -1879,10 +1931,11 @@ impl AdminService {
     /// (from `max(session.expires_at, now)`) and refreshes `last_activity_at`.
     pub async fn extend_session(
         &self,
-        tenant: &Tenant,
+        ctx: &RequestContext,
         session_id: SessionId,
         extend_by_secs: u64,
     ) -> Result<AdminSessionInfo, DomainError> {
+        let tenant = &ctx.tenant;
         if extend_by_secs == 0 {
             return Err(DomainError::Validation(
                 "extend_by_secs must be greater than 0".into(),
@@ -1916,7 +1969,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::SessionExtended {
                 session_id,
                 user_id: principal_id,
@@ -1972,7 +2025,11 @@ impl AdminService {
     }
 
     /// Creates a new authentication flow for a tenant.
-    pub async fn create_auth_flow(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+    pub async fn create_auth_flow(
+        &self,
+        ctx: &RequestContext,
+        flow: &AuthFlow,
+    ) -> Result<(), DomainError> {
         if flow.slug.trim().is_empty() {
             return Err(DomainError::Validation(
                 "auth flow slug cannot be empty".into(),
@@ -1991,7 +2048,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(flow.tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::AuthFlowConfigCreated {
                 flow_slug: flow.slug.clone(),
             },
@@ -2000,7 +2057,11 @@ impl AdminService {
     }
 
     /// Updates an existing authentication flow.
-    pub async fn update_auth_flow(&self, flow: &AuthFlow) -> Result<(), DomainError> {
+    pub async fn update_auth_flow(
+        &self,
+        ctx: &RequestContext,
+        flow: &AuthFlow,
+    ) -> Result<(), DomainError> {
         if flow.slug.trim().is_empty() {
             return Err(DomainError::Validation(
                 "auth flow slug cannot be empty".into(),
@@ -2019,7 +2080,7 @@ impl AdminService {
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(flow.tenant_id),
-            Some(ActorRef::admin("admin")),
+            Some(ActorRef::admin(&ctx.principal.subject)),
             AuditDetails::AuthFlowConfigUpdated {
                 flow_slug: flow.slug.clone(),
             },
@@ -2030,9 +2091,10 @@ impl AdminService {
     /// Deletes a custom authentication flow by ID (built-in flows cannot be deleted).
     pub async fn delete_auth_flow(
         &self,
-        tenant_id: TenantId,
+        ctx: &RequestContext,
         id: uuid::Uuid,
     ) -> Result<bool, DomainError> {
+        let tenant_id = ctx.tenant.id;
         let repo = self.require_auth_flow_repo()?;
         let existing = repo.find_by_id(tenant_id, id).await?;
         if let Some(ref flow) = existing
@@ -2052,7 +2114,7 @@ impl AdminService {
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::by_id(tenant_id),
-                Some(ActorRef::admin("admin")),
+                Some(ActorRef::admin(&ctx.principal.subject)),
                 AuditDetails::AuthFlowConfigDeleted { flow_slug },
             ));
         }
@@ -2125,6 +2187,83 @@ impl AdminService {
             .notify(CacheTopic::Clients, tenant_id)
             .await
     }
+}
+
+fn normalize_and_preserve_tenant_secrets(
+    existing: Option<&TenantSettings>,
+    settings: &mut TenantSettings,
+) {
+    // 1. Client secret rotation webhook signing secret: preserve existing if omitted while URL remains set;
+    // clear if URL is cleared or an explicit empty string is sent.
+    let prev_webhook_secret =
+        existing.and_then(|s| s.client_secret_rotation.default_webhook_secret.clone());
+    let has_url = settings
+        .client_secret_rotation
+        .default_webhook_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    settings.client_secret_rotation.default_webhook_secret = if !has_url {
+        None
+    } else {
+        match settings
+            .client_secret_rotation
+            .default_webhook_secret
+            .take()
+        {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(s),
+            None => prev_webhook_secret,
+        }
+    };
+    settings.client_secret_rotation.default_webhook_has_secret = false;
+
+    // 2. External API credentials: preserve existing password / API key (matching by API name)
+    // when omitted or empty in incoming payloads, and clear persisted `*_configured` flags.
+    for api in &mut settings.external_apis {
+        let prev_api = existing.and_then(|s| s.external_apis.iter().find(|e| e.name == api.name));
+        match &mut api.auth {
+            ExternalApiAuth::Basic {
+                password,
+                password_configured,
+                ..
+            } => {
+                if password.is_empty()
+                    && let Some(ExternalApiAuth::Basic {
+                        password: prev_password,
+                        ..
+                    }) = prev_api.map(|e| &e.auth)
+                {
+                    *password = prev_password.clone();
+                }
+                *password_configured = false;
+            }
+            ExternalApiAuth::ApiKey {
+                api_key,
+                api_key_configured,
+                ..
+            } => {
+                if api_key.is_empty()
+                    && let Some(ExternalApiAuth::ApiKey {
+                        api_key: prev_key, ..
+                    }) = prev_api.map(|e| &e.auth)
+                {
+                    *api_key = prev_key.clone();
+                }
+                *api_key_configured = false;
+            }
+            ExternalApiAuth::None | ExternalApiAuth::ClientCredentials { .. } => {}
+        }
+    }
+
+    // 3. Self-registration CAPTCHA secret key: preserve existing secret when omitted or empty,
+    // and clear persisted `secret_key_configured` flag.
+    let prev_captcha_secret = existing.and_then(|s| s.self_registration.captcha.secret_key.clone());
+    settings.self_registration.captcha.secret_key =
+        match settings.self_registration.captcha.secret_key.take() {
+            Some(s) if !s.is_empty() => Some(s),
+            _ => prev_captcha_secret,
+        };
+    settings.self_registration.captcha.secret_key_configured = false;
 }
 
 fn extract_unverified_issuer(bearer_token: &str) -> Option<IssuerUrl> {

@@ -73,12 +73,13 @@ wait_for_url() {
   done
   echo "[run.sh] ERROR: $name did not become ready in time ($url)." >&2
   docker compose "${COMPOSE_FILES[@]}" ps >&2 || true
-  docker compose "${COMPOSE_FILES[@]}" logs --tail=80 rciam bff >&2 || true
+  docker compose "${COMPOSE_FILES[@]}" logs --tail=80 rciam bff mcp >&2 || true
   return 1
 }
 
 wait_for_url "rciam-server" "http://localhost:8080/readyz" 90
 wait_for_url "rciam-bff" "http://localhost:3000/bff/me" 60
+wait_for_url "rciam-mcp" "http://localhost:8090/healthz" 60
 wait_for_url "mailpit" "http://localhost:8025/api/v1/messages" 60
 
 if [[ "${#SUITE_ARGS[@]}" -eq 0 ]]; then

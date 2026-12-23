@@ -8,6 +8,7 @@
 #
 # Access:
 #   Management console (BFF + UI): http://localhost:3000
+#   MCP server (Streamable HTTP):  http://localhost:8090/mcp (health: http://localhost:8090/healthz)
 #   rCIAM server health:           http://localhost:8080/healthz
 #   OpenAPI 3.1 spec:              http://localhost:8080/openapi.json
 #   Admin tenant discovery:        http://localhost:8080/t/admin/.well-known/openid-configuration
@@ -104,6 +105,22 @@ services:
       BFF_GLOBAL_TENANT: "admin"
     ports:
       - "3000:3000"
+
+  mcp:
+    image: ghcr.io/cdouthart/rciam-mcp:${RCIAM_VERSION:-v0.0.1}
+    restart: unless-stopped
+    depends_on:
+      rciam:
+        condition: service_healthy
+    environment:
+      MCP_TRANSPORT: "http"
+      MCP_BIND_ADDR: "0.0.0.0:8090"
+      MCP_RCIAM_URL: "http://rciam:8080"
+      MCP_PUBLIC_URL: "http://localhost:8090"
+      MCP_TENANT: "admin"
+      MCP_ALLOW_WRITES: "${MCP_ALLOW_WRITES:-false}"
+    ports:
+      - "8090:8090"
 
 volumes:
   rciam_pg_data:

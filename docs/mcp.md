@@ -63,6 +63,15 @@ cargo run --bin rciam-mcp -- \
 
 Callers pass their own `Authorization: Bearer <token>` header on every request. (Sender-constrained `DPoP` proofs cannot be forwarded verbatim across HTTP hops because RFC 9449 binds `htm`/`htu` to the downstream URL; `rciam-mcp` rejects `DPoP` headers with `401 Unauthorized`.) For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
 
+### 3. Docker & Local Compose
+
+`rciam-mcp` is included in the workspace `Makefile`, container builds, and Docker Compose stacks:
+
+- `make build` builds `rciam-server`, `rciam-bff`, and `rciam-mcp`.
+- `make run-mcp` runs `rciam-mcp` locally.
+- `make docker-build-mcp` builds the `rciam-mcp:local` image from `docker/mcp.Dockerfile`.
+- `docker compose up --build` starts `rciam-mcp` in Streamable HTTP mode at `http://localhost:8090/mcp` (health check at `http://localhost:8090/healthz`).
+
 ## Configuration
 
 | Environment Variable | CLI Flag | Default | Description |

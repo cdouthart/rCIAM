@@ -5,7 +5,7 @@
 
 # --- Project metadata & tools ------------------------------------------------
 APP_NAME      ?= rciam
-BINS          ?= rciam-server rciam-bff
+BINS          ?= rciam-server rciam-bff rciam-mcp
 BIN_FLAGS     := $(foreach b,$(BINS),--bin $(b))
 CARGO         ?= cargo
 RUSTUP        ?= rustup
@@ -22,6 +22,7 @@ STRIP         ?= strip
 IMAGE_TAG          ?= local
 SERVER_IMAGE       ?= rciam-server:$(IMAGE_TAG)
 BFF_IMAGE          ?= rciam-bff:$(IMAGE_TAG)
+MCP_IMAGE          ?= rciam-mcp:$(IMAGE_TAG)
 UI_IMAGE           ?= rciam-ui:$(IMAGE_TAG)
 DOCKER_PLATFORMS   ?= linux/amd64,linux/arm64
 
@@ -77,13 +78,13 @@ endef
 
 # --- Phony declarations ------------------------------------------------------
 .PHONY: help \
-	build build-release release run-server run-bff \
+	build build-release release run-server run-bff run-mcp \
 	check fmt fmt-check clippy msrv deny audit ci openapi \
 	test test-doc test-integration test-functional test-conformance \
 	install-targets build-target build-all \
 	build-linux-amd64 build-linux-arm64 build-macos-amd64 build-macos-arm64 build-windows-amd64 \
 	dist dist-target checksums \
-	docker-build docker-build-server docker-build-bff docker-build-ui docker-build-multiarch \
+	docker-build docker-build-server docker-build-bff docker-build-mcp docker-build-ui docker-build-multiarch \
 	compose-up compose-down compose-down-v compose-logs \
 	clean
 
@@ -102,7 +103,7 @@ help: ## Show this help message
 
 ##@ Development & Run
 
-build: ## Build debug binaries (rciam-server, rciam-bff)
+build: ## Build debug binaries (rciam-server, rciam-bff, rciam-mcp)
 	$(CARGO) build $(CARGO_FLAGS) $(BIN_FLAGS)
 
 build-release: ## Build release binaries for the host platform
@@ -115,6 +116,9 @@ run-server: ## Run rciam-server locally
 
 run-bff: ## Run rciam-bff locally
 	$(CARGO) run $(CARGO_FLAGS) --bin rciam-bff
+
+run-mcp: ## Run rciam-mcp locally
+	$(CARGO) run $(CARGO_FLAGS) --bin rciam-mcp
 
 openapi: ## Generate OpenAPI 3.1 JSON spec (openapi.json)
 	$(CARGO) run $(CARGO_FLAGS) --bin rciam-server -- --print-openapi > $(OPENAPI_FILE)
@@ -270,15 +274,19 @@ docker-build-server: ## Build rciam-server container image
 docker-build-bff: ## Build rciam-bff container image
 	$(DOCKER) build -f docker/bff.Dockerfile -t $(BFF_IMAGE) .
 
+docker-build-mcp: ## Build rciam-mcp container image
+	$(DOCKER) build -f docker/mcp.Dockerfile -t $(MCP_IMAGE) .
+
 docker-build-ui: ## Build rciam-ui container image
 	$(DOCKER) build -f docker/ui.Dockerfile -t $(UI_IMAGE) .
 
-docker-build: docker-build-server docker-build-bff docker-build-ui ## Build all local container images
+docker-build: docker-build-server docker-build-bff docker-build-mcp docker-build-ui ## Build all local container images
 
 docker-build-multiarch: ## Export multi-arch OCI archives to DIST_DIR (requires an OCI-capable buildx builder)
 	@mkdir -p "$(DIST_DIR)"
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f Dockerfile -t $(SERVER_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-server.oci.tar" .
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/bff.Dockerfile -t $(BFF_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-bff.oci.tar" .
+	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/mcp.Dockerfile -t $(MCP_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-mcp.oci.tar" .
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/ui.Dockerfile -t $(UI_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-ui.oci.tar" .
 
 compose-up: ## Start the full local stack with Docker Compose

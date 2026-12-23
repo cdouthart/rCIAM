@@ -58,6 +58,12 @@ jobs:
           dockerfile: docker/bff.Dockerfile
           config: .hadolint.yaml
 
+      - name: Lint MCP Dockerfile (hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: docker/mcp.Dockerfile
+          config: .hadolint.yaml
+
       - name: Lint UI Dockerfile (hadolint)
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
@@ -232,6 +238,16 @@ jobs:
           cache-from: type=gha,scope=rciam-bff
           cache-to: type=gha,mode=max,scope=rciam-bff
 
+      - name: Build rciam-mcp image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/mcp.Dockerfile
+          load: true
+          tags: rciam-mcp:local
+          cache-from: type=gha,scope=rciam-mcp
+          cache-to: type=gha,mode=max,scope=rciam-mcp
+
       - name: Build rciam-ui image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -244,6 +260,11 @@ jobs:
 
       - name: Verify server image contains the application
         run: docker run --rm rciam-server:local --print-openapi | jq -e '.openapi | startswith("3.1")'
+
+      - name: Verify MCP image contains the application and runs as non-root
+        run: |
+          test "$(docker run --rm --entrypoint id rciam-mcp:local -u)" = "65532"
+          docker run --rm rciam-mcp:local --help | grep -q "rciam-mcp"
 
       - name: Verify UI image runs as non-root
         run: |
@@ -282,6 +303,17 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
 
+      - name: Scan rciam-mcp image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          image-ref: rciam-mcp:local
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
       - name: Scan rciam-ui image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -296,7 +328,7 @@ jobs:
       - name: Export verified images for E2E suite
         run: |
           mkdir -p /tmp/ci-images
-          docker save rciam-server:local rciam-bff:local | zstd -T0 -o /tmp/ci-images/rciam-stack.tar.zst
+          docker save rciam-server:local rciam-bff:local rciam-mcp:local | zstd -T0 -o /tmp/ci-images/rciam-stack.tar.zst
 
       - name: Upload verified container images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -355,7 +387,7 @@ jobs:
         run: |
           mkdir -p /tmp/functional-logs
           docker compose -f docker-compose.yml -f tests/functional/docker-compose.test.yml ps > /tmp/functional-logs/compose-ps.txt 2>&1 || true
-          for svc in postgres valkey mailpit rciam bff; do
+          for svc in postgres valkey mailpit rciam bff mcp; do
             docker compose -f docker-compose.yml -f tests/functional/docker-compose.test.yml logs --no-color --timestamps "$svc" > "/tmp/functional-logs/${svc}.log" 2>&1 || true
           done
 

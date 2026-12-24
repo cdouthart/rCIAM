@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use secrecy::SecretString;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
@@ -8,6 +8,7 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind};
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::repositories::TokenRepository;
 
 use crate::audit::NoopAuditPublisher;
 
@@ -59,6 +60,36 @@ pub async fn authenticate_client_with_audit(
     signer: &dyn TokenSigner,
     tenant: TenantRef,
     audit: &dyn AuditPublisher,
+) -> Result<(), DomainError> {
+    authenticate_client_with_replay(
+        client,
+        client_secret,
+        client_assertion_type,
+        client_assertion,
+        valid_audiences,
+        hasher,
+        signer,
+        tenant,
+        audit,
+        None,
+    )
+    .await
+}
+
+/// Authenticates an OAuth client, emits audit events, and enforces `private_key_jwt` `jti`
+/// replay protection via `token_repo` when provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn authenticate_client_with_replay(
+    client: &Client,
+    client_secret: Option<&SecretString>,
+    client_assertion_type: Option<&str>,
+    client_assertion: Option<&str>,
+    valid_audiences: &[String],
+    hasher: &dyn SecretHasher,
+    signer: &dyn TokenSigner,
+    tenant: TenantRef,
+    audit: &dyn AuditPublisher,
+    token_repo: Option<&dyn TokenRepository>,
 ) -> Result<(), DomainError> {
     let method_str = auth_method_label(&client.auth_method).to_owned();
     let emit_failure = |reason: &str| {
@@ -140,12 +171,52 @@ pub async fn authenticate_client_with_audit(
                     description: "client has no registered JWKS for private_key_jwt".into(),
                 });
             };
-            if let Err(err) = signer
-                .verify_private_key_jwt(jwks, assertion, &client.id, valid_audiences)
+            let claims = match signer
+                .verify_private_key_jwt_claims(jwks, assertion, &client.id, valid_audiences)
                 .await
             {
-                emit_failure("invalid_private_key_jwt");
-                return Err(err);
+                Ok(claims) => claims,
+                Err(err) => {
+                    emit_failure("invalid_private_key_jwt");
+                    return Err(err);
+                }
+            };
+            if let Some(repo) = token_repo {
+                let jti = claims
+                    .get("jti")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        emit_failure("missing_jti");
+                        DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidClient,
+                            description: "client_assertion missing non-empty jti claim".into(),
+                        }
+                    })?;
+                let exp_ts = claims
+                    .get("exp")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| {
+                        emit_failure("missing_exp");
+                        DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidClient,
+                            description: "client_assertion missing integer exp claim".into(),
+                        }
+                    })?;
+                let expires_at = DateTime::from_timestamp(exp_ts.saturating_add(60), 0)
+                    .unwrap_or_else(|| Utc::now() + Duration::seconds(360));
+                let scope_key = format!("client_auth:{}", client.id.as_str());
+                let fresh = repo
+                    .consume_assertion_jti(client.tenant_id, &scope_key, jti, expires_at)
+                    .await?;
+                if !fresh {
+                    emit_failure("assertion_jti_replay");
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidClient,
+                        description: "client_assertion jti replay detected".into(),
+                    });
+                }
             }
         }
     }
@@ -167,8 +238,14 @@ pub async fn authenticate_client_with_audit(
 mod tests {
     use std::collections::BTreeSet;
 
+    use std::sync::Mutex;
+
     use async_trait::async_trait;
     use chrono::Duration;
+    use rciam_domain::models::token::{
+        AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
+    };
+    use rciam_domain::values::ids::{SessionId, UserId};
     use secrecy::ExposeSecret;
 
     use rciam_domain::models::client::ClientOboPolicy;
@@ -384,6 +461,310 @@ mod tests {
             &[],
             &FakeHasher,
             &UnusedSigner,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                ..
+            }
+        ));
+    }
+
+    struct StubJwtSigner;
+    #[async_trait]
+    impl TokenSigner for StubJwtSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_private_key_jwt_claims(
+            &self,
+            _: &serde_json::Value,
+            assertion: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({
+                "jti": assertion,
+                "exp": Utc::now().timestamp() + 60,
+            }))
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unreachable!()
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            input.to_owned()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            String::new()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            false
+        }
+    }
+
+    struct RecordingAssertionTokens {
+        seen: Mutex<Vec<(TenantId, String, String)>>,
+    }
+
+    #[async_trait]
+    impl TokenRepository for RecordingAssertionTokens {
+        async fn save_auth_code(&self, _: &AuthorizationCode) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_refresh_token(
+            &self,
+            _: TenantId,
+            _: uuid::Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: uuid::Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: uuid::Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<UserId>,
+            _: Option<SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn consume_assertion_jti(
+            &self,
+            tenant_id: TenantId,
+            scope_key: &str,
+            jti: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.seen.lock().unwrap();
+            let entry = (tenant_id, scope_key.to_owned(), jti.to_owned());
+            if guard.contains(&entry) {
+                return Ok(false);
+            }
+            guard.push(entry);
+            Ok(true)
+        }
+        async fn save_par(&self, _: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn private_key_jwt_rejects_replayed_jti() {
+        let mut client = make_secret_client(None);
+        client.auth_method = ClientAuthMethod::PrivateKeyJwt;
+        client.jwks = Some(serde_json::json!({ "keys": [{ "kty": "OKP", "kid": "k1" }] }));
+        let tokens = RecordingAssertionTokens {
+            seen: Mutex::new(Vec::new()),
+        };
+
+        authenticate_client_with_replay(
+            &client,
+            None,
+            Some(JWT_BEARER_ASSERTION_TYPE),
+            Some("jti-replay-1"),
+            &[],
+            &FakeHasher,
+            &StubJwtSigner,
+            TenantRef::system(),
+            &NoopAuditPublisher,
+            Some(&tokens),
+        )
+        .await
+        .unwrap();
+
+        let err = authenticate_client_with_replay(
+            &client,
+            None,
+            Some(JWT_BEARER_ASSERTION_TYPE),
+            Some("jti-replay-1"),
+            &[],
+            &FakeHasher,
+            &StubJwtSigner,
+            TenantRef::system(),
+            &NoopAuditPublisher,
+            Some(&tokens),
         )
         .await
         .unwrap_err();

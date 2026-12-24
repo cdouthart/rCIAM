@@ -376,6 +376,18 @@ pub trait TokenRepository: Send + Sync {
         expires_at: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
 
+    /// Atomically records an assertion or logout `jti` for replay prevention under
+    /// `(tenant_id, scope_key, jti)`. Returns `false` if an unexpired entry already exists.
+    async fn consume_assertion_jti(
+        &self,
+        _tenant_id: TenantId,
+        _scope_key: &str,
+        _jti: &str,
+        _expires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        Ok(true)
+    }
+
     async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError>;
     async fn find_active_par(
         &self,

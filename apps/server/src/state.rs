@@ -156,6 +156,18 @@ impl AppState {
             .with_token_issuer(key_manager.clone(), crypto.clone())
             .with_audit_publisher(audit_publisher.clone());
 
+        let dpop_nonce_secret = match std::env::var("RCIAM_SECURITY__DPOP_NONCE_SECRET") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                rciam_application::grants::derive_dpop_nonce_secret(&raw)
+            }
+            _ => {
+                tracing::warn!(
+                    "RCIAM_SECURITY__DPOP_NONCE_SECRET is unset; generating ephemeral DPoP-Nonce HMAC secret"
+                );
+                rciam_application::grants::generate_dpop_nonce_secret()
+            }
+        };
+
         let mut registry = GrantRegistry::new();
         registry.register(Arc::new(
             ClientCredentialsGrantHandler::new(key_manager.clone(), crypto.clone())
@@ -180,7 +192,8 @@ impl AppState {
                 crypto.clone(),
             )
             .with_sessions(session_repo.clone())
-            .with_token_contracts(token_contract_service.clone()),
+            .with_token_contracts(token_contract_service.clone())
+            .with_hooks(hooks.clone()),
         ));
         registry.register(Arc::new(
             DeviceCodeGrantHandler::new(
@@ -194,12 +207,13 @@ impl AppState {
         ));
         registry.register(Arc::new(
             TokenExchangeGrantHandler::new(key_manager.clone(), crypto.clone())
+                .with_sessions(session_repo.clone())
                 .with_token_contracts(token_contract_service.clone()),
         ));
-        registry.register(Arc::new(JwtBearerGrantHandler::new(
-            key_manager.clone(),
-            crypto.clone(),
-        )));
+        registry.register(Arc::new(
+            JwtBearerGrantHandler::new(key_manager.clone(), crypto.clone())
+                .with_tokens(token_repo.clone()),
+        ));
         let saml_fed_client = Arc::new(Saml2SpClient::new());
         registry.register(Arc::new(
             Saml2BearerGrantHandler::new(key_manager.clone(), crypto.clone())
@@ -218,6 +232,7 @@ impl AppState {
         .with_sessions(session_repo.clone())
         .with_keys(key_manager.clone())
         .with_resources(resource_repo.clone())
+        .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone());
 
         let auth_service = AuthService::new(
@@ -233,6 +248,7 @@ impl AppState {
         )
         .with_consents(consent_repo.clone())
         .with_resources(resource_repo.clone())
+        .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
@@ -328,12 +344,14 @@ impl AppState {
             invalidator.clone(),
         )
         .with_tenant_service(tenant_service.clone())
-        .with_global_scope_repo(global_scope_repo)
+        .with_global_scope_repo(global_scope_repo.clone())
         .with_global_settings(global_settings_repo, base_url_repo)
         .with_global_admin_tenant(global_admin_tenant)
         .with_token_contracts(contract_repo, token_contract_service.clone())
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo.clone(), token_repo.clone())
+        .with_tokens(token_repo.clone())
+        .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo)
         .with_secret_rotation(secret_rotation_service.clone())
@@ -348,6 +366,9 @@ impl AppState {
             invalidator,
         )
         .with_resources(resource_repo)
+        .with_global_scopes(global_scope_repo)
+        .with_tokens(token_repo)
+        .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher);
 
         spawn_state_cache_invalidation_listener(

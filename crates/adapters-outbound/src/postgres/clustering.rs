@@ -116,6 +116,7 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
         "DELETE FROM pushed_authorization_requests WHERE ctid IN (SELECT ctid FROM pushed_authorization_requests WHERE expires_at < NOW() OR consumed_at IS NOT NULL LIMIT 1000)",
         "DELETE FROM auth_flow_sessions WHERE ctid IN (SELECT s.ctid FROM auth_flow_sessions s WHERE s.expires_at < NOW() AND NOT EXISTS (SELECT 1 FROM federation_auth_states f WHERE f.flow_session_id = s.id) LIMIT 1000)",
         "DELETE FROM dpop_jti_replay WHERE ctid IN (SELECT ctid FROM dpop_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
+        "DELETE FROM assertion_jti_replay WHERE ctid IN (SELECT ctid FROM assertion_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM federation_state_fences WHERE ctid IN (SELECT ctid FROM federation_state_fences WHERE expires_at < NOW() LIMIT 1000)",
     ];
     for sql in tables {

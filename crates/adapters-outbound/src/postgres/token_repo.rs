@@ -474,6 +474,30 @@ impl TokenRepository for PostgresTokenRepository {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn consume_assertion_jti(
+        &self,
+        tenant_id: TenantId,
+        scope_key: &str,
+        jti: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "INSERT INTO assertion_jti_replay (tenant_id, scope_key, jti, expires_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, scope_key, jti) DO UPDATE SET expires_at = EXCLUDED.expires_at \
+             WHERE assertion_jti_replay.expires_at <= NOW()",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(scope_key)
+        .bind(jti)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError> {
         let extra_params = serde_json::to_value(&par.extra_params)
             .map_err(|e| DomainError::Internal(format!("serialize par extra_params: {e}")))?;

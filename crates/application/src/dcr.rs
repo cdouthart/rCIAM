@@ -21,7 +21,8 @@ use rciam_domain::models::tenant::{
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
-    CacheInvalidator, CacheTopic, ClientRepository, ResourceRepository, TenantRepository,
+    CacheInvalidator, CacheTopic, ClientRepository, GlobalScopeRepository, ResourceRepository,
+    TenantRepository, TokenRepository,
 };
 use rciam_domain::values::ids::ClientId;
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
@@ -74,11 +75,14 @@ pub struct DynamicClientRegistrationService {
     tenants: Arc<dyn TenantRepository>,
     clients: Arc<dyn ClientRepository>,
     resources: Option<Arc<dyn ResourceRepository>>,
+    global_scopes: Option<Arc<dyn GlobalScopeRepository>>,
+    tokens: Option<Arc<dyn TokenRepository>>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     invalidator: Arc<dyn CacheInvalidator>,
     audit: Arc<dyn AuditPublisher>,
+    dpop_nonce_secret: [u8; 32],
 }
 
 impl DynamicClientRegistrationService {
@@ -95,11 +99,14 @@ impl DynamicClientRegistrationService {
             tenants,
             clients,
             resources: None,
+            global_scopes: None,
+            tokens: None,
             keys,
             signer,
             hasher,
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
+            dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
     }
 
@@ -115,8 +122,40 @@ impl DynamicClientRegistrationService {
         self
     }
 
+    #[must_use]
+    pub fn with_global_scopes(mut self, global_scopes: Arc<dyn GlobalScopeRepository>) -> Self {
+        self.global_scopes = Some(global_scopes);
+        self
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dpop_nonce_secret(mut self, secret: [u8; 32]) -> Self {
+        self.dpop_nonce_secret = secret;
+        self
+    }
+
     /// Registers a new OAuth 2.0 / OIDC client dynamically under the given tenant.
-    pub async fn register(&self, mut input: DcrInput) -> Result<DcrResult, DomainError> {
+    pub async fn register(&self, input: DcrInput) -> Result<DcrResult, DomainError> {
+        self.register_with_dpop(input, "Bearer", None, "POST", "")
+            .await
+    }
+
+    /// Registers a new OAuth 2.0 / OIDC client dynamically, enforcing RFC 9449 DPoP proof
+    /// verification when the Initial Access Token contains `cnf.jkt`.
+    pub async fn register_with_dpop(
+        &self,
+        mut input: DcrInput,
+        auth_scheme: &str,
+        dpop_proof: Option<&str>,
+        htm: &str,
+        htu: &str,
+    ) -> Result<DcrResult, DomainError> {
         let tenant = self
             .tenants
             .find_by_slug(&input.tenant_slug)
@@ -132,10 +171,19 @@ impl DynamicClientRegistrationService {
         }
 
         if policy.require_initial_access_token {
+            let effective_htu = if htu.is_empty() {
+                tenant.issuer.endpoint("/oauth/register")
+            } else {
+                htu.to_owned()
+            };
             self.verify_initial_access_token(
                 &tenant,
                 policy,
                 input.initial_access_token.as_deref(),
+                auth_scheme,
+                dpop_proof,
+                htm,
+                &effective_htu,
             )
             .await?;
         }
@@ -275,9 +323,13 @@ impl DynamicClientRegistrationService {
             _ => ScopeSet::parse_space_delimited("openid profile email")?,
         };
 
+        let global_scopes = match &self.global_scopes {
+            Some(repo) => repo.list_all().await?,
+            None => default_global_scopes(),
+        };
         let tenant_scopes: BTreeSet<String> = tenant
             .settings
-            .effective_scopes(&default_global_scopes())
+            .effective_scopes(&global_scopes)
             .into_iter()
             .map(|s| s.name)
             .collect();
@@ -474,11 +526,16 @@ impl DynamicClientRegistrationService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_initial_access_token(
         &self,
         tenant: &Tenant,
         policy: &DynamicClientRegistrationPolicy,
         token: Option<&str>,
+        auth_scheme: &str,
+        dpop_proof: Option<&str>,
+        htm: &str,
+        htu: &str,
     ) -> Result<(), DomainError> {
         let token = token
             .map(str::trim)
@@ -497,6 +554,20 @@ impl DynamicClientRegistrationService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid or expired initial access token".into(),
             })?;
+
+        crate::grants::verify_dpop_resource_binding(
+            self.signer.as_ref(),
+            self.tokens.as_deref(),
+            Some(&self.dpop_nonce_secret),
+            tenant,
+            &raw_claims,
+            auth_scheme,
+            token,
+            dpop_proof,
+            htm,
+            htu,
+        )
+        .await?;
 
         let claims = PrincipalClaims::from_jwt_claims(raw_claims);
         let required = policy.required_initial_access_scope.as_str();
@@ -607,4 +678,512 @@ fn parse_grant_type(raw: &str) -> Result<GrantType, DomainError> {
             description: format!("unsupported grant_type '{raw}'"),
         }
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use chrono::DateTime;
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::tenant::{ScopeDefinition, TenantSettings};
+    use rciam_domain::models::token::{
+        AuthorizationCode, DeviceCodeRecord, DpopProofClaims, PushedAuthorizationRequest,
+        RefreshTokenRecord,
+    };
+    use rciam_domain::ports::repositories::KeyRepository;
+    use rciam_domain::values::ids::{KeyId, SessionId, TenantId, UserId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
+    use rciam_domain::values::web::IssuerUrl;
+
+    use super::*;
+
+    struct MemTenants(Tenant);
+    #[async_trait]
+    impl TenantRepository for MemTenants {
+        async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
+            Ok((&self.0.slug == slug).then(|| self.0.clone()))
+        }
+        async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError> {
+            Ok((self.0.id == id).then(|| self.0.clone()))
+        }
+        async fn find_by_issuer(&self, iss: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
+            Ok((&self.0.issuer == iss).then(|| self.0.clone()))
+        }
+        async fn list_all(&self) -> Result<Vec<Tenant>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn upsert(&self, _: &Tenant) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct MemClients(Mutex<HashMap<String, Client>>);
+    #[async_trait]
+    impl ClientRepository for MemClients {
+        async fn find(
+            &self,
+            _: TenantId,
+            client_id: &ClientId,
+        ) -> Result<Option<Client>, DomainError> {
+            Ok(self.0.lock().unwrap().get(client_id.as_str()).cloned())
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<Client>, DomainError> {
+            Ok(self.0.lock().unwrap().values().cloned().collect())
+        }
+        async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(client.id.as_str().to_owned(), client.clone());
+            Ok(())
+        }
+    }
+
+    struct MemKeys;
+    #[async_trait]
+    impl KeyRepository for MemKeys {
+        async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+    }
+
+    struct MemGlobalScopes(Vec<ScopeDefinition>);
+    #[async_trait]
+    impl GlobalScopeRepository for MemGlobalScopes {
+        async fn list_all(&self) -> Result<Vec<ScopeDefinition>, DomainError> {
+            Ok(self.0.clone())
+        }
+        async fn upsert(&self, _: &ScopeDefinition) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete(&self, _: &str) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct MemTokens(Mutex<Vec<String>>);
+    #[async_trait]
+    impl TokenRepository for MemTokens {
+        async fn save_auth_code(&self, _: &AuthorizationCode) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_refresh_token(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<UserId>,
+            _: Option<SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            jti: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if guard.iter().any(|s| s == jti) {
+                return Ok(false);
+            }
+            guard.push(jti.to_owned());
+            Ok(true)
+        }
+        async fn save_par(&self, _: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubSigner;
+    #[async_trait]
+    impl TokenSigner for StubSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({
+                "sub": "admin",
+                "scope": "rciam:admin",
+                "cnf": { "jkt": "jkt-iat" },
+            }))
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            proof_jwt: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            Ok(DpopProofClaims {
+                jkt: "jkt-iat".into(),
+                jti: proof_jwt.to_owned(),
+                htm: "POST".into(),
+                htu: "http://localhost:8080/t/dev/oauth/register".into(),
+                iat: Utc::now().timestamp(),
+                ath: Some("ath".into()),
+                nonce: None,
+            })
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            input.to_owned()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            "ath".into()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            false
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(secret.clone())
+        }
+        async fn verify_secret(
+            &self,
+            _: &SecretString,
+            _: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+    }
+
+    struct NoopInvalidator;
+    #[async_trait]
+    impl CacheInvalidator for NoopInvalidator {
+        async fn notify(&self, _: CacheTopic, _: TenantId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dcr_checks_live_global_scopes_and_verifies_iat_dpop_binding() {
+        let now = Utc::now();
+        let mut settings = TenantSettings::default();
+        settings.dcr.enabled = true;
+        settings.dcr.require_initial_access_token = true;
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut scopes = default_global_scopes();
+        scopes.push(ScopeDefinition {
+            name: "billing:read".into(),
+            description: "Custom live global scope".into(),
+            standard: false,
+        });
+
+        let signer: Arc<dyn TokenSigner> = Arc::new(StubSigner);
+        let keys = KeyManagerService::new(Arc::new(MemKeys), signer.clone());
+        let dcr = DynamicClientRegistrationService::new(
+            Arc::new(MemTenants(tenant.clone())),
+            Arc::new(MemClients(Mutex::new(HashMap::new()))),
+            keys,
+            signer,
+            Arc::new(StubHasher),
+            Arc::new(NoopInvalidator),
+        )
+        .with_global_scopes(Arc::new(MemGlobalScopes(scopes)))
+        .with_tokens(Arc::new(MemTokens(Mutex::new(Vec::new()))));
+
+        let input = DcrInput {
+            tenant_slug: tenant.slug.clone(),
+            initial_access_token: Some("iat-dpop-1".into()),
+            client_name: Some("Billing App".into()),
+            redirect_uris: vec!["https://app.example.com/cb".into()],
+            token_endpoint_auth_method: Some("none".into()),
+            grant_types: vec!["authorization_code".into()],
+            response_types: vec!["code".into()],
+            scope: Some("openid billing:read".into()),
+            jwks: None,
+            jwks_uri: None,
+            dpop_bound_access_tokens: None,
+            software_id: None,
+            software_statement: None,
+            resource: vec![],
+        };
+
+        // 1. IAT with cnf.jkt presented as Bearer without DPoP proof fails
+        let err = dcr.register(input.clone()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                ..
+            }
+        ));
+
+        // 2. IAT with cnf.jkt + valid DPoP proof succeeds and accepts live global scope 'billing:read'
+        let res = dcr
+            .register_with_dpop(
+                input.clone(),
+                "DPoP",
+                Some("dpop-jti-1"),
+                "POST",
+                "http://localhost:8080/t/dev/oauth/register",
+            )
+            .await
+            .unwrap();
+        assert!(res.scope.contains("billing:read"));
+
+        // 3. Replaying the same DPoP jti on DCR IAT fails
+        let replay = dcr
+            .register_with_dpop(
+                input,
+                "DPoP",
+                Some("dpop-jti-1"),
+                "POST",
+                "http://localhost:8080/t/dev/oauth/register",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                ..
+            }
+        ));
+    }
 }

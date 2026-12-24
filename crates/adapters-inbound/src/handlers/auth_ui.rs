@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -33,7 +34,7 @@ use crate::templates::TemplateEngine;
 pub const SESSION_COOKIE_NAME: &str = "rciam_sid";
 pub const FLOW_SESSION_COOKIE_NAME: &str = "rciam_flow_sid";
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
@@ -41,6 +42,17 @@ pub struct LoginRequest {
     pub tags: BTreeMap<String, String>,
     #[serde(default)]
     pub return_to: Option<String>,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("tags", &self.tags)
+            .field("return_to", &self.return_to)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -63,7 +75,7 @@ pub struct LoginPageQuery {
     pub extra: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct LoginFormInput {
     pub email: String,
     #[serde(default)]
@@ -75,7 +87,19 @@ pub struct LoginFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for LoginFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginFormInput")
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("step_kind", &self.step_kind)
+            .field("node_id", &self.node_id)
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct MfaVerifyFormInput {
     #[serde(default)]
     pub pending_id: Option<Uuid>,
@@ -88,7 +112,20 @@ pub struct MfaVerifyFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for MfaVerifyFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaVerifyFormInput")
+            .field("pending_id", &self.pending_id)
+            .field("flow_session_id", &self.flow_session_id)
+            .field("node_id", &self.node_id)
+            .field("method", &self.method)
+            .field("code", &"[REDACTED]")
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct MfaEnrollFormInput {
     #[serde(default)]
     pub flow_session_id: Option<Uuid>,
@@ -101,15 +138,44 @@ pub struct MfaEnrollFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for MfaEnrollFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaEnrollFormInput")
+            .field("flow_session_id", &self.flow_session_id)
+            .field("node_id", &self.node_id)
+            .field("action", &self.action)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct PasswordChangeFormInput {
     pub current_password: String,
     pub new_password: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for PasswordChangeFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordChangeFormInput")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct TotpConfirmFormInput {
     pub code: String,
+}
+
+impl fmt::Debug for TotpConfirmFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpConfirmFormInput")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1260,5 +1326,25 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn auth_ui_dtos_redact_secrets_in_debug() {
+        let login = LoginRequest {
+            email: "a@example.com".into(),
+            password: "pw_secret_login".into(),
+            tags: BTreeMap::new(),
+            return_to: None,
+        };
+        assert!(!format!("{login:?}").contains("pw_secret_login"));
+
+        let pw_change = PasswordChangeFormInput {
+            current_password: "pw_secret_cur".into(),
+            new_password: "pw_secret_new".into(),
+        };
+        let pw_dbg = format!("{pw_change:?}");
+        assert!(!pw_dbg.contains("pw_secret_cur"));
+        assert!(!pw_dbg.contains("pw_secret_new"));
+        assert!(pw_dbg.contains("[REDACTED]"));
     }
 }

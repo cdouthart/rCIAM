@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-use rciam_adapters_inbound::{build_router, openapi_json_pretty};
+use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::{
     InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
     ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
@@ -27,7 +27,7 @@ use secrecy::SecretString;
 
 use crate::config::{
     AppConfig, AuditTransportKind, EmailTransportKind, FederationStateBackend, SmtpTlsModeConfig,
-    load_bootstrap_manifests_from_spec,
+    load_bootstrap_manifests_from_spec, validate_trusted_proxies,
 };
 use crate::state::AppState;
 use crate::workers::AuditWorkerConfig;
@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::load()?;
+    validate_trusted_proxies(&cfg.server.trusted_proxies)?;
     let config_base_url = cfg
         .server
         .base_url
@@ -65,6 +66,8 @@ async fn main() -> anyhow::Result<()> {
         bind_addr = %cfg.server.bind_addr,
         base_url = ?config_base_url.as_ref().map(IssuerUrl::as_str),
         global_admin_tenant = ?global_admin_tenant.as_ref().map(TenantSlug::as_str),
+        trusted_proxies = ?cfg.server.trusted_proxies,
+        dpop_nonce_secret_configured = cfg.security.dpop_nonce_secret.is_some(),
         "starting rCIAM server"
     );
 
@@ -94,6 +97,12 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let router_options = RouterOptions {
+        audit_publisher: Some(audit_publisher.clone()),
+        pii_hasher: Some(pii_hasher.clone()),
+        trusted_proxies: cfg.server.trusted_proxies.clone(),
+        ..RouterOptions::default()
+    };
     let state = AppState::new_with_options(
         pool.clone(),
         audit_publisher,
@@ -121,17 +130,20 @@ async fn main() -> anyhow::Result<()> {
         seed_bootstrap(&state, &bootstrap.dir).await?;
     }
 
-    let app = build_router(state).layer(TraceLayer::new_for_http());
+    let app = build_router_with_options(state, router_options).layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(cfg.server.bind_addr).await?;
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
     let server_shutdown = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            server_shutdown.cancel();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown_signal().await;
+        server_shutdown.cancel();
+    })
+    .await?;
 
     shutdown.cancel();
     for handle in worker_handles {
@@ -145,7 +157,10 @@ async fn main() -> anyhow::Result<()> {
 fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
     match cfg.email.transport {
         EmailTransportKind::Logging => {
-            tracing::info!("email transport: logging");
+            tracing::info!(
+                log_sensitive_payloads = cfg.email.log_sensitive_payloads,
+                "email transport: logging"
+            );
             Ok(Arc::new(LoggingEmailSender::new()))
         }
         EmailTransportKind::Smtp => {

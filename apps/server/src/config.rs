@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub email: EmailConfig,
     #[serde(default)]
     pub federation_state: FederationStateConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +40,10 @@ pub struct ServerConfig {
         deserialize_with = "deserialize_optional_non_empty_string"
     )]
     pub global_admin_tenant: Option<String>,
+    /// Reverse-proxy IP/CIDR allowlist trusted to supply `X-Forwarded-For` / `X-Real-Ip` headers.
+    /// Env override: `RCIAM_SERVER__TRUSTED_PROXIES`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 fn default_global_admin_tenant() -> Option<String> {
@@ -61,10 +67,19 @@ where
     }))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &"[REDACTED]")
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -75,12 +90,25 @@ pub enum FederationStateBackend {
     Valkey,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct FederationStateConfig {
     pub backend: FederationStateBackend,
     pub valkey_url: Option<String>,
     pub valkey_cluster: bool,
+}
+
+impl std::fmt::Debug for FederationStateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationStateConfig")
+            .field("backend", &self.backend)
+            .field(
+                "valkey_url",
+                &self.valkey_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("valkey_cluster", &self.valkey_cluster)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,7 +126,7 @@ pub enum AuditTransportKind {
     ValkeyStreams,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct AuditConfig {
     pub enabled: bool,
@@ -107,6 +135,19 @@ pub struct AuditConfig {
     pub pii_hmac_secret: String,
     pub built_in_consumer_enabled: bool,
     pub valkey: ValkeyAuditConfig,
+}
+
+impl std::fmt::Debug for AuditConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditConfig")
+            .field("enabled", &self.enabled)
+            .field("transport", &self.transport)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("pii_hmac_secret", &"[REDACTED]")
+            .field("built_in_consumer_enabled", &self.built_in_consumer_enabled)
+            .field("valkey", &self.valkey)
+            .finish()
+    }
 }
 
 impl Default for AuditConfig {
@@ -122,13 +163,24 @@ impl Default for AuditConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct ValkeyAuditConfig {
     pub url: String,
     pub stream_key: String,
     pub consumer_group: String,
     pub max_len: usize,
+}
+
+impl std::fmt::Debug for ValkeyAuditConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValkeyAuditConfig")
+            .field("url", &"[REDACTED]")
+            .field("stream_key", &self.stream_key)
+            .field("consumer_group", &self.consumer_group)
+            .field("max_len", &self.max_len)
+            .finish()
+    }
 }
 
 impl Default for ValkeyAuditConfig {
@@ -165,6 +217,8 @@ pub struct EmailConfig {
     pub transport: EmailTransportKind,
     pub from_address: String,
     pub from_name: String,
+    #[serde(default)]
+    pub log_sensitive_payloads: bool,
     pub smtp: SmtpConfig,
 }
 
@@ -174,12 +228,13 @@ impl Default for EmailConfig {
             transport: EmailTransportKind::Logging,
             from_address: "noreply@rciam.local".to_owned(),
             from_name: "rCIAM".to_owned(),
+            log_sensitive_payloads: false,
             smtp: SmtpConfig::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct SmtpConfig {
     pub host: String,
@@ -187,6 +242,18 @@ pub struct SmtpConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub tls: SmtpTlsModeConfig,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl Default for SmtpConfig {
@@ -199,6 +266,38 @@ impl Default for SmtpConfig {
             tls: SmtpTlsModeConfig::None,
         }
     }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Optional secret used to derive HMAC-SHA256 DPoP nonces across replicas.
+    /// Env override: `RCIAM_SECURITY__DPOP_NONCE_SECRET`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub dpop_nonce_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityConfig")
+            .field(
+                "dpop_nonce_secret",
+                &self.dpop_nonce_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Validates every IP or CIDR entry in `server.trusted_proxies` at startup.
+pub fn validate_trusted_proxies(trusted_proxies: &[String]) -> anyhow::Result<()> {
+    for cidr in trusted_proxies {
+        rciam_domain::models::tenant::validate_cidr(cidr).map_err(|msg| {
+            anyhow::anyhow!(
+                "invalid server.trusted_proxies entry '{cidr}' (RCIAM_SERVER__TRUSTED_PROXIES): {msg}"
+            )
+        })?;
+    }
+    Ok(())
 }
 
 const fn default_true() -> bool {
@@ -686,5 +785,57 @@ max_connections = 10
             cfg.server.global_admin_tenant.as_deref(),
             Some("control-plane")
         );
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let cfg = AppConfig {
+            server: ServerConfig {
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                base_url: None,
+                global_admin_tenant: Some("admin".into()),
+                trusted_proxies: vec!["10.0.0.0/8".into()],
+            },
+            database: DatabaseConfig {
+                url: "postgres://user:supersecret_db_pw@db:5432/rciam".into(),
+                max_connections: 10,
+            },
+            bootstrap: None,
+            audit: AuditConfig {
+                pii_hmac_secret: "supersecret_hmac".into(),
+                valkey: ValkeyAuditConfig {
+                    url: "redis://:supersecret_valkey@redis:6379".into(),
+                    ..ValkeyAuditConfig::default()
+                },
+                ..AuditConfig::default()
+            },
+            email: EmailConfig {
+                smtp: SmtpConfig {
+                    password: Some("supersecret_smtp".into()),
+                    ..SmtpConfig::default()
+                },
+                ..EmailConfig::default()
+            },
+            federation_state: FederationStateConfig {
+                backend: FederationStateBackend::Valkey,
+                valkey_url: Some("redis://:supersecret_fed@redis:6379".into()),
+                valkey_cluster: false,
+            },
+            security: SecurityConfig {
+                dpop_nonce_secret: Some("supersecret_dpop".into()),
+            },
+        };
+        let dbg = format!("{cfg:?}");
+        for secret in [
+            "supersecret_db_pw",
+            "supersecret_hmac",
+            "supersecret_valkey",
+            "supersecret_smtp",
+            "supersecret_fed",
+            "supersecret_dpop",
+        ] {
+            assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

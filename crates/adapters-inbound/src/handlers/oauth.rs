@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Query, State};
@@ -34,7 +35,7 @@ use crate::handlers::auth_ui::SESSION_COOKIE_NAME;
 use crate::templates::TemplateEngine;
 
 /// RFC 9126 Pushed Authorization Request (`POST /oauth/par`) form parameters.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 #[allow(dead_code)]
 pub struct ParFormRequest {
     pub client_id: Option<String>,
@@ -54,6 +55,26 @@ pub struct ParFormRequest {
     pub resource: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ParFormRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParFormRequest")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_assertion_type", &self.client_assertion_type)
+            .field(
+                "client_assertion",
+                &self.client_assertion.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("response_type", &self.response_type)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 /// RFC 9126 Pushed Authorization Request Endpoint (`POST /oauth/par`).
@@ -806,7 +827,7 @@ pub async fn consent_submit(
 }
 
 /// RFC 6749 `/oauth/token` form parameters.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct TokenFormRequest {
     pub grant_type: String,
     pub client_id: Option<String>,
@@ -826,6 +847,52 @@ pub struct TokenFormRequest {
     pub audience: Option<String>,
     pub resource: Option<String>,
     pub assertion: Option<String>,
+}
+
+impl fmt::Debug for TokenFormRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenFormRequest")
+            .field("grant_type", &self.grant_type)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_assertion_type", &self.client_assertion_type)
+            .field(
+                "client_assertion",
+                &self.client_assertion.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scope", &self.scope)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("redirect_uri", &self.redirect_uri)
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "device_code",
+                &self.device_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "subject_token",
+                &self.subject_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("subject_token_type", &self.subject_token_type)
+            .field(
+                "actor_token",
+                &self.actor_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("actor_token_type", &self.actor_token_type)
+            .field("audience", &self.audience)
+            .field("resource", &self.resource)
+            .field("assertion", &self.assertion.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// OAuth 2.0 Token Endpoint (`POST /oauth/token`).
@@ -1077,12 +1144,20 @@ pub async fn device_verify(
     Ok(Html(html))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct RevokeFormRequest {
     pub token: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+impl fmt::Debug for RevokeFormRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevokeFormRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
 pub struct IntrospectFormRequest {
     pub token: String,
     pub token_type_hint: Option<String>,
@@ -1090,6 +1165,25 @@ pub struct IntrospectFormRequest {
     pub client_secret: Option<String>,
     pub client_assertion_type: Option<String>,
     pub client_assertion: Option<String>,
+}
+
+impl fmt::Debug for IntrospectFormRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntrospectFormRequest")
+            .field("token", &"[REDACTED]")
+            .field("token_type_hint", &self.token_type_hint)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_assertion_type", &self.client_assertion_type)
+            .field(
+                "client_assertion",
+                &self.client_assertion.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1302,7 +1396,7 @@ fn parse_basic_auth(headers: &HeaderMap) -> Result<(Option<String>, Option<Strin
 }
 
 /// RFC 7591 Dynamic Client Registration request metadata.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct DynamicClientRegistrationRequest {
     pub client_name: Option<String>,
     #[serde(default)]
@@ -1322,8 +1416,32 @@ pub struct DynamicClientRegistrationRequest {
     pub resource: Vec<String>,
 }
 
+impl fmt::Debug for DynamicClientRegistrationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicClientRegistrationRequest")
+            .field("client_name", &self.client_name)
+            .field("redirect_uris", &self.redirect_uris)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("grant_types", &self.grant_types)
+            .field("response_types", &self.response_types)
+            .field("scope", &self.scope)
+            .field("jwks_uri", &self.jwks_uri)
+            .field("dpop_bound_access_tokens", &self.dpop_bound_access_tokens)
+            .field("software_id", &self.software_id)
+            .field(
+                "software_statement",
+                &self.software_statement.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("resource", &self.resource)
+            .finish_non_exhaustive()
+    }
+}
+
 /// RFC 7591 Dynamic Client Registration response (`201 Created`).
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct DynamicClientRegistrationResponse {
     pub client_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1344,6 +1462,31 @@ pub struct DynamicClientRegistrationResponse {
     pub dpop_bound_access_tokens: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub software_id: Option<String>,
+}
+
+impl fmt::Debug for DynamicClientRegistrationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicClientRegistrationResponse")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_id_issued_at", &self.client_id_issued_at)
+            .field("client_secret_expires_at", &self.client_secret_expires_at)
+            .field("client_name", &self.client_name)
+            .field("redirect_uris", &self.redirect_uris)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("grant_types", &self.grant_types)
+            .field("response_types", &self.response_types)
+            .field("scope", &self.scope)
+            .field("dpop_bound_access_tokens", &self.dpop_bound_access_tokens)
+            .field("software_id", &self.software_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<DcrResult> for DynamicClientRegistrationResponse {
@@ -1417,4 +1560,48 @@ pub async fn register_client(
         StatusCode::CREATED,
         Json(DynamicClientRegistrationResponse::from(res)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_dtos_redact_secrets_in_debug() {
+        let tok = TokenFormRequest {
+            grant_type: "token_exchange".into(),
+            client_id: Some("c1".into()),
+            client_secret: Some("secret_cs".into()),
+            client_assertion_type: None,
+            client_assertion: Some("secret_ca".into()),
+            scope: None,
+            code: Some("secret_code".into()),
+            redirect_uri: None,
+            code_verifier: Some("secret_cv".into()),
+            refresh_token: Some("secret_rt".into()),
+            device_code: Some("secret_dc".into()),
+            subject_token: Some("secret_st".into()),
+            subject_token_type: None,
+            actor_token: Some("secret_at".into()),
+            actor_token_type: None,
+            audience: None,
+            resource: None,
+            assertion: Some("secret_as".into()),
+        };
+        let dbg = format!("{tok:?}");
+        for s in [
+            "secret_cs",
+            "secret_ca",
+            "secret_code",
+            "secret_cv",
+            "secret_rt",
+            "secret_dc",
+            "secret_st",
+            "secret_at",
+            "secret_as",
+        ] {
+            assert!(!dbg.contains(s), "TokenFormRequest leaked {s}: {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+    }
 }

@@ -1,4 +1,9 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Extension;
 use axum::extract::FromRef;
+use axum::http::header::HeaderName;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -10,6 +15,7 @@ use rciam_application::{
     DynamicClientRegistrationService, FederationService, KeyManagerService, MfaService,
     RegistrationService, TenantService, TokenService,
 };
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
 use crate::dto::{
     DeviceAuthorizationResponseDto, DiscoveryResponse, HealthResponse, JwksResponse,
@@ -220,6 +226,28 @@ pub fn openapi_json_pretty() -> serde_json::Result<String> {
     serde_json::to_string_pretty(&ApiDoc::openapi())
 }
 
+/// Configuration options for [`build_router_with_options`].
+#[derive(Clone)]
+pub struct RouterOptions {
+    pub audit_publisher: Option<Arc<dyn AuditPublisher>>,
+    pub pii_hasher: Option<Arc<dyn PiiHasher>>,
+    pub trusted_proxies: Vec<String>,
+    pub rate_limit_max_requests: u32,
+    pub rate_limit_window: Duration,
+}
+
+impl Default for RouterOptions {
+    fn default() -> Self {
+        Self {
+            audit_publisher: None,
+            pii_hasher: None,
+            trusted_proxies: Vec::new(),
+            rate_limit_max_requests: 120,
+            rate_limit_window: Duration::from_secs(60),
+        }
+    }
+}
+
 /// Builds the Axum HTTP router with OpenAPI 3.1 spec at `/openapi.json`.
 pub fn build_router<S>(state: S) -> Router
 where
@@ -237,10 +265,49 @@ where
     RegistrationService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
-    let rate_limiter = crate::rate_limit::RateLimiter::new(120, std::time::Duration::from_secs(60));
+    build_router_with_options(state, RouterOptions::default())
+}
+
+/// Builds the Axum HTTP router with explicit rate-limiting, audit, and trusted-proxy options.
+pub fn build_router_with_options<S>(state: S, options: RouterOptions) -> Router
+where
+    S: Clone + Send + Sync + 'static,
+    TenantService: FromRef<S>,
+    KeyManagerService: FromRef<S>,
+    TokenService: FromRef<S>,
+    AuthService: FromRef<S>,
+    MfaService: FromRef<S>,
+    DeviceAuthorizationService: FromRef<S>,
+    FederationService: FromRef<S>,
+    AuthFlowEngine: FromRef<S>,
+    AdminService: FromRef<S>,
+    DynamicClientRegistrationService: FromRef<S>,
+    RegistrationService: FromRef<S>,
+    TemplateEngine: FromRef<S>,
+{
+    let trusted_proxies: Arc<[String]> = options.trusted_proxies.into();
+    let mut rate_limiter = crate::rate_limit::RateLimiter::new(
+        options.rate_limit_max_requests,
+        options.rate_limit_window,
+    )
+    .with_trusted_proxies(trusted_proxies.iter().cloned());
+    if let (Some(audit), Some(pii_hasher)) = (options.audit_publisher, options.pii_hasher) {
+        rate_limiter = rate_limiter.with_audit(audit, pii_hasher);
+    }
+
     let rate_limited_routes = Router::new()
         .route("/auth/login", get(auth_ui::login_page).post(auth_ui::login))
         .route("/auth/login/form", post(auth_ui::login_form))
+        .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
+        .route("/auth/mfa/enroll", post(auth_ui::mfa_enroll_form))
+        .route("/auth/flow/custom", post(auth_ui::custom_step_form))
+        .route("/auth/passkey/start", post(auth_ui::passkey_login_start))
+        .route("/auth/passkey/finish", post(auth_ui::passkey_login_finish))
+        .route(
+            "/account/password",
+            get(auth_ui::password_page).post(auth_ui::password_change),
+        )
+        .route("/account/mfa/totp/confirm", post(auth_ui::totp_confirm))
         .route(
             "/auth/register",
             get(registration::register_page).post(registration::register_api),
@@ -257,12 +324,63 @@ where
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/par", post(oauth::par))
         .route(
+            "/oauth/device_authorization",
+            post(oauth::device_authorization),
+        )
+        .route(
+            "/oauth/device",
+            get(oauth::device_page).post(oauth::device_verify),
+        )
+        .route("/oauth/revoke", post(oauth::revoke))
+        .route("/oauth/introspect", post(oauth::introspect))
+        .route("/oauth/register", post(oauth::register_client))
+        .route(
             "/t/{tenant_slug}/auth/login",
             get(auth_ui::login_page).post(auth_ui::login),
         )
         .route(
             "/t/{tenant_slug}/auth/login/form",
             post(auth_ui::login_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/mfa/verify",
+            post(auth_ui::mfa_verify_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/mfa/enroll",
+            post(auth_ui::mfa_enroll_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/custom",
+            post(auth_ui::custom_step_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/start",
+            post(auth_flow::start_flow),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/{flow_session_id}",
+            get(auth_flow::get_flow_prompt),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/flow/{flow_session_id}/step",
+            post(auth_flow::submit_flow_step),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/passkey/start",
+            post(auth_ui::passkey_login_start),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/passkey/finish",
+            post(auth_ui::passkey_login_finish),
+        )
+        .route(
+            "/t/{tenant_slug}/account/password",
+            get(auth_ui::password_page).post(auth_ui::password_change),
+        )
+        .route(
+            "/t/{tenant_slug}/account/mfa/totp/confirm",
+            post(auth_ui::totp_confirm),
         )
         .route(
             "/t/{tenant_slug}/auth/register",
@@ -282,6 +400,20 @@ where
         )
         .route("/t/{tenant_slug}/oauth/token", post(oauth::token))
         .route("/t/{tenant_slug}/oauth/par", post(oauth::par))
+        .route(
+            "/t/{tenant_slug}/oauth/device_authorization",
+            post(oauth::device_authorization),
+        )
+        .route(
+            "/t/{tenant_slug}/oauth/device",
+            get(oauth::device_page).post(oauth::device_verify),
+        )
+        .route("/t/{tenant_slug}/oauth/revoke", post(oauth::revoke))
+        .route("/t/{tenant_slug}/oauth/introspect", post(oauth::introspect))
+        .route(
+            "/t/{tenant_slug}/oauth/register",
+            post(oauth::register_client),
+        )
         .layer(axum::middleware::from_fn_with_state(
             rate_limiter,
             crate::rate_limit::rate_limit_middleware,
@@ -304,22 +436,12 @@ where
             get(discovery::oauth_protected_resource),
         )
         .route("/.well-known/jwks.json", get(jwks::jwks))
-        .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
-        .route("/auth/mfa/enroll", post(auth_ui::mfa_enroll_form))
-        .route("/auth/flow/custom", post(auth_ui::custom_step_form))
         .route(
             "/auth/logout",
             get(auth_ui::logout_redirect).post(auth_ui::logout),
         )
-        .route("/auth/passkey/start", post(auth_ui::passkey_login_start))
-        .route("/auth/passkey/finish", post(auth_ui::passkey_login_finish))
-        .route(
-            "/account/password",
-            get(auth_ui::password_page).post(auth_ui::password_change),
-        )
         .route("/account/security", get(auth_ui::security_page))
         .route("/account/mfa/totp/start", post(auth_ui::totp_start))
-        .route("/account/mfa/totp/confirm", post(auth_ui::totp_confirm))
         .route(
             "/account/passkeys/register/start",
             post(auth_ui::passkey_reg_start),
@@ -334,20 +456,9 @@ where
         )
         .route("/oauth/consent", post(oauth::consent_submit))
         .route(
-            "/oauth/device_authorization",
-            post(oauth::device_authorization),
-        )
-        .route(
-            "/oauth/device",
-            get(oauth::device_page).post(oauth::device_verify),
-        )
-        .route("/oauth/revoke", post(oauth::revoke))
-        .route("/oauth/introspect", post(oauth::introspect))
-        .route(
             "/oauth/userinfo",
             get(oauth::userinfo).post(oauth::userinfo_post),
         )
-        .route("/oauth/register", post(oauth::register_client))
         .route(
             "/federation/oidc/{idp_slug}/login",
             get(federation::oidc_login),
@@ -512,44 +623,8 @@ where
         )
         .route("/t/{tenant_slug}/.well-known/jwks.json", get(jwks::jwks))
         .route(
-            "/t/{tenant_slug}/auth/mfa/verify",
-            post(auth_ui::mfa_verify_form),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/mfa/enroll",
-            post(auth_ui::mfa_enroll_form),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/flow/custom",
-            post(auth_ui::custom_step_form),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/flow/start",
-            post(auth_flow::start_flow),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/flow/{flow_session_id}",
-            get(auth_flow::get_flow_prompt),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/flow/{flow_session_id}/step",
-            post(auth_flow::submit_flow_step),
-        )
-        .route(
             "/t/{tenant_slug}/auth/logout",
             get(auth_ui::logout_redirect).post(auth_ui::logout),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/passkey/start",
-            post(auth_ui::passkey_login_start),
-        )
-        .route(
-            "/t/{tenant_slug}/auth/passkey/finish",
-            post(auth_ui::passkey_login_finish),
-        )
-        .route(
-            "/t/{tenant_slug}/account/password",
-            get(auth_ui::password_page).post(auth_ui::password_change),
         )
         .route(
             "/t/{tenant_slug}/account/security",
@@ -558,10 +633,6 @@ where
         .route(
             "/t/{tenant_slug}/account/mfa/totp/start",
             post(auth_ui::totp_start),
-        )
-        .route(
-            "/t/{tenant_slug}/account/mfa/totp/confirm",
-            post(auth_ui::totp_confirm),
         )
         .route(
             "/t/{tenant_slug}/account/passkeys/register/start",
@@ -580,22 +651,8 @@ where
             post(oauth::consent_submit),
         )
         .route(
-            "/t/{tenant_slug}/oauth/device_authorization",
-            post(oauth::device_authorization),
-        )
-        .route(
-            "/t/{tenant_slug}/oauth/device",
-            get(oauth::device_page).post(oauth::device_verify),
-        )
-        .route("/t/{tenant_slug}/oauth/revoke", post(oauth::revoke))
-        .route("/t/{tenant_slug}/oauth/introspect", post(oauth::introspect))
-        .route(
             "/t/{tenant_slug}/oauth/userinfo",
             get(oauth::userinfo).post(oauth::userinfo_post),
-        )
-        .route(
-            "/t/{tenant_slug}/oauth/register",
-            post(oauth::register_client),
         )
         .route(
             "/t/{tenant_slug}/federation/oidc/{idp_slug}/login",
@@ -789,6 +846,9 @@ where
         .route("/openapi.yaml", get(openapi_yaml))
         .route("/rapidoc", get(rapidoc_ui))
         .with_state(state)
+        .layer(Extension(crate::rate_limit::TrustedProxies(
+            trusted_proxies,
+        )))
         .layer(axum::middleware::from_fn(
             crate::correlation::correlation_middleware,
         ))
@@ -813,15 +873,23 @@ async fn openapi_yaml() -> impl axum::response::IntoResponse {
     }
 }
 
-async fn rapidoc_ui() -> axum::response::Html<&'static str> {
-    axum::response::Html(
-        r#"<!doctype html>
+async fn rapidoc_ui() -> impl axum::response::IntoResponse {
+    (
+        [
+            (
+                HeaderName::from_static("content-security-policy"),
+                "default-src 'none'; script-src https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:",
+            ),
+            (HeaderName::from_static("x-frame-options"), "DENY"),
+        ],
+        axum::response::Html(
+            r#"<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>rCIAM API Reference — RapiDoc</title>
-    <script type="module" src="https://unpkg.com/rapidoc/dist/rapidoc-min.js"></script>
+    <script type="module" src="https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   </head>
   <body>
     <rapi-doc
@@ -835,6 +903,7 @@ async fn rapidoc_ui() -> axum::response::Html<&'static str> {
   </body>
 </html>
 "#,
+        ),
     )
 }
 
@@ -2386,8 +2455,30 @@ mod tests {
         (app, tenant, crypto, client_repo)
     }
 
+    async fn setup_app_with_options(
+        options: RouterOptions,
+    ) -> (Router, Tenant, Arc<CryptoProvider>, Arc<InMemoryClientRepo>) {
+        let (state, tenant, crypto, client_repo, _emails) =
+            setup_test_state_with_email_capture().await;
+        let app = build_router_with_options(state, options);
+        (app, tenant, crypto, client_repo)
+    }
+
     async fn setup_app_with_email_capture() -> (
         Router,
+        Tenant,
+        Arc<CryptoProvider>,
+        Arc<InMemoryClientRepo>,
+        Arc<CapturingEmailSender>,
+    ) {
+        let (state, tenant, crypto, client_repo, email_sender) =
+            setup_test_state_with_email_capture().await;
+        let app = build_router(state);
+        (app, tenant, crypto, client_repo, email_sender)
+    }
+
+    async fn setup_test_state_with_email_capture() -> (
+        TestState,
         Tenant,
         Arc<CryptoProvider>,
         Arc<InMemoryClientRepo>,
@@ -2724,7 +2815,7 @@ mod tests {
         )
         .with_resources(resource_repo);
 
-        let app = build_router(TestState {
+        let state = TestState {
             tenants,
             keys,
             tokens,
@@ -2737,8 +2828,8 @@ mod tests {
             dcr,
             registration,
             templates: TemplateEngine::new(None),
-        });
-        (app, tenant, crypto, client_repo, email_sender)
+        };
+        (state, tenant, crypto, client_repo, email_sender)
     }
 
     #[tokio::test]
@@ -6338,13 +6429,18 @@ tenants:
             + parts[1].trim().parse::<u32>().unwrap())
         .to_string();
 
+        let allowed_peer =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 5], 12345)));
+        let blocked_peer =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 99], 12345)));
+
         let hp_res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6370,7 +6466,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "198.51.100.99")
+                    .extension(blocked_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6395,7 +6491,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6420,7 +6516,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6445,7 +6541,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6476,7 +6572,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -6646,7 +6742,7 @@ tenants:
                     Request::builder()
                         .method("POST")
                         .uri("/t/dev/auth/register")
-                        .header("x-forwarded-for", "203.0.113.5")
+                        .extension(allowed_peer)
                         .header(CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             serde_json::json!({
@@ -6669,7 +6765,7 @@ tenants:
                 Request::builder()
                     .method("POST")
                     .uri("/t/dev/auth/register")
-                    .header("x-forwarded-for", "203.0.113.5")
+                    .extension(allowed_peer)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -13148,6 +13244,191 @@ tenants:
             events
                 .iter()
                 .any(|e| e.event_type == AuditEventType::AuthFlowConfigDeleted)
+        );
+    }
+
+    #[tokio::test]
+    async fn rapidoc_pins_version_and_sets_csp_and_x_frame_options() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/rapidoc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js"));
+        assert_eq!(
+            res.headers()
+                .get("x-frame-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "DENY"
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(res.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js"));
+        assert!(html.contains("crossorigin=\"anonymous\""));
+        assert!(html.contains("referrerpolicy=\"no-referrer\""));
+    }
+
+    #[tokio::test]
+    async fn host_header_ipv6_and_bare_domain_return_404_not_400() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        for host in ["[::1]:8080", "[::1]", "127.0.0.1:8080", "example.com"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/.well-known/openid-configuration")
+                        .header(axum::http::header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 TenantNotFound for Host: {host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_router_with_options_enforces_rate_limits_and_emits_audit_event() {
+        use rciam_application::audit::{AsyncAuditPublisher, HmacPiiHasher};
+        use rciam_domain::models::audit::{AuditDetails, AuditEventType, AuditOutcome};
+        use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
+
+        let hasher: Arc<dyn PiiHasher> = Arc::new(HmacPiiHasher::new(b"router-rate-limit-key"));
+        let (publisher, mut rx) = AsyncAuditPublisher::new(32, hasher.clone());
+        let publisher: Arc<dyn AuditPublisher> = Arc::new(publisher);
+
+        let (app, _tenant, _crypto, _clients) = setup_app_with_options(RouterOptions {
+            audit_publisher: Some(publisher),
+            pii_hasher: Some(hasher),
+            trusted_proxies: vec!["10.0.0.0/8".into()],
+            rate_limit_max_requests: 1,
+            rate_limit_window: std::time::Duration::from_secs(60),
+        })
+        .await;
+
+        let proxy_peer =
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 5], 44444)));
+
+        // 1. /auth/mfa/verify is rate-limited
+        let mfa_req1 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/auth/mfa/verify")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.50")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("method=totp&code=000000"))
+            .unwrap();
+        let mfa_res1 = app.clone().oneshot(mfa_req1).await.unwrap();
+        assert_ne!(mfa_res1.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let mfa_req2 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/auth/mfa/verify")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.50")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("method=totp&code=000000"))
+            .unwrap();
+        let mfa_res2 = app.clone().oneshot(mfa_req2).await.unwrap();
+        assert_eq!(mfa_res2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Drain events until we see RateLimitExceeded for /t/dev/auth/mfa/verify
+        let mut saw_rate_limit_audit = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.event_type == AuditEventType::RateLimitExceeded {
+                assert_eq!(ev.outcome, AuditOutcome::Denied);
+                assert_eq!(ev.tenant.tenant_slug.as_deref(), Some("dev"));
+                let json = serde_json::to_string(&ev).unwrap();
+                assert!(!json.contains("203.0.113.50"));
+                if matches!(
+                    &ev.details,
+                    AuditDetails::RateLimitExceeded { route_group, principal_hash }
+                    if route_group == "/t/dev/auth/mfa/verify" && principal_hash.starts_with("hmac-sha256:")
+                ) {
+                    saw_rate_limit_audit = true;
+                }
+            }
+        }
+        assert!(
+            saw_rate_limit_audit,
+            "expected RateLimit.Exceeded audit event"
+        );
+
+        // 2. /oauth/device_authorization is rate-limited (both root and /t/dev)
+        let dev_req1 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/oauth/device_authorization")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.51")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("client_id=dev-spa"))
+            .unwrap();
+        assert_ne!(
+            app.clone().oneshot(dev_req1).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let dev_req2 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/oauth/device_authorization")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.51")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("client_id=dev-spa"))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dev_req2).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // 3. /t/dev/auth/flow/start is rate-limited
+        let flow_req1 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/auth/flow/start")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.52")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_ne!(
+            app.clone().oneshot(flow_req1).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let flow_req2 = Request::builder()
+            .method("POST")
+            .uri("/t/dev/auth/flow/start")
+            .extension(proxy_peer)
+            .header("x-forwarded-for", "203.0.113.52")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(flow_req2).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 }

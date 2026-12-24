@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::error::DomainError;
 
 /// JSON payload delivered via HTTP POST to a registered webhook when a `client_secret` is rotated.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ClientSecretWebhookPayload {
     pub event: String,
     pub tenant_id: String,
@@ -23,6 +23,27 @@ pub struct ClientSecretWebhookPayload {
     pub next_rotation_at: Option<DateTime<Utc>>,
 }
 
+impl std::fmt::Debug for ClientSecretWebhookPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientSecretWebhookPayload")
+            .field("event", &self.event)
+            .field("tenant_id", &self.tenant_id)
+            .field("tenant_slug", &self.tenant_slug)
+            .field("client_id", &self.client_id)
+            .field("client_name", &self.client_name)
+            .field("client_secret", &"[REDACTED]")
+            .field("policy", &self.policy)
+            .field("trigger", &self.trigger)
+            .field("rotated_at", &self.rotated_at)
+            .field(
+                "previous_secret_expires_at",
+                &self.previous_secret_expires_at,
+            )
+            .field("next_rotation_at", &self.next_rotation_at)
+            .finish()
+    }
+}
+
 /// Outbound port for dispatching `client_secret` rotation webhooks.
 #[async_trait]
 pub trait ClientSecretWebhookDispatcher: Send + Sync {
@@ -32,4 +53,29 @@ pub trait ClientSecretWebhookDispatcher: Send + Sync {
         signing_secret: Option<&SecretString>,
         payload: &ClientSecretWebhookPayload,
     ) -> Result<(), DomainError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_payload_debug_redacts_client_secret() {
+        let payload = ClientSecretWebhookPayload {
+            event: "client.secret_rotated".into(),
+            tenant_id: "t1".into(),
+            tenant_slug: "dev".into(),
+            client_id: "c1".into(),
+            client_name: "App".into(),
+            client_secret: "plain_webhook_secret_123".into(),
+            policy: "auto".into(),
+            trigger: "scheduled".into(),
+            rotated_at: Utc::now(),
+            previous_secret_expires_at: None,
+            next_rotation_at: None,
+        };
+        let dbg = format!("{payload:?}");
+        assert!(!dbg.contains("plain_webhook_secret_123"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
 }

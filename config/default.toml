@@ -7,6 +7,10 @@ bind_addr = "127.0.0.1:8080"
 # Set to "" to disable control-plane tenant pinning.
 # Env override: RCIAM_SERVER__GLOBAL_ADMIN_TENANT
 global_admin_tenant = "admin"
+# Reverse-proxy IP/CIDR allowlist trusted to supply X-Forwarded-For / X-Real-Ip headers.
+# Empty by default (headers from untrusted peers are ignored).
+# Env override: RCIAM_SERVER__TRUSTED_PROXIES
+trusted_proxies = []
 
 [database]
 url = "postgres://postgres:postgres@localhost:5432/rciam"
@@ -38,9 +42,17 @@ max_len = 1000000
 transport = "logging" # "logging" | "smtp"
 from_address = "noreply@rciam.local"
 from_name = "rCIAM"
+# Whether the `logging` email transport may emit raw OTP codes / verification tokens in logs.
+# Env override: RCIAM_EMAIL__LOG_SENSITIVE_PAYLOADS
+log_sensitive_payloads = false
 
 [email.smtp]
 host = "127.0.0.1"
 port = 1025
 tls = "none" # "none" | "start_tls" | "tls"
+
+[security]
+# Optional secret used to derive HMAC-SHA256 DPoP nonces across replicas.
+# Env override: RCIAM_SECURITY__DPOP_NONCE_SECRET
+# dpop_nonce_secret = ""
 

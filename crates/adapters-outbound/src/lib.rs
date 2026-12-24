@@ -5,6 +5,7 @@ pub mod captcha;
 pub mod cimd;
 pub mod crypto;
 pub mod federation;
+pub mod http_ssrf;
 pub mod mfa;
 pub mod postgres;
 pub mod scripting;

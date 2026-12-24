@@ -6,7 +6,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::sync::RwLock;
-use url::Url;
+use url::{Host, Url};
+
+use crate::http_ssrf::{
+    SsrfHttpClient, SsrfHttpRequest, SsrfPolicy, is_ip_allowed, is_non_public_ip,
+};
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
@@ -47,10 +51,11 @@ const MAX_CIMD_BODY_BYTES: usize = 262_144;
 
 /// Resolves and caches OAuth Client ID Metadata Documents (`https://` client_ids).
 pub struct HttpCimdResolver {
-    http: reqwest::Client,
+    http: SsrfHttpClient,
     cache: RwLock<HashMap<String, CachedDocument>>,
     ttl: Duration,
     max_entries: usize,
+    allow_localhost: bool,
 }
 
 impl HttpCimdResolver {
@@ -61,16 +66,20 @@ impl HttpCimdResolver {
 
     #[must_use]
     pub fn with_max_entries(ttl: Duration, max_entries: usize) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
+            http: SsrfHttpClient::new(),
             cache: RwLock::new(HashMap::new()),
             ttl,
             max_entries: max_entries.max(1),
+            allow_localhost: false,
         }
+    }
+
+    /// Opt-in flag allowing loopback CIMD targets (`localhost` / `127.0.0.1` / `[::1]`) for local tests.
+    #[must_use]
+    pub fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
     }
 
     async fn insert_cache(&self, cache_key: String, doc: CimdDocument, expires_at: DateTime<Utc>) {
@@ -102,36 +111,33 @@ impl HttpCimdResolver {
         h == p
     }
 
-    fn is_private_host(host: &str) -> bool {
-        let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-        if lower == "localhost"
-            || lower.ends_with(".localhost")
-            || lower.ends_with(".local")
-            || lower.ends_with(".internal")
-        {
+    fn is_private_host(host: &str, allow_localhost: bool) -> bool {
+        let lower = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if lower.is_empty() || lower.ends_with(".local") || lower.ends_with(".internal") {
+            return true;
+        }
+        if !allow_localhost && (lower == "localhost" || lower.ends_with(".localhost")) {
             return true;
         }
         if let Ok(ip) = lower.parse::<IpAddr>() {
-            return match ip {
-                IpAddr::V4(v4) => {
-                    v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || v4.is_multicast()
-                }
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || v6.is_unique_local()
-                        || v6.is_unicast_link_local()
-                }
-            };
+            return !is_ip_allowed(ip, allow_localhost);
         }
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn validate_policy(policy: &CimdPolicy, client_id: &ClientId) -> Result<(), DomainError> {
+        Self::validate_policy_with_options(policy, client_id, false)
+    }
+
+    fn validate_policy_with_options(
+        policy: &CimdPolicy,
+        client_id: &ClientId,
+        allow_localhost: bool,
+    ) -> Result<(), DomainError> {
         if !policy.enabled {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnauthorizedClient,
@@ -143,21 +149,51 @@ impl HttpCimdResolver {
             code: OAuthErrorCode::InvalidClient,
             description: "client_id is not a valid https:// CIMD URL".into(),
         })?;
-        if parsed.scheme() != "https" {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
-                description: "CIMD client_id must use https://".into(),
+                description: "CIMD client_id URL must not contain userinfo".into(),
             });
         }
         let host = parsed.host_str().ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::InvalidClient,
             description: "CIMD client_id URL is missing a host".into(),
         })?;
+        let is_loopback_host = match parsed.host() {
+            Some(Host::Ipv4(v4)) => v4.is_loopback(),
+            Some(Host::Ipv6(v6)) => v6.is_loopback(),
+            Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        match parsed.scheme() {
+            "https" => {}
+            "http" if allow_localhost && is_loopback_host => {}
+            _ => {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    description: "CIMD client_id must use https://".into(),
+                });
+            }
+        }
 
-        if policy.block_private_networks && Self::is_private_host(host) {
+        if (policy.block_private_networks || !allow_localhost)
+            && Self::is_private_host(host, allow_localhost)
+        {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnauthorizedClient,
                 description: "CIMD host is blocked by private network SSRF policy".into(),
+            });
+        }
+        if let Some(ip) = match parsed.host() {
+            Some(Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+            Some(Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+            _ => None,
+        } && is_non_public_ip(ip)
+            && !(allow_localhost && ip.is_loopback())
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UnauthorizedClient,
+                description: "CIMD IP is blocked by private network SSRF policy".into(),
             });
         }
 
@@ -405,7 +441,7 @@ impl HttpCimdResolver {
 #[async_trait]
 impl CimdResolver for HttpCimdResolver {
     async fn resolve(&self, tenant: &Tenant, client_id: &ClientId) -> Result<Client, DomainError> {
-        Self::validate_policy(&tenant.settings.cimd, client_id)?;
+        Self::validate_policy_with_options(&tenant.settings.cimd, client_id, self.allow_localhost)?;
 
         let cache_key = format!("{}:{}", tenant.id.as_uuid(), client_id.as_str());
         if let Some(entry) = self.cache.read().await.get(&cache_key)
@@ -414,51 +450,32 @@ impl CimdResolver for HttpCimdResolver {
             return Self::parse_document(tenant, client_id, entry.doc.clone());
         }
 
+        let ssrf_policy = SsrfPolicy::strict()
+            .with_allow_localhost(self.allow_localhost)
+            .with_timeout(Duration::from_secs(5))
+            .with_max_body_bytes(MAX_CIMD_BODY_BYTES);
+
         let resp = self
             .http
-            .get(client_id.as_str())
-            .send()
+            .send(SsrfHttpRequest::get(client_id.as_str()), &ssrf_policy)
             .await
             .map_err(|e| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
                 description: format!("failed to fetch CIMD document: {e}"),
             })?;
 
-        if !resp.status().is_success() {
+        if !resp.status.is_success() {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
-                description: format!("CIMD endpoint returned HTTP {}", resp.status()),
+                description: format!("CIMD endpoint returned HTTP {}", resp.status),
             });
         }
 
-        if let Some(len) = resp.content_length()
-            && len > MAX_CIMD_BODY_BYTES as u64
-        {
-            return Err(DomainError::OAuth {
+        let doc: CimdDocument =
+            serde_json::from_slice(&resp.body).map_err(|e| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidClient,
-                description: format!(
-                    "CIMD document exceeds maximum size of {MAX_CIMD_BODY_BYTES} bytes"
-                ),
-            });
-        }
-
-        let bytes = resp.bytes().await.map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: format!("failed to read CIMD response body: {e}"),
-        })?;
-        if bytes.len() > MAX_CIMD_BODY_BYTES {
-            return Err(DomainError::OAuth {
-                code: OAuthErrorCode::InvalidClient,
-                description: format!(
-                    "CIMD document exceeds maximum size of {MAX_CIMD_BODY_BYTES} bytes"
-                ),
-            });
-        }
-
-        let doc: CimdDocument = serde_json::from_slice(&bytes).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: format!("invalid CIMD JSON: {e}"),
-        })?;
+                description: format!("invalid CIMD JSON: {e}"),
+            })?;
 
         let client = Self::parse_document(tenant, client_id, doc.clone())?;
         let expires_at = Utc::now()
@@ -807,5 +824,83 @@ mod tests {
         assert_eq!(cache.len(), 1024);
         assert!(!cache.contains_key("key-0"));
         assert!(cache.contains_key("key-1049"));
+    }
+
+    #[tokio::test]
+    async fn cimd_resolve_blocks_private_metadata_and_redirects_and_oversized_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let prod_resolver = HttpCimdResolver::new(Duration::from_secs(60));
+        let tenant = sample_tenant(CimdPolicy::default());
+
+        for blocked in [
+            "https://127.0.0.1/client.json",
+            "https://localhost/client.json",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:169.254.169.254]/client.json",
+            "https://100.64.0.1/client.json",
+            "https://10.0.0.1/client.json",
+            "http://93.184.216.34/client.json",
+        ] {
+            let cid = ClientId::parse(blocked).unwrap();
+            assert!(
+                prod_resolver.resolve(&tenant, &cid).await.is_err(),
+                "expected CIMD SSRF rejection for {blocked}"
+            );
+        }
+
+        // Redirect test using opt-in localhost mock server.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let (hit_tx, mut hit_rx) = tokio::sync::mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                let _ = hit_tx.send(()).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}").await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/client.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let test_resolver =
+            HttpCimdResolver::new(Duration::from_secs(60)).with_allow_localhost(true);
+        let redirect_cid = ClientId::parse(format!("http://{redirect_addr}/client.json")).unwrap();
+        assert!(test_resolver.resolve(&tenant, &redirect_cid).await.is_err());
+        assert!(hit_rx.try_recv().is_err());
+
+        // Oversized chunked response (> MAX_CIMD_BODY_BYTES) must abort.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = big_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk = "x".repeat(65_536);
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                for _ in 0..5 {
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let big_cid = ClientId::parse(format!("http://{big_addr}/client.json")).unwrap();
+        assert!(test_resolver.resolve(&tenant, &big_cid).await.is_err());
     }
 }

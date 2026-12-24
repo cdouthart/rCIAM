@@ -2527,9 +2527,13 @@ mod tests {
 
         let keys = KeyManagerService::new(key_repo.clone(), crypto.clone());
         keys.ensure_active_key(tenant.id).await.unwrap();
-        let hooks = HookPipeline::new(Arc::new(QuickJsScriptEngine::new()))
-            .with_rest_client(Arc::new(HttpRestHookClient::new()))
-            .with_token_issuer(keys.clone(), crypto.clone());
+        let hooks = HookPipeline::new(Arc::new(
+            QuickJsScriptEngine::new().with_allow_localhost(true),
+        ))
+        .with_rest_client(Arc::new(
+            HttpRestHookClient::new().with_allow_localhost(true),
+        ))
+        .with_token_issuer(keys.clone(), crypto.clone());
 
         let mut registry = GrantRegistry::new();
         registry.register(Arc::new(ClientCredentialsGrantHandler::new(
@@ -10984,9 +10988,13 @@ tenants:
         keys.ensure_active_key(tenant.id).await.unwrap();
         keys.ensure_active_key(other_tenant.id).await.unwrap();
 
-        let hooks = HookPipeline::new(Arc::new(QuickJsScriptEngine::new()))
-            .with_rest_client(Arc::new(HttpRestHookClient::new()))
-            .with_token_issuer(keys.clone(), crypto.clone());
+        let hooks = HookPipeline::new(Arc::new(
+            QuickJsScriptEngine::new().with_allow_localhost(true),
+        ))
+        .with_rest_client(Arc::new(
+            HttpRestHookClient::new().with_allow_localhost(true),
+        ))
+        .with_token_issuer(keys.clone(), crypto.clone());
 
         let auth_code_handler = AuthorizationCodeGrantHandler::new(
             token_repo.clone(),

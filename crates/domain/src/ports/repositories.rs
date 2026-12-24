@@ -419,6 +419,26 @@ pub trait MfaRepository: Send + Sync {
     ) -> Result<Option<TotpEnrollment>, DomainError>;
     async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError>;
 
+    /// Returns the last accepted RFC 6238 TOTP time-step for `(tenant_id, user_id)`, if any.
+    async fn get_totp_last_used_step(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<Option<i64>, DomainError> {
+        Ok(None)
+    }
+
+    /// Atomically records `step` as the highest accepted TOTP step for `(tenant_id, user_id)`.
+    /// Returns `Ok(true)` if recorded (strictly newer than previous), `Ok(false)` on same-step replay.
+    async fn record_totp_step(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _step: i64,
+    ) -> Result<bool, DomainError> {
+        Ok(true)
+    }
+
     async fn save_email_otp(&self, challenge: &EmailOtpChallenge) -> Result<(), DomainError>;
     async fn consume_email_otp(
         &self,
@@ -449,6 +469,17 @@ pub trait PasskeyRepository: Send + Sync {
         tenant_id: TenantId,
         credential_id: &str,
     ) -> Result<Option<UserId>, DomainError>;
+
+    /// Updates the serialized WebAuthn `Passkey` JSON (e.g. incremented `signCount`) after authentication.
+    async fn update_passkey_credential(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _credential_id: &str,
+        _passkey_json: serde_json::Value,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 
     async fn save_ceremony(&self, state: &WebAuthnCeremonyState) -> Result<(), DomainError>;
     async fn consume_ceremony(

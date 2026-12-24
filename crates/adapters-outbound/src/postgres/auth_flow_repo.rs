@@ -214,6 +214,7 @@ struct AuthFlowSessionRow {
     custom_data: serde_json::Value,
     access_token_claims: serde_json::Value,
     id_token_claims: serde_json::Value,
+    failed_attempts: i32,
     expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -254,6 +255,7 @@ impl TryFrom<AuthFlowSessionRow> for AuthFlowSession {
             custom_data,
             access_token_claims,
             id_token_claims,
+            failed_attempts: u32::try_from(row.failed_attempts.max(0)).unwrap_or(u32::MAX),
             expires_at: row.expires_at,
             created_at: row.created_at,
         })
@@ -291,8 +293,8 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
             "INSERT INTO auth_flow_sessions \
              (id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
               required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
-              federation_raw_id_token, custom_data, access_token_claims, id_token_claims, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+              federation_raw_id_token, custom_data, access_token_claims, id_token_claims, failed_attempts, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
         )
         .bind(session.id)
         .bind(session.tenant_id.as_uuid())
@@ -313,6 +315,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         .bind(custom_data)
         .bind(access_token_claims)
         .bind(id_token_claims)
+        .bind(i32::try_from(session.failed_attempts).unwrap_or(i32::MAX))
         .bind(session.expires_at)
         .bind(session.created_at)
         .execute(&self.pool)
@@ -330,7 +333,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         let row: Option<AuthFlowSessionRow> = sqlx::query_as(
             "SELECT id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
                     required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
-                    federation_raw_id_token, custom_data, access_token_claims, id_token_claims, expires_at, created_at \
+                    federation_raw_id_token, custom_data, access_token_claims, id_token_claims, failed_attempts, expires_at, created_at \
              FROM auth_flow_sessions WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -360,7 +363,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
              SET flow_id = $3, flow_slug = $4, user_id = $5, federated_identity = $6, current_node_id = $7, completed_nodes = $8, \
                  amr = $9, acr = $10, required_tags = $11, client_id = $12, return_to = $13, \
                  federation_idp_slug = $14, federation_session_index = $15, federation_raw_id_token = $16, \
-                 custom_data = $17, access_token_claims = $18, id_token_claims = $19, expires_at = $20 \
+                 custom_data = $17, access_token_claims = $18, id_token_claims = $19, failed_attempts = $20, expires_at = $21 \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(session.tenant_id.as_uuid())
@@ -382,6 +385,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         .bind(custom_data)
         .bind(access_token_claims)
         .bind(id_token_claims)
+        .bind(i32::try_from(session.failed_attempts).unwrap_or(i32::MAX))
         .bind(session.expires_at)
         .execute(&self.pool)
         .await

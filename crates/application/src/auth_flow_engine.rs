@@ -39,6 +39,7 @@ use crate::hooks::HookPipeline;
 pub const BUILTIN_BROWSER_DEFAULT: &str = "browser-default";
 pub const BUILTIN_LOCAL_MFA_REQUIRED: &str = "local-mfa-required";
 pub const BUILTIN_FEDERATED_ONLY: &str = "federated-only";
+pub const MAX_FLOW_FAILED_ATTEMPTS: u32 = 5;
 
 /// Input to start a new authentication flow session.
 #[derive(Debug, Clone, Default)]
@@ -315,6 +316,7 @@ impl AuthFlowEngine {
             custom_data: serde_json::Map::new(),
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),
+            failed_attempts: 0,
             expires_at: now + Duration::minutes(15),
             created_at: now,
         };
@@ -366,6 +368,25 @@ impl AuthFlowEngine {
         submission: StepSubmission,
     ) -> Result<FlowStepOutcome, DomainError> {
         let mut flow_session = self.load_active_session(tenant.id, flow_session_id).await?;
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        if flow_session.failed_attempts >= MAX_FLOW_FAILED_ATTEMPTS {
+            let _ = self.flow_sessions.delete(tenant.id, flow_session.id).await;
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Denied,
+                tenant_ref,
+                flow_session.user_id.map(ActorRef::user),
+                AuditDetails::AuthFlowStepFailed {
+                    flow_id: flow_session.id,
+                    step_id: flow_session.current_node_id.clone().unwrap_or_default(),
+                    reason_code: "max_failed_attempts_exceeded".into(),
+                },
+            ));
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "authentication flow locked due to too many failed attempts".into(),
+            });
+        }
+
         let flow = self
             .find_flow_by_id_or_slug(tenant.id, flow_session.flow_id, &flow_session.flow_slug)
             .await?;
@@ -378,8 +399,80 @@ impl AuthFlowEngine {
         let target_kind_enum = target.kind;
         let target_kind = format!("{:?}", target.kind);
         let target_config = target.config.clone();
-        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
 
+        let step_result = self
+            .execute_step_submission(
+                tenant,
+                &mut flow_session,
+                &target_id,
+                target_kind_enum,
+                &target_config,
+                &tenant_ref,
+                submission,
+            )
+            .await;
+
+        let (completed, metadata) = match step_result {
+            Ok(StepExecutionOutcome::Redirect(redirect_url)) => {
+                return Ok(FlowStepOutcome::Redirect(redirect_url));
+            }
+            Ok(StepExecutionOutcome::Advanced {
+                completed,
+                metadata,
+            }) => (completed, metadata),
+            Err(StepExecutionError::VerificationFailed(err)) => {
+                flow_session.failed_attempts = flow_session.failed_attempts.saturating_add(1);
+                if flow_session.failed_attempts >= MAX_FLOW_FAILED_ATTEMPTS {
+                    self.flow_sessions
+                        .delete(tenant.id, flow_session.id)
+                        .await?;
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        tenant_ref,
+                        flow_session.user_id.map(ActorRef::user),
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id,
+                            reason_code: "max_failed_attempts_exceeded".into(),
+                        },
+                    ));
+                } else {
+                    self.flow_sessions.update(&flow_session).await?;
+                }
+                return Err(err);
+            }
+            Err(StepExecutionError::Other(err)) => return Err(err),
+        };
+
+        if completed {
+            flow_session.mark_completed(&target_id);
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref,
+                flow_session.user_id.map(ActorRef::user),
+                AuditDetails::AuthFlowStepCompleted {
+                    flow_id: flow_session.id,
+                    step_id: target_id,
+                    step_kind: target_kind,
+                },
+            ));
+        }
+
+        self.advance_or_finalize(tenant, &flow, &mut flow_session, metadata)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn execute_step_submission(
+        &self,
+        tenant: &Tenant,
+        flow_session: &mut AuthFlowSession,
+        target_id: &str,
+        target_kind_enum: AuthenticatorKind,
+        target_config: &AuthenticatorConfig,
+        tenant_ref: &TenantRef,
+        submission: StepSubmission,
+    ) -> Result<StepExecutionOutcome, StepExecutionError> {
         let mut metadata = serde_json::Map::new();
         let mut completed = true;
 
@@ -388,25 +481,35 @@ impl AuthFlowEngine {
                 let user = self
                     .users
                     .find_by_email(tenant.id, &email)
-                    .await?
-                    .ok_or_else(|| DomainError::OAuth {
-                        code: OAuthErrorCode::AccessDenied,
-                        description: "user not found".into(),
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                    .ok_or_else(|| {
+                        StepExecutionError::Other(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "user not found".into(),
+                        })
                     })?;
                 if !self
                     .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
-                    .await?
+                    .await
+                    .map_err(StepExecutionError::Other)?
                 {
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::Other(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
-                    });
+                    }));
                 }
-                ensure_user_eligible(&user, &flow_session.required_tags)?;
+                ensure_user_eligible(&user, &flow_session.required_tags)
+                    .map_err(StepExecutionError::Other)?;
                 flow_session.user_id = Some(user.id);
             }
             StepSubmission::Password { email, password } => {
-                let Some(user) = self.users.find_by_email(tenant.id, &email).await? else {
+                let Some(user) = self
+                    .users
+                    .find_by_email(tenant.id, &email)
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                else {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
                         tenant_ref.clone(),
@@ -420,22 +523,23 @@ impl AuthFlowEngine {
                     ));
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         None,
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "user_not_found".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "invalid email or password".into(),
-                    });
+                    }));
                 };
                 if !self
                     .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
-                    .await?
+                    .await
+                    .map_err(StepExecutionError::Other)?
                 {
                     // Run password verification when a hash is present to avoid timing oracle
                     // distinguishing unassigned users from assigned users with wrong passwords.
@@ -455,49 +559,54 @@ impl AuthFlowEngine {
                     ));
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         None,
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "user_not_found".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "invalid email or password".into(),
-                    });
+                    }));
                 }
                 if let Err(err) = ensure_user_eligible(&user, &flow_session.required_tags) {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Denied,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         Some(ActorRef::user(user.id)),
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "user_ineligible".into(),
                         },
                     ));
-                    return Err(err);
+                    return Err(StepExecutionError::VerificationFailed(err));
                 }
                 let Some(stored_hash) = user.password_hash.as_ref() else {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         Some(ActorRef::user(user.id)),
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "password_login_disabled".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "password login not enabled for user".into(),
-                    });
+                    }));
                 };
-                if !self.hasher.verify_secret(&password, stored_hash).await? {
+                if !self
+                    .hasher
+                    .verify_secret(&password, stored_hash)
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
                         tenant_ref.clone(),
@@ -511,34 +620,34 @@ impl AuthFlowEngine {
                     ));
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         Some(ActorRef::user(user.id)),
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "invalid_credentials".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "invalid email or password".into(),
-                    });
+                    }));
                 }
                 if !user.email_verified {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Denied,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         Some(ActorRef::user(user.id)),
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "email_not_verified".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "email address must be verified before signing in".into(),
-                    });
+                    }));
                 }
                 flow_session.user_id = Some(user.id);
                 flow_session.record_amr("pwd");
@@ -552,36 +661,69 @@ impl AuthFlowEngine {
                 let ceremony = self
                     .passkey_repo
                     .consume_ceremony(tenant.id, ceremony_id, "auth")
-                    .await?
-                    .ok_or_else(|| DomainError::OAuth {
-                        code: OAuthErrorCode::AccessDenied,
-                        description: "passkey ceremony expired or invalid".into(),
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                    .ok_or_else(|| {
+                        StepExecutionError::VerificationFailed(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "passkey ceremony expired or invalid".into(),
+                        })
                     })?;
-                let user_id = ceremony.user_id.ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "missing user in passkey ceremony".into(),
+                let user_id = ceremony.user_id.ok_or_else(|| {
+                    StepExecutionError::VerificationFailed(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "missing user in passkey ceremony".into(),
+                    })
                 })?;
                 let user = self
                     .users
                     .find_by_id(tenant.id, user_id)
-                    .await?
-                    .ok_or_else(|| DomainError::OAuth {
-                        code: OAuthErrorCode::AccessDenied,
-                        description: "user not found".into(),
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                    .ok_or_else(|| {
+                        StepExecutionError::VerificationFailed(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "user not found".into(),
+                        })
                     })?;
                 if !self
                     .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
-                    .await?
+                    .await
+                    .map_err(StepExecutionError::Other)?
                 {
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
-                    });
+                    }));
                 }
-                ensure_user_eligible(&user, &flow_session.required_tags)?;
-                self.passkeys
-                    .finish_authentication(&rp_id, &rp_origin, response, ceremony.state_json)
-                    .await?;
+                ensure_user_eligible(&user, &flow_session.required_tags)
+                    .map_err(StepExecutionError::VerificationFailed)?;
+                let stored_passkeys = self
+                    .passkey_repo
+                    .list_passkeys_for_user(tenant.id, user.id)
+                    .await
+                    .map_err(StepExecutionError::Other)?;
+                let passkey_values = stored_passkeys
+                    .into_iter()
+                    .map(|p| p.passkey_json)
+                    .collect();
+                let updated = self
+                    .passkeys
+                    .finish_authentication_with_update(
+                        &rp_id,
+                        &rp_origin,
+                        response,
+                        ceremony.state_json,
+                        passkey_values,
+                    )
+                    .await
+                    .map_err(StepExecutionError::VerificationFailed)?;
+                if let Some((cred_id, updated_json)) = updated {
+                    self.passkey_repo
+                        .update_passkey_credential(tenant.id, user.id, &cred_id, updated_json)
+                        .await
+                        .map_err(StepExecutionError::Other)?;
+                }
                 flow_session.user_id = Some(user.id);
                 flow_session.record_amr("hwk");
             }
@@ -592,15 +734,18 @@ impl AuthFlowEngine {
                 if !target_config.idp_slugs.is_empty()
                     && !target_config.idp_slugs.iter().any(|s| s == &idp_slug)
                 {
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::Other(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: format!(
                             "identity provider '{idp_slug}' is not allowed in this step"
                         ),
-                    });
+                    }));
                 }
-                flow_session.current_node_id = Some(target_id);
-                self.flow_sessions.update(&flow_session).await?;
+                flow_session.current_node_id = Some(target_id.to_owned());
+                self.flow_sessions
+                    .update(flow_session)
+                    .await
+                    .map_err(StepExecutionError::Other)?;
                 let effective_return_to = return_to.or_else(|| flow_session.return_to.clone());
                 let redirect_url = self
                     .federation
@@ -611,24 +756,49 @@ impl AuthFlowEngine {
                         &flow_session.required_tags,
                         Some(flow_session.id),
                     )
-                    .await?;
-                return Ok(FlowStepOutcome::Redirect(redirect_url));
+                    .await
+                    .map_err(StepExecutionError::Other)?;
+                return Ok(StepExecutionOutcome::Redirect(redirect_url));
             }
             StepSubmission::Totp { code } => {
-                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "primary authentication required before TOTP".into(),
+                let user_id = flow_session.user_id.ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "primary authentication required before TOTP".into(),
+                    })
                 })?;
                 let totp = self
                     .mfa_repo
                     .find_totp_for_user(tenant.id, user_id)
-                    .await?
+                    .await
+                    .map_err(StepExecutionError::Other)?
                     .filter(|t| t.verified)
-                    .ok_or_else(|| DomainError::OAuth {
-                        code: OAuthErrorCode::AccessDenied,
-                        description: "TOTP not enrolled".into(),
+                    .ok_or_else(|| {
+                        StepExecutionError::VerificationFailed(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "TOTP not enrolled".into(),
+                        })
                     })?;
-                if !self.totp.verify_code(&totp.secret_base32, &code).await? {
+                let last_used_step = self
+                    .mfa_repo
+                    .get_totp_last_used_step(tenant.id, user_id)
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                    .or(totp.last_used_step);
+                let matched_step = self
+                    .totp
+                    .verify_code_at_step(&totp.secret_base32, &code, last_used_step)
+                    .await
+                    .map_err(StepExecutionError::Other)?;
+                let valid = match matched_step {
+                    Some(step) => self
+                        .mfa_repo
+                        .record_totp_step(tenant.id, user_id, step)
+                        .await
+                        .map_err(StepExecutionError::Other)?,
+                    None => false,
+                };
+                if !valid {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
                         tenant_ref.clone(),
@@ -641,18 +811,18 @@ impl AuthFlowEngine {
                     ));
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
-                        tenant_ref,
+                        tenant_ref.clone(),
                         Some(ActorRef::user(user_id)),
                         AuditDetails::AuthFlowStepFailed {
                             flow_id: flow_session.id,
-                            step_id: target_id,
+                            step_id: target_id.to_owned(),
                             reason_code: "invalid_totp_code".into(),
                         },
                     ));
-                    return Err(DomainError::OAuth {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "invalid TOTP code".into(),
-                    });
+                    }));
                 }
                 self.audit.publish(AuditEventDraft::new(
                     AuditOutcome::Success,
@@ -666,16 +836,19 @@ impl AuthFlowEngine {
                 flow_session.record_amr("otp");
             }
             StepSubmission::EmailOtp { code } => {
-                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "primary authentication required before Email OTP".into(),
+                let user_id = flow_session.user_id.ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "primary authentication required before Email OTP".into(),
+                    })
                 })?;
                 if let Some(code_val) = code {
                     let code_hash = self.signer.sha256_hex(code_val.trim());
                     let valid = self
                         .mfa_repo
                         .consume_email_otp(tenant.id, user_id, &code_hash)
-                        .await?
+                        .await
+                        .map_err(StepExecutionError::Other)?
                         .is_some();
                     if !valid {
                         self.audit.publish(AuditEventDraft::new(
@@ -690,18 +863,18 @@ impl AuthFlowEngine {
                         ));
                         self.audit.publish(AuditEventDraft::new(
                             AuditOutcome::Failure,
-                            tenant_ref,
+                            tenant_ref.clone(),
                             Some(ActorRef::user(user_id)),
                             AuditDetails::AuthFlowStepFailed {
                                 flow_id: flow_session.id,
-                                step_id: target_id,
+                                step_id: target_id.to_owned(),
                                 reason_code: "invalid_email_otp".into(),
                             },
                         ));
-                        return Err(DomainError::OAuth {
+                        return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
                             code: OAuthErrorCode::AccessDenied,
                             description: "invalid Email OTP code".into(),
-                        });
+                        }));
                     }
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Success,
@@ -714,7 +887,9 @@ impl AuthFlowEngine {
                     ));
                     flow_session.record_amr("otp");
                 } else {
-                    self.send_email_otp_for_user(tenant, user_id).await?;
+                    self.send_email_otp_for_user(tenant, user_id)
+                        .await
+                        .map_err(StepExecutionError::Other)?;
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Success,
                         tenant_ref.clone(),
@@ -729,30 +904,38 @@ impl AuthFlowEngine {
                 }
             }
             StepSubmission::MfaEnrollment(action) => {
-                let user_id = flow_session.user_id.ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "primary authentication required before MFA enrollment".into(),
+                let user_id = flow_session.user_id.ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "primary authentication required before MFA enrollment".into(),
+                    })
                 })?;
                 match action {
                     MfaEnrollmentSubmission::StartTotp => {
                         let user = self
                             .users
                             .find_by_id(tenant.id, user_id)
-                            .await?
-                            .ok_or(DomainError::TenantNotFound)?;
+                            .await
+                            .map_err(StepExecutionError::Other)?
+                            .ok_or(StepExecutionError::Other(DomainError::TenantNotFound))?;
                         let (secret, uri) = self
                             .totp
                             .generate_secret(&tenant.display_name, user.email.as_str())
-                            .await?;
+                            .await
+                            .map_err(StepExecutionError::Other)?;
                         let enrollment = TotpEnrollment {
                             id: Uuid::new_v4(),
                             tenant_id: tenant.id,
                             user_id: user.id,
                             secret_base32: secret,
                             verified: false,
+                            last_used_step: None,
                             created_at: Utc::now(),
                         };
-                        self.mfa_repo.save_totp(&enrollment).await?;
+                        self.mfa_repo
+                            .save_totp(&enrollment)
+                            .await
+                            .map_err(StepExecutionError::Other)?;
                         metadata.insert("otpauth_uri".into(), serde_json::Value::String(uri));
                         completed = false;
                     }
@@ -760,20 +943,41 @@ impl AuthFlowEngine {
                         let enrollment = self
                             .mfa_repo
                             .find_totp_for_user(tenant.id, user_id)
-                            .await?
+                            .await
+                            .map_err(StepExecutionError::Other)?
                             .ok_or_else(|| {
-                                DomainError::Validation("no pending TOTP enrollment".into())
+                                StepExecutionError::VerificationFailed(DomainError::Validation(
+                                    "no pending TOTP enrollment".into(),
+                                ))
                             })?;
-                        if !self
+                        let last_used_step = self
+                            .mfa_repo
+                            .get_totp_last_used_step(tenant.id, user_id)
+                            .await
+                            .map_err(StepExecutionError::Other)?
+                            .or(enrollment.last_used_step);
+                        let matched_step = self
                             .totp
-                            .verify_code(&enrollment.secret_base32, &code)
-                            .await?
-                        {
-                            return Err(DomainError::Validation(
-                                "invalid TOTP verification code".into(),
+                            .verify_code_at_step(&enrollment.secret_base32, &code, last_used_step)
+                            .await
+                            .map_err(StepExecutionError::Other)?;
+                        let valid = match matched_step {
+                            Some(step) => self
+                                .mfa_repo
+                                .record_totp_step(tenant.id, user_id, step)
+                                .await
+                                .map_err(StepExecutionError::Other)?,
+                            None => false,
+                        };
+                        if !valid {
+                            return Err(StepExecutionError::VerificationFailed(
+                                DomainError::Validation("invalid TOTP verification code".into()),
                             ));
                         }
-                        self.mfa_repo.mark_totp_verified(enrollment.id).await?;
+                        self.mfa_repo
+                            .mark_totp_verified(enrollment.id)
+                            .await
+                            .map_err(StepExecutionError::Other)?;
                         self.audit.publish(AuditEventDraft::new(
                             AuditOutcome::Success,
                             tenant_ref.clone(),
@@ -796,34 +1000,23 @@ impl AuthFlowEngine {
                     .as_ref()
                     .filter(|_| target_kind_enum == AuthenticatorKind::CustomScript)
                 else {
-                    return Err(DomainError::Validation(format!(
+                    return Err(StepExecutionError::Other(DomainError::Validation(format!(
                         "flow step '{target_id}' is not a configured custom script step"
-                    )));
+                    ))));
                 };
                 for (k, v) in inputs {
                     flow_session.custom_data.insert(k, v);
                 }
-                self.execute_script_step(tenant, &mut flow_session, script_cfg)
-                    .await?;
+                self.execute_script_step(tenant, flow_session, script_cfg)
+                    .await
+                    .map_err(StepExecutionError::VerificationFailed)?;
             }
         }
 
-        if completed {
-            flow_session.mark_completed(&target_id);
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Success,
-                tenant_ref,
-                flow_session.user_id.map(ActorRef::user),
-                AuditDetails::AuthFlowStepCompleted {
-                    flow_id: flow_session.id,
-                    step_id: target_id,
-                    step_kind: target_kind,
-                },
-            ));
-        }
-
-        self.advance_or_finalize(tenant, &flow, &mut flow_session, metadata)
-            .await
+        Ok(StepExecutionOutcome::Advanced {
+            completed,
+            metadata,
+        })
     }
 
     /// Resumes an `AuthFlowSession` after an upstream OIDC or SAML callback completes.
@@ -1488,6 +1681,19 @@ struct FrontierNode {
     id: String,
     kind: AuthenticatorKind,
     config: AuthenticatorConfig,
+}
+
+enum StepExecutionOutcome {
+    Redirect(String),
+    Advanced {
+        completed: bool,
+        metadata: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+enum StepExecutionError {
+    VerificationFailed(DomainError),
+    Other(DomainError),
 }
 
 fn select_frontier_node<'a>(
@@ -2266,6 +2472,39 @@ mod tests {
             }
             Ok(())
         }
+        async fn get_totp_last_used_step(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Option<i64>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+                .and_then(|t| t.last_used_step))
+        }
+        async fn record_totp_step(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            step: i64,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            let Some(t) = guard
+                .as_mut()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+            else {
+                return Ok(false);
+            };
+            if t.last_used_step.is_some_and(|prev| prev >= step) {
+                return Ok(false);
+            }
+            t.last_used_step = Some(step);
+            t.verified = true;
+            Ok(true)
+        }
         async fn save_email_otp(&self, _: &EmailOtpChallenge) -> Result<(), DomainError> {
             Ok(())
         }
@@ -2879,6 +3118,7 @@ mod tests {
             custom_data: serde_json::Map::new(),
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),
+            failed_attempts: 0,
             expires_at: Utc::now() + Duration::minutes(5),
             created_at: Utc::now(),
         };
@@ -3473,5 +3713,524 @@ mod tests {
             "{err:?}"
         );
         assert!(sessions.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn brute_force_lockout_persists_failed_attempts_and_deletes_session_at_max() {
+        let tenant = make_tenant();
+        let user = verified_user(&tenant, "lockout@acme.com");
+        let flow_sessions = Arc::new(MemFlowSessions::default());
+        let fed_repo = Arc::new(MemFederation::default());
+        let users = Arc::new(MemUsers(Mutex::new(vec![user.clone()])));
+        let sessions = Arc::new(MemSessions::default());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        let federation = FederationService::new(
+            fed_repo,
+            users.clone(),
+            sessions.clone(),
+            Arc::new(StubOidcFed),
+            Arc::new(StubSamlFed),
+            hooks.clone(),
+        );
+        let engine = AuthFlowEngine::new(
+            Arc::new(MemFlows::default()),
+            flow_sessions.clone(),
+            Arc::new(MemClients::default()),
+            users,
+            sessions,
+            federation,
+            Arc::new(MemMfa::default()),
+            Arc::new(StubPasskeyRepo),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+            hooks,
+        );
+
+        let FlowStepOutcome::Prompt(prompt) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+
+        for expected in 1..MAX_FLOW_FAILED_ATTEMPTS {
+            let err = block_on(engine.submit_step(
+                &tenant,
+                prompt.flow_session_id,
+                None,
+                StepSubmission::Password {
+                    email: user.email.clone(),
+                    password: SecretString::from("wrong".to_owned()),
+                },
+            ))
+            .unwrap_err();
+            assert!(matches!(err, DomainError::OAuth { .. }), "{err:?}");
+            let stored = block_on(flow_sessions.find_by_id(tenant.id, prompt.flow_session_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.failed_attempts, expected);
+        }
+
+        // 5th failed attempt deletes the flow session
+        let err5 = block_on(engine.submit_step(
+            &tenant,
+            prompt.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email.clone(),
+                password: SecretString::from("wrong".to_owned()),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err5, DomainError::OAuth { .. }), "{err5:?}");
+        assert!(
+            block_on(flow_sessions.find_by_id(tenant.id, prompt.flow_session_id))
+                .unwrap()
+                .is_none(),
+            "session must be deleted on 5th failed attempt"
+        );
+
+        // Even with the right password afterwards, the flow session is gone
+        let err6 = block_on(engine.submit_step(
+            &tenant,
+            prompt.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err6, DomainError::OAuth { .. }), "{err6:?}");
+    }
+
+    #[test]
+    fn pre_locked_flow_session_is_deleted_and_rejected_immediately() {
+        let tenant = make_tenant();
+        let user = verified_user(&tenant, "prelocked@acme.com");
+        let flow_sessions = Arc::new(MemFlowSessions::default());
+        let fed_repo = Arc::new(MemFederation::default());
+        let users = Arc::new(MemUsers(Mutex::new(vec![user.clone()])));
+        let sessions = Arc::new(MemSessions::default());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        let federation = FederationService::new(
+            fed_repo,
+            users.clone(),
+            sessions.clone(),
+            Arc::new(StubOidcFed),
+            Arc::new(StubSamlFed),
+            hooks.clone(),
+        );
+        let engine = AuthFlowEngine::new(
+            Arc::new(MemFlows::default()),
+            flow_sessions.clone(),
+            Arc::new(MemClients::default()),
+            users,
+            sessions,
+            federation,
+            Arc::new(MemMfa::default()),
+            Arc::new(StubPasskeyRepo),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+            hooks,
+        );
+
+        let FlowStepOutcome::Prompt(prompt) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let mut s = block_on(flow_sessions.find_by_id(tenant.id, prompt.flow_session_id))
+            .unwrap()
+            .unwrap();
+        s.failed_attempts = MAX_FLOW_FAILED_ATTEMPTS;
+        block_on(flow_sessions.update(&s)).unwrap();
+
+        let err = block_on(engine.submit_step(
+            &tenant,
+            prompt.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+        assert!(
+            block_on(flow_sessions.find_by_id(tenant.id, prompt.flow_session_id))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn totp_same_step_replay_is_rejected_and_counted_as_failed_attempt() {
+        let mut tenant = make_tenant();
+        tenant.settings.default_auth_flow_slug = Some(BUILTIN_LOCAL_MFA_REQUIRED.into());
+        let user = verified_user(&tenant, "totp-replay@acme.com");
+        let flow_sessions = Arc::new(MemFlowSessions::default());
+        let mfa = Arc::new(MemMfa::default());
+        let fed_repo = Arc::new(MemFederation::default());
+        let users = Arc::new(MemUsers(Mutex::new(vec![user.clone()])));
+        let sessions = Arc::new(MemSessions::default());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        let federation = FederationService::new(
+            fed_repo,
+            users.clone(),
+            sessions.clone(),
+            Arc::new(StubOidcFed),
+            Arc::new(StubSamlFed),
+            hooks.clone(),
+        );
+        let engine = AuthFlowEngine::new(
+            Arc::new(MemFlows::default()),
+            flow_sessions.clone(),
+            Arc::new(MemClients::default()),
+            users,
+            sessions,
+            federation,
+            mfa,
+            Arc::new(StubPasskeyRepo),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+            hooks,
+        );
+
+        // First login enrolls + consumes TOTP step
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let FlowStepOutcome::Prompt(p2) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email.clone(),
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected enrollment prompt");
+        };
+        let _ = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("mfa_enrollment"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::StartTotp),
+        ))
+        .unwrap();
+        let FlowStepOutcome::Completed(_) = block_on(engine.submit_step(
+            &tenant,
+            p2.flow_session_id,
+            Some("mfa_enrollment"),
+            StepSubmission::MfaEnrollment(MfaEnrollmentSubmission::ConfirmTotp {
+                code: "123456".into(),
+            }),
+        ))
+        .unwrap() else {
+            panic!("expected completed login");
+        };
+
+        // Second login within the same 30s TOTP step must be rejected
+        let FlowStepOutcome::Prompt(p3) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+        let FlowStepOutcome::Prompt(p4) = block_on(engine.submit_step(
+            &tenant,
+            p3.flow_session_id,
+            None,
+            StepSubmission::Password {
+                email: user.email,
+                password: SecretString::from("secret123".to_owned()),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected totp prompt");
+        };
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p4.flow_session_id,
+            Some("totp"),
+            StepSubmission::Totp {
+                code: "123456".into(),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+        let stored = block_on(flow_sessions.find_by_id(tenant.id, p4.flow_session_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.failed_attempts, 1);
+    }
+
+    #[test]
+    fn passkey_step_persists_updated_sign_count_credential_and_counts_failures() {
+        struct MemPasskeyRepoWithUpdate {
+            passkeys: Mutex<Vec<PasskeyCredential>>,
+            ceremonies: Mutex<Vec<WebAuthnCeremonyState>>,
+        }
+        #[async_trait]
+        impl PasskeyRepository for MemPasskeyRepoWithUpdate {
+            async fn save_passkey(&self, cred: &PasskeyCredential) -> Result<(), DomainError> {
+                self.passkeys.lock().unwrap().push(cred.clone());
+                Ok(())
+            }
+            async fn list_passkeys_for_user(
+                &self,
+                tenant_id: TenantId,
+                user_id: UserId,
+            ) -> Result<Vec<PasskeyCredential>, DomainError> {
+                Ok(self
+                    .passkeys
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.tenant_id == tenant_id && p.user_id == user_id)
+                    .cloned()
+                    .collect())
+            }
+            async fn find_user_by_credential_id(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<UserId>, DomainError> {
+                Ok(None)
+            }
+            async fn update_passkey_credential(
+                &self,
+                tenant_id: TenantId,
+                user_id: UserId,
+                credential_id: &str,
+                passkey_json: serde_json::Value,
+            ) -> Result<(), DomainError> {
+                for p in self.passkeys.lock().unwrap().iter_mut() {
+                    if p.tenant_id == tenant_id
+                        && p.user_id == user_id
+                        && p.credential_id == credential_id
+                    {
+                        p.passkey_json = passkey_json.clone();
+                    }
+                }
+                Ok(())
+            }
+            async fn save_ceremony(
+                &self,
+                state: &WebAuthnCeremonyState,
+            ) -> Result<(), DomainError> {
+                self.ceremonies.lock().unwrap().push(state.clone());
+                Ok(())
+            }
+            async fn consume_ceremony(
+                &self,
+                tenant_id: TenantId,
+                id: Uuid,
+                kind: &str,
+            ) -> Result<Option<WebAuthnCeremonyState>, DomainError> {
+                let mut guard = self.ceremonies.lock().unwrap();
+                if let Some(pos) = guard
+                    .iter()
+                    .position(|c| c.tenant_id == tenant_id && c.id == id && c.kind == kind)
+                {
+                    return Ok(Some(guard.remove(pos)));
+                }
+                Ok(None)
+            }
+        }
+
+        struct UpdatingPasskeyProvider;
+        #[async_trait]
+        impl PasskeyProvider for UpdatingPasskeyProvider {
+            async fn start_registration(
+                &self,
+                _: &str,
+                _: &str,
+                _: UserId,
+                _: &str,
+                _: Vec<serde_json::Value>,
+            ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+                Ok((serde_json::json!({}), serde_json::json!({})))
+            }
+            async fn finish_registration(
+                &self,
+                _: &str,
+                _: &str,
+                _: serde_json::Value,
+                _: serde_json::Value,
+            ) -> Result<(String, serde_json::Value), DomainError> {
+                Ok((String::new(), serde_json::json!({})))
+            }
+            async fn start_authentication(
+                &self,
+                _: &str,
+                _: &str,
+                _: Vec<serde_json::Value>,
+            ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+                Ok((serde_json::json!({}), serde_json::json!({})))
+            }
+            async fn finish_authentication(
+                &self,
+                _: &str,
+                _: &str,
+                _: serde_json::Value,
+                _: serde_json::Value,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn finish_authentication_with_update(
+                &self,
+                _: &str,
+                _: &str,
+                response: serde_json::Value,
+                _: serde_json::Value,
+                _: Vec<serde_json::Value>,
+            ) -> Result<Option<(String, serde_json::Value)>, DomainError> {
+                if response.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    Ok(Some((
+                        "\"cred-1\"".into(),
+                        serde_json::json!({"cred": {"counter": 42}}),
+                    )))
+                } else {
+                    Err(DomainError::Validation("invalid passkey assertion".into()))
+                }
+            }
+        }
+
+        let mut tenant = make_tenant();
+        let flow = custom_flow(
+            &tenant,
+            "passkey-only",
+            vec![authenticator(
+                "passkey",
+                AuthenticatorKind::Passkey,
+                AuthenticatorConfig::default(),
+            )],
+        );
+        tenant.settings.default_auth_flow_slug = Some(flow.slug.clone());
+        let user = verified_user(&tenant, "pk@acme.com");
+        let now = Utc::now();
+        let ceremony_id = Uuid::new_v4();
+        let passkey_repo = Arc::new(MemPasskeyRepoWithUpdate {
+            passkeys: Mutex::new(vec![PasskeyCredential {
+                id: Uuid::new_v4(),
+                tenant_id: tenant.id,
+                user_id: user.id,
+                credential_id: "\"cred-1\"".into(),
+                label: "Key".into(),
+                passkey_json: serde_json::json!({"cred": {"counter": 0}}),
+                created_at: now,
+            }]),
+            ceremonies: Mutex::new(vec![WebAuthnCeremonyState {
+                id: ceremony_id,
+                tenant_id: tenant.id,
+                user_id: Some(user.id),
+                kind: "auth".into(),
+                state_json: serde_json::json!({}),
+                expires_at: now + Duration::minutes(5),
+                created_at: now,
+            }]),
+        });
+        let flow_sessions = Arc::new(MemFlowSessions::default());
+        let fed_repo = Arc::new(MemFederation::default());
+        let users = Arc::new(MemUsers(Mutex::new(vec![user])));
+        let sessions = Arc::new(MemSessions::default());
+        let hooks = HookPipeline::new(Arc::new(StubScriptEngine));
+        let federation = FederationService::new(
+            fed_repo,
+            users.clone(),
+            sessions.clone(),
+            Arc::new(StubOidcFed),
+            Arc::new(StubSamlFed),
+            hooks.clone(),
+        );
+        let engine = AuthFlowEngine::new(
+            Arc::new(MemFlows(Mutex::new(vec![flow]))),
+            flow_sessions.clone(),
+            Arc::new(MemClients::default()),
+            users,
+            sessions,
+            federation,
+            Arc::new(MemMfa::default()),
+            passkey_repo.clone(),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(UpdatingPasskeyProvider),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+            hooks,
+        );
+
+        let FlowStepOutcome::Prompt(p1) =
+            block_on(engine.start_flow(&tenant, StartFlowInput::default())).unwrap()
+        else {
+            panic!("expected prompt");
+        };
+
+        // Failed passkey attempt increments failed_attempts
+        let err = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            Some("passkey"),
+            StepSubmission::Passkey {
+                ceremony_id: Uuid::new_v4(),
+                rp_id: "auth.acme.com".into(),
+                rp_origin: "https://auth.acme.com".into(),
+                response: serde_json::json!({"ok": false}),
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, DomainError::OAuth { .. }));
+        assert_eq!(
+            block_on(flow_sessions.find_by_id(tenant.id, p1.flow_session_id))
+                .unwrap()
+                .unwrap()
+                .failed_attempts,
+            1
+        );
+
+        // Valid passkey assertion completes flow and persists updated signCount JSON
+        let FlowStepOutcome::Completed(session) = block_on(engine.submit_step(
+            &tenant,
+            p1.flow_session_id,
+            Some("passkey"),
+            StepSubmission::Passkey {
+                ceremony_id,
+                rp_id: "auth.acme.com".into(),
+                rp_origin: "https://auth.acme.com".into(),
+                response: serde_json::json!({"ok": true}),
+            },
+        ))
+        .unwrap() else {
+            panic!("expected completed session");
+        };
+        assert_eq!(session.amr, vec!["hwk"]);
+        assert_eq!(
+            passkey_repo.passkeys.lock().unwrap()[0].passkey_json["cred"]["counter"],
+            42
+        );
     }
 }

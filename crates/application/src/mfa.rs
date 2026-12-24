@@ -13,12 +13,13 @@ use rciam_domain::models::mfa::{
     WebAuthnCeremonyState,
 };
 use rciam_domain::models::session::Session;
-use rciam_domain::models::tenant::Tenant;
+use rciam_domain::models::tenant::{SessionPolicy, Tenant};
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
 use rciam_domain::ports::repositories::{
-    ClientRepository, MfaRepository, PasskeyRepository, SessionRepository, UserRepository,
+    ClientRepository, MfaRepository, PasskeyRepository, SessionRepository, TenantRepository,
+    UserRepository,
 };
 use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
@@ -36,6 +37,7 @@ pub enum LoginOutcome {
 #[derive(Clone)]
 pub struct MfaService {
     users: Arc<dyn UserRepository>,
+    tenants: Option<Arc<dyn TenantRepository>>,
     clients: Option<Arc<dyn ClientRepository>>,
     sessions: Arc<dyn SessionRepository>,
     mfa_repo: Arc<dyn MfaRepository>,
@@ -65,6 +67,7 @@ impl MfaService {
     ) -> Self {
         Self {
             users,
+            tenants: None,
             clients: None,
             sessions,
             mfa_repo,
@@ -77,6 +80,12 @@ impl MfaService {
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
         }
+    }
+
+    #[must_use]
+    pub fn with_tenants(mut self, tenants: Arc<dyn TenantRepository>) -> Self {
+        self.tenants = Some(tenants);
+        self
     }
 
     #[must_use]
@@ -282,6 +291,9 @@ impl MfaService {
     }
 
     /// Self-service password change for an authenticated user.
+    ///
+    /// When a `TenantRepository` is wired via [`MfaService::with_tenants`], enforces the
+    /// tenant's `session_policy` (including `inactivity_timeout_secs`) and `password_policy`.
     pub async fn change_password(
         &self,
         tenant_id: TenantId,
@@ -289,20 +301,30 @@ impl MfaService {
         current_password: &SecretString,
         new_password: &SecretString,
     ) -> Result<(), DomainError> {
-        if new_password.expose_secret().len() < 8 {
-            return Err(DomainError::Validation(
-                "new password must be at least 8 characters".into(),
-            ));
+        if let Some(tenants) = &self.tenants {
+            let tenant = tenants
+                .find_by_id(tenant_id)
+                .await?
+                .ok_or(DomainError::TenantNotFound)?;
+            return self
+                .change_password_for_tenant(&tenant, session_id, current_password, new_password)
+                .await;
         }
 
         let session = self
             .sessions
-            .find_active(tenant_id, session_id)
+            .touch_if_active(tenant_id, session_id, Utc::now(), &SessionPolicy::default())
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "active session required".into(),
             })?;
+
+        if new_password.expose_secret().len() < 8 {
+            return Err(DomainError::Validation(
+                "new password must be at least 8 characters".into(),
+            ));
+        }
 
         let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
@@ -338,6 +360,71 @@ impl MfaService {
         Ok(())
     }
 
+    /// Self-service password change enforcing `tenant.settings.session_policy` and
+    /// `tenant.settings.password_policy`.
+    pub async fn change_password_for_tenant(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        current_password: &SecretString,
+        new_password: &SecretString,
+    ) -> Result<(), DomainError> {
+        let session = self
+            .sessions
+            .touch_if_active(
+                tenant.id,
+                session_id,
+                Utc::now(),
+                &tenant.settings.session_policy,
+            )
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "active session required".into(),
+            })?;
+
+        let local_user_id = session.user_id.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "local password management is not available for federated users".into(),
+        })?;
+        let user = self
+            .users
+            .find_by_id(tenant.id, local_user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user not found".into(),
+            })?;
+
+        if let Some(stored) = &user.password_hash
+            && !self.hasher.verify_secret(current_password, stored).await?
+        {
+            return Err(DomainError::Validation(
+                "current password is incorrect".into(),
+            ));
+        }
+
+        let violations = tenant
+            .settings
+            .password_policy
+            .check_password(new_password.expose_secret(), Some(user.email.as_str()));
+        if !violations.is_empty() {
+            return Err(DomainError::Validation(violations.join("; ")));
+        }
+
+        let new_hash = self.hasher.hash_secret(new_password).await?;
+        self.users
+            .update_password(tenant.id, user.id, new_hash)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::UserPasswordChanged { user_id: user.id },
+        ));
+        Ok(())
+    }
+
     /// Starts TOTP enrollment for the active session's user.
     pub async fn start_totp_enrollment(
         &self,
@@ -346,7 +433,12 @@ impl MfaService {
     ) -> Result<(SecretString, String), DomainError> {
         let session = self
             .sessions
-            .find_active(tenant.id, session_id)
+            .touch_if_active(
+                tenant.id,
+                session_id,
+                Utc::now(),
+                &tenant.settings.session_policy,
+            )
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -374,6 +466,7 @@ impl MfaService {
             user_id: user.id,
             secret_base32: secret.clone(),
             verified: false,
+            last_used_step: None,
             created_at: Utc::now(),
         };
         self.mfa_repo.save_totp(&enrollment).await?;
@@ -387,9 +480,46 @@ impl MfaService {
         session_id: SessionId,
         code: &str,
     ) -> Result<(), DomainError> {
+        let session_policy = if let Some(tenants) = &self.tenants {
+            tenants
+                .find_by_id(tenant_id)
+                .await?
+                .ok_or(DomainError::TenantNotFound)?
+                .settings
+                .session_policy
+        } else {
+            SessionPolicy::default()
+        };
+        self.confirm_totp_enrollment_with_policy(tenant_id, &session_policy, session_id, code)
+            .await
+    }
+
+    /// Confirms TOTP enrollment enforcing `tenant.settings.session_policy`.
+    pub async fn confirm_totp_enrollment_for_tenant(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        code: &str,
+    ) -> Result<(), DomainError> {
+        self.confirm_totp_enrollment_with_policy(
+            tenant.id,
+            &tenant.settings.session_policy,
+            session_id,
+            code,
+        )
+        .await
+    }
+
+    async fn confirm_totp_enrollment_with_policy(
+        &self,
+        tenant_id: TenantId,
+        session_policy: &SessionPolicy,
+        session_id: SessionId,
+        code: &str,
+    ) -> Result<(), DomainError> {
         let session = self
             .sessions
-            .find_active(tenant_id, session_id)
+            .touch_if_active(tenant_id, session_id, Utc::now(), session_policy)
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -406,11 +536,24 @@ impl MfaService {
             .await?
             .ok_or_else(|| DomainError::Validation("no pending TOTP enrollment".into()))?;
 
-        if !self
-            .totp
-            .verify_code(&enrollment.secret_base32, code)
+        let last_used_step = self
+            .mfa_repo
+            .get_totp_last_used_step(tenant_id, local_user_id)
             .await?
-        {
+            .or(enrollment.last_used_step);
+        let matched_step = self
+            .totp
+            .verify_code_at_step(&enrollment.secret_base32, code, last_used_step)
+            .await?;
+        let valid = match matched_step {
+            Some(step) => {
+                self.mfa_repo
+                    .record_totp_step(tenant_id, local_user_id, step)
+                    .await?
+            }
+            None => false,
+        };
+        if !valid {
             return Err(DomainError::Validation(
                 "invalid TOTP verification code".into(),
             ));
@@ -506,7 +649,23 @@ impl MfaService {
                         code: OAuthErrorCode::AccessDenied,
                         description: "TOTP not enrolled".into(),
                     })?;
-                self.totp.verify_code(&totp.secret_base32, code).await?
+                let last_used_step = self
+                    .mfa_repo
+                    .get_totp_last_used_step(tenant_id, pending.user_id)
+                    .await?
+                    .or(totp.last_used_step);
+                let matched_step = self
+                    .totp
+                    .verify_code_at_step(&totp.secret_base32, code, last_used_step)
+                    .await?;
+                match matched_step {
+                    Some(step) => {
+                        self.mfa_repo
+                            .record_totp_step(tenant_id, pending.user_id, step)
+                            .await?
+                    }
+                    None => false,
+                }
             }
             MfaMethod::EmailOtp => {
                 let code_hash = self.signer.sha256_hex(code.trim());
@@ -601,7 +760,12 @@ impl MfaService {
     ) -> Result<(Uuid, serde_json::Value), DomainError> {
         let session = self
             .sessions
-            .find_active(tenant.id, session_id)
+            .touch_if_active(
+                tenant.id,
+                session_id,
+                Utc::now(),
+                &tenant.settings.session_policy,
+            )
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -658,9 +822,69 @@ impl MfaService {
         label: String,
         response: serde_json::Value,
     ) -> Result<(), DomainError> {
+        let session_policy = if let Some(tenants) = &self.tenants {
+            tenants
+                .find_by_id(tenant_id)
+                .await?
+                .ok_or(DomainError::TenantNotFound)?
+                .settings
+                .session_policy
+        } else {
+            SessionPolicy::default()
+        };
+        self.finish_passkey_registration_with_policy(
+            tenant_id,
+            &session_policy,
+            session_id,
+            ceremony_id,
+            rp_id,
+            rp_origin,
+            label,
+            response,
+        )
+        .await
+    }
+
+    /// Finishes WebAuthn passkey registration enforcing `tenant.settings.session_policy`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_passkey_registration_for_tenant(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        ceremony_id: Uuid,
+        rp_id: &str,
+        rp_origin: &str,
+        label: String,
+        response: serde_json::Value,
+    ) -> Result<(), DomainError> {
+        self.finish_passkey_registration_with_policy(
+            tenant.id,
+            &tenant.settings.session_policy,
+            session_id,
+            ceremony_id,
+            rp_id,
+            rp_origin,
+            label,
+            response,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_passkey_registration_with_policy(
+        &self,
+        tenant_id: TenantId,
+        session_policy: &SessionPolicy,
+        session_id: SessionId,
+        ceremony_id: Uuid,
+        rp_id: &str,
+        rp_origin: &str,
+        label: String,
+        response: serde_json::Value,
+    ) -> Result<(), DomainError> {
         let session = self
             .sessions
-            .find_active(tenant_id, session_id)
+            .touch_if_active(tenant_id, session_id, Utc::now(), session_policy)
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -834,33 +1058,55 @@ impl MfaService {
         })?;
 
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
-        if let Err(err) = self
+        let stored_passkeys = self
+            .passkey_repo
+            .list_passkeys_for_user(tenant_id, user_id)
+            .await?;
+        let passkey_values = stored_passkeys
+            .into_iter()
+            .map(|p| p.passkey_json)
+            .collect();
+        let updated = match self
             .passkeys
-            .finish_authentication(rp_id, rp_origin, response, ceremony.state_json)
+            .finish_authentication_with_update(
+                rp_id,
+                rp_origin,
+                response,
+                ceremony.state_json,
+                passkey_values,
+            )
             .await
         {
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Failure,
-                tenant_ref.clone(),
-                Some(ActorRef::user(user_id)),
-                AuditDetails::MfaChallengeFailure {
-                    user_id,
-                    factor: MfaFactor::Passkey,
-                    reason_code: "invalid_assertion".into(),
-                },
-            ));
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Failure,
-                tenant_ref,
-                Some(ActorRef::user(user_id)),
-                AuditDetails::LoginFailure {
-                    user_id: Some(user_id),
-                    principal_hash: None,
-                    reason_code: "passkey_failed".into(),
-                    method: LoginMethod::Passkey,
-                },
-            ));
-            return Err(err);
+            Ok(updated) => updated,
+            Err(err) => {
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Failure,
+                    tenant_ref.clone(),
+                    Some(ActorRef::user(user_id)),
+                    AuditDetails::MfaChallengeFailure {
+                        user_id,
+                        factor: MfaFactor::Passkey,
+                        reason_code: "invalid_assertion".into(),
+                    },
+                ));
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Failure,
+                    tenant_ref,
+                    Some(ActorRef::user(user_id)),
+                    AuditDetails::LoginFailure {
+                        user_id: Some(user_id),
+                        principal_hash: None,
+                        reason_code: "passkey_failed".into(),
+                        method: LoginMethod::Passkey,
+                    },
+                ));
+                return Err(err);
+            }
+        };
+        if let Some((cred_id, updated_json)) = updated {
+            self.passkey_repo
+                .update_passkey_credential(tenant_id, user_id, &cred_id, updated_json)
+                .await?;
         }
 
         let user = self
@@ -938,5 +1184,814 @@ impl MfaService {
             },
         ));
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::tenant::TenantSettings;
+    use rciam_domain::models::token::DpopProofClaims;
+    use rciam_domain::models::user::{Group, User};
+    use rciam_domain::values::ids::{GroupId, KeyId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemTenants(Mutex<Vec<Tenant>>);
+    #[async_trait]
+    impl TenantRepository for MemTenants {
+        async fn find_by_id(&self, id: TenantId) -> Result<Option<Tenant>, DomainError> {
+            Ok(self.0.lock().unwrap().iter().find(|t| t.id == id).cloned())
+        }
+        async fn find_by_slug(&self, slug: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.slug == slug)
+                .cloned())
+        }
+        async fn find_by_issuer(&self, issuer: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.issuer == issuer)
+                .cloned())
+        }
+        async fn list_all(&self) -> Result<Vec<Tenant>, DomainError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn upsert(&self, tenant: &Tenant) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(tenant.clone());
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemUsers {
+        users: Mutex<Vec<User>>,
+    }
+    #[async_trait]
+    impl UserRepository for MemUsers {
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: UserId,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.id == id)
+                .cloned())
+        }
+        async fn find_by_email(
+            &self,
+            tenant_id: TenantId,
+            email: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && &u.email == email)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, user: &User) -> Result<(), DomainError> {
+            self.users.lock().unwrap().push(user.clone());
+            Ok(())
+        }
+        async fn update_user(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            new_hash: SecretString,
+        ) -> Result<(), DomainError> {
+            for u in self.users.lock().unwrap().iter_mut() {
+                if u.tenant_id == tenant_id && u.id == user_id {
+                    u.password_hash = Some(new_hash.clone());
+                }
+            }
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn count_group_members(
+            &self,
+            _: TenantId,
+        ) -> Result<HashMap<GroupId, usize>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _: TenantId,
+            _: GroupId,
+            _: &[UserId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemSessions(Mutex<Vec<Session>>);
+    #[async_trait]
+    impl SessionRepository for MemSessions {
+        async fn create(&self, session: &Session) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(session.clone());
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id && s.revoked_at.is_none())
+                .cloned())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id)
+                .cloned())
+        }
+        async fn list_active_for_tenant(&self, _: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find_active_by_upstream(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn touch_activity(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+            at: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            for s in self.0.lock().unwrap().iter_mut() {
+                if s.tenant_id == tenant_id && s.id == session_id {
+                    s.last_activity_at = at;
+                }
+            }
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(None)
+        }
+        async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemMfa {
+        totp: Mutex<Option<TotpEnrollment>>,
+        pending: Mutex<Vec<MfaPendingSession>>,
+        passkeys: Mutex<Vec<PasskeyCredential>>,
+        ceremonies: Mutex<Vec<WebAuthnCeremonyState>>,
+    }
+    #[async_trait]
+    impl MfaRepository for MemMfa {
+        async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError> {
+            *self.totp.lock().unwrap() = Some(enrollment.clone());
+            Ok(())
+        }
+        async fn find_totp_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Option<TotpEnrollment>, DomainError> {
+            Ok(self
+                .totp
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+                .cloned())
+        }
+        async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+            if let Some(t) = self.totp.lock().unwrap().as_mut().filter(|t| t.id == id) {
+                t.verified = true;
+            }
+            Ok(())
+        }
+        async fn get_totp_last_used_step(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Option<i64>, DomainError> {
+            Ok(self
+                .totp
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+                .and_then(|t| t.last_used_step))
+        }
+        async fn record_totp_step(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            step: i64,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.totp.lock().unwrap();
+            let Some(t) = guard
+                .as_mut()
+                .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
+            else {
+                return Ok(false);
+            };
+            if t.last_used_step.is_some_and(|prev| prev >= step) {
+                return Ok(false);
+            }
+            t.last_used_step = Some(step);
+            t.verified = true;
+            Ok(true)
+        }
+        async fn save_email_otp(&self, _: &EmailOtpChallenge) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_email_otp(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &str,
+        ) -> Result<Option<EmailOtpChallenge>, DomainError> {
+            Ok(None)
+        }
+        async fn save_pending_mfa(&self, pending: &MfaPendingSession) -> Result<(), DomainError> {
+            self.pending.lock().unwrap().push(pending.clone());
+            Ok(())
+        }
+        async fn consume_pending_mfa(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<Option<MfaPendingSession>, DomainError> {
+            let mut guard = self.pending.lock().unwrap();
+            if let Some(pos) = guard
+                .iter()
+                .position(|p| p.tenant_id == tenant_id && p.id == id)
+            {
+                return Ok(Some(guard.remove(pos)));
+            }
+            Ok(None)
+        }
+    }
+    #[async_trait]
+    impl PasskeyRepository for MemMfa {
+        async fn save_passkey(&self, cred: &PasskeyCredential) -> Result<(), DomainError> {
+            self.passkeys.lock().unwrap().push(cred.clone());
+            Ok(())
+        }
+        async fn list_passkeys_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Vec<PasskeyCredential>, DomainError> {
+            Ok(self
+                .passkeys
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.tenant_id == tenant_id && p.user_id == user_id)
+                .cloned()
+                .collect())
+        }
+        async fn find_user_by_credential_id(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<UserId>, DomainError> {
+            Ok(None)
+        }
+        async fn update_passkey_credential(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            credential_id: &str,
+            passkey_json: serde_json::Value,
+        ) -> Result<(), DomainError> {
+            for p in self.passkeys.lock().unwrap().iter_mut() {
+                if p.tenant_id == tenant_id
+                    && p.user_id == user_id
+                    && p.credential_id == credential_id
+                {
+                    p.passkey_json = passkey_json.clone();
+                }
+            }
+            Ok(())
+        }
+        async fn save_ceremony(&self, state: &WebAuthnCeremonyState) -> Result<(), DomainError> {
+            self.ceremonies.lock().unwrap().push(state.clone());
+            Ok(())
+        }
+        async fn consume_ceremony(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+            kind: &str,
+        ) -> Result<Option<WebAuthnCeremonyState>, DomainError> {
+            let mut guard = self.ceremonies.lock().unwrap();
+            if let Some(pos) = guard
+                .iter()
+                .position(|c| c.tenant_id == tenant_id && c.id == id && c.kind == kind)
+            {
+                return Ok(Some(guard.remove(pos)));
+            }
+            Ok(None)
+        }
+    }
+
+    struct StubTotp;
+    #[async_trait]
+    impl TotpProvider for StubTotp {
+        async fn generate_secret(
+            &self,
+            _: &str,
+            email: &str,
+        ) -> Result<(SecretString, String), DomainError> {
+            Ok((
+                SecretString::from("JBSWY3DPEHPK3PXP".to_owned()),
+                format!("otpauth://totp/{email}"),
+            ))
+        }
+        async fn verify_code(&self, _: &SecretString, code: &str) -> Result<bool, DomainError> {
+            Ok(code == "123456")
+        }
+    }
+
+    struct StubEmail;
+    #[async_trait]
+    impl EmailSender for StubEmail {
+        async fn send_otp(&self, _: &EmailAddress, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubPasskeys;
+    #[async_trait]
+    impl PasskeyProvider for StubPasskeys {
+        async fn start_registration(
+            &self,
+            _: &str,
+            _: &str,
+            _: UserId,
+            _: &str,
+            _: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((serde_json::json!({}), serde_json::json!({})))
+        }
+        async fn finish_registration(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+            _: serde_json::Value,
+        ) -> Result<(String, serde_json::Value), DomainError> {
+            Ok((String::new(), serde_json::json!({})))
+        }
+        async fn start_authentication(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<serde_json::Value>,
+        ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+            Ok((serde_json::json!({}), serde_json::json!({})))
+        }
+        async fn finish_authentication(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+            _: serde_json::Value,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn finish_authentication_with_update(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+            _: serde_json::Value,
+            _: Vec<serde_json::Value>,
+        ) -> Result<Option<(String, serde_json::Value)>, DomainError> {
+            Ok(Some((
+                "\"cred-1\"".into(),
+                serde_json::json!({"cred": {"counter": 99}}),
+            )))
+        }
+    }
+
+    struct StubSigner;
+    #[async_trait]
+    impl TokenSigner for StubSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            Ok(String::new())
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            Ok(vec![])
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unreachable!()
+        }
+        fn sha256_base64url(&self, v: &str) -> String {
+            v.into()
+        }
+        fn sha256_hex(&self, v: &str) -> String {
+            v.into()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            true
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(SecretString::from(secret.expose_secret().to_owned()))
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(secret.expose_secret() == hash.expose_secret())
+        }
+    }
+
+    fn make_tenant() -> Tenant {
+        let now = Utc::now();
+        let mut settings = TenantSettings::default();
+        settings.session_policy.inactivity_timeout_secs = Some(60);
+        Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn make_user(tenant_id: TenantId) -> User {
+        let now = Utc::now();
+        User {
+            id: UserId::new(),
+            tenant_id,
+            email: EmailAddress::parse("alice@acme.com").unwrap(),
+            email_verified: true,
+            display_name: Some("Alice".into()),
+            password_hash: Some(SecretString::from("OldPass123!".to_owned())),
+            attributes: serde_json::Map::new(),
+            tags: BTreeMap::new(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn change_password_enforces_password_policy_and_idle_session_timeout() {
+        let tenant = make_tenant();
+        let user = make_user(tenant.id);
+        let mut session = crate::session::new_session(&tenant, user.id, vec!["pwd".into()]);
+        let tenants = Arc::new(MemTenants(Mutex::new(vec![tenant.clone()])));
+        let users = Arc::new(MemUsers {
+            users: Mutex::new(vec![user.clone()]),
+        });
+        let sessions = Arc::new(MemSessions(Mutex::new(vec![session.clone()])));
+        let mfa_repo = Arc::new(MemMfa::default());
+        let svc = MfaService::new(
+            users.clone(),
+            sessions.clone(),
+            mfa_repo.clone(),
+            mfa_repo,
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+        )
+        .with_tenants(tenants);
+
+        // Weak password (no uppercase / no special char) is rejected
+        let weak_err = svc
+            .change_password(
+                tenant.id,
+                session.id,
+                &SecretString::from("OldPass123!".to_owned()),
+                &SecretString::from("weakpass123".to_owned()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(weak_err, DomainError::Validation(_)));
+
+        // Strong password succeeds when session is active
+        svc.change_password(
+            tenant.id,
+            session.id,
+            &SecretString::from("OldPass123!".to_owned()),
+            &SecretString::from("NewStr0ng!Pass".to_owned()),
+        )
+        .await
+        .unwrap();
+
+        // Idle-expired session is rejected
+        session.last_activity_at = Utc::now() - Duration::seconds(120);
+        *sessions.0.lock().unwrap() = vec![session.clone()];
+        let idle_err = svc
+            .change_password(
+                tenant.id,
+                session.id,
+                &SecretString::from("NewStr0ng!Pass".to_owned()),
+                &SecretString::from("AnotherStr0ng!Pass".to_owned()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            idle_err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn totp_confirm_and_challenge_reject_same_step_replay() {
+        let tenant = make_tenant();
+        let user = make_user(tenant.id);
+        let session = crate::session::new_session(&tenant, user.id, vec!["pwd".into()]);
+        let tenants = Arc::new(MemTenants(Mutex::new(vec![tenant.clone()])));
+        let users = Arc::new(MemUsers {
+            users: Mutex::new(vec![user.clone()]),
+        });
+        let sessions = Arc::new(MemSessions(Mutex::new(vec![session.clone()])));
+        let mfa_repo = Arc::new(MemMfa::default());
+        let svc = MfaService::new(
+            users,
+            sessions,
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+        )
+        .with_tenants(tenants);
+
+        let _ = svc
+            .start_totp_enrollment(&tenant, session.id)
+            .await
+            .unwrap();
+        svc.confirm_totp_enrollment(tenant.id, session.id, "123456")
+            .await
+            .unwrap();
+
+        // Completing an MFA challenge in the exact same 30s step must fail
+        let pending_id = Uuid::new_v4();
+        let now = Utc::now();
+        mfa_repo
+            .save_pending_mfa(&MfaPendingSession {
+                id: pending_id,
+                tenant_id: tenant.id,
+                user_id: user.id,
+                methods: vec![MfaMethod::Totp],
+                expires_at: now + Duration::minutes(5),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        let replay_err = svc
+            .complete_mfa_challenge(&tenant, pending_id, MfaMethod::Totp, "123456")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay_err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_passkey_login_updates_credential_sign_count() {
+        let tenant = make_tenant();
+        let user = make_user(tenant.id);
+        let now = Utc::now();
+        let ceremony_id = Uuid::new_v4();
+        let users = Arc::new(MemUsers {
+            users: Mutex::new(vec![user.clone()]),
+        });
+        let sessions = Arc::new(MemSessions::default());
+        let mfa_repo = Arc::new(MemMfa::default());
+        mfa_repo
+            .save_passkey(&PasskeyCredential {
+                id: Uuid::new_v4(),
+                tenant_id: tenant.id,
+                user_id: user.id,
+                credential_id: "\"cred-1\"".into(),
+                label: "Key".into(),
+                passkey_json: serde_json::json!({"cred": {"counter": 0}}),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        mfa_repo
+            .save_ceremony(&WebAuthnCeremonyState {
+                id: ceremony_id,
+                tenant_id: tenant.id,
+                user_id: Some(user.id),
+                kind: "auth".into(),
+                state_json: serde_json::json!({}),
+                expires_at: now + Duration::minutes(5),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let svc = MfaService::new(
+            users,
+            sessions,
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(StubTotp),
+            Arc::new(StubEmail),
+            Arc::new(StubPasskeys),
+            Arc::new(StubSigner),
+            Arc::new(StubHasher),
+        );
+        let session = svc
+            .finish_passkey_login(
+                &tenant,
+                ceremony_id,
+                "auth.acme.com",
+                "https://auth.acme.com",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.amr, vec!["hwk"]);
+        assert_eq!(
+            mfa_repo.passkeys.lock().unwrap()[0].passkey_json["cred"]["counter"],
+            99
+        );
     }
 }

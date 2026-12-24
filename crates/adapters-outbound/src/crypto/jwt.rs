@@ -532,16 +532,26 @@ fn validate_claims(claims: &serde_json::Value, v: &JwtValidation) -> Result<(), 
     }
 
     let now = Utc::now().timestamp();
-    if v.validate_exp
-        && let Some(exp) = obj.get("exp").and_then(serde_json::Value::as_i64)
-        && now > exp.saturating_add(DEFAULT_LEEWAY_SECS)
-    {
-        return Err("JWT has expired".into());
+    if let Some(exp_val) = obj.get("exp") {
+        let exp = exp_val
+            .as_i64()
+            .ok_or_else(|| "JWT 'exp' claim must be an integer".to_owned())?;
+        if v.validate_exp && now > exp.saturating_add(DEFAULT_LEEWAY_SECS) {
+            return Err("JWT has expired".into());
+        }
     }
-    if let Some(nbf) = obj.get("nbf").and_then(serde_json::Value::as_i64)
-        && now.saturating_add(DEFAULT_LEEWAY_SECS) < nbf
+    if let Some(nbf_val) = obj.get("nbf") {
+        let nbf = nbf_val
+            .as_i64()
+            .ok_or_else(|| "JWT 'nbf' claim must be an integer".to_owned())?;
+        if now.saturating_add(DEFAULT_LEEWAY_SECS) < nbf {
+            return Err("JWT is not yet valid (nbf)".into());
+        }
+    }
+    if let Some(iat_val) = obj.get("iat")
+        && iat_val.as_i64().is_none()
     {
-        return Err("JWT is not yet valid (nbf)".into());
+        return Err("JWT 'iat' claim must be an integer".to_owned());
     }
 
     if !v.expected_issuers.is_empty() {
@@ -858,4 +868,55 @@ where
         .map_err(|e| DomainError::Internal(format!("ML-KEM PKCS#8 PEM encode failed: {e}")))?
         .to_string();
     Ok((pub_bytes, pem))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_claims_rejects_non_integer_exp_nbf_and_iat() {
+        let mut validation = JwtValidation::new("EdDSA");
+        validation.validate_aud = false;
+        let future = Utc::now().timestamp() + 300;
+        let bad_values = vec![
+            serde_json::Value::Null,
+            serde_json::json!("9999999999"),
+            serde_json::json!(1_700_000_000.5),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([future]),
+        ];
+
+        for bad in &bad_values {
+            let err = validate_claims(&serde_json::json!({ "exp": bad }), &validation).unwrap_err();
+            assert!(
+                err.contains("'exp' claim must be an integer"),
+                "unexpected error for exp={bad}: {err}"
+            );
+
+            let err_nbf = validate_claims(
+                &serde_json::json!({ "exp": future, "nbf": bad }),
+                &validation,
+            )
+            .unwrap_err();
+            assert!(
+                err_nbf.contains("'nbf' claim must be an integer"),
+                "unexpected error for nbf={bad}: {err_nbf}"
+            );
+
+            let err_iat = validate_claims(
+                &serde_json::json!({ "exp": future, "iat": bad }),
+                &validation,
+            )
+            .unwrap_err();
+            assert!(
+                err_iat.contains("'iat' claim must be an integer"),
+                "unexpected error for iat={bad}: {err_iat}"
+            );
+        }
+
+        assert!(validate_claims(&serde_json::json!({ "exp": future }), &validation).is_ok());
+    }
 }

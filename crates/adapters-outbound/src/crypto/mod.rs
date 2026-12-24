@@ -383,6 +383,18 @@ impl TokenSigner for CryptoProvider {
         expected_client_id: &ClientId,
         expected_audiences: &[String],
     ) -> Result<(), DomainError> {
+        self.verify_private_key_jwt_claims(jwks, assertion, expected_client_id, expected_audiences)
+            .await
+            .map(|_| ())
+    }
+
+    async fn verify_private_key_jwt_claims(
+        &self,
+        jwks: &serde_json::Value,
+        assertion: &str,
+        expected_client_id: &ClientId,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
         let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidClient,
             description: format!("invalid client_assertion header: {e}"),
@@ -413,15 +425,22 @@ impl TokenSigner for CryptoProvider {
         validation.expected_issuers = vec![expected_client_id.as_str().to_owned()];
         validation.expected_audiences = expected_audiences.to_vec();
         validation.expected_sub = Some(expected_client_id.as_str().to_owned());
-        validation.required_spec_claims =
-            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
+        validation.required_spec_claims = vec![
+            "exp".into(),
+            "iss".into(),
+            "sub".into(),
+            "aud".into(),
+            "jti".into(),
+        ];
 
-        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: format!("client_assertion verification failed: {e}"),
-        })?;
+        let claims =
+            decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("client_assertion verification failed: {e}"),
+            })?;
 
-        Ok(())
+        validate_assertion_jti_and_lifetime(&claims, OAuthErrorCode::InvalidClient)?;
+        Ok(claims)
     }
 
     async fn verify_bearer_jwt(
@@ -462,33 +481,19 @@ impl TokenSigner for CryptoProvider {
         assertion: &str,
         expected_audience: &str,
     ) -> Result<serde_json::Value, DomainError> {
-        let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("invalid assertion header: {e}"),
-        })?;
+        self.verify_jwt_assertion_inner(jwks, assertion, expected_audience, &[], false)
+            .await
+    }
 
-        let jwk =
-            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "matching JWK not found for assertion".into(),
-            })?;
-
-        let decoding_key = self
-            .decoding_key_for_jwk(jwk)
-            .map_err(|e| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: format!("unsupported JWK: {e}"),
-            })?;
-
-        let mut validation = JwtValidation::new(header.alg);
-        validation.expected_audiences = vec![expected_audience.to_owned()];
-        validation.required_spec_claims =
-            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
-
-        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("JWT assertion verification failed: {e}"),
-        })
+    async fn verify_jwt_assertion_with_issuers(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        self.verify_jwt_assertion_inner(jwks, assertion, expected_audience, expected_issuers, true)
+            .await
     }
 
     async fn verify_software_statement(
@@ -517,7 +522,6 @@ impl TokenSigner for CryptoProvider {
         let mut validation = JwtValidation::new(header.alg);
         validation.validate_aud = false;
         validation.validate_exp = true;
-        validation.required_spec_claims.clear();
 
         decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidSoftwareStatement,
@@ -785,6 +789,117 @@ impl SecretHasher for CryptoProvider {
         })
         .await
         .map_err(|e| DomainError::Internal(format!("argon2 task join failed: {e}")))?
+    }
+}
+
+fn validate_assertion_jti_and_lifetime(
+    claims: &serde_json::Value,
+    error_code: OAuthErrorCode,
+) -> Result<(), DomainError> {
+    const MAX_LIFETIME_SECS: i64 = 300;
+    const SKEW_SECS: i64 = 60;
+
+    let jti_ok = claims
+        .get("jti")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !jti_ok {
+        return Err(DomainError::OAuth {
+            code: error_code,
+            description: "assertion missing non-empty jti claim".into(),
+        });
+    }
+
+    let now = Utc::now().timestamp();
+    let exp = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| DomainError::OAuth {
+            code: error_code,
+            description: "assertion missing integer exp claim".into(),
+        })?;
+    if exp > now.saturating_add(MAX_LIFETIME_SECS + SKEW_SECS) {
+        return Err(DomainError::OAuth {
+            code: error_code,
+            description: "assertion exp exceeds maximum lifetime of 300 seconds".into(),
+        });
+    }
+
+    if let Some(iat_val) = claims.get("iat") {
+        let iat = iat_val.as_i64().ok_or_else(|| DomainError::OAuth {
+            code: error_code,
+            description: "assertion iat claim must be an integer".into(),
+        })?;
+        if iat > now.saturating_add(SKEW_SECS) {
+            return Err(DomainError::OAuth {
+                code: error_code,
+                description: "assertion iat is in the future".into(),
+            });
+        }
+        if exp.saturating_sub(iat) > MAX_LIFETIME_SECS {
+            return Err(DomainError::OAuth {
+                code: error_code,
+                description: "assertion lifetime (exp - iat) exceeds 300 seconds".into(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+impl CryptoProvider {
+    async fn verify_jwt_assertion_inner(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+        strict: bool,
+    ) -> Result<serde_json::Value, DomainError> {
+        let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!("invalid assertion header: {e}"),
+        })?;
+
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "matching JWK not found for assertion".into(),
+            })?;
+
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("unsupported JWK: {e}"),
+            })?;
+
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = expected_issuers.to_vec();
+        validation.expected_audiences = vec![expected_audience.to_owned()];
+        validation.required_spec_claims = if strict {
+            vec![
+                "exp".into(),
+                "iss".into(),
+                "sub".into(),
+                "aud".into(),
+                "jti".into(),
+            ]
+        } else {
+            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()]
+        };
+
+        let claims =
+            decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("JWT assertion verification failed: {e}"),
+            })?;
+
+        if strict {
+            validate_assertion_jti_and_lifetime(&claims, OAuthErrorCode::InvalidGrant)?;
+        }
+
+        Ok(claims)
     }
 }
 
@@ -1099,6 +1214,127 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_software_statement_requires_and_enforces_exp() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("ssa-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = vec![key.public_jwk.clone()];
+        let now = Utc::now().timestamp();
+
+        let no_exp = crypto
+            .sign_jwt(&key, &serde_json::json!({ "client_name": "NoExp" }))
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_software_statement(&jwks, &no_exp)
+                .await
+                .is_err()
+        );
+
+        let expired = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({ "client_name": "Expired", "exp": now - 120 }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_software_statement(&jwks, &expired)
+                .await
+                .is_err()
+        );
+
+        let valid = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({ "client_name": "Valid", "exp": now + 120 }),
+            )
+            .await
+            .unwrap();
+        let claims = crypto
+            .verify_software_statement(&jwks, &valid)
+            .await
+            .unwrap();
+        assert_eq!(claims["client_name"], "Valid");
+    }
+
+    #[tokio::test]
+    async fn verify_private_key_jwt_enforces_jti_and_300s_max_lifetime() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("pkjwt-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = serde_json::json!({ "keys": [key.public_jwk] });
+        let client_id = ClientId::parse("svc-client").unwrap();
+        let aud = "https://auth.example.com/oauth/token".to_owned();
+        let now = Utc::now().timestamp();
+
+        let missing_jti = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": "svc-client",
+                    "sub": "svc-client",
+                    "aud": aud,
+                    "iat": now,
+                    "exp": now + 60,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_private_key_jwt_claims(
+                    &jwks,
+                    &missing_jti,
+                    &client_id,
+                    std::slice::from_ref(&aud)
+                )
+                .await
+                .is_err()
+        );
+
+        let too_long_exp = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": "svc-client",
+                    "sub": "svc-client",
+                    "aud": aud,
+                    "iat": now,
+                    "exp": now + 600,
+                    "jti": "jti-too-long",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_private_key_jwt_claims(
+                    &jwks,
+                    &too_long_exp,
+                    &client_id,
+                    std::slice::from_ref(&aud)
+                )
+                .await
+                .is_err()
         );
     }
 }

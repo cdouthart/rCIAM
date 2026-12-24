@@ -255,6 +255,19 @@ impl OidcFederationClient for HttpOidcFederationClient {
         code_verifier: Option<&str>,
         decrypt_keys: &[EncryptionKey],
     ) -> Result<FederatedIdentity, DomainError> {
+        self.exchange_code_with_nonce(cfg, code, redirect_uri, code_verifier, None, decrypt_keys)
+            .await
+    }
+
+    async fn exchange_code_with_nonce(
+        &self,
+        cfg: &OidcIdpConfig,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        expected_nonce: Option<&str>,
+        decrypt_keys: &[EncryptionKey],
+    ) -> Result<FederatedIdentity, DomainError> {
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".into()),
             ("code", code.to_owned()),
@@ -377,6 +390,38 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 code: OAuthErrorCode::AccessDenied,
                 description: "upstream id_token claims must be a JSON object".into(),
             })?;
+
+        if let Some(expected) = expected_nonce {
+            let actual = claims.get("nonce").and_then(|v| v.as_str());
+            if actual != Some(expected) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "upstream id_token missing or mismatched nonce".into(),
+                });
+            }
+        }
+
+        let multi_aud = claims
+            .get("aud")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.len() > 1);
+        if multi_aud || claims.contains_key("azp") {
+            let azp =
+                claims
+                    .get("azp")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "upstream id_token missing or invalid azp claim".into(),
+                    })?;
+            if azp != cfg.client_id {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "upstream id_token azp does not match client_id".into(),
+                });
+            }
+        }
+
         let subject = claims
             .get("sub")
             .and_then(|v| v.as_str())
@@ -1016,6 +1061,30 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 description: "logout_token must not contain nonce claim".into(),
             });
         }
+        let iat = claims
+            .get("iat")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing integer iat claim".into(),
+            })?;
+        let now = Utc::now().timestamp();
+        if iat < now.saturating_sub(300) || iat > now.saturating_add(60) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token iat is outside acceptable window".into(),
+            });
+        }
+        let jti = claims
+            .get("jti")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing non-empty jti claim".into(),
+            })?
+            .to_owned();
         let has_bcl_event = claims
             .get("events")
             .and_then(|v| v.as_object())
@@ -1047,10 +1116,7 @@ impl OidcFederationClient for HttpOidcFederationClient {
         Ok(OidcLogoutClaims {
             sub,
             sid,
-            jti: claims
-                .get("jti")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
+            jti: Some(jti),
         })
     }
 
@@ -3822,6 +3888,272 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_exchange_code_with_nonce_enforces_nonce_and_multi_aud_azp() {
+        use crate::crypto::CryptoProvider;
+        use rciam_domain::models::key::SigningAlgorithm;
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{KeyId, TenantId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let idp_key = crypto
+            .generate_signing_key(
+                tenant_id,
+                KeyId::parse("idp-nonce-1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks_body = serde_json::json!({ "keys": [idp_key.public_jwk] }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let now = Utc::now().timestamp();
+
+        let tok_bad_nonce = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": "rp-1",
+                    "nonce": "wrong-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+        let tok_multi_aud_bad_azp = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": ["rp-1", "other-aud"],
+                    "azp": "other-client",
+                    "nonce": "good-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+        let tok_good = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": ["rp-1", "other-aud"],
+                    "azp": "rp-1",
+                    "nonce": "good-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let tokens = [tok_bad_nonce, tok_multi_aud_bad_azp, tok_good];
+        let server = tokio::spawn(async move {
+            let mut idx = 0usize;
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /token") {
+                    let b = serde_json::json!({ "id_token": tokens[idx] }).to_string();
+                    idx += 1;
+                    b
+                } else {
+                    jwks_body.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = HttpOidcFederationClient::new();
+        let cfg = OidcIdpConfig {
+            issuer_url: issuer.clone(),
+            client_id: "rp-1".into(),
+            auth_method: OidcClientAuthMethod::ClientSecretPost,
+            client_secret: Some(secrecy::SecretString::from("sec".to_owned())),
+            private_key_pem: None,
+            private_key_kid: None,
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: false,
+            scopes: "openid".into(),
+        };
+
+        assert!(
+            client
+                .exchange_code_with_nonce(
+                    &cfg,
+                    "c1",
+                    "http://localhost/cb",
+                    None,
+                    Some("good-nonce"),
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .exchange_code_with_nonce(
+                    &cfg,
+                    "c2",
+                    "http://localhost/cb",
+                    None,
+                    Some("good-nonce"),
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        let ident = client
+            .exchange_code_with_nonce(
+                &cfg,
+                "c3",
+                "http://localhost/cb",
+                None,
+                Some("good-nonce"),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ident.subject, "u1");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_verify_logout_token_enforces_iat_window_no_nonce_and_jti() {
+        use crate::crypto::CryptoProvider;
+        use rciam_domain::models::key::SigningAlgorithm;
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{KeyId, TenantId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let idp_key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("idp-bcl-1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks_body = serde_json::json!({ "keys": [idp_key.public_jwk] }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwks_body.len(),
+                jwks_body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = HttpOidcFederationClient::new();
+        let cfg = OidcIdpConfig {
+            issuer_url: issuer.clone(),
+            client_id: "rp-1".into(),
+            auth_method: OidcClientAuthMethod::ClientSecretPost,
+            client_secret: None,
+            private_key_pem: None,
+            private_key_kid: None,
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: true,
+            scopes: "openid".into(),
+        };
+        let now = Utc::now().timestamp();
+        let events = serde_json::json!({
+            "http://schemas.openid.net/event/backchannel-logout": {}
+        });
+
+        let stale_iat = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now - 600, "jti": "j1",
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(client.verify_logout_token(&cfg, &stale_iat).await.is_err());
+
+        let with_nonce = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now, "jti": "j2",
+                    "nonce": "bad", "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(client.verify_logout_token(&cfg, &with_nonce).await.is_err());
+
+        let missing_jti = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now,
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .verify_logout_token(&cfg, &missing_jti)
+                .await
+                .is_err()
+        );
+
+        let valid = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now, "jti": "jti-ok",
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        let claims = client.verify_logout_token(&cfg, &valid).await.unwrap();
+        assert_eq!(claims.sid.as_deref(), Some("s1"));
+        assert_eq!(claims.jti.as_deref(), Some("jti-ok"));
+        server.await.unwrap();
     }
 }
 pub mod state;

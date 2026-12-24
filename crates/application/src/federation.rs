@@ -342,11 +342,12 @@ impl FederationService {
 
         let ident = match self
             .oidc_client
-            .exchange_code_with_keys(
+            .exchange_code_with_nonce(
                 &cfg,
                 code,
                 &callback,
                 auth_state.code_verifier.as_deref(),
+                auth_state.nonce.as_deref(),
                 &decrypt_keys,
             )
             .await
@@ -1174,6 +1175,31 @@ impl FederationService {
             .oidc_client
             .verify_logout_token(&cfg, logout_token)
             .await?;
+        let jti = claims
+            .jti
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing non-empty jti claim".into(),
+            })?;
+        if let Some(tokens) = &self.tokens {
+            let fresh = tokens
+                .consume_assertion_jti(
+                    tenant.id,
+                    &format!("oidc_bclogout:{}", idp.slug),
+                    jti,
+                    Utc::now() + Duration::minutes(10),
+                )
+                .await?;
+            if !fresh {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "logout_token jti replay detected".into(),
+                });
+            }
+        }
         let revoked = self
             .revoke_upstream_sessions(
                 tenant.id,
@@ -2509,5 +2535,536 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("<saml:AttributeStatement>"))
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_callback_passes_nonce_and_backchannel_logout_rejects_jti_replay() {
+        use async_trait::async_trait;
+        use chrono::DateTime;
+        use rciam_domain::models::auth_context::{AuthContext, ResolvedExternalApi};
+        use rciam_domain::models::federation::{OidcLogoutClaims, SamlIdpConfig};
+        use rciam_domain::models::key::EncryptionKey;
+        use rciam_domain::models::tenant::{SessionPolicy, TenantSettings};
+        use rciam_domain::models::token::{
+            AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
+        };
+        use rciam_domain::models::user::Group;
+        use rciam_domain::ports::scripting::ScriptEngine;
+        use rciam_domain::values::ids::GroupId;
+        use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+        use secrecy::SecretString;
+        use std::sync::Mutex;
+
+        struct MemFedRepo {
+            idp: IdentityProvider,
+            states: Mutex<Vec<FederationAuthState>>,
+        }
+        #[async_trait]
+        impl FederationRepository for MemFedRepo {
+            async fn find_idp_by_slug(
+                &self,
+                _: TenantId,
+                slug: &str,
+            ) -> Result<Option<IdentityProvider>, DomainError> {
+                Ok((self.idp.slug == slug).then(|| self.idp.clone()))
+            }
+            async fn list_idps(&self, _: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+                Ok(vec![self.idp.clone()])
+            }
+            async fn upsert_idp(&self, _: &IdentityProvider) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
+                self.states.lock().unwrap().push(state.clone());
+                Ok(())
+            }
+            async fn consume_state(
+                &self,
+                _: TenantId,
+                state: &str,
+            ) -> Result<Option<FederationAuthState>, DomainError> {
+                let mut guard = self.states.lock().unwrap();
+                if let Some(pos) = guard.iter().position(|s| s.state == state) {
+                    return Ok(Some(guard.remove(pos)));
+                }
+                Ok(None)
+            }
+            async fn save_dry_run(&self, _: &FederationDryRunSession) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn find_dry_run(
+                &self,
+                _: TenantId,
+                _: Uuid,
+            ) -> Result<Option<FederationDryRunSession>, DomainError> {
+                Ok(None)
+            }
+            async fn complete_dry_run(
+                &self,
+                _: TenantId,
+                _: Uuid,
+                _: FederationDryRunStatus,
+                _: &FederationDryRunResult,
+                _: DateTime<Utc>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct StubUsers;
+        #[async_trait]
+        impl UserRepository for StubUsers {
+            async fn find_by_id(
+                &self,
+                _: TenantId,
+                _: UserId,
+            ) -> Result<Option<User>, DomainError> {
+                Ok(None)
+            }
+            async fn find_by_email(
+                &self,
+                _: TenantId,
+                _: &EmailAddress,
+            ) -> Result<Option<User>, DomainError> {
+                Ok(None)
+            }
+            async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+                Ok(vec![])
+            }
+            async fn upsert(&self, _: &User) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn update_user(&self, _: &User) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn update_password(
+                &self,
+                _: TenantId,
+                _: UserId,
+                _: SecretString,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn list_groups_for_user(
+                &self,
+                _: TenantId,
+                _: UserId,
+            ) -> Result<Vec<Group>, DomainError> {
+                Ok(vec![])
+            }
+            async fn list_groups_for_users(
+                &self,
+                _: TenantId,
+                _: &[UserId],
+            ) -> Result<std::collections::HashMap<UserId, Vec<Group>>, DomainError> {
+                Ok(Default::default())
+            }
+            async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+                Ok(vec![])
+            }
+            async fn count_group_members(
+                &self,
+                _: TenantId,
+            ) -> Result<std::collections::HashMap<GroupId, usize>, DomainError> {
+                Ok(Default::default())
+            }
+            async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn set_user_groups(
+                &self,
+                _: TenantId,
+                _: UserId,
+                _: &[GroupId],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn set_group_members(
+                &self,
+                _: TenantId,
+                _: GroupId,
+                _: &[UserId],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct StubSessions;
+        #[async_trait]
+        impl SessionRepository for StubSessions {
+            async fn create(&self, _: &Session) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn find_active(
+                &self,
+                _: TenantId,
+                _: SessionId,
+            ) -> Result<Option<Session>, DomainError> {
+                Ok(None)
+            }
+            async fn find_by_id(
+                &self,
+                _: TenantId,
+                _: SessionId,
+            ) -> Result<Option<Session>, DomainError> {
+                Ok(None)
+            }
+            async fn list_active_for_tenant(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<Session>, DomainError> {
+                Ok(vec![])
+            }
+            async fn find_active_by_upstream(
+                &self,
+                _: TenantId,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<Vec<Session>, DomainError> {
+                Ok(vec![])
+            }
+            async fn touch_activity(
+                &self,
+                _: TenantId,
+                _: SessionId,
+                _: DateTime<Utc>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn extend(
+                &self,
+                _: TenantId,
+                _: SessionId,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> Result<Option<Session>, DomainError> {
+                Ok(None)
+            }
+            async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct StubOidc {
+            seen_nonce: Mutex<Option<String>>,
+            return_nonce: String,
+        }
+        #[async_trait]
+        impl OidcFederationClient for StubOidc {
+            async fn exchange_code(
+                &self,
+                _: &OidcIdpConfig,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<FederatedIdentity, DomainError> {
+                unreachable!()
+            }
+            async fn exchange_code_with_nonce(
+                &self,
+                _: &OidcIdpConfig,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                expected_nonce: Option<&str>,
+                _: &[EncryptionKey],
+            ) -> Result<FederatedIdentity, DomainError> {
+                *self.seen_nonce.lock().unwrap() = expected_nonce.map(str::to_owned);
+                if expected_nonce != Some(self.return_nonce.as_str()) {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "nonce mismatch".into(),
+                    });
+                }
+                Ok(FederatedIdentity {
+                    subject: "fed-u1".into(),
+                    email: Some(EmailAddress::parse("fed@example.com").unwrap()),
+                    email_verified: true,
+                    display_name: Some("Fed".into()),
+                    session_index: Some("up-sid".into()),
+                    raw_id_token: None,
+                    raw_claims: serde_json::Map::new(),
+                })
+            }
+            async fn verify_logout_token(
+                &self,
+                _: &OidcIdpConfig,
+                logout_token: &str,
+            ) -> Result<OidcLogoutClaims, DomainError> {
+                Ok(OidcLogoutClaims {
+                    sub: Some("fed-u1".into()),
+                    sid: Some("up-sid".into()),
+                    jti: (!logout_token.is_empty()).then(|| logout_token.to_owned()),
+                })
+            }
+        }
+
+        struct StubSaml;
+        #[async_trait]
+        impl SamlFederationClient for StubSaml {
+            fn build_authn_request_url(
+                &self,
+                _: &str,
+                _: &str,
+                _: &SamlIdpConfig,
+                _: &str,
+            ) -> Result<String, DomainError> {
+                unreachable!()
+            }
+            async fn parse_saml_response(
+                &self,
+                _: &str,
+                _: &SamlIdpConfig,
+            ) -> Result<FederatedIdentity, DomainError> {
+                unreachable!()
+            }
+        }
+
+        struct StubScript;
+        #[async_trait]
+        impl ScriptEngine for StubScript {
+            async fn run_hook(
+                &self,
+                _: HookStage,
+                _: &str,
+                ctx: AuthContext,
+                _: &[ResolvedExternalApi],
+            ) -> Result<AuthContext, DomainError> {
+                Ok(ctx)
+            }
+        }
+
+        struct MemTokens(Mutex<Vec<String>>);
+        #[async_trait]
+        impl TokenRepository for MemTokens {
+            async fn save_auth_code(&self, _: &AuthorizationCode) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn consume_auth_code(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<AuthorizationCode>, DomainError> {
+                Ok(None)
+            }
+            async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn find_refresh_token_by_hash(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+                Ok(None)
+            }
+            async fn consume_refresh_token(
+                &self,
+                _: TenantId,
+                _: Uuid,
+                _: DateTime<Utc>,
+            ) -> Result<bool, DomainError> {
+                Ok(false)
+            }
+            async fn revoke_refresh_token_family(
+                &self,
+                _: TenantId,
+                _: Uuid,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn revoke_refresh_token_by_hash(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn revoke_refresh_token_families_by_session(
+                &self,
+                _: TenantId,
+                _: SessionId,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn revoke_refresh_token_families_by_user(
+                &self,
+                _: TenantId,
+                _: UserId,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn find_device_code_by_hash(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+                Ok(None)
+            }
+            async fn find_device_code_by_user_code(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+                Ok(None)
+            }
+            async fn consume_approved_device_code(
+                &self,
+                _: TenantId,
+                _: &str,
+                _: DateTime<Utc>,
+            ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+                Ok(None)
+            }
+            async fn update_device_code_poll(
+                &self,
+                _: Uuid,
+                _: DateTime<Utc>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn authorize_device_code(
+                &self,
+                _: TenantId,
+                _: &str,
+                _: Option<UserId>,
+                _: Option<SessionId>,
+                _: bool,
+            ) -> Result<bool, DomainError> {
+                Ok(false)
+            }
+            async fn consume_dpop_jti(
+                &self,
+                _: TenantId,
+                _: &str,
+                _: DateTime<Utc>,
+            ) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+            async fn consume_assertion_jti(
+                &self,
+                _: TenantId,
+                scope_key: &str,
+                jti: &str,
+                _: DateTime<Utc>,
+            ) -> Result<bool, DomainError> {
+                let mut guard = self.0.lock().unwrap();
+                let entry = format!("{scope_key}:{jti}");
+                if guard.contains(&entry) {
+                    return Ok(false);
+                }
+                guard.push(entry);
+                Ok(true)
+            }
+            async fn save_par(&self, _: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn find_active_par(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+                Ok(None)
+            }
+            async fn consume_par(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+                Ok(None)
+            }
+        }
+
+        let now = Utc::now();
+        let idp = sample_oidc_idp("openid profile email", true, true);
+        let tenant = Tenant {
+            id: idp.tenant_id,
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings: TenantSettings {
+                session_policy: SessionPolicy::default(),
+                ..TenantSettings::default()
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        let repo = Arc::new(MemFedRepo {
+            idp: idp.clone(),
+            states: Mutex::new(vec![FederationAuthState {
+                state: "st-nonce".into(),
+                tenant_id: tenant.id,
+                idp_slug: idp.slug.clone(),
+                nonce: Some("expected-nonce-1".into()),
+                code_verifier: None,
+                return_to: None,
+                flow_session_id: None,
+                dry_run_id: None,
+                expires_at: now + Duration::minutes(10),
+                created_at: now,
+            }]),
+        });
+        let oidc = Arc::new(StubOidc {
+            seen_nonce: Mutex::new(None),
+            return_nonce: "other-nonce".into(),
+        });
+        let service = FederationService::new(
+            repo,
+            Arc::new(StubUsers),
+            Arc::new(StubSessions),
+            oidc.clone(),
+            Arc::new(StubSaml),
+            HookPipeline::new(Arc::new(StubScript)),
+        )
+        .with_tokens(Arc::new(MemTokens(Mutex::new(Vec::new()))));
+
+        // 1. handle_oidc_callback forwards auth_state.nonce and rejects mismatch
+        let err = service
+            .handle_oidc_callback(
+                &tenant,
+                &idp.slug,
+                OidcCallbackInput {
+                    code: Some("code-1".into()),
+                    state: Some("st-nonce".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            }
+        ));
+        assert_eq!(
+            oidc.seen_nonce.lock().unwrap().as_deref(),
+            Some("expected-nonce-1")
+        );
+
+        // 2. handle_oidc_backchannel_logout accepts jti once and rejects replay
+        service
+            .handle_oidc_backchannel_logout(&tenant, &idp.slug, "bcl-jti-1")
+            .await
+            .unwrap();
+        let replay = service
+            .handle_oidc_backchannel_logout(&tenant, &idp.slug, "bcl-jti-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                ..
+            }
+        ));
     }
 }

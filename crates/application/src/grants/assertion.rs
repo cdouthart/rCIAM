@@ -3,14 +3,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::federation::FederationProtocol;
 use rciam_domain::ports::crypto::TokenSigner;
 use rciam_domain::ports::federation::{SamlAssertionVerifier, TrustedSamlCertificate};
-use rciam_domain::ports::repositories::FederationRepository;
+use rciam_domain::ports::repositories::{FederationRepository, TokenRepository};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
 use crate::grants::{
@@ -23,12 +23,23 @@ use crate::keys::KeyManagerService;
 pub struct JwtBearerGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
+    tokens: Option<Arc<dyn TokenRepository>>,
 }
 
 impl JwtBearerGrantHandler {
     #[must_use]
     pub fn new(keys: KeyManagerService, signer: Arc<dyn TokenSigner>) -> Self {
-        Self { keys, signer }
+        Self {
+            keys,
+            signer,
+            tokens: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
+        self.tokens = Some(tokens);
+        self
     }
 }
 
@@ -43,22 +54,111 @@ impl GrantHandler for JwtBearerGrantHandler {
             code: OAuthErrorCode::InvalidRequest,
             description: "assertion is required".into(),
         })?;
+        let expected_audience = ctx.tenant.issuer.endpoint("/oauth/token");
 
-        let mut jwks = self.keys.jwks_document(ctx.tenant.id).await?.keys;
-        if let Some(client_jwks) = &ctx.client.jwks
-            && let Some(arr) = client_jwks.get("keys").and_then(|v| v.as_array())
-        {
-            jwks.extend(arr.iter().cloned());
+        let client_keys: Vec<serde_json::Value> = ctx
+            .client
+            .jwks
+            .as_ref()
+            .and_then(|j| j.get("keys"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let claims = if !client_keys.is_empty() {
+            let client_issuers = vec![ctx.client.id.as_str().to_owned()];
+            match self
+                .signer
+                .verify_jwt_assertion_with_issuers(
+                    &client_keys,
+                    assertion,
+                    &expected_audience,
+                    &client_issuers,
+                )
+                .await
+            {
+                Ok(claims) => claims,
+                Err(client_err) => {
+                    let tenant_keys = self.keys.jwks_document(ctx.tenant.id).await?.keys;
+                    if tenant_keys.is_empty() {
+                        return Err(client_err);
+                    }
+                    let tenant_issuers = vec![ctx.tenant.issuer.as_str().to_owned()];
+                    self.signer
+                        .verify_jwt_assertion_with_issuers(
+                            &tenant_keys,
+                            assertion,
+                            &expected_audience,
+                            &tenant_issuers,
+                        )
+                        .await?
+                }
+            }
+        } else {
+            let tenant_keys = self.keys.jwks_document(ctx.tenant.id).await?.keys;
+            let tenant_issuers = vec![ctx.tenant.issuer.as_str().to_owned()];
+            self.signer
+                .verify_jwt_assertion_with_issuers(
+                    &tenant_keys,
+                    assertion,
+                    &expected_audience,
+                    &tenant_issuers,
+                )
+                .await?
+        };
+
+        let jti = claims
+            .get("jti")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "assertion missing non-empty jti claim".into(),
+            })?
+            .to_owned();
+
+        let now_ts = Utc::now().timestamp();
+        let exp_ts = claims
+            .get("exp")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "assertion missing integer exp claim".into(),
+            })?;
+        if exp_ts > now_ts.saturating_add(360) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "assertion exp exceeds maximum lifetime of 300 seconds".into(),
+            });
+        }
+        if let Some(iat_val) = claims.get("iat") {
+            let iat_ts = iat_val.as_i64().ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "assertion iat claim must be an integer".into(),
+            })?;
+            if iat_ts > now_ts.saturating_add(60) || exp_ts.saturating_sub(iat_ts) > 300 {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "assertion iat/lifetime is invalid or exceeds 300 seconds".into(),
+                });
+            }
         }
 
-        let claims = self
-            .signer
-            .verify_jwt_assertion(
-                &jwks,
-                assertion,
-                &ctx.tenant.issuer.endpoint("/oauth/token"),
-            )
-            .await?;
+        if let Some(tokens) = &self.tokens {
+            let expires_at = DateTime::from_timestamp(exp_ts.saturating_add(60), 0)
+                .unwrap_or_else(|| Utc::now() + Duration::seconds(360));
+            let scope_key = format!("jwt_bearer:{}", ctx.client.id.as_str());
+            let fresh = tokens
+                .consume_assertion_jti(ctx.tenant.id, &scope_key, &jti, expires_at)
+                .await?;
+            if !fresh {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "JWT assertion jti replay detected".into(),
+                });
+            }
+        }
 
         let sub = claims
             .get("sub")
@@ -644,5 +744,434 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct KeysetAwareSigner {
+        client_kid: String,
+        tenant_kid: String,
+        iat_offset: i64,
+        exp_offset: i64,
+    }
+
+    #[async_trait]
+    impl TokenSigner for KeysetAwareSigner {
+        async fn generate_signing_key(
+            &self,
+            tenant_id: TenantId,
+            key_id: KeyId,
+            algorithm: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            StubSigner
+                .generate_signing_key(tenant_id, key_id, algorithm)
+                .await
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            key: &SigningKey,
+            claims: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            StubSigner.sign_jwt(key, claims).await
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion_with_issuers(
+            &self,
+            jwks: &[serde_json::Value],
+            assertion: &str,
+            _expected_audience: &str,
+            expected_issuers: &[String],
+        ) -> Result<serde_json::Value, DomainError> {
+            // Format: "<kid>|<iss>|<jti>"
+            let mut parts = assertion.split('|');
+            let kid = parts.next().unwrap_or("");
+            let iss = parts.next().unwrap_or("");
+            let jti = parts.next().unwrap_or("");
+            let has_key = jwks
+                .iter()
+                .any(|j| j.get("kid").and_then(|v| v.as_str()) == Some(kid));
+            if !has_key || !expected_issuers.iter().any(|e| e == iss) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "keyset/issuer mismatch".into(),
+                });
+            }
+            let _ = (&self.client_kid, &self.tenant_kid);
+            let now = Utc::now().timestamp();
+            Ok(serde_json::json!({
+                "iss": iss,
+                "sub": "alice",
+                "jti": jti,
+                "iat": now + self.iat_offset,
+                "exp": now + self.exp_offset,
+            }))
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unreachable!()
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            input.to_owned()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            String::new()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            false
+        }
+    }
+
+    struct InMemoryAssertionTokens {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl rciam_domain::ports::repositories::TokenRepository for InMemoryAssertionTokens {
+        async fn save_auth_code(
+            &self,
+            _: &rciam_domain::models::token::AuthorizationCode,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(
+            &self,
+            _: &rciam_domain::models::token::RefreshTokenRecord,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_refresh_token(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            _: rciam_domain::values::ids::SessionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: rciam_domain::values::ids::UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_device_code(
+            &self,
+            _: &rciam_domain::models::token::DeviceCodeRecord,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<Option<rciam_domain::models::token::DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<rciam_domain::values::ids::UserId>,
+            _: Option<rciam_domain::values::ids::SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn consume_assertion_jti(
+            &self,
+            _: TenantId,
+            scope_key: &str,
+            jti: &str,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.seen.lock().unwrap();
+            let k = format!("{scope_key}:{jti}");
+            if guard.contains(&k) {
+                return Ok(false);
+            }
+            guard.push(k);
+            Ok(true)
+        }
+        async fn save_par(
+            &self,
+            _: &rciam_domain::models::token::PushedAuthorizationRequest,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::PushedAuthorizationRequest>, DomainError>
+        {
+            Ok(None)
+        }
+        async fn consume_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::token::PushedAuthorizationRequest>, DomainError>
+        {
+            Ok(None)
+        }
+    }
+
+    struct OneKeyRepo(SigningKey);
+    #[async_trait]
+    impl KeyRepository for OneKeyRepo {
+        async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(Some(self.0.clone()))
+        }
+        async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn jwt_bearer_isolates_keyset_issuers_and_blocks_jti_replay() {
+        let mut base_ctx = sample_ctx(
+            Some(serde_json::json!({ "keys": [{ "kid": "client-k1" }] })),
+            "",
+        );
+        let tenant_key = SigningKey {
+            id: KeyId::parse("tenant-k1").unwrap(),
+            tenant_id: base_ctx.tenant.id,
+            algorithm: SigningAlgorithm::EdDSA,
+            status: KeyStatus::Active,
+            public_jwk: serde_json::json!({ "kid": "tenant-k1" }),
+            private_pkcs8_pem: secrecy::SecretString::from("pem"),
+            created_at: Utc::now(),
+            retires_at: None,
+        };
+        let signer: Arc<dyn TokenSigner> = Arc::new(KeysetAwareSigner {
+            client_kid: "client-k1".into(),
+            tenant_kid: "tenant-k1".into(),
+            iat_offset: 0,
+            exp_offset: 120,
+        });
+        let keys = KeyManagerService::new(Arc::new(OneKeyRepo(tenant_key)), signer.clone());
+        let tokens = Arc::new(InMemoryAssertionTokens {
+            seen: Mutex::new(Vec::new()),
+        });
+        let handler = JwtBearerGrantHandler::new(keys.clone(), signer).with_tokens(tokens.clone());
+
+        // Cross-keyset issuer spoofing: client key asserting tenant issuer must fail
+        base_ctx.assertion = Some(format!(
+            "client-k1|{}|jti-spoof",
+            base_ctx.tenant.issuer.as_str()
+        ));
+        assert!(handler.handle(base_ctx.clone()).await.is_err());
+
+        // Tenant key asserting client_id issuer must fail
+        base_ctx.assertion = Some("tenant-k1|c1|jti-spoof2".into());
+        assert!(handler.handle(base_ctx.clone()).await.is_err());
+
+        // Client key asserting client_id succeeds once, then replay is rejected
+        base_ctx.assertion = Some("client-k1|c1|jti-good-1".into());
+        let resp = handler.handle(base_ctx.clone()).await.unwrap();
+        assert_eq!(resp.access_token, "tok:alice");
+        assert!(handler.handle(base_ctx.clone()).await.is_err());
+
+        // Tenant key asserting tenant.issuer succeeds
+        base_ctx.assertion = Some(format!(
+            "tenant-k1|{}|jti-good-2",
+            base_ctx.tenant.issuer.as_str()
+        ));
+        let resp2 = handler.handle(base_ctx).await.unwrap();
+        assert_eq!(resp2.access_token, "tok:alice");
+
+        // Excessive lifetime (>300s) rejected
+        let long_signer: Arc<dyn TokenSigner> = Arc::new(KeysetAwareSigner {
+            client_kid: "client-k1".into(),
+            tenant_kid: "tenant-k1".into(),
+            iat_offset: 0,
+            exp_offset: 500,
+        });
+        let long_handler = JwtBearerGrantHandler::new(keys, long_signer).with_tokens(tokens);
+        let mut long_ctx = sample_ctx(
+            Some(serde_json::json!({ "keys": [{ "kid": "client-k1" }] })),
+            "",
+        );
+        long_ctx.assertion = Some("client-k1|c1|jti-long".into());
+        assert!(long_handler.handle(long_ctx).await.is_err());
     }
 }

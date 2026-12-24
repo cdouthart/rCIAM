@@ -113,6 +113,7 @@ pub struct AuthService {
     hooks: HookPipeline,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
+    dpop_nonce_secret: [u8; 32],
 }
 
 impl AuthService {
@@ -143,7 +144,14 @@ impl AuthService {
             hooks,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
+            dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
+    }
+
+    #[must_use]
+    pub fn with_dpop_nonce_secret(mut self, secret: [u8; 32]) -> Self {
+        self.dpop_nonce_secret = secret;
+        self
     }
 
     #[must_use]
@@ -375,7 +383,7 @@ impl AuthService {
             tenant.issuer.endpoint("/oauth/token"),
             tenant.issuer.as_str().to_owned(),
         ];
-        crate::client_auth::authenticate_client_with_audit(
+        crate::client_auth::authenticate_client_with_replay(
             &client,
             input.client_secret.as_ref(),
             input.client_assertion_type.as_deref(),
@@ -385,6 +393,7 @@ impl AuthService {
             self.signer.as_ref(),
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
             self.audit.as_ref(),
+            Some(self.tokens.as_ref()),
         )
         .await?;
 
@@ -1041,6 +1050,8 @@ impl AuthService {
 
         crate::grants::verify_dpop_resource_binding(
             self.signer.as_ref(),
+            Some(self.tokens.as_ref()),
+            Some(&self.dpop_nonce_secret),
             tenant,
             &claims,
             auth_scheme,

@@ -102,6 +102,7 @@ pub struct AdminService {
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
     pub(crate) audit: Arc<dyn AuditPublisher>,
     discovery_cache: TtlCache<(TenantId, DateTime<Utc>), DiscoveryDocument>,
+    dpop_nonce_secret: [u8; 32],
 }
 
 impl AdminService {
@@ -143,7 +144,20 @@ impl AdminService {
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
             discovery_cache: TtlCache::new(StdDuration::from_secs(30), 1024),
+            dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dpop_nonce_secret(mut self, secret: [u8; 32]) -> Self {
+        self.dpop_nonce_secret = secret;
+        self
     }
 
     #[must_use]
@@ -576,6 +590,8 @@ impl AdminService {
 
         crate::grants::verify_dpop_resource_binding(
             self.signer.as_ref(),
+            self.tokens.as_deref(),
+            Some(&self.dpop_nonce_secret),
             tenant,
             &claims,
             auth_scheme,

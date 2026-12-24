@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use secrecy::ExposeSecret;
+use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -8,10 +8,12 @@ use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
-    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcIdpConfig, SamlIdpConfig,
+    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
+    OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::ports::repositories::FederationRepository;
 use rciam_domain::values::ids::TenantId;
+use secrecy::ExposeSecret;
 
 #[derive(Debug, FromRow)]
 struct IdpRow {
@@ -171,6 +173,42 @@ fn db_err(e: sqlx::Error) -> DomainError {
     DomainError::Internal(format!("database error: {e}"))
 }
 
+#[derive(Debug, Serialize)]
+struct PersistedOidcIdpConfig<'a> {
+    issuer_url: &'a str,
+    client_id: &'a str,
+    auth_method: OidcClientAuthMethod,
+    client_secret: Option<&'a str>,
+    private_key_pem: Option<&'a str>,
+    private_key_kid: Option<&'a str>,
+    authorization_endpoint: &'a str,
+    token_endpoint: &'a str,
+    jwks_uri: &'a str,
+    end_session_endpoint: Option<&'a str>,
+    frontchannel_logout_supported: bool,
+    backchannel_logout_supported: bool,
+    scopes: &'a str,
+}
+
+fn serialize_oidc_config(o: &OidcIdpConfig) -> Result<serde_json::Value, DomainError> {
+    serde_json::to_value(PersistedOidcIdpConfig {
+        issuer_url: &o.issuer_url,
+        client_id: &o.client_id,
+        auth_method: o.auth_method,
+        client_secret: o.client_secret.as_ref().map(ExposeSecret::expose_secret),
+        private_key_pem: o.private_key_pem.as_ref().map(ExposeSecret::expose_secret),
+        private_key_kid: o.private_key_kid.as_deref(),
+        authorization_endpoint: &o.authorization_endpoint,
+        token_endpoint: &o.token_endpoint,
+        jwks_uri: &o.jwks_uri,
+        end_session_endpoint: o.end_session_endpoint.as_deref(),
+        frontchannel_logout_supported: o.frontchannel_logout_supported,
+        backchannel_logout_supported: o.backchannel_logout_supported,
+        scopes: &o.scopes,
+    })
+    .map_err(|e| DomainError::Internal(format!("serialize OIDC config: {e}")))
+}
+
 #[async_trait]
 impl FederationRepository for PostgresFederationRepository {
     async fn find_idp_by_slug(
@@ -210,21 +248,7 @@ impl FederationRepository for PostgresFederationRepository {
                 let Some(o) = &idp.oidc else {
                     return Err(DomainError::Validation("missing oidc config".into()));
                 };
-                (
-                    "oidc",
-                    serde_json::json!({
-                        "issuer_url": o.issuer_url,
-                        "client_id": o.client_id,
-                        "auth_method": o.auth_method,
-                        "client_secret": o.client_secret.as_ref().map(ExposeSecret::expose_secret),
-                        "private_key_pem": o.private_key_pem.as_ref().map(ExposeSecret::expose_secret),
-                        "private_key_kid": o.private_key_kid,
-                        "authorization_endpoint": o.authorization_endpoint,
-                        "token_endpoint": o.token_endpoint,
-                        "jwks_uri": o.jwks_uri,
-                        "scopes": o.scopes,
-                    }),
-                )
+                ("oidc", serialize_oidc_config(o)?)
             }
             FederationProtocol::Saml2 => (
                 "saml2",
@@ -391,5 +415,56 @@ impl FederationRepository for PostgresFederationRepository {
         .map_err(db_err)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+
+    #[test]
+    fn oidc_config_persistence_round_trip_preserves_logout_fields_and_secrets() {
+        let cfg = OidcIdpConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "rciam-rp".into(),
+            auth_method: OidcClientAuthMethod::PrivateKeyJwt,
+            client_secret: Some(SecretString::from("super-secret".to_owned())),
+            private_key_pem: Some(SecretString::from("pem-data".to_owned())),
+            private_key_kid: Some("kid-1".into()),
+            authorization_endpoint: "https://idp.example.com/authorize".into(),
+            token_endpoint: "https://idp.example.com/token".into(),
+            jwks_uri: "https://idp.example.com/jwks".into(),
+            end_session_endpoint: Some("https://idp.example.com/logout".into()),
+            frontchannel_logout_supported: true,
+            backchannel_logout_supported: true,
+            scopes: "openid profile email".into(),
+        };
+
+        let json = serialize_oidc_config(&cfg).unwrap();
+        let restored: OidcIdpConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            restored.end_session_endpoint.as_deref(),
+            Some("https://idp.example.com/logout")
+        );
+        assert!(restored.frontchannel_logout_supported);
+        assert!(restored.backchannel_logout_supported);
+        assert_eq!(
+            restored
+                .client_secret
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("super-secret")
+        );
+        assert_eq!(
+            restored
+                .private_key_pem
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("pem-data")
+        );
+        assert_eq!(restored.private_key_kid.as_deref(), Some("kid-1"));
     }
 }

@@ -54,6 +54,19 @@ pub trait TokenSigner: Send + Sync {
         expected_audiences: &[String],
     ) -> Result<(), DomainError>;
 
+    /// Verifies a `private_key_jwt` client assertion and returns its decoded claims.
+    async fn verify_private_key_jwt_claims(
+        &self,
+        jwks: &serde_json::Value,
+        assertion: &str,
+        expected_client_id: &ClientId,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        self.verify_private_key_jwt(jwks, assertion, expected_client_id, expected_audiences)
+            .await?;
+        Ok(serde_json::json!({}))
+    }
+
     /// Verifies a bearer JWT issued by this tenant against its public JWKS.
     async fn verify_bearer_jwt(
         &self,
@@ -69,6 +82,37 @@ pub trait TokenSigner: Send + Sync {
         assertion: &str,
         expected_audience: &str,
     ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies a JWT assertion (RFC 7523) against a JWK set, expected audience,
+    /// and allowed issuers.
+    async fn verify_jwt_assertion_with_issuers(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        let claims = self
+            .verify_jwt_assertion(jwks, assertion, expected_audience)
+            .await?;
+        if !expected_issuers.is_empty() {
+            let iss =
+                claims
+                    .get("iss")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: crate::error::OAuthErrorCode::InvalidGrant,
+                        description: "assertion missing iss claim".into(),
+                    })?;
+            if !expected_issuers.iter().any(|e| e == iss) {
+                return Err(DomainError::OAuth {
+                    code: crate::error::OAuthErrorCode::InvalidGrant,
+                    description: "invalid assertion iss claim".into(),
+                });
+            }
+        }
+        Ok(claims)
+    }
 
     /// Verifies a tenant-issued subject/actor token for RFC 8693 Token Exchange
     /// (validating signature, expiry, subject, and `iss`, while allowing resource audiences).

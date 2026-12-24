@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::error::DomainError;
+use crate::error::{DomainError, OAuthErrorCode};
 use crate::models::federation::{
     DecodedJwtInspection, DecodedSamlAssertion, DryRunErrorDetail, FederatedIdentity,
     OAuthTokenMetadata, OidcDiscoveryMetadata, OidcDryRunResponseDetails, OidcIdpConfig,
@@ -82,6 +82,30 @@ pub trait OidcFederationClient: Send + Sync {
     ) -> Result<FederatedIdentity, DomainError> {
         self.exchange_code(cfg, code, redirect_uri, code_verifier)
             .await
+    }
+
+    async fn exchange_code_with_nonce(
+        &self,
+        cfg: &OidcIdpConfig,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        expected_nonce: Option<&str>,
+        decrypt_keys: &[EncryptionKey],
+    ) -> Result<FederatedIdentity, DomainError> {
+        let ident = self
+            .exchange_code_with_keys(cfg, code, redirect_uri, code_verifier, decrypt_keys)
+            .await?;
+        if let Some(expected) = expected_nonce {
+            let actual = ident.raw_claims.get("nonce").and_then(|v| v.as_str());
+            if actual != Some(expected) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "upstream id_token missing or mismatched nonce".into(),
+                });
+            }
+        }
+        Ok(ident)
     }
 
     async fn exchange_code_dry_run(

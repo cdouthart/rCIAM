@@ -120,6 +120,33 @@ impl AppState {
         config_base_url: Option<IssuerUrl>,
         global_admin_tenant: Option<TenantSlug>,
     ) -> Self {
+        let env_secret = std::env::var("RCIAM_SECURITY__DPOP_NONCE_SECRET").ok();
+        Self::new_with_security_options(
+            pool,
+            audit_publisher,
+            pii_hasher,
+            email_sender,
+            federation_state,
+            config_base_url,
+            global_admin_tenant,
+            env_secret.as_deref(),
+            false,
+        )
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_security_options(
+        pool: PgPool,
+        audit_publisher: Arc<dyn AuditPublisher>,
+        pii_hasher: Arc<dyn PiiHasher>,
+        email_sender: Arc<dyn EmailSender>,
+        federation_state: Option<(Arc<dyn FederationStateRepository>, bool)>,
+        config_base_url: Option<IssuerUrl>,
+        global_admin_tenant: Option<TenantSlug>,
+        configured_dpop_nonce_secret: Option<&str>,
+        allow_localhost_outbound_http: bool,
+    ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
             Arc::new(PostgresTenantRepository::new(pool.clone())),
             config_base_url,
@@ -145,24 +172,32 @@ impl AppState {
         let auth_flow_session_repo = Arc::new(PostgresAuthFlowSessionRepository::new(pool.clone()));
         let token_contract_service = TokenContractService::new(contract_repo.clone());
         let invalidator = Arc::new(PostgresCacheInvalidator::new(pool.clone()));
-        let cimd = Arc::new(HttpCimdResolver::new(Duration::from_secs(300)));
+        let cimd = Arc::new(
+            HttpCimdResolver::new(Duration::from_secs(300))
+                .with_allow_localhost(allow_localhost_outbound_http),
+        );
         let crypto = Arc::new(CryptoProvider::new());
         let totp = Arc::new(TotpAdapter::new());
         let passkeys = Arc::new(WebAuthnPasskeyProvider::new());
         let tenant_service = TenantService::new(tenant_repo.clone());
         let key_manager = KeyManagerService::new(key_repo.clone(), crypto.clone());
-        let hooks = HookPipeline::new(Arc::new(QuickJsScriptEngine::new()))
-            .with_rest_client(Arc::new(HttpRestHookClient::new()))
-            .with_token_issuer(key_manager.clone(), crypto.clone())
-            .with_audit_publisher(audit_publisher.clone());
+        let hooks = HookPipeline::new(Arc::new(
+            QuickJsScriptEngine::new().with_allow_localhost(allow_localhost_outbound_http),
+        ))
+        .with_rest_client(Arc::new(
+            HttpRestHookClient::new().with_allow_localhost(allow_localhost_outbound_http),
+        ))
+        .with_token_issuer(key_manager.clone(), crypto.clone())
+        .with_audit_publisher(audit_publisher.clone());
 
-        let dpop_nonce_secret = match std::env::var("RCIAM_SECURITY__DPOP_NONCE_SECRET") {
-            Ok(raw) if !raw.trim().is_empty() => {
-                rciam_application::grants::derive_dpop_nonce_secret(&raw)
-            }
-            _ => {
+        let dpop_nonce_secret = match configured_dpop_nonce_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => rciam_application::grants::derive_dpop_nonce_secret(raw),
+            None => {
                 tracing::warn!(
-                    "RCIAM_SECURITY__DPOP_NONCE_SECRET is unset; generating ephemeral DPoP-Nonce HMAC secret"
+                    "security.dpop_nonce_secret (RCIAM_SECURITY__DPOP_NONCE_SECRET) is unset; generating ephemeral DPoP-Nonce HMAC secret"
                 );
                 rciam_application::grants::generate_dpop_nonce_secret()
             }
@@ -264,6 +299,7 @@ impl AppState {
             crypto.clone(),
         )
         .with_clients(client_repo.clone())
+        .with_tenants(tenant_repo.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
@@ -287,7 +323,9 @@ impl AppState {
         .with_resources(resource_repo.clone())
         .with_audit_publisher(audit_publisher.clone());
 
-        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
+        let oidc_fed_client = Arc::new(
+            HttpOidcFederationClient::new().with_allow_localhost(allow_localhost_outbound_http),
+        );
         let mut federation_service = FederationService::new(
             fed_repo.clone(),
             user_repo.clone(),
@@ -329,7 +367,9 @@ impl AppState {
             invalidator.clone(),
         )
         .with_email_sender(email_sender.clone())
-        .with_webhook_dispatcher(Arc::new(HttpWebhookDispatcher::new()))
+        .with_webhook_dispatcher(Arc::new(
+            HttpWebhookDispatcher::new().with_allow_localhost(allow_localhost_outbound_http),
+        ))
         .with_audit_publisher(audit_publisher.clone());
 
         let admin_service = AdminService::new(

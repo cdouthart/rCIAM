@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
         trusted_proxies: cfg.server.trusted_proxies.clone(),
         ..RouterOptions::default()
     };
-    let state = AppState::new_with_options(
+    let state = AppState::new_with_security_options(
         pool.clone(),
         audit_publisher,
         pii_hasher,
@@ -111,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
         federation_state.map(|store| (store, write_valkey_state)),
         config_base_url,
         global_admin_tenant,
+        cfg.security.dpop_nonce_secret.as_deref(),
+        cfg.security.allow_localhost_outbound_http,
     );
     state
         .admin_service
@@ -161,7 +163,9 @@ fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
                 log_sensitive_payloads = cfg.email.log_sensitive_payloads,
                 "email transport: logging"
             );
-            Ok(Arc::new(LoggingEmailSender::new()))
+            Ok(Arc::new(
+                LoggingEmailSender::new().with_sensitive_logging(cfg.email.log_sensitive_payloads),
+            ))
         }
         EmailTransportKind::Smtp => {
             let tls = match cfg.email.smtp.tls {

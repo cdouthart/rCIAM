@@ -275,6 +275,11 @@ pub struct SecurityConfig {
     /// Env override: `RCIAM_SECURITY__DPOP_NONCE_SECRET`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
     pub dpop_nonce_secret: Option<String>,
+    /// Opt-in flag allowing loopback outbound HTTP (`localhost`, `127.0.0.1`, `::1`) for local
+    /// development and functional test harnesses while still blocking RFC1918/metadata IPs.
+    /// Env override: `RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP`.
+    #[serde(default)]
+    pub allow_localhost_outbound_http: bool,
 }
 
 impl std::fmt::Debug for SecurityConfig {
@@ -283,6 +288,10 @@ impl std::fmt::Debug for SecurityConfig {
             .field(
                 "dpop_nonce_secret",
                 &self.dpop_nonce_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "allow_localhost_outbound_http",
+                &self.allow_localhost_outbound_http,
             )
             .finish()
     }
@@ -823,6 +832,7 @@ max_connections = 10
             },
             security: SecurityConfig {
                 dpop_nonce_secret: Some("supersecret_dpop".into()),
+                allow_localhost_outbound_http: false,
             },
         };
         let dbg = format!("{cfg:?}");

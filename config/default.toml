@@ -55,4 +55,7 @@ tls = "none" # "none" | "start_tls" | "tls"
 # Optional secret used to derive HMAC-SHA256 DPoP nonces across replicas.
 # Env override: RCIAM_SECURITY__DPOP_NONCE_SECRET
 # dpop_nonce_secret = ""
+# Opt-in flag allowing loopback outbound HTTP (localhost / 127.0.0.1 / ::1) for local dev/tests.
+# Env override: RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP
+allow_localhost_outbound_http = false
 

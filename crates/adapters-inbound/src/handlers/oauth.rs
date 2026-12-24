@@ -1531,29 +1531,53 @@ pub async fn register_client(
     headers: HeaderMap,
     Json(body): Json<DynamicClientRegistrationRequest>,
 ) -> Result<(StatusCode, Json<DynamicClientRegistrationResponse>), AppError> {
-    let initial_access_token = headers
+    let (auth_scheme, initial_access_token) = match headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.strip_prefix("Bearer "))
-        .map(|t| t.trim().to_owned());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.split_once(char::is_whitespace) {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("Bearer") => {
+                ("Bearer", Some(token.trim().to_owned()))
+            }
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("DPoP") => {
+                ("DPoP", Some(token.trim().to_owned()))
+            }
+            _ => ("Bearer", None),
+        },
+        None => ("Bearer", None),
+    };
+    let dpop_proof = headers
+        .get("dpop")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let htu = tenant.issuer.endpoint("/oauth/register");
 
     let res = dcr
-        .register(DcrInput {
-            tenant_slug: tenant.slug,
-            initial_access_token,
-            client_name: body.client_name,
-            redirect_uris: body.redirect_uris,
-            token_endpoint_auth_method: body.token_endpoint_auth_method,
-            grant_types: body.grant_types,
-            response_types: body.response_types,
-            scope: body.scope,
-            jwks: body.jwks,
-            jwks_uri: body.jwks_uri,
-            dpop_bound_access_tokens: body.dpop_bound_access_tokens,
-            software_id: body.software_id,
-            software_statement: body.software_statement,
-            resource: body.resource,
-        })
+        .register_with_dpop(
+            DcrInput {
+                tenant_slug: tenant.slug,
+                initial_access_token,
+                client_name: body.client_name,
+                redirect_uris: body.redirect_uris,
+                token_endpoint_auth_method: body.token_endpoint_auth_method,
+                grant_types: body.grant_types,
+                response_types: body.response_types,
+                scope: body.scope,
+                jwks: body.jwks,
+                jwks_uri: body.jwks_uri,
+                dpop_bound_access_tokens: body.dpop_bound_access_tokens,
+                software_id: body.software_id,
+                software_statement: body.software_statement,
+                resource: body.resource,
+            },
+            auth_scheme,
+            dpop_proof,
+            "POST",
+            &htu,
+        )
         .await?;
 
     Ok((

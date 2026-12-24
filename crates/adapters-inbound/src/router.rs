@@ -2707,6 +2707,9 @@ mod tests {
         .with_users(user_repo.clone())
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone());
+        let raw_tenant_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
+        let base_url_repo = rciam_application::BaseUrlTenantRepository::new(raw_tenant_repo, None);
+        let tenant_repo: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
         let mfa_repo = Arc::new(InMemoryMfaRepo::default());
         let totp_adapter = Arc::new(TotpAdapter::new());
         let passkey_provider = Arc::new(WebAuthnPasskeyProvider::new());
@@ -2722,7 +2725,8 @@ mod tests {
             crypto.clone(),
             crypto.clone(),
         )
-        .with_clients(client_repo.clone());
+        .with_clients(client_repo.clone())
+        .with_tenants(tenant_repo.clone());
         let test_saml_cert_pem =
             rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer()
                 .cert_pem()
@@ -2751,13 +2755,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let raw_tenant_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![tenant.clone()])));
-        let base_url_repo = rciam_application::BaseUrlTenantRepository::new(raw_tenant_repo, None);
-        let tenant_repo: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
         let global_settings_repo = Arc::new(InMemoryGlobalSettingsRepo::default());
         let auth_flow_repo = Arc::new(InMemoryAuthFlowRepo::default());
         let auth_flow_session_repo = Arc::new(InMemoryAuthFlowSessionRepo::default());
-        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
+        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new().with_allow_localhost(true));
         let federation = FederationService::new(
             fed_repo.clone(),
             user_repo.clone(),
@@ -3179,7 +3180,7 @@ mod tests {
                     .header(COOKIE, &sid_cookie)
                     .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(
-                        "current_password=password123&new_password=newpassword456",
+                        "current_password=password123&new_password=NewPassword456%21",
                     ))
                     .unwrap(),
             )
@@ -3194,7 +3195,7 @@ mod tests {
                     .uri("/t/dev/auth/login")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"email":"alice@example.com","password":"newpassword456"}"#,
+                        r#"{"email":"alice@example.com","password":"NewPassword456!"}"#,
                     ))
                     .unwrap(),
             )
@@ -11156,6 +11157,15 @@ tenants:
         .with_consents(consent_repo)
         .with_resources(resource_repo.clone());
 
+        let tenants_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![
+            tenant.clone(),
+            other_tenant.clone(),
+        ])));
+        let base_url_repo =
+            rciam_application::BaseUrlTenantRepository::new(tenants_repo.clone(), None);
+        let tenant_repo_dyn: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
+        let tenants = TenantService::new(tenant_repo_dyn.clone());
+
         let totp_adapter = Arc::new(TotpAdapter::new());
         let passkey_provider: Arc<dyn rciam_domain::ports::mfa::PasskeyProvider> =
             Arc::new(StubPasskeyProvider);
@@ -11170,18 +11180,10 @@ tenants:
             crypto.clone(),
             crypto.clone(),
         )
-        .with_clients(client_repo.clone());
+        .with_clients(client_repo.clone())
+        .with_tenants(tenant_repo_dyn.clone());
 
-        let tenants_repo = Arc::new(InMemoryTenantRepo(RwLock::new(vec![
-            tenant.clone(),
-            other_tenant.clone(),
-        ])));
-        let base_url_repo =
-            rciam_application::BaseUrlTenantRepository::new(tenants_repo.clone(), None);
-        let tenant_repo_dyn: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
-        let tenants = TenantService::new(tenant_repo_dyn.clone());
-
-        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new());
+        let oidc_fed_client = Arc::new(HttpOidcFederationClient::new().with_allow_localhost(true));
         let federation = FederationService::new(
             fed_repo.clone(),
             user_repo.clone(),

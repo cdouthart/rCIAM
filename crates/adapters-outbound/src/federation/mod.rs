@@ -30,11 +30,13 @@ use crate::crypto::jwt::{
     JwtHeader, JwtValidation, ParsedDecodingKey, ParsedEncodingKey, decode_header, decode_jws,
     decrypt_jwe_ml_kem, encode_jws, find_jwk_in_list, is_jwe_compact,
 };
+use crate::http_ssrf::{SsrfHttpClient, SsrfHttpRequest, SsrfPolicy};
 
 /// Upstream OIDC Relying Party HTTP client.
 #[derive(Clone)]
 pub struct HttpOidcFederationClient {
-    http: reqwest::Client,
+    http: SsrfHttpClient,
+    allow_localhost: bool,
     jwks_cache: Arc<Mutex<HashMap<(String, String), CachedJwksSlot>>>,
 }
 
@@ -73,14 +75,23 @@ impl Default for HttpOidcFederationClient {
 impl HttpOidcFederationClient {
     #[must_use]
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
+            http: SsrfHttpClient::new(),
+            allow_localhost: false,
             jwks_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Opt-in flag allowing loopback upstream OIDC targets (`localhost` / `127.0.0.1` / `::1`)
+    /// for local development and tests while still blocking RFC1918/link-local/metadata IPs.
+    #[must_use]
+    pub const fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+
+    const fn ssrf_policy(&self) -> SsrfPolicy {
+        SsrfPolicy::strict().with_allow_localhost(self.allow_localhost)
     }
 
     async fn upstream_jwks(
@@ -153,15 +164,16 @@ impl HttpOidcFederationClient {
         let fetch = async {
             let response = self
                 .http
-                .get(uri)
-                .send()
+                .send(SsrfHttpRequest::get(uri), &self.ssrf_policy())
                 .await
-                .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("upstream JWKS request failed: {e}"))?;
-            let value: serde_json::Value = response
-                .json()
-                .await
+                .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?;
+            if !response.status.is_success() {
+                return Err(format!(
+                    "upstream JWKS request failed: HTTP {}",
+                    response.status
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|e| format!("invalid upstream JWKS JSON: {e}"))?;
             if !value.get("keys").is_some_and(serde_json::Value::is_array) {
                 return Err("upstream JWKS missing keys array".into());
@@ -268,17 +280,17 @@ impl OidcFederationClient for HttpOidcFederationClient {
         expected_nonce: Option<&str>,
         decrypt_keys: &[EncryptionKey],
     ) -> Result<FederatedIdentity, DomainError> {
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".into()),
-            ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("client_id", cfg.client_id.clone()),
+        let mut form: Vec<(String, String)> = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code.to_owned()),
+            ("redirect_uri".into(), redirect_uri.to_owned()),
+            ("client_id".into(), cfg.client_id.clone()),
         ];
         if let Some(verifier) = code_verifier {
-            form.push(("code_verifier", verifier.to_owned()));
+            form.push(("code_verifier".into(), verifier.to_owned()));
         }
 
-        let mut req = self.http.post(&cfg.token_endpoint);
+        let mut basic_header: Option<String> = None;
         match cfg.auth_method {
             OidcClientAuthMethod::ClientSecretBasic => {
                 let secret = cfg
@@ -287,11 +299,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     .map(ExposeSecret::expose_secret)
                     .unwrap_or("");
                 let basic = STANDARD.encode(format!("{}:{secret}", cfg.client_id));
-                req = req.header("Authorization", format!("Basic {basic}"));
+                basic_header = Some(format!("Basic {basic}"));
             }
             OidcClientAuthMethod::ClientSecretPost => {
                 if let Some(secret) = &cfg.client_secret {
-                    form.push(("client_secret", secret.expose_secret().to_owned()));
+                    form.push(("client_secret".into(), secret.expose_secret().to_owned()));
                 }
             }
             OidcClientAuthMethod::PrivateKeyJwt => {
@@ -309,29 +321,32 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     cfg.private_key_kid.as_deref(),
                 )?;
                 form.push((
-                    "client_assertion_type",
+                    "client_assertion_type".into(),
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
                 ));
-                form.push(("client_assertion", assertion));
+                form.push(("client_assertion".into(), assertion));
             }
         }
 
-        let token_res = req
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| DomainError::Internal(format!("upstream OIDC token error: {e}")))?;
+        let mut req = SsrfHttpRequest::post_form(&cfg.token_endpoint, form);
+        if let Some(auth_val) = basic_header {
+            req = req.header("Authorization", auth_val);
+        }
 
-        if !token_res.status().is_success() {
+        let token_res = self
+            .http
+            .send(req, &self.ssrf_policy())
+            .await
+            .map_err(DomainError::from)?;
+
+        if !token_res.status.is_success() {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: format!("upstream OIDC token HTTP {}", token_res.status()),
+                description: format!("upstream OIDC token HTTP {}", token_res.status),
             });
         }
 
-        let body: UpstreamTokenResponse = token_res
-            .json()
-            .await
+        let body: UpstreamTokenResponse = serde_json::from_slice(&token_res.body)
             .map_err(|e| DomainError::Internal(format!("invalid upstream token JSON: {e}")))?;
 
         let raw_id_token = body.id_token.ok_or_else(|| DomainError::OAuth {
@@ -474,17 +489,17 @@ impl OidcFederationClient for HttpOidcFederationClient {
         };
         let mut warnings = Vec::new();
 
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".into()),
-            ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("client_id", cfg.client_id.clone()),
+        let mut form: Vec<(String, String)> = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code.to_owned()),
+            ("redirect_uri".into(), redirect_uri.to_owned()),
+            ("client_id".into(), cfg.client_id.clone()),
         ];
         if let Some(verifier) = code_verifier {
-            form.push(("code_verifier", verifier.to_owned()));
+            form.push(("code_verifier".into(), verifier.to_owned()));
         }
 
-        let mut req = self.http.post(&cfg.token_endpoint);
+        let mut basic_header: Option<String> = None;
         match cfg.auth_method {
             OidcClientAuthMethod::ClientSecretBasic => {
                 let secret = cfg
@@ -499,11 +514,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     );
                 }
                 let basic = STANDARD.encode(format!("{}:{secret}", cfg.client_id));
-                req = req.header("Authorization", format!("Basic {basic}"));
+                basic_header = Some(format!("Basic {basic}"));
             }
             OidcClientAuthMethod::ClientSecretPost => {
                 if let Some(secret) = &cfg.client_secret {
-                    form.push(("client_secret", secret.expose_secret().to_owned()));
+                    form.push(("client_secret".into(), secret.expose_secret().to_owned()));
                 } else {
                     warnings.push(
                         "OIDC client_secret is not configured for client_secret_post (public client assumed)."
@@ -537,10 +552,10 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 ) {
                     Ok(assertion) => {
                         form.push((
-                            "client_assertion_type",
+                            "client_assertion_type".into(),
                             "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
                         ));
-                        form.push(("client_assertion", assertion));
+                        form.push(("client_assertion".into(), assertion));
                     }
                     Err(e) => {
                         return OidcCodeExchangeReport {
@@ -563,7 +578,12 @@ impl OidcFederationClient for HttpOidcFederationClient {
             }
         }
 
-        let token_res = match req.form(&form).send().await {
+        let mut req = SsrfHttpRequest::post_form(&cfg.token_endpoint, form);
+        if let Some(auth_val) = basic_header {
+            req = req.header("Authorization", auth_val);
+        }
+
+        let token_res = match self.http.send(req, &self.ssrf_policy()).await {
             Ok(res) => res,
             Err(e) => {
                 return OidcCodeExchangeReport {
@@ -582,11 +602,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
             }
         };
 
-        let status = token_res.status();
+        let status = token_res.status;
         let http_status = status.as_u16();
         details.token_endpoint_http_status = Some(http_status);
 
-        let raw_text = match token_res.text().await {
+        let raw_text = match String::from_utf8(token_res.body) {
             Ok(t) => t,
             Err(e) => {
                 return OidcCodeExchangeReport {
@@ -1149,28 +1169,43 @@ impl OidcFederationClient for HttpOidcFederationClient {
             candidates.push(format!("{trimmed}/.well-known/oauth-authorization-server"));
         }
 
-        let mut last_err = String::from("no metadata endpoint responded");
+        let mut last_err: Option<DomainError> = None;
         for url in candidates {
-            let resp = match self.http.get(&url).send().await {
+            let resp = match self
+                .http
+                .send(SsrfHttpRequest::get(&url), &self.ssrf_policy())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = format!("GET {url} failed: {e}");
+                    let mapped = DomainError::from(e);
+                    if matches!(mapped, DomainError::Validation(_)) {
+                        return Err(mapped);
+                    }
+                    last_err = Some(DomainError::Internal(format!("GET {url} failed: {mapped}")));
                     continue;
                 }
             };
-            if !resp.status().is_success() {
-                last_err = format!("GET {url} returned HTTP {}", resp.status());
+            if !resp.status.is_success() {
+                last_err = Some(DomainError::Internal(format!(
+                    "GET {url} returned HTTP {}",
+                    resp.status
+                )));
                 continue;
             }
-            let doc: serde_json::Value = match resp.json().await {
+            let doc: serde_json::Value = match serde_json::from_slice(&resp.body) {
                 Ok(v) => v,
                 Err(e) => {
-                    last_err = format!("invalid JSON from {url}: {e}");
+                    last_err = Some(DomainError::Internal(format!(
+                        "invalid JSON from {url}: {e}"
+                    )));
                     continue;
                 }
             };
             let Some(obj) = doc.as_object() else {
-                last_err = format!("metadata from {url} is not a JSON object");
+                last_err = Some(DomainError::Internal(format!(
+                    "metadata from {url} is not a JSON object"
+                )));
                 continue;
             };
 
@@ -1239,6 +1274,10 @@ impl OidcFederationClient for HttpOidcFederationClient {
             });
         }
 
+        let last_err = last_err.map_or_else(
+            || "no metadata endpoint responded".to_owned(),
+            |e| e.to_string(),
+        );
         Err(DomainError::Validation(format!(
             "failed to retrieve OIDC/OAuth metadata for '{issuer_url}': {last_err}"
         )))
@@ -2557,6 +2596,7 @@ fn first_json_string(val: &serde_json::Value) -> Option<&str> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use chrono::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -2585,7 +2625,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let (first, concurrent) = tokio::join!(
             client.upstream_jwks("issuer", &uri, Some("first")),
             client.upstream_jwks("issuer", &uri, Some("first"))
@@ -2653,7 +2693,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         client
             .upstream_jwks("issuer", &uri, Some("known"))
             .await
@@ -2702,7 +2742,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         client
             .upstream_jwks("issuer", &uri, Some("known"))
             .await
@@ -2869,7 +2909,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rciam-rp-client".into(),
@@ -3011,7 +3051,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let meta = client.discover_metadata(&issuer).await.unwrap();
         assert_eq!(meta.issuer.as_deref(), Some(issuer.as_str()));
         assert_eq!(
@@ -3065,7 +3105,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "bad-client".into(),
@@ -3188,7 +3228,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: base_url.clone(),
             client_id: "configured-client-id".into(),
@@ -3320,7 +3360,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rciam-client".into(),
@@ -3985,7 +4025,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rp-1".into(),
@@ -4078,7 +4118,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rp-1".into(),
@@ -4153,6 +4193,50 @@ mod tests {
         let claims = client.verify_logout_token(&cfg, &valid).await.unwrap();
         assert_eq!(claims.sid.as_deref(), Some("s1"));
         assert_eq!(claims.jti.as_deref(), Some("jti-ok"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_federation_client_blocks_non_public_ips_and_redirects_by_default() {
+        let strict_client = HttpOidcFederationClient::new();
+
+        for blocked in [
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/oidc",
+            "https://192.168.1.1/oidc",
+            "http://example.com",
+        ] {
+            let err = strict_client.discover_metadata(blocked).await.unwrap_err();
+            assert!(
+                matches!(err, DomainError::Validation(_)),
+                "expected Validation error for {blocked}, got {err:?}"
+            );
+        }
+
+        // Redirects (302) must also be rejected even when localhost is allowed in tests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let localhost_client = HttpOidcFederationClient::new().with_allow_localhost(true);
+        let err = localhost_client
+            .discover_metadata(&format!("http://{addr}"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("redirect") || err.to_string().contains("302"),
+            "expected redirect rejection error, got: {err}"
+        );
         server.await.unwrap();
     }
 }

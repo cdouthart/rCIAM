@@ -296,6 +296,24 @@ impl RegistrationService {
             .ok_or_else(|| {
                 DomainError::Validation("invalid or expired email verification token".into())
             })?;
+        let user = self
+            .users
+            .find_by_id(tenant.id, record.user_id)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Validation(
+                    "verification token does not match current user email".into(),
+                )
+            })?;
+        if !user
+            .email
+            .as_str()
+            .eq_ignore_ascii_case(record.email.as_str())
+        {
+            return Err(DomainError::Validation(
+                "verification token does not match current user email".into(),
+            ));
+        }
         self.users
             .mark_email_verified(tenant.id, record.user_id)
             .await?;
@@ -767,4 +785,321 @@ fn hash_token(raw: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use rciam_domain::models::tenant::{CaptchaPolicy, TenantSettings};
+    use rciam_domain::models::user::Group;
+    use rciam_domain::values::ids::GroupId;
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemUsers(Mutex<Vec<User>>);
+    #[async_trait]
+    impl UserRepository for MemUsers {
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: UserId,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.id == id)
+                .cloned())
+        }
+        async fn find_by_email(
+            &self,
+            tenant_id: TenantId,
+            email: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && &u.email == email)
+                .cloned())
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, user: &User) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(user.clone());
+            Ok(())
+        }
+        async fn update_user(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            for u in self.0.lock().unwrap().iter_mut() {
+                if u.tenant_id == tenant_id && u.id == user_id {
+                    u.email_verified = true;
+                }
+            }
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn count_group_members(
+            &self,
+            _: TenantId,
+        ) -> Result<HashMap<GroupId, usize>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _: TenantId,
+            _: GroupId,
+            _: &[UserId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemVerifications(Mutex<Vec<EmailVerificationToken>>);
+    #[async_trait]
+    impl EmailVerificationRepository for MemVerifications {
+        async fn save(&self, record: &EmailVerificationToken) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(record.clone());
+            Ok(())
+        }
+        async fn consume(
+            &self,
+            tenant_id: TenantId,
+            token_hash: &str,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<EmailVerificationToken>, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|r| {
+                r.tenant_id == tenant_id
+                    && r.token_hash == token_hash
+                    && r.consumed_at.is_none()
+                    && r.expires_at > now
+            }) {
+                return Ok(Some(guard.remove(pos)));
+            }
+            Ok(None)
+        }
+        async fn invalidate_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|r| !(r.tenant_id == tenant_id && r.user_id == user_id));
+            Ok(())
+        }
+    }
+
+    struct StubHasher;
+    #[async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(secret.clone())
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(secret.expose_secret() == hash.expose_secret())
+        }
+    }
+
+    struct StubEmail;
+    #[async_trait]
+    impl EmailSender for StubEmail {
+        async fn send_otp(&self, _: &EmailAddress, _: &str, _: &str) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubCaptcha;
+    #[async_trait]
+    impl CaptchaVerifier for StubCaptcha {
+        async fn verify(
+            &self,
+            _: &CaptchaPolicy,
+            _: &str,
+            _: Option<IpAddr>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_email_rejects_when_user_email_changed_since_token_issuance() {
+        let now = Utc::now();
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let user_id = UserId::new();
+        let users = Arc::new(MemUsers(Mutex::new(vec![User {
+            id: user_id,
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("new@acme.com").unwrap(),
+            email_verified: false,
+            display_name: None,
+            password_hash: None,
+            attributes: serde_json::Map::new(),
+            tags: TagMap::default(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }])));
+        let verifications = Arc::new(MemVerifications::default());
+        let raw_token = "verify-token-1";
+        verifications
+            .save(&EmailVerificationToken {
+                id: Uuid::new_v4(),
+                tenant_id: tenant.id,
+                user_id,
+                email: EmailAddress::parse("old@acme.com").unwrap(),
+                token_hash: hash_token(raw_token),
+                expires_at: now + ChronoDuration::hours(1),
+                consumed_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let svc = RegistrationService::new(
+            users.clone(),
+            verifications,
+            Arc::new(StubHasher),
+            Arc::new(StubEmail),
+            Arc::new(StubCaptcha),
+        );
+        let err = svc.verify_email(&tenant, raw_token).await.unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+        assert!(
+            !users
+                .find_by_id(tenant.id, user_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .email_verified
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_email_succeeds_when_user_email_matches_token_case_insensitively() {
+        let now = Utc::now();
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let user_id = UserId::new();
+        let users = Arc::new(MemUsers(Mutex::new(vec![User {
+            id: user_id,
+            tenant_id: tenant.id,
+            email: EmailAddress::parse("Alice@Acme.com").unwrap(),
+            email_verified: false,
+            display_name: None,
+            password_hash: None,
+            attributes: serde_json::Map::new(),
+            tags: TagMap::default(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }])));
+        let verifications = Arc::new(MemVerifications::default());
+        let raw_token = "verify-token-2";
+        verifications
+            .save(&EmailVerificationToken {
+                id: Uuid::new_v4(),
+                tenant_id: tenant.id,
+                user_id,
+                email: EmailAddress::parse("alice@acme.com").unwrap(),
+                token_hash: hash_token(raw_token),
+                expires_at: now + ChronoDuration::hours(1),
+                consumed_at: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let svc = RegistrationService::new(
+            users.clone(),
+            verifications,
+            Arc::new(StubHasher),
+            Arc::new(StubEmail),
+            Arc::new(StubCaptcha),
+        );
+        let verified = svc.verify_email(&tenant, raw_token).await.unwrap();
+        assert_eq!(verified.as_str(), "alice@acme.com");
+        assert!(
+            users
+                .find_by_id(tenant.id, user_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .email_verified
+        );
+    }
 }

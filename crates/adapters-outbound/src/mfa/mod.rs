@@ -45,6 +45,33 @@ impl TotpAdapter {
             .build()
             .map_err(|e| DomainError::Internal(format!("TOTP init failed: {e}")))
     }
+    fn check_matched_step(
+        matched_u64: Option<u64>,
+        last_used_step: Option<i64>,
+    ) -> Result<Option<i64>, DomainError> {
+        let Some(matched_u64) = matched_u64 else {
+            return Ok(None);
+        };
+        let matched_step = i64::try_from(matched_u64)
+            .map_err(|_| DomainError::Internal("TOTP step overflow".into()))?;
+        if last_used_step.is_none_or(|prev| matched_step > prev) {
+            Ok(Some(matched_step))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(test)]
+    fn verify_code_at_unix_time(
+        &self,
+        secret_base32: &SecretString,
+        code: &str,
+        unix_secs: u64,
+        last_used_step: Option<i64>,
+    ) -> Result<Option<i64>, DomainError> {
+        let totp = Self::build_totp(secret_base32.expose_secret(), None, "user".into())?;
+        Self::check_matched_step(totp.check(code, unix_secs), last_used_step)
+    }
 }
 
 #[async_trait]
@@ -71,16 +98,37 @@ impl TotpProvider for TotpAdapter {
         let totp = Self::build_totp(secret_base32.expose_secret(), None, "user".into())?;
         Ok(totp.check_current(code).is_some())
     }
+
+    async fn verify_code_at_step(
+        &self,
+        secret_base32: &SecretString,
+        code: &str,
+        last_used_step: Option<i64>,
+    ) -> Result<Option<i64>, DomainError> {
+        let totp = Self::build_totp(secret_base32.expose_secret(), None, "user".into())?;
+        Self::check_matched_step(totp.check_current(code), last_used_step)
+    }
 }
 
 /// Development/structured-log `EmailSender` adapter.
 #[derive(Clone, Default)]
-pub struct LoggingEmailSender;
+pub struct LoggingEmailSender {
+    log_sensitive_payloads: bool,
+}
 
 impl LoggingEmailSender {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self {
+            log_sensitive_payloads: false,
+        }
+    }
+
+    /// Enables or disables logging of sensitive OTP codes and verification tokens/URLs.
+    #[must_use]
+    pub const fn with_sensitive_logging(mut self, enabled: bool) -> Self {
+        self.log_sensitive_payloads = enabled;
+        self
     }
 }
 
@@ -92,10 +140,15 @@ impl EmailSender for LoggingEmailSender {
         tenant_name: &str,
         code: &str,
     ) -> Result<(), DomainError> {
+        let otp_code = if self.log_sensitive_payloads {
+            code
+        } else {
+            "[REDACTED]"
+        };
         tracing::info!(
             recipient = %to,
             tenant = tenant_name,
-            otp_code = code,
+            otp_code = otp_code,
             "dispatched Email OTP"
         );
         Ok(())
@@ -108,11 +161,16 @@ impl EmailSender for LoggingEmailSender {
         verify_url: &str,
         token: &str,
     ) -> Result<(), DomainError> {
+        let (logged_url, logged_token) = if self.log_sensitive_payloads {
+            (verify_url, token)
+        } else {
+            ("[REDACTED]", "[REDACTED]")
+        };
         tracing::info!(
             recipient = %to,
             tenant = tenant_name,
-            verify_url = verify_url,
-            verification_token = token,
+            verify_url = logged_url,
+            verification_token = logged_token,
             "dispatched email verification link"
         );
         Ok(())
@@ -287,12 +345,75 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
             .map_err(|e| DomainError::Validation(format!("passkey authentication failed: {e}")))?;
         Ok(())
     }
+
+    async fn finish_authentication_with_update(
+        &self,
+        rp_id: &str,
+        rp_origin: &str,
+        response: serde_json::Value,
+        state: serde_json::Value,
+        passkeys: Vec<serde_json::Value>,
+    ) -> Result<Option<(String, serde_json::Value)>, DomainError> {
+        let webauthn = Self::build_webauthn(rp_id, rp_origin)?;
+        let auth_cred: PublicKeyCredential = serde_json::from_value(response)
+            .map_err(|e| DomainError::Validation(format!("invalid passkey assertion: {e}")))?;
+        let auth_state: PasskeyAuthentication = serde_json::from_value(state)
+            .map_err(|e| DomainError::Internal(format!("corrupt passkey auth state: {e}")))?;
+
+        let auth_result = webauthn
+            .finish_passkey_authentication(&auth_cred, &auth_state)
+            .map_err(|e| DomainError::Validation(format!("passkey authentication failed: {e}")))?;
+
+        let mut creds: Vec<Passkey> = passkeys
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DomainError::Internal(format!("corrupt stored passkey: {e}")))?;
+
+        for cred in &mut creds {
+            if let Some(true) = cred.update_credential(&auth_result) {
+                let cred_id = serde_json::to_string(cred.cred_id())
+                    .map_err(|e| DomainError::Internal(format!("serialize cred_id: {e}")))?;
+                let passkey_json = serde_json::to_value(&*cred)
+                    .map_err(|e| DomainError::Internal(format!("serialize passkey: {e}")))?;
+                return Ok(Some((cred_id, passkey_json)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::fmt::MakeWriter;
+
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for BufWriter {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
 
     #[tokio::test]
     async fn totp_generate_and_verify_current_code() {
@@ -309,5 +430,106 @@ mod tests {
         let code = checker.generate_current().to_string();
         assert!(totp.verify_code(&secret, &code).await.unwrap());
         assert!(!totp.verify_code(&secret, "000000").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn totp_same_step_replay_rejected_and_next_step_accepted() {
+        let totp = TotpAdapter::new();
+        let (secret, _) = totp
+            .generate_secret("rCIAM", "alice@example.com")
+            .await
+            .unwrap();
+        let checker =
+            TotpAdapter::build_totp(secret.expose_secret(), None, "alice@example.com".into())
+                .unwrap();
+
+        let t1 = 1_700_000_010u64;
+        let step1 = i64::try_from(t1 / 30).unwrap();
+        let code1 = checker.generate(t1).to_string();
+
+        let matched = totp
+            .verify_code_at_unix_time(&secret, &code1, t1, None)
+            .unwrap();
+        assert_eq!(matched, Some(step1));
+
+        // Same-step replay is rejected
+        let replay = totp
+            .verify_code_at_unix_time(&secret, &code1, t1, Some(step1))
+            .unwrap();
+        assert_eq!(replay, None);
+
+        // Even within skew (t1 + 30s, where code1 is still in [origin-1..=origin+1]),
+        // replaying code1 at step1 is still rejected because matched_step <= last_used_step!
+        let skew_replay = totp
+            .verify_code_at_unix_time(&secret, &code1, t1 + 30, Some(step1))
+            .unwrap();
+        assert_eq!(skew_replay, None);
+
+        // Next step's code is accepted
+        let t2 = t1 + 30;
+        let step2 = i64::try_from(t2 / 30).unwrap();
+        let code2 = checker.generate(t2).to_string();
+        let accepted = totp
+            .verify_code_at_unix_time(&secret, &code2, t2, Some(step1))
+            .unwrap();
+        assert_eq!(accepted, Some(step2));
+    }
+
+    #[tokio::test]
+    async fn logging_email_sender_redacts_sensitive_payloads_by_default() {
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let email = EmailAddress::parse("alice@example.com").unwrap();
+        let sender = LoggingEmailSender::new();
+        sender.send_otp(&email, "Acme", "839201").await.unwrap();
+        sender
+            .send_verification_email(
+                &email,
+                "Acme",
+                "https://auth.example.com/verify?token=secret-tok-123",
+                "secret-tok-123",
+            )
+            .await
+            .unwrap();
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!logs.contains("839201"), "OTP leaked in logs: {logs}");
+        assert!(
+            !logs.contains("secret-tok-123"),
+            "verification token leaked in logs: {logs}"
+        );
+        assert!(logs.contains("[REDACTED]"), "expected [REDACTED] in {logs}");
+    }
+
+    #[tokio::test]
+    async fn logging_email_sender_logs_payloads_when_explicitly_enabled() {
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let email = EmailAddress::parse("alice@example.com").unwrap();
+        let sender = LoggingEmailSender::new().with_sensitive_logging(true);
+        sender.send_otp(&email, "Acme", "839201").await.unwrap();
+        sender
+            .send_verification_email(
+                &email,
+                "Acme",
+                "https://auth.example.com/verify?token=secret-tok-123",
+                "secret-tok-123",
+            )
+            .await
+            .unwrap();
+
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("839201"));
+        assert!(logs.contains("secret-tok-123"));
     }
 }

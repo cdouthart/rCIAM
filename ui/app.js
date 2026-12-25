@@ -4755,7 +4755,7 @@ function renderContracts() {
               <td style="display:flex;gap:0.4rem;">
                 <button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="false">Edit</button>
                 <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="false">Test</button>
-                <button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}">Delete</button>
+                <button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}" data-global="false">Delete</button>
               </td>
             </tr>`,
         )
@@ -4774,8 +4774,9 @@ function renderContracts() {
               <td><span class="badge badge-slate">${(c.claims || []).length} rules</span></td>
               <td>v${esc(c.version || 1)}</td>
               <td style="display:flex;gap:0.4rem;">
-                <button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="true">Edit</button>
+                ${state.consoleMode === "global" ? `<button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="true">Edit</button>` : ""}
                 <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="true">Test</button>
+                ${state.consoleMode === "global" ? `<button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}" data-global="true">Delete</button>` : ""}
               </td>
             </tr>`,
         )
@@ -5087,9 +5088,12 @@ async function submitContract() {
   await refreshAll();
 }
 
-async function deleteContract(slug) {
-  await api(`/contracts/${encodeURIComponent(slug)}`, { method: "DELETE" });
-  toast(`Deleted contract ${slug}.`);
+async function deleteContract(slug, isGlobal = false) {
+  const endpoint = isGlobal
+    ? `/global-contracts/${encodeURIComponent(slug)}`
+    : `/contracts/${encodeURIComponent(slug)}`;
+  await api(endpoint, { method: "DELETE" });
+  toast(`Deleted ${isGlobal ? "global " : ""}contract ${slug}.`);
   await refreshAll();
 }
 
@@ -6124,7 +6128,7 @@ function handleDelegatedClick(event) {
       openContractTestModal(target.dataset.slug, target.dataset.global === "true");
       break;
     case "delete-contract":
-      deleteContract(target.dataset.slug);
+      deleteContract(target.dataset.slug, target.dataset.global === "true");
       break;
     case "remove-contract-rule-row":
       target.closest(".tc-rule-row")?.remove();

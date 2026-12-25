@@ -176,6 +176,7 @@ Every administrative route in `crates/adapters-inbound/src/router.rs` not listed
 | `GET /t/{tenant_slug}/admin/config/export` | Bulk multi-tenant configuration export dumping users, clients, IdPs, hooks, and platform topology in a single manifest. |
 | `PUT /t/{tenant_slug}/admin/settings` | Mutates the global `server_base_url`, rewriting OIDC issuer URLs, discovery metadata, and federation callback URLs across every tenant. |
 | `DELETE /t/{tenant_slug}/admin/contracts/{slug}` | Destructive deletion of a token contract that active clients, protected resources, or tenant defaults may depend on. |
+| `DELETE /t/{tenant_slug}/admin/global-contracts/{slug}` | Destructive deletion of an instance-wide global token contract that tenant contracts, clients, protected resources, or tenant defaults across the platform may extend or depend on. |
 | `DELETE /t/{tenant_slug}/admin/resources/{id}` | Destructive deletion of an RFC 8707 protected resource definition referenced by client resource policies and token audiences. |
 | `POST /t/{tenant_slug}/admin/auth-flows` | Creates custom authentication decision trees (MFA, passkey, IdP, and step-up routing); misconfiguration can weaken authentication requirements. |
 | `PUT /t/{tenant_slug}/admin/auth-flows/{slug}` | Modifies live authentication flow graphs (e.g., removing MFA or step-up branches), risking authentication bypass or tenant lockout. |

@@ -12,6 +12,10 @@ use rciam_domain::models::mfa::{
 use rciam_domain::ports::repositories::{MfaRepository, PasskeyRepository};
 use rciam_domain::values::ids::{TenantId, UserId};
 
+use crate::secret_cipher::SecretCipher;
+
+const AAD_TOTP_SECRET: &[u8] = b"user_totp.secret_base32";
+
 #[derive(Debug, FromRow)]
 struct TotpRow {
     id: Uuid,
@@ -23,18 +27,17 @@ struct TotpRow {
     created_at: DateTime<Utc>,
 }
 
-impl From<TotpRow> for TotpEnrollment {
-    fn from(r: TotpRow) -> Self {
-        Self {
-            id: r.id,
-            tenant_id: TenantId::from_uuid(r.tenant_id),
-            user_id: UserId::from_uuid(r.user_id),
-            secret_base32: SecretString::from(r.secret_base32),
-            verified: r.verified,
-            last_used_step: r.last_used_step,
-            created_at: r.created_at,
-        }
-    }
+fn decode_totp_row(r: TotpRow, cipher: &SecretCipher) -> Result<TotpEnrollment, DomainError> {
+    let secret_base32 = cipher.decrypt(AAD_TOTP_SECRET, &r.secret_base32)?;
+    Ok(TotpEnrollment {
+        id: r.id,
+        tenant_id: TenantId::from_uuid(r.tenant_id),
+        user_id: UserId::from_uuid(r.user_id),
+        secret_base32: SecretString::from(secret_base32),
+        verified: r.verified,
+        last_used_step: r.last_used_step,
+        created_at: r.created_at,
+    })
 }
 
 #[derive(Debug, FromRow)]
@@ -142,12 +145,22 @@ impl From<CeremonyRow> for WebAuthnCeremonyState {
 #[derive(Clone)]
 pub struct PostgresMfaRepository {
     pool: PgPool,
+    cipher: SecretCipher,
 }
 
 impl PostgresMfaRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            cipher: SecretCipher::noop(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 }
 
@@ -158,6 +171,10 @@ fn db_err(e: sqlx::Error) -> DomainError {
 #[async_trait]
 impl MfaRepository for PostgresMfaRepository {
     async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError> {
+        let secret_base32 = self
+            .cipher
+            .encrypt(AAD_TOTP_SECRET, enrollment.secret_base32.expose_secret())?;
+
         sqlx::query(
             "INSERT INTO user_totp (id, tenant_id, user_id, secret_base32, verified, last_used_step, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -169,7 +186,7 @@ impl MfaRepository for PostgresMfaRepository {
         .bind(enrollment.id)
         .bind(enrollment.tenant_id.as_uuid())
         .bind(enrollment.user_id.as_uuid())
-        .bind(enrollment.secret_base32.expose_secret())
+        .bind(secret_base32)
         .bind(enrollment.verified)
         .bind(enrollment.last_used_step)
         .bind(enrollment.created_at)
@@ -193,7 +210,7 @@ impl MfaRepository for PostgresMfaRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(row.map(TotpEnrollment::from))
+        row.map(|r| decode_totp_row(r, &self.cipher)).transpose()
     }
 
     async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {

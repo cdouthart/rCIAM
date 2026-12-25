@@ -9,6 +9,7 @@ pub mod http_ssrf;
 pub mod mfa;
 pub mod postgres;
 pub mod scripting;
+pub mod secret_cipher;
 pub mod webhook;
 
 pub use audit::{
@@ -41,4 +42,5 @@ pub use postgres::token_contract_repo::PostgresTokenContractRepository;
 pub use postgres::token_repo::PostgresTokenRepository;
 pub use postgres::user_repo::PostgresUserRepository;
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
+pub use secret_cipher::SecretCipher;
 pub use webhook::{HttpWebhookDispatcher, compute_webhook_signature};

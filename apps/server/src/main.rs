@@ -13,8 +13,8 @@ use tracing_subscriber::EnvFilter;
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
-    InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
-    ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
+    InMemoryAuditTransport, LoggingEmailSender, SecretCipher, SmtpEmailConfig, SmtpEmailSender,
+    SmtpTlsMode, ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
@@ -115,6 +115,18 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let secret_cipher = match cfg.security.effective_master_key() {
+        Some(raw_key) => SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
+            .context(
+                "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
+            )?,
+        None => {
+            tracing::warn!(
+                "security.master_key (RCIAM_SECURITY__MASTER_KEY) is unset; secrets at rest in PostgreSQL are stored without envelope encryption"
+            );
+            SecretCipher::noop()
+        }
+    };
     let router_options = RouterOptions {
         audit_publisher: Some(audit_publisher.clone()),
         pii_hasher: Some(pii_hasher.clone()),
@@ -132,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.security.dpop_nonce_secret.as_deref(),
         cfg.security.registration_hmac_secret.as_deref(),
         registration_challenge_store,
+        secret_cipher,
         cfg.security.allow_localhost_outbound_http,
     );
     state

@@ -18,7 +18,7 @@ use rciam_adapters_outbound::{
     PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
     PostgresMfaRepository, PostgresResourceRepository, PostgresSessionRepository,
     PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
-    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, TotpAdapter,
+    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
     WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
@@ -134,6 +134,7 @@ impl AppState {
             env_secret.as_deref(),
             None,
             None,
+            SecretCipher::noop(),
             false,
         )
     }
@@ -151,24 +152,31 @@ impl AppState {
         configured_dpop_nonce_secret: Option<&str>,
         configured_registration_hmac_secret: Option<&str>,
         registration_challenge_store: Option<Arc<dyn RegistrationChallengeStore>>,
+        secret_cipher: SecretCipher,
         allow_localhost_outbound_http: bool,
     ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
-            Arc::new(PostgresTenantRepository::new(pool.clone())),
+            Arc::new(
+                PostgresTenantRepository::new(pool.clone()).with_cipher(secret_cipher.clone()),
+            ),
             config_base_url,
         );
         let tenant_repo: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
         let global_scope_repo = Arc::new(PostgresGlobalScopeRepository::new(pool.clone()));
         let global_settings_repo = Arc::new(PostgresGlobalSettingsRepository::new(pool.clone()));
-        let client_repo: Arc<dyn ClientRepository> =
-            Arc::new(PostgresClientRepository::new(pool.clone()));
-        let key_repo = Arc::new(PostgresKeyRepository::new(pool.clone()));
+        let client_repo: Arc<dyn ClientRepository> = Arc::new(
+            PostgresClientRepository::new(pool.clone()).with_cipher(secret_cipher.clone()),
+        );
+        let key_repo =
+            Arc::new(PostgresKeyRepository::new(pool.clone()).with_cipher(secret_cipher.clone()));
         let user_repo: Arc<dyn UserRepository> =
             Arc::new(PostgresUserRepository::new(pool.clone()));
         let session_repo = Arc::new(PostgresSessionRepository::new(pool.clone()));
         let token_repo = Arc::new(PostgresTokenRepository::new(pool.clone()));
-        let mfa_repo = Arc::new(PostgresMfaRepository::new(pool.clone()));
-        let fed_repo = Arc::new(PostgresFederationRepository::new(pool.clone()));
+        let mfa_repo =
+            Arc::new(PostgresMfaRepository::new(pool.clone()).with_cipher(secret_cipher.clone()));
+        let fed_repo =
+            Arc::new(PostgresFederationRepository::new(pool.clone()).with_cipher(secret_cipher));
         let consent_repo = Arc::new(PostgresConsentRepository::new(pool.clone()));
         let email_verification_repo =
             Arc::new(PostgresEmailVerificationRepository::new(pool.clone()));

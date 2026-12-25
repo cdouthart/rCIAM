@@ -13,8 +13,10 @@ use rciam_domain::ports::federation::{SamlAssertionVerifier, TrustedSamlCertific
 use rciam_domain::ports::repositories::{FederationRepository, TokenRepository};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
+use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
+    resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
 
@@ -24,6 +26,7 @@ pub struct JwtBearerGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     tokens: Option<Arc<dyn TokenRepository>>,
+    contracts: Option<TokenContractService>,
 }
 
 impl JwtBearerGrantHandler {
@@ -33,12 +36,19 @@ impl JwtBearerGrantHandler {
             keys,
             signer,
             tokens: None,
+            contracts: None,
         }
     }
 
     #[must_use]
     pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
         self.tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
         self
     }
 }
@@ -168,7 +178,15 @@ impl GrantHandler for JwtBearerGrantHandler {
                 description: "assertion missing sub claim".into(),
             })?;
 
-        issue_assertion_token(&self.keys, &self.signer, &ctx, sub).await
+        issue_assertion_token(
+            &self.keys,
+            &self.signer,
+            self.contracts.as_ref(),
+            GrantType::JwtBearer,
+            &ctx,
+            sub,
+        )
+        .await
     }
 }
 
@@ -179,6 +197,7 @@ pub struct Saml2BearerGrantHandler {
     signer: Arc<dyn TokenSigner>,
     saml_verifier: Option<Arc<dyn SamlAssertionVerifier>>,
     federation_repo: Option<Arc<dyn FederationRepository>>,
+    contracts: Option<TokenContractService>,
 }
 
 impl Saml2BearerGrantHandler {
@@ -189,6 +208,7 @@ impl Saml2BearerGrantHandler {
             signer,
             saml_verifier: None,
             federation_repo: None,
+            contracts: None,
         }
     }
 
@@ -204,6 +224,12 @@ impl Saml2BearerGrantHandler {
     #[must_use]
     pub fn with_federation_repo(mut self, repo: Arc<dyn FederationRepository>) -> Self {
         self.federation_repo = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
+        self.contracts = Some(contracts);
         self
     }
 
@@ -313,13 +339,23 @@ impl GrantHandler for Saml2BearerGrantHandler {
             .verify_saml_bearer_assertion(&xml, &trusted_certs, &expected_audiences, &replay_scope)
             .await?;
 
-        issue_assertion_token(&self.keys, &self.signer, &ctx, &verified.subject).await
+        issue_assertion_token(
+            &self.keys,
+            &self.signer,
+            self.contracts.as_ref(),
+            GrantType::Saml2Bearer,
+            &ctx,
+            &verified.subject,
+        )
+        .await
     }
 }
 
 async fn issue_assertion_token(
     keys: &KeyManagerService,
     signer: &Arc<dyn TokenSigner>,
+    contracts: Option<&TokenContractService>,
+    grant_type: GrantType,
     ctx: &TokenRequestContext,
     sub: &str,
 ) -> Result<TokenResponse, DomainError> {
@@ -340,8 +376,10 @@ async fn issue_assertion_token(
 
     let signing_key = keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
     let now = Utc::now().timestamp();
-    let ttl = ctx.tenant.settings.access_token_ttl_secs;
-    let exp = now.saturating_add(i64::try_from(ttl).unwrap_or(900));
+    let access_ttl = ctx
+        .resource_ttl_secs
+        .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
+    let exp = now.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
 
     let mut claims = serde_json::json!({
         "iss": ctx.tenant.issuer.as_str(),
@@ -355,13 +393,27 @@ async fn issue_assertion_token(
         "tenant_slug": ctx.tenant.slug.as_str(),
         "scope": scope_str,
     });
+    let scope_list: Vec<String> = scope_str.split_whitespace().map(str::to_owned).collect();
+    apply_token_contract(
+        contracts,
+        &ctx.tenant,
+        &ctx.client,
+        ctx.resource_token_contract.as_ref(),
+        grant_type,
+        &scope_list,
+        None,
+        &[],
+        &mut claims,
+        None,
+    )
+    .await?;
     let token_type = apply_dpop_binding(&mut claims, ctx.dpop_jkt.as_deref());
     let access_token = signer.sign_jwt(&signing_key, &claims).await?;
 
     Ok(TokenResponse {
         access_token,
         token_type,
-        expires_in: ttl,
+        expires_in: access_ttl,
         scope: (!scope_str.is_empty()).then_some(scope_str),
         refresh_token: None,
         id_token: None,
@@ -1173,5 +1225,208 @@ mod tests {
         );
         long_ctx.assertion = Some("client-k1|c1|jti-long".into());
         assert!(long_handler.handle(long_ctx).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn assertion_grants_honor_resource_ttl_secs_and_resource_token_contract() {
+        use rciam_domain::models::token_contract::{
+            ClaimSource, ClaimType, ContractClaimRule, ContractRef, TokenContract, TokenTarget,
+        };
+        use rciam_domain::ports::repositories::TokenContractRepository;
+
+        struct StubContractRepo(TokenContract);
+        #[async_trait]
+        impl TokenContractRepository for StubContractRepo {
+            async fn find_by_slug(
+                &self,
+                tid: Option<TenantId>,
+                slug: &str,
+            ) -> Result<Option<TokenContract>, DomainError> {
+                Ok((self.0.tenant_id == tid && self.0.slug == slug).then(|| self.0.clone()))
+            }
+            async fn list_global(&self) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(vec![])
+            }
+            async fn list_for_tenant(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(vec![self.0.clone()])
+            }
+            async fn upsert(&self, c: &TokenContract) -> Result<TokenContract, DomainError> {
+                Ok(c.clone())
+            }
+            async fn delete(&self, _: Option<TenantId>, _: &str) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        struct ClaimCapturingSigner {
+            last_claims: Mutex<Option<serde_json::Value>>,
+        }
+        #[async_trait]
+        impl TokenSigner for ClaimCapturingSigner {
+            async fn generate_signing_key(
+                &self,
+                tid: TenantId,
+                kid: KeyId,
+                alg: SigningAlgorithm,
+            ) -> Result<SigningKey, DomainError> {
+                StubSigner.generate_signing_key(tid, kid, alg).await
+            }
+            async fn generate_encryption_key(
+                &self,
+                _: TenantId,
+                _: KeyId,
+                _: EncryptionAlgorithm,
+            ) -> Result<EncryptionKey, DomainError> {
+                unreachable!()
+            }
+            async fn sign_jwt(
+                &self,
+                _: &SigningKey,
+                claims: &serde_json::Value,
+            ) -> Result<String, DomainError> {
+                *self.last_claims.lock().unwrap() = Some(claims.clone());
+                Ok("signed-assertion-tok".into())
+            }
+            async fn encrypt_jwe(
+                &self,
+                _: &serde_json::Value,
+                _: &[u8],
+                _: Option<&str>,
+            ) -> Result<String, DomainError> {
+                unreachable!()
+            }
+            async fn decrypt_jwe(
+                &self,
+                _: &[EncryptionKey],
+                _: &str,
+            ) -> Result<Vec<u8>, DomainError> {
+                unreachable!()
+            }
+            async fn verify_private_key_jwt(
+                &self,
+                _: &serde_json::Value,
+                _: &str,
+                _: &ClientId,
+                _: &[String],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn verify_bearer_jwt(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_jwt_assertion(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                Ok(serde_json::json!({
+                    "iss": "c1",
+                    "sub": "svc-user",
+                    "jti": "jti-1",
+                    "iat": Utc::now().timestamp(),
+                    "exp": Utc::now().timestamp() + 60,
+                }))
+            }
+            async fn verify_exchange_subject_token(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_software_statement(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_dpop_proof(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: &[String],
+                _: u64,
+            ) -> Result<DpopProofClaims, DomainError> {
+                unreachable!()
+            }
+            fn sha256_hex(&self, input: &str) -> String {
+                input.to_owned()
+            }
+            fn sha256_base64url(&self, _: &str) -> String {
+                String::new()
+            }
+            fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+                false
+            }
+        }
+
+        let jwks = serde_json::json!({
+            "keys": [{ "kty": "RSA", "kid": "k1", "x5c": ["MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"] }]
+        });
+        let mut ctx = sample_ctx(Some(jwks), "<saml:Assertion/>");
+        let now = Utc::now();
+        let contract = TokenContract {
+            id: Uuid::new_v4(),
+            tenant_id: Some(ctx.tenant.id),
+            slug: "assertion-res-contract".into(),
+            display_name: "Assertion Resource".into(),
+            extends: None,
+            claims: vec![ContractClaimRule {
+                name: "resource_role".into(),
+                target: TokenTarget::AccessToken,
+                claim_type: ClaimType::String,
+                required: true,
+                required_scope: None,
+                source: ClaimSource::Static(serde_json::json!("billing-reader")),
+            }],
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let contracts = TokenContractService::new(Arc::new(StubContractRepo(contract)));
+        ctx.resources = vec!["https://billing.example.com".into()];
+        ctx.resource_ttl_secs = Some(240);
+        ctx.resource_token_contract = Some(ContractRef::tenant("assertion-res-contract"));
+
+        let signer = Arc::new(ClaimCapturingSigner {
+            last_claims: Mutex::new(None),
+        });
+        let signer_dyn: Arc<dyn TokenSigner> = signer.clone();
+        let keys = KeyManagerService::new(Arc::new(StubKeys), signer_dyn.clone());
+
+        // 1. SAML2 Bearer honors resource_ttl_secs & resource_token_contract
+        let saml_handler = Saml2BearerGrantHandler::new(keys.clone(), signer_dyn.clone())
+            .with_saml_verifier(Arc::new(RecordingVerifier {
+                seen_certs: Mutex::new(Vec::new()),
+                allow: true,
+            }))
+            .with_token_contracts(contracts.clone());
+        let saml_resp = saml_handler.handle(ctx.clone()).await.unwrap();
+        assert_eq!(saml_resp.expires_in, 240);
+        let saml_claims = signer.last_claims.lock().unwrap().clone().unwrap();
+        assert_eq!(saml_claims["resource_role"], "billing-reader");
+        assert_eq!(saml_claims["aud"], "https://billing.example.com");
+
+        // 2. JWT Bearer honors resource_ttl_secs & resource_token_contract
+        ctx.resource_ttl_secs = Some(150);
+        let jwt_handler =
+            JwtBearerGrantHandler::new(keys, signer_dyn).with_token_contracts(contracts);
+        let jwt_resp = jwt_handler.handle(ctx).await.unwrap();
+        assert_eq!(jwt_resp.expires_in, 150);
+        let jwt_claims = signer.last_claims.lock().unwrap().clone().unwrap();
+        assert_eq!(jwt_claims["resource_role"], "billing-reader");
     }
 }

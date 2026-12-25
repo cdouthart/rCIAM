@@ -226,7 +226,9 @@ impl GrantHandler for RefreshTokenGrantHandler {
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
-        let access_ttl = ctx.tenant.settings.access_token_ttl_secs;
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
         let access_exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&effective_scope);
 
@@ -287,6 +289,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::RefreshToken,
             &scope_list,
             Some(&user),
@@ -936,14 +939,19 @@ mod tests {
             actor_token_type: None,
             audience: None,
             resources: vec![],
-            resource_ttl_secs: None,
+            resource_ttl_secs: Some(180),
             resource_token_contract: None,
             assertion: None,
             dpop_jkt: None,
         };
         let resp = handler.handle(downscoped).await.unwrap();
         assert_eq!(resp.scope.as_deref(), Some("openid"));
+        assert_eq!(resp.expires_in, 180);
         let claims = signer.last_access_claims.lock().unwrap().clone().unwrap();
         assert_eq!(claims["hook_claim"], "from-pre-token-hook");
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            180
+        );
     }
 }

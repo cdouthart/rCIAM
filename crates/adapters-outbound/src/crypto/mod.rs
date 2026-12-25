@@ -29,7 +29,7 @@ use rciam_domain::models::key::{
     EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
 };
 use rciam_domain::models::token::DpopProofClaims;
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{ClientJwksFetcher, SecretHasher, TokenSigner};
 use rciam_domain::values::ids::{ClientId, KeyId, TenantId};
 use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
 
@@ -449,6 +449,18 @@ impl TokenSigner for CryptoProvider {
         token: &str,
         expected_issuer: &str,
     ) -> Result<serde_json::Value, DomainError> {
+        let audiences = [expected_issuer.to_owned()];
+        self.verify_bearer_jwt_with_audiences(jwks, token, expected_issuer, &audiences)
+            .await
+    }
+
+    async fn verify_bearer_jwt_with_audiences(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
         let header = decode_header(token).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidRequest,
             description: format!("invalid bearer token header: {e}"),
@@ -466,7 +478,11 @@ impl TokenSigner for CryptoProvider {
 
         let mut validation = JwtValidation::new(header.alg);
         validation.expected_issuers = vec![expected_issuer.to_owned()];
-        validation.expected_audiences = vec![expected_issuer.to_owned()];
+        validation.expected_audiences = if expected_audiences.is_empty() {
+            vec![expected_issuer.to_owned()]
+        } else {
+            expected_audiences.to_vec()
+        };
         validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
 
         decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
@@ -959,6 +975,133 @@ fn normalize_htu(raw: &str) -> &str {
     raw.split(['?', '#']).next().unwrap_or(raw)
 }
 
+const DEFAULT_CLIENT_JWKS_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_CLIENT_JWKS_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedClientJwks {
+    jwks: serde_json::Value,
+    expires_at: std::time::Instant,
+}
+
+/// SSRF-safe, bounded TTL-cached HTTP fetcher for `client.jwks_uri`.
+pub struct HttpClientJwksFetcher {
+    http: crate::http_ssrf::SsrfHttpClient,
+    cache: tokio::sync::RwLock<HashMap<String, CachedClientJwks>>,
+    ttl: std::time::Duration,
+    max_entries: usize,
+    allow_localhost: bool,
+}
+
+impl Default for HttpClientJwksFetcher {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(
+            DEFAULT_CLIENT_JWKS_CACHE_TTL_SECS,
+        ))
+    }
+}
+
+impl HttpClientJwksFetcher {
+    #[must_use]
+    pub fn new(ttl: std::time::Duration) -> Self {
+        Self::with_max_entries(ttl, DEFAULT_CLIENT_JWKS_CACHE_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    pub fn with_max_entries(ttl: std::time::Duration, max_entries: usize) -> Self {
+        Self {
+            http: crate::http_ssrf::SsrfHttpClient::new(),
+            cache: tokio::sync::RwLock::new(HashMap::new()),
+            ttl,
+            max_entries: max_entries.max(1),
+            allow_localhost: false,
+        }
+    }
+
+    /// Opt-in flag allowing loopback `jwks_uri` targets (`localhost` / `127.0.0.1` / `[::1]`) for local tests.
+    #[must_use]
+    pub const fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+
+    async fn insert_cache(&self, key: String, jwks: serde_json::Value) {
+        let now = std::time::Instant::now();
+        let expires_at = now + self.ttl;
+        let mut cache = self.cache.write().await;
+        if cache.len() >= self.max_entries && !cache.contains_key(&key) {
+            cache.retain(|_, entry| entry.expires_at > now);
+            if cache.len() >= self.max_entries
+                && let Some(earliest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&earliest_key);
+            }
+        }
+        cache.insert(key, CachedClientJwks { jwks, expires_at });
+    }
+}
+
+#[async_trait]
+impl ClientJwksFetcher for HttpClientJwksFetcher {
+    async fn fetch_jwks(
+        &self,
+        jwks_uri: &str,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value, DomainError> {
+        let uri = jwks_uri.trim();
+        if uri.is_empty() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client jwks_uri is empty".into(),
+            });
+        }
+
+        if !force_refresh
+            && let Some(entry) = self.cache.read().await.get(uri)
+            && entry.expires_at > std::time::Instant::now()
+        {
+            return Ok(entry.jwks.clone());
+        }
+
+        let policy =
+            crate::http_ssrf::SsrfPolicy::strict().with_allow_localhost(self.allow_localhost);
+        let resp = self
+            .http
+            .send(crate::http_ssrf::SsrfHttpRequest::get(uri), &policy)
+            .await
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("failed to fetch client jwks_uri: {e}"),
+            })?;
+
+        if !resp.status.is_success() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("client jwks_uri returned HTTP {}", resp.status),
+            });
+        }
+
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("invalid client JWKS JSON: {e}"),
+            })?;
+
+        if !value["keys"].is_array() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "invalid client JWKS: missing keys array".into(),
+            });
+        }
+
+        self.insert_cache(uri.to_owned(), value.clone()).await;
+        Ok(value)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1336,5 +1479,172 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn verify_bearer_jwt_with_audiences_accepts_resource_audience_and_rejects_unlisted() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("rfc8707-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = vec![key.public_jwk.clone()];
+        let issuer = "https://auth.example.com/t/acme".to_owned();
+        let resource = "https://api.example.com".to_owned();
+        let now = Utc::now().timestamp();
+        let jwt = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "user-1",
+                    "aud": resource,
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Standard verify_bearer_jwt rejects resource-targeted token because aud != issuer.
+        assert!(
+            crypto
+                .verify_bearer_jwt(&jwks, &jwt, &issuer)
+                .await
+                .is_err()
+        );
+
+        // verify_bearer_jwt_with_audiences succeeds when resource is in allowed_audiences.
+        let claims = crypto
+            .verify_bearer_jwt_with_audiences(
+                &jwks,
+                &jwt,
+                &issuer,
+                &[issuer.clone(), resource.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims["sub"], "user-1");
+
+        // Unregistered/wrong audience is rejected.
+        assert!(
+            crypto
+                .verify_bearer_jwt_with_audiences(
+                    &jwks,
+                    &jwt,
+                    &issuer,
+                    &[issuer.clone(), "https://other.example.com".to_owned()],
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_jwks_fetcher_caches_supports_force_refresh_and_blocks_ssrf() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let strict_fetcher = HttpClientJwksFetcher::new(std::time::Duration::from_secs(300));
+        let local_fetcher = HttpClientJwksFetcher::new(std::time::Duration::from_secs(300))
+            .with_allow_localhost(true);
+
+        // Cloud metadata IP MUST be blocked even when allow_localhost is true.
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/jwks.json",
+            "https://169.254.169.254/jwks.json",
+            "http://10.0.0.1/jwks.json",
+        ] {
+            let err1 = strict_fetcher.fetch_jwks(bad_url, false).await.unwrap_err();
+            assert!(matches!(
+                err1,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    ..
+                }
+            ));
+            let err2 = local_fetcher.fetch_jwks(bad_url, false).await.unwrap_err();
+            assert!(matches!(
+                err2,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    ..
+                }
+            ));
+        }
+
+        let crypto = CryptoProvider::new();
+        let k1 = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("k1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let k2 = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("k2").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+
+        let current_body = Arc::new(RwLock::new(
+            serde_json::json!({ "keys": [k1.public_jwk.clone()] }).to_string(),
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_state = current_body.clone();
+        let hits_state = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits_state.fetch_add(1, Ordering::SeqCst);
+                let payload = body_state.read().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/jwks.json");
+
+        // Strict fetcher blocks localhost.
+        assert!(strict_fetcher.fetch_jwks(&url, false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // First fetch populates cache.
+        let doc1 = local_fetcher.fetch_jwks(&url, false).await.unwrap();
+        assert_eq!(doc1["keys"][0]["kid"], "k1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second fetch with force_refresh=false hits cache without network call.
+        let doc2 = local_fetcher.fetch_jwks(&url, false).await.unwrap();
+        assert_eq!(doc2["keys"][0]["kid"], "k1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Rotate key on remote server; force_refresh=true refreshes cache.
+        *current_body.write().unwrap() =
+            serde_json::json!({ "keys": [k2.public_jwk.clone()] }).to_string();
+        let doc3 = local_fetcher.fetch_jwks(&url, true).await.unwrap();
+        assert_eq!(doc3["keys"][0]["kid"], "k2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Invalid JWKS payload without `keys` array is rejected.
+        *current_body.write().unwrap() = serde_json::json!({ "not_keys": [] }).to_string();
+        assert!(local_fetcher.fetch_jwks(&url, true).await.is_err());
     }
 }

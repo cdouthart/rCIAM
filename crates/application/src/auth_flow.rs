@@ -19,7 +19,7 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::{AuthorizationCode, PushedAuthorizationRequest};
 use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{ClientJwksFetcher, SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
     TokenRepository, UserRepository,
@@ -110,6 +110,7 @@ pub struct AuthService {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
+    jwks_fetcher: Option<Arc<dyn ClientJwksFetcher>>,
     hooks: HookPipeline,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
@@ -141,6 +142,7 @@ impl AuthService {
             keys,
             signer,
             hasher,
+            jwks_fetcher: None,
             hooks,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
@@ -175,6 +177,12 @@ impl AuthService {
     #[must_use]
     pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
         self.resources = Some(resources);
+        self
+    }
+
+    #[must_use]
+    pub fn with_jwks_fetcher(mut self, fetcher: Arc<dyn ClientJwksFetcher>) -> Self {
+        self.jwks_fetcher = Some(fetcher);
         self
     }
 
@@ -383,7 +391,7 @@ impl AuthService {
             tenant.issuer.endpoint("/oauth/token"),
             tenant.issuer.as_str().to_owned(),
         ];
-        crate::client_auth::authenticate_client_with_replay(
+        crate::client_auth::authenticate_client_with_options(
             &client,
             input.client_secret.as_ref(),
             input.client_assertion_type.as_deref(),
@@ -394,6 +402,7 @@ impl AuthService {
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
             self.audit.as_ref(),
             Some(self.tokens.as_ref()),
+            self.jwks_fetcher.as_deref(),
         )
         .await?;
 

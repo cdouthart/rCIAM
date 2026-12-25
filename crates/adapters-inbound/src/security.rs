@@ -9,7 +9,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 use rciam_application::{AdminService, TenantService};
-use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::error::DomainError;
 use rciam_domain::models::security::{
     GLOBAL_ADMIN_POLICY, PrincipalClaims, RequestContext, SecurityPolicy, TENANT_ADMIN_POLICY,
 };
@@ -172,18 +172,24 @@ fn extract_auth_from_headers(
     let raw = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DomainError::Unauthorized {
+            code: "unauthorized".into(),
             description: "missing Authorization header".into(),
+            www_authenticate: r#"Bearer realm="rciam""#.into(),
         })?;
-    if let Some(t) = raw.strip_prefix("Bearer ") {
-        Ok(("Bearer", t.trim()))
-    } else if let Some(t) = raw.strip_prefix("DPoP ") {
-        Ok(("DPoP", t.trim()))
-    } else {
-        Err(AppError(DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
+    match raw.split_once(char::is_whitespace) {
+        Some((scheme, t)) if scheme.eq_ignore_ascii_case("Bearer") && !t.trim().is_empty() => {
+            Ok(("Bearer", t.trim()))
+        }
+        Some((scheme, t)) if scheme.eq_ignore_ascii_case("DPoP") && !t.trim().is_empty() => {
+            Ok(("DPoP", t.trim()))
+        }
+        _ => Err(AppError(DomainError::Unauthorized {
+            code: "invalid_token".into(),
             description: "missing Bearer or DPoP token".into(),
-        }))
+            www_authenticate: r#"Bearer realm="rciam""#.into(),
+        })),
     }
 }

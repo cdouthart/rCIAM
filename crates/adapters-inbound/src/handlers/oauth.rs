@@ -293,7 +293,19 @@ fn build_login_redirect(
     path = "/t/{tenant_slug}/oauth/authorize",
     tag = "oauth",
     params(
-        ("tenant_slug" = String, Path, description = "Tenant slug")
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("response_type" = Option<String>, Query, description = "OAuth 2.0 response type (code)"),
+        ("client_id" = Option<String>, Query, description = "OAuth 2.0 client identifier"),
+        ("redirect_uri" = Option<String>, Query, description = "Client callback redirect URI"),
+        ("scope" = Option<String>, Query, description = "Space-delimited requested scopes"),
+        ("state" = Option<String>, Query, description = "Opaque client CSRF state"),
+        ("nonce" = Option<String>, Query, description = "OIDC ID Token replay protection nonce"),
+        ("code_challenge" = Option<String>, Query, description = "RFC 7636 PKCE S256 code challenge"),
+        ("code_challenge_method" = Option<String>, Query, description = "RFC 7636 PKCE challenge method (S256)"),
+        ("request_uri" = Option<String>, Query, description = "RFC 9126 Pushed Authorization Request URI"),
+        ("resource" = Option<Vec<String>>, Query, description = "RFC 8707 target resource indicator(s)"),
+        ("prompt" = Option<String>, Query, description = "OIDC prompt parameter (none, login, consent, create)"),
+        ("acr_values" = Option<String>, Query, description = "Space-delimited requested ACR values")
     ),
     responses(
         (status = 302, description = "Redirect to client redirect_uri with authorization code"),
@@ -361,7 +373,41 @@ fn parse_authorize_form(body: &[u8]) -> AuthorizeQuery {
     q
 }
 
+/// OAuth 2.0 / OIDC Authorization Endpoint (`POST /oauth/authorize`, OIDC Core 3.1.2.1) form parameters.
+#[derive(Debug, Deserialize, ToSchema)]
+#[allow(dead_code)]
+pub struct AuthorizeFormRequest {
+    pub response_type: Option<String>,
+    pub client_id: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub request_uri: Option<String>,
+    pub resource: Option<String>,
+    pub prompt: Option<String>,
+    pub acr_values: Option<String>,
+    pub max_age: Option<String>,
+    pub dpop_jkt: Option<String>,
+}
+
 /// OAuth 2.0 / OIDC Authorization Endpoint (`POST /oauth/authorize`, OIDC Core 3.1.2.1).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/oauth/authorize",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug")
+    ),
+    request_body(content = AuthorizeFormRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 302, description = "Redirect to client redirect_uri with authorization code"),
+        (status = 400, description = "Invalid request", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Unauthenticated or denied", body = crate::error::ErrorResponseBody)
+    )
+)]
 #[allow(clippy::too_many_arguments)]
 pub async fn authorize_post(
     TenantContext(tenant): TenantContext,
@@ -828,6 +874,7 @@ pub async fn consent_submit(
 
 /// RFC 6749 `/oauth/token` form parameters.
 #[derive(Deserialize, ToSchema)]
+#[allow(dead_code)]
 pub struct TokenFormRequest {
     pub grant_type: String,
     pub client_id: Option<String>,
@@ -914,25 +961,75 @@ pub async fn token(
     TenantContext(tenant): TenantContext,
     State(tokens): State<TokenService>,
     headers: HeaderMap,
-    Form(form): Form<TokenFormRequest>,
+    body: Bytes,
 ) -> Result<Response, AppError> {
-    let grant_type: GrantType = serde_json::from_value(serde_json::Value::String(form.grant_type))
-        .map_err(|_| DomainError::OAuth {
-            code: OAuthErrorCode::UnsupportedGrantType,
-            description: "unsupported grant_type".into(),
+    let mut raw_grant_type = None;
+    let mut raw_client_id = None;
+    let mut raw_client_secret = None;
+    let mut client_assertion_type = None;
+    let mut client_assertion = None;
+    let mut raw_scope = None;
+    let mut code = None;
+    let mut redirect_uri = None;
+    let mut code_verifier = None;
+    let mut refresh_token = None;
+    let mut device_code = None;
+    let mut subject_token = None;
+    let mut subject_token_type = None;
+    let mut actor_token = None;
+    let mut actor_token_type = None;
+    let mut audience = None;
+    let mut resources = Vec::new();
+    let mut assertion = None;
+
+    for (k, v) in url::form_urlencoded::parse(&body) {
+        match k.as_ref() {
+            "grant_type" => raw_grant_type = Some(v.into_owned()),
+            "client_id" => raw_client_id = Some(v.into_owned()),
+            "client_secret" => raw_client_secret = Some(v.into_owned()),
+            "client_assertion_type" => client_assertion_type = Some(v.into_owned()),
+            "client_assertion" => client_assertion = Some(v.into_owned()),
+            "scope" => raw_scope = Some(v.into_owned()),
+            "code" => code = Some(v.into_owned()),
+            "redirect_uri" => redirect_uri = Some(v.into_owned()),
+            "code_verifier" => code_verifier = Some(v.into_owned()),
+            "refresh_token" => refresh_token = Some(v.into_owned()),
+            "device_code" => device_code = Some(v.into_owned()),
+            "subject_token" => subject_token = Some(v.into_owned()),
+            "subject_token_type" => subject_token_type = Some(v.into_owned()),
+            "actor_token" => actor_token = Some(v.into_owned()),
+            "actor_token_type" => actor_token_type = Some(v.into_owned()),
+            "audience" => audience = Some(v.into_owned()),
+            "assertion" => assertion = Some(v.into_owned()),
+            "resource" if !v.trim().is_empty() => {
+                resources.push(v.into_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let raw_grant_type = raw_grant_type
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "grant_type is required".into(),
         })?;
+    let grant_type: GrantType = serde_json::from_value(serde_json::Value::String(raw_grant_type))
+        .map_err(|_| DomainError::OAuth {
+        code: OAuthErrorCode::UnsupportedGrantType,
+        description: "unsupported grant_type".into(),
+    })?;
 
     let (basic_id, basic_secret) = parse_basic_auth(&headers)?;
 
-    let raw_client_id = basic_id.or(form.client_id);
-    let client_id = raw_client_id.map(ClientId::parse).transpose()?;
+    let effective_client_id = basic_id.or(raw_client_id);
+    let client_id = effective_client_id.map(ClientId::parse).transpose()?;
     if let Some(ref cid) = client_id {
         let cid = cid.clone();
         enrich_correlation(|c| c.client_id = Some(cid));
     }
-    let client_secret = basic_secret.or(form.client_secret).map(SecretString::from);
-    let scope = form
-        .scope
+    let client_secret = basic_secret.or(raw_client_secret).map(SecretString::from);
+    let scope = raw_scope
         .as_deref()
         .map(ScopeSet::parse_space_delimited)
         .transpose()?;
@@ -947,24 +1044,21 @@ pub async fn token(
         grant_type,
         client_id,
         client_secret,
-        client_assertion_type: form.client_assertion_type,
-        client_assertion: form.client_assertion,
+        client_assertion_type,
+        client_assertion,
         scope,
-        code: form.code,
-        redirect_uri: form.redirect_uri.map(RedirectUri::parse).transpose()?,
-        code_verifier: form.code_verifier.map(CodeVerifier::parse).transpose()?,
-        refresh_token: form.refresh_token,
-        device_code: form.device_code,
-        subject_token: form.subject_token,
-        subject_token_type: form.subject_token_type,
-        actor_token: form.actor_token,
-        actor_token_type: form.actor_token_type,
-        audience: form.audience,
-        resources: form
-            .resource
-            .map(|r| r.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default(),
-        assertion: form.assertion,
+        code,
+        redirect_uri: redirect_uri.map(RedirectUri::parse).transpose()?,
+        code_verifier: code_verifier.map(CodeVerifier::parse).transpose()?,
+        refresh_token,
+        device_code,
+        subject_token,
+        subject_token_type,
+        actor_token,
+        actor_token_type,
+        audience,
+        resources,
+        assertion,
         dpop_proof,
         http_method: Some("POST".into()),
         http_uri: Some(tenant.issuer.endpoint("/oauth/token")),
@@ -999,6 +1093,7 @@ pub async fn token(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[allow(dead_code)]
 pub struct DeviceAuthFormRequest {
     pub client_id: String,
     pub scope: Option<String>,
@@ -1020,20 +1115,36 @@ pub struct DeviceAuthFormRequest {
 pub async fn device_authorization(
     TenantContext(tenant): TenantContext,
     State(device): State<DeviceAuthorizationService>,
-    Form(form): Form<DeviceAuthFormRequest>,
+    body: Bytes,
 ) -> Result<Json<DeviceAuthorizationResponseDto>, AppError> {
-    let client_id = ClientId::parse(form.client_id)?;
+    let mut raw_client_id = None;
+    let mut raw_scope = None;
+    let mut resources = Vec::new();
+
+    for (k, v) in url::form_urlencoded::parse(&body) {
+        match k.as_ref() {
+            "client_id" => raw_client_id = Some(v.into_owned()),
+            "scope" => raw_scope = Some(v.into_owned()),
+            "resource" if !v.trim().is_empty() => {
+                resources.push(v.into_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let raw_client_id = raw_client_id
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: "client_id is required".into(),
+        })?;
+    let client_id = ClientId::parse(raw_client_id)?;
     let cid_for_corr = client_id.clone();
     enrich_correlation(|c| c.client_id = Some(cid_for_corr));
-    let scope = form
-        .scope
+    let scope = raw_scope
         .as_deref()
         .map(ScopeSet::parse_space_delimited)
         .transpose()?;
-    let resources = form
-        .resource
-        .map(|r| r.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_default();
     let res = device.start(&tenant, &client_id, scope, resources).await?;
     Ok(Json(res.into()))
 }
@@ -1286,6 +1397,24 @@ pub async fn introspect(
     }))
 }
 
+/// RFC 6750 Section 2.2 optional form-encoded `access_token` body for `POST /oauth/userinfo`.
+#[derive(Deserialize, ToSchema)]
+#[allow(dead_code)]
+pub struct UserinfoFormRequest {
+    pub access_token: Option<String>,
+}
+
+impl fmt::Debug for UserinfoFormRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserinfoFormRequest")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// OIDC UserInfo Endpoint (`GET /oauth/userinfo`, OIDC Core 5.3.1).
 #[utoipa::path(
     get,
@@ -1294,9 +1423,11 @@ pub async fn introspect(
     params(
         ("tenant_slug" = String, Path, description = "Tenant slug")
     ),
+    security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "UserInfo claims"),
-        (status = 403, description = "Invalid bearer token", body = crate::error::ErrorResponseBody)
+        (status = 200, description = "UserInfo claims", body = Object),
+        (status = 401, description = "Missing or invalid bearer token", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Insufficient scope", body = crate::error::ErrorResponseBody)
     )
 )]
 pub async fn userinfo(
@@ -1308,6 +1439,21 @@ pub async fn userinfo(
 }
 
 /// OIDC UserInfo Endpoint (`POST /oauth/userinfo`, OIDC Core 5.3.1).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/oauth/userinfo",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug")
+    ),
+    request_body(content = Option<UserinfoFormRequest>, content_type = "application/x-www-form-urlencoded"),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "UserInfo claims", body = Object),
+        (status = 401, description = "Missing or invalid bearer token", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Insufficient scope", body = crate::error::ErrorResponseBody)
+    )
+)]
 pub async fn userinfo_post(
     TenantContext(tenant): TenantContext,
     State(auth): State<AuthService>,
@@ -1315,6 +1461,16 @@ pub async fn userinfo_post(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     userinfo_inner(tenant, auth, Method::POST, headers, body).await
+}
+
+fn sanitize_userinfo_www_auth_desc(desc: &str) -> String {
+    desc.chars()
+        .map(|c| match c {
+            '"' | '\\' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 async fn userinfo_inner(
@@ -1325,33 +1481,49 @@ async fn userinfo_inner(
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let owned_token: String;
-    let (scheme, token) =
-        if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-            if let Some(t) = auth_header.strip_prefix("Bearer ") {
+    let (scheme, token) = if let Some(raw_hdr) = headers.get(AUTHORIZATION) {
+        let auth_header = raw_hdr
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::Unauthorized {
+                code: "invalid_token".into(),
+                description: "invalid Authorization header".into(),
+                www_authenticate: r#"Bearer realm="rciam""#.into(),
+            })?;
+        match auth_header.split_once(char::is_whitespace) {
+            Some((s, t)) if s.eq_ignore_ascii_case("Bearer") && !t.trim().is_empty() => {
                 ("Bearer", t.trim())
-            } else if let Some(t) = auth_header.strip_prefix("DPoP ") {
+            }
+            Some((s, t)) if s.eq_ignore_ascii_case("DPoP") && !t.trim().is_empty() => {
                 ("DPoP", t.trim())
-            } else {
-                return Err(AppError(DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
+            }
+            _ => {
+                return Err(AppError(DomainError::Unauthorized {
+                    code: "invalid_token".into(),
                     description: "missing Bearer or DPoP token".into(),
+                    www_authenticate: r#"Bearer realm="rciam""#.into(),
                 }));
             }
-        } else if method == Method::POST {
-            owned_token = url::form_urlencoded::parse(&body)
-                .find(|(k, v)| k == "access_token" && !v.trim().is_empty())
-                .map(|(_, v)| v.trim().to_owned())
-                .ok_or_else(|| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "missing Authorization header or access_token parameter".into(),
-                })?;
-            ("Bearer", owned_token.as_str())
-        } else {
-            return Err(AppError(DomainError::OAuth {
-                code: OAuthErrorCode::AccessDenied,
-                description: "missing Authorization header".into(),
-            }));
-        };
+        }
+    } else if method == Method::POST {
+        owned_token = url::form_urlencoded::parse(&body)
+            .find(|(k, v)| k == "access_token" && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_owned())
+            .ok_or_else(|| DomainError::Unauthorized {
+                code: "unauthorized".into(),
+                description: "missing Authorization header or access_token parameter".into(),
+                www_authenticate: r#"Bearer realm="rciam""#.into(),
+            })?;
+        ("Bearer", owned_token.as_str())
+    } else {
+        return Err(AppError(DomainError::Unauthorized {
+            code: "unauthorized".into(),
+            description: "missing Authorization header".into(),
+            www_authenticate: r#"Bearer realm="rciam""#.into(),
+        }));
+    };
     let dpop_proof = headers
         .get("DPoP")
         .and_then(|v| v.to_str().ok())
@@ -1359,7 +1531,60 @@ async fn userinfo_inner(
     let htu = tenant.issuer.endpoint("/oauth/userinfo");
     let claims = auth
         .userinfo_with_dpop(&tenant, scheme, token, dpop_proof, method.as_str(), &htu)
-        .await?;
+        .await
+        .map_err(|err| match err {
+            DomainError::Internal(_)
+            | DomainError::TenantNotFound
+            | DomainError::TenantDisabled
+            | DomainError::Unauthorized { .. } => err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidScope,
+                description,
+            } => DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description,
+            },
+            DomainError::OAuth {
+                code: code @ (OAuthErrorCode::InvalidDpopProof | OAuthErrorCode::UseDpopNonce),
+                description,
+            } => {
+                let clean = sanitize_userinfo_www_auth_desc(&description);
+                let code_str = code.as_str();
+                DomainError::Unauthorized {
+                    code: code_str.to_owned(),
+                    description,
+                    www_authenticate: format!(
+                        r#"DPoP error="{code_str}", error_description="{clean}""#
+                    ),
+                }
+            }
+            DomainError::OAuth { description, .. } => {
+                let scheme_label = if scheme.eq_ignore_ascii_case("DPoP") {
+                    "DPoP"
+                } else {
+                    "Bearer"
+                };
+                let clean = sanitize_userinfo_www_auth_desc(&description);
+                DomainError::Unauthorized {
+                    code: "invalid_token".into(),
+                    description,
+                    www_authenticate: format!(
+                        r#"{scheme_label} realm="rciam", error="invalid_token", error_description="{clean}""#
+                    ),
+                }
+            }
+            other => {
+                let desc = other.to_string();
+                let clean = sanitize_userinfo_www_auth_desc(&desc);
+                DomainError::Unauthorized {
+                    code: "invalid_token".into(),
+                    description: desc,
+                    www_authenticate: format!(
+                        r#"Bearer realm="rciam", error="invalid_token", error_description="{clean}""#
+                    ),
+                }
+            }
+        })?;
     Ok(Json(claims))
 }
 

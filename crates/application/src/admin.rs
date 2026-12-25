@@ -556,10 +556,25 @@ impl AdminService {
                 .key_manager
                 .list_valid_encryption_keys(tenant.id)
                 .await?;
-            let bytes = self.signer.decrypt_jwe(&enc_keys, token).await?;
-            let inner = String::from_utf8(bytes).map_err(|_| DomainError::OAuth {
-                code: rciam_domain::error::OAuthErrorCode::AccessDenied,
-                description: "decrypted bearer token is not valid UTF-8".into(),
+            let bytes = self
+                .signer
+                .decrypt_jwe(&enc_keys, token)
+                .await
+                .map_err(|e| match e {
+                    DomainError::Internal(_) => e,
+                    DomainError::OAuth { description, .. } => {
+                        invalid_token_unauthorized(auth_scheme, "invalid_token", description)
+                    }
+                    other => {
+                        invalid_token_unauthorized(auth_scheme, "invalid_token", other.to_string())
+                    }
+                })?;
+            let inner = String::from_utf8(bytes).map_err(|_| {
+                invalid_token_unauthorized(
+                    auth_scheme,
+                    "invalid_token",
+                    "decrypted bearer token is not valid UTF-8",
+                )
             })?;
             Some(inner)
         } else {
@@ -568,14 +583,11 @@ impl AdminService {
         let effective_token = decrypted_token.as_deref().unwrap_or(token);
 
         let issuing_tenant = match extract_unverified_issuer(effective_token) {
-            Some(iss) if iss != tenant.issuer => self
-                .tenants
-                .find_by_issuer(&iss)
-                .await?
-                .ok_or_else(|| DomainError::OAuth {
-                    code: rciam_domain::error::OAuthErrorCode::AccessDenied,
-                    description: "unknown token issuer".into(),
-                })?,
+            Some(iss) if iss != tenant.issuer => {
+                self.tenants.find_by_issuer(&iss).await?.ok_or_else(|| {
+                    invalid_token_unauthorized(auth_scheme, "invalid_token", "unknown token issuer")
+                })?
+            }
             _ => tenant.clone(),
         };
         if !issuing_tenant.enabled {
@@ -586,7 +598,16 @@ impl AdminService {
         let claims = self
             .signer
             .verify_bearer_jwt(&jwks.keys, effective_token, issuing_tenant.issuer.as_str())
-            .await?;
+            .await
+            .map_err(|e| match e {
+                DomainError::Internal(_) => e,
+                DomainError::OAuth { description, .. } => {
+                    invalid_token_unauthorized(auth_scheme, "invalid_token", description)
+                }
+                other => {
+                    invalid_token_unauthorized(auth_scheme, "invalid_token", other.to_string())
+                }
+            })?;
 
         crate::grants::verify_dpop_resource_binding(
             self.signer.as_ref(),
@@ -600,9 +621,29 @@ impl AdminService {
             htm,
             htu,
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            DomainError::Internal(_) => e,
+            DomainError::OAuth { code, description } => {
+                invalid_token_unauthorized(auth_scheme, code.as_str(), description)
+            }
+            other => invalid_token_unauthorized("DPoP", "invalid_dpop_proof", other.to_string()),
+        })?;
 
         let principal = PrincipalClaims::from_jwt_claims(claims);
+        if let Ok(sub_uuid) = uuid::Uuid::parse_str(&principal.subject)
+            && let Some(user) = self
+                .users
+                .find_by_id(issuing_tenant.id, UserId::from_uuid(sub_uuid))
+                .await?
+            && !user.enabled
+        {
+            return Err(invalid_token_unauthorized(
+                auth_scheme,
+                "invalid_token",
+                "user account is disabled",
+            ));
+        }
         if principal.scopes.contains(GLOBAL_ADMIN_SCOPE)
             && let Some(ref control_plane_slug) = self.global_admin_tenant
             && issuing_tenant.slug != *control_plane_slug
@@ -1042,8 +1083,11 @@ impl AdminService {
         &self,
         tenant_id: TenantId,
         user_id: UserId,
-    ) -> Result<Option<User>, DomainError> {
-        self.users.find_by_id(tenant_id, user_id).await
+    ) -> Result<User, DomainError> {
+        self.users
+            .find_by_id(tenant_id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("user not found".into()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1773,30 +1817,60 @@ impl AdminService {
         ctx: &RequestContext,
         tenant_id: Option<TenantId>,
         slug: &str,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<(), DomainError> {
         let deleted = self
             .require_contract_repo()?
             .delete(tenant_id, slug)
             .await?;
-        if deleted {
-            if let Some(svc) = &self.contract_service {
-                svc.invalidate_all();
-            }
-            if let Some(tid) = tenant_id {
-                self.invalidator
-                    .notify(CacheTopic::TokenContracts, tid)
-                    .await?;
-            }
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Success,
-                tenant_id.map_or_else(TenantRef::system, TenantRef::by_id),
-                Some(ActorRef::admin(&ctx.principal.subject)),
-                AuditDetails::TokenContractDeleted {
-                    contract_id: slug.to_owned(),
-                },
-            ));
+        if !deleted {
+            return Err(DomainError::NotFound(format!(
+                "token contract '{slug}' not found"
+            )));
         }
-        Ok(deleted)
+        if let Some(svc) = &self.contract_service {
+            svc.invalidate_all();
+        }
+        self.invalidator
+            .notify(
+                CacheTopic::TokenContracts,
+                tenant_id.unwrap_or_else(|| TenantId::from_uuid(uuid::Uuid::nil())),
+            )
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_id.map_or_else(TenantRef::system, TenantRef::by_id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::TokenContractDeleted {
+                contract_id: slug.to_owned(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub async fn delete_global_contract(
+        &self,
+        ctx: &RequestContext,
+        slug: &str,
+    ) -> Result<(), DomainError> {
+        if !ctx.principal.scopes.contains(GLOBAL_ADMIN_SCOPE) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: format!("missing required scope '{GLOBAL_ADMIN_SCOPE}'"),
+            });
+        }
+        if !self.is_control_plane_tenant(&ctx.tenant) {
+            let control_plane = self
+                .global_admin_tenant
+                .as_ref()
+                .map_or("", TenantSlug::as_str);
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: format!(
+                    "scope '{GLOBAL_ADMIN_SCOPE}' is only accepted from the control-plane tenant '{control_plane}'"
+                ),
+            });
+        }
+        self.delete_contract(ctx, None, slug).await
     }
 
     pub async fn test_contract(
@@ -1809,7 +1883,7 @@ impl AdminService {
         let contract = repo
             .find_by_slug(tenant_id, slug)
             .await?
-            .ok_or_else(|| DomainError::Validation(format!("token contract '{slug}' not found")))?;
+            .ok_or_else(|| DomainError::NotFound(format!("token contract '{slug}' not found")))?;
         let parent = match &contract.extends {
             Some(parent_ref) => {
                 let parent_tenant = match parent_ref.scope {
@@ -1865,15 +1939,16 @@ impl AdminService {
         &self,
         ctx: &RequestContext,
         id: uuid::Uuid,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<(), DomainError> {
         let repo = self.require_resource_repo()?;
         let deleted = repo.delete(ctx.tenant.id, id).await?;
-        if deleted {
-            self.invalidator
-                .notify(CacheTopic::Resources, ctx.tenant.id)
-                .await?;
+        if !deleted {
+            return Err(DomainError::NotFound("resource not found".into()));
         }
-        Ok(deleted)
+        self.invalidator
+            .notify(CacheTopic::Resources, ctx.tenant.id)
+            .await?;
+        Ok(())
     }
 
     fn require_session_repo(&self) -> Result<&Arc<dyn SessionRepository>, DomainError> {
@@ -2023,10 +2098,11 @@ impl AdminService {
         &self,
         tenant_id: TenantId,
         id: uuid::Uuid,
-    ) -> Result<Option<AuthFlow>, DomainError> {
+    ) -> Result<AuthFlow, DomainError> {
         self.require_auth_flow_repo()?
             .find_by_id(tenant_id, id)
-            .await
+            .await?
+            .ok_or_else(|| DomainError::NotFound(format!("auth flow '{id}' not found")))
     }
 
     /// Fetches a single authentication flow by slug.
@@ -2088,7 +2164,14 @@ impl AdminService {
                 "auth flow display_name cannot be empty".into(),
             ));
         }
-        self.require_auth_flow_repo()?.update(flow).await?;
+        let repo = self.require_auth_flow_repo()?;
+        if repo.find_by_id(flow.tenant_id, flow.id).await?.is_none() {
+            return Err(DomainError::NotFound(format!(
+                "auth flow '{}' not found",
+                flow.slug
+            )));
+        }
+        repo.update(flow).await?;
         self.invalidate_discovery();
         self.invalidator
             .notify(CacheTopic::AuthFlows, flow.tenant_id)
@@ -2109,32 +2192,35 @@ impl AdminService {
         &self,
         ctx: &RequestContext,
         id: uuid::Uuid,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<(), DomainError> {
         let tenant_id = ctx.tenant.id;
         let repo = self.require_auth_flow_repo()?;
-        let existing = repo.find_by_id(tenant_id, id).await?;
-        if let Some(ref flow) = existing
-            && flow.is_builtin
-        {
+        let existing = repo
+            .find_by_id(tenant_id, id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(format!("auth flow '{id}' not found")))?;
+        if existing.is_builtin {
             return Err(DomainError::Validation(
                 "cannot delete built-in authentication flow".into(),
             ));
         }
         let deleted = repo.delete(tenant_id, id).await?;
-        if deleted {
-            self.invalidate_discovery();
-            self.invalidator
-                .notify(CacheTopic::AuthFlows, tenant_id)
-                .await?;
-            let flow_slug = existing.map_or_else(|| id.to_string(), |f| f.slug);
-            self.audit.publish(AuditEventDraft::new(
-                AuditOutcome::Success,
-                TenantRef::by_id(tenant_id),
-                Some(ActorRef::admin(&ctx.principal.subject)),
-                AuditDetails::AuthFlowConfigDeleted { flow_slug },
-            ));
+        if !deleted {
+            return Err(DomainError::NotFound(format!("auth flow '{id}' not found")));
         }
-        Ok(deleted)
+        self.invalidate_discovery();
+        self.invalidator
+            .notify(CacheTopic::AuthFlows, tenant_id)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::AuthFlowConfigDeleted {
+                flow_slug: existing.slug,
+            },
+        ));
+        Ok(())
     }
 
     pub(crate) async fn ensure_default_bff_client(
@@ -2280,6 +2366,38 @@ fn normalize_and_preserve_tenant_secrets(
             _ => prev_captcha_secret,
         };
     settings.self_registration.captcha.secret_key_configured = false;
+}
+
+fn sanitize_www_auth_desc(desc: &str) -> String {
+    desc.chars()
+        .map(|c| match c {
+            '"' | '\\' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn invalid_token_unauthorized(
+    auth_scheme: &str,
+    code: &str,
+    description: impl Into<String>,
+) -> DomainError {
+    let description = description.into();
+    let scheme = if auth_scheme.eq_ignore_ascii_case("DPoP")
+        || code == OAuthErrorCode::InvalidDpopProof.as_str()
+        || code == OAuthErrorCode::UseDpopNonce.as_str()
+    {
+        "DPoP"
+    } else {
+        "Bearer"
+    };
+    let clean_desc = sanitize_www_auth_desc(&description);
+    DomainError::Unauthorized {
+        code: code.to_owned(),
+        description,
+        www_authenticate: format!(r#"{scheme} error="{code}", error_description="{clean_desc}""#),
+    }
 }
 
 fn extract_unverified_issuer(bearer_token: &str) -> Option<IssuerUrl> {

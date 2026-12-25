@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum_extra::extract::CookieJar;
@@ -22,6 +22,7 @@ use rciam_domain::values::web::EmailAddress;
 
 use crate::error::AppError;
 use crate::extractors::TenantContext;
+use crate::handlers::admin::PathParams;
 use crate::handlers::auth_ui::{build_session_cookie, is_https_issuer};
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -189,6 +190,13 @@ pub async fn start_flow(
     Ok(outcome_to_response(&tenant, jar, outcome))
 }
 
+fn extract_flow_session_id(params: &HashMap<String, String>) -> Result<Uuid, DomainError> {
+    let raw = params
+        .get("flow_session_id")
+        .ok_or_else(|| DomainError::Validation("missing flow_session_id path parameter".into()))?;
+    Uuid::parse_str(raw).map_err(|_| DomainError::Validation("invalid flow_session_id UUID".into()))
+}
+
 /// Returns the current prompt for an active authentication flow session.
 #[utoipa::path(
     get,
@@ -207,8 +215,9 @@ pub async fn get_flow_prompt(
     TenantContext(tenant): TenantContext,
     State(engine): State<AuthFlowEngine>,
     jar: CookieJar,
-    Path((_tenant_slug, flow_session_id)): Path<(String, Uuid)>,
+    PathParams(params): PathParams,
 ) -> Result<impl IntoResponse, AppError> {
+    let flow_session_id = extract_flow_session_id(&params)?;
     enrich_correlation(|c| c.flow_id = Some(flow_session_id));
     let outcome = engine.get_prompt(&tenant, flow_session_id).await?;
     Ok(outcome_to_response(&tenant, jar, outcome))
@@ -298,9 +307,10 @@ pub async fn submit_flow_step(
     TenantContext(tenant): TenantContext,
     State(engine): State<AuthFlowEngine>,
     jar: CookieJar,
-    Path((_tenant_slug, flow_session_id)): Path<(String, Uuid)>,
+    PathParams(params): PathParams,
     Json(body): Json<FlowStepRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let flow_session_id = extract_flow_session_id(&params)?;
     enrich_correlation(|c| c.flow_id = Some(flow_session_id));
     let submission = to_step_submission(&tenant, body.submission)?;
 

@@ -27,11 +27,12 @@ use crate::handlers::admin::{
     ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest,
     GlobalSettingsDto, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto,
     KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto, OidcIdpSummaryDto,
-    RotateClientSecretResponse, SessionSummaryDto, SetUserGroupsRequest, SetUserTagsRequest,
-    TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse, TokenContractDto,
-    UpdateClientSecretRotationRequest, UpdateGlobalSettingsRequest, UpsertAuthFlowRequest,
-    UpsertClientRequest, UpsertGlobalScopeRequest, UpsertGroupRequest, UpsertIdpRequest,
-    UpsertTenantRequest, UpsertTokenContractRequest, UserSummaryDto,
+    RotateClientSecretResponse, SessionSummaryDto, SetGroupMembersRequest, SetUserGroupsRequest,
+    SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
+    TokenContractDto, UpdateClientSecretRotationRequest, UpdateGlobalSettingsRequest,
+    UpdateUserRequest, UpsertAuthFlowRequest, UpsertClientRequest, UpsertGlobalScopeRequest,
+    UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
+    UserSummaryDto,
 };
 use crate::handlers::auth_flow::{
     FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
@@ -39,9 +40,9 @@ use crate::handlers::auth_flow::{
 };
 use crate::handlers::auth_ui::{LoginRequest, LoginResponse};
 use crate::handlers::oauth::{
-    DeviceAuthFormRequest, DynamicClientRegistrationRequest, DynamicClientRegistrationResponse,
-    IntrospectFormRequest, IntrospectionResponseDto, ParFormRequest, RevokeFormRequest,
-    TokenFormRequest,
+    AuthorizeFormRequest, DeviceAuthFormRequest, DynamicClientRegistrationRequest,
+    DynamicClientRegistrationResponse, IntrospectFormRequest, IntrospectionResponseDto,
+    ParFormRequest, RevokeFormRequest, TokenFormRequest, UserinfoFormRequest,
 };
 use crate::handlers::registration::{
     RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
@@ -87,12 +88,14 @@ impl Modify for SecurityAddon {
         registration::register_api,
         registration::verify_email_api,
         oauth::authorize,
+        oauth::authorize_post,
         oauth::par,
         oauth::device_authorization,
         oauth::token,
         oauth::revoke,
         oauth::introspect,
         oauth::userinfo,
+        oauth::userinfo_post,
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
@@ -141,6 +144,7 @@ impl Modify for SecurityAddon {
         admin::list_global_contracts,
         admin::upsert_contract,
         admin::upsert_global_contract,
+        admin::delete_global_contract,
         admin::delete_contract,
         admin::test_contract,
         admin::list_resources,
@@ -157,6 +161,8 @@ impl Modify for SecurityAddon {
         DiscoveryResponse,
         ProtectedResourceMetadataResponse,
         JwksResponse,
+        AuthorizeFormRequest,
+        UserinfoFormRequest,
         DeviceAuthFormRequest,
         DeviceAuthorizationResponseDto,
         ParFormRequest,
@@ -190,9 +196,11 @@ impl Modify for SecurityAddon {
         RotateClientSecretResponse,
         UserSummaryDto,
         CreateUserRequest,
+        UpdateUserRequest,
         SessionSummaryDto,
         ExtendSessionRequest,
         SetUserGroupsRequest,
+        SetGroupMembersRequest,
         SetUserTagsRequest,
         GroupSummaryDto,
         UpsertGroupRequest,
@@ -301,6 +309,15 @@ where
         .route("/auth/mfa/verify", post(auth_ui::mfa_verify_form))
         .route("/auth/mfa/enroll", post(auth_ui::mfa_enroll_form))
         .route("/auth/flow/custom", post(auth_ui::custom_step_form))
+        .route("/auth/flow/start", post(auth_flow::start_flow))
+        .route(
+            "/auth/flow/{flow_session_id}",
+            get(auth_flow::get_flow_prompt),
+        )
+        .route(
+            "/auth/flow/{flow_session_id}/step",
+            post(auth_flow::submit_flow_step),
+        )
         .route("/auth/passkey/start", post(auth_ui::passkey_login_start))
         .route("/auth/passkey/finish", post(auth_ui::passkey_login_finish))
         .route(
@@ -597,7 +614,15 @@ where
         .route("/admin/global-contracts", get(admin::list_global_contracts))
         .route(
             "/admin/global-contracts/{slug}",
-            axum::routing::put(admin::upsert_global_contract),
+            axum::routing::put(admin::upsert_global_contract).delete(admin::delete_global_contract),
+        )
+        .route(
+            "/admin/resources",
+            get(admin::list_resources).post(admin::upsert_resource),
+        )
+        .route(
+            "/admin/resources/{id}",
+            axum::routing::delete(admin::delete_resource),
         )
         .route(
             "/admin/auth-flows",
@@ -790,7 +815,7 @@ where
         )
         .route(
             "/t/{tenant_slug}/admin/global-contracts/{slug}",
-            axum::routing::put(admin::upsert_global_contract),
+            axum::routing::put(admin::upsert_global_contract).delete(admin::delete_global_contract),
         )
         .route(
             "/t/{tenant_slug}/admin/resources",
@@ -914,7 +939,9 @@ mod tests {
     use std::sync::Arc;
 
     use axum::body::Body;
-    use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
+    use axum::http::header::{
+        ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, WWW_AUTHENTICATE,
+    };
     use axum::http::{Request, StatusCode};
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -1107,6 +1134,79 @@ mod tests {
             let len_before = guard.len();
             guard.retain(|s| s.expires_at > before);
             Ok((len_before - guard.len()) as u64)
+        }
+    }
+
+    #[derive(Default)]
+    struct InMemoryTokenContractRepo(
+        RwLock<Vec<rciam_domain::models::token_contract::TokenContract>>,
+    );
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::TokenContractRepository for InMemoryTokenContractRepo {
+        async fn find_by_slug(
+            &self,
+            tenant_id: Option<TenantId>,
+            slug: &str,
+        ) -> Result<Option<rciam_domain::models::token_contract::TokenContract>, DomainError>
+        {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && c.slug == slug)
+                .cloned())
+        }
+        async fn list_global(
+            &self,
+        ) -> Result<Vec<rciam_domain::models::token_contract::TokenContract>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .filter(|c| c.tenant_id.is_none())
+                .cloned()
+                .collect())
+        }
+        async fn list_for_tenant(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<rciam_domain::models::token_contract::TokenContract>, DomainError> {
+            Ok(self
+                .0
+                .read()
+                .await
+                .iter()
+                .filter(|c| c.tenant_id == Some(tenant_id))
+                .cloned()
+                .collect())
+        }
+        async fn upsert(
+            &self,
+            contract: &rciam_domain::models::token_contract::TokenContract,
+        ) -> Result<rciam_domain::models::token_contract::TokenContract, DomainError> {
+            let mut guard = self.0.write().await;
+            if let Some(pos) = guard
+                .iter()
+                .position(|c| c.tenant_id == contract.tenant_id && c.slug == contract.slug)
+            {
+                guard[pos] = contract.clone();
+            } else {
+                guard.push(contract.clone());
+            }
+            Ok(contract.clone())
+        }
+        async fn delete(
+            &self,
+            tenant_id: Option<TenantId>,
+            slug: &str,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.0.write().await;
+            let before = guard.len();
+            guard.retain(|c| !(c.tenant_id == tenant_id && c.slug == slug));
+            Ok(guard.len() < before)
         }
     }
 
@@ -2785,6 +2885,8 @@ mod tests {
             hooks,
         );
         let tenants = TenantService::new(tenant_repo.clone());
+        let contract_repo = Arc::new(InMemoryTokenContractRepo::default());
+        let contract_service = rciam_application::TokenContractService::new(contract_repo.clone());
         let admin = AdminService::new(
             tenant_repo.clone(),
             client_repo.clone(),
@@ -2799,6 +2901,7 @@ mod tests {
         .with_tenant_service(tenants.clone())
         .with_global_settings(global_settings_repo, base_url_repo)
         .with_global_admin_tenant(tenant.slug.clone())
+        .with_token_contracts(contract_repo, contract_service)
         .with_resources(resource_repo.clone())
         .with_session_repos(session_repo, token_repo)
         .with_oidc_client(oidc_fed_client)
@@ -3489,7 +3592,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth.headers().get(WWW_AUTHENTICATE).is_some());
 
         let auth = format!("Basic {}", STANDARD.encode("dev-confidential:dev-secret"));
         let tok_res = app
@@ -5468,7 +5572,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(bearer_ui.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bearer_ui.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            bearer_ui
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("DPoP ") && v.contains("invalid_dpop_proof"))
+        );
 
         let ath = URL_SAFE_NO_PAD.encode(Sha256::digest(access_token.as_bytes()));
         let ui_htu = "http://localhost:8080/t/dev/oauth/userinfo";
@@ -9090,7 +9201,7 @@ tenants:
     {
         let (app, tenant, crypto, _clients) = setup_app().await;
 
-        // 1. Verify unauthenticated and non-admin tokens receive 403 Forbidden
+        // 1. Verify unauthenticated receives 401 + WWW-Authenticate and non-admin receives 403 Forbidden
         let unauth_start = app
             .clone()
             .oneshot(
@@ -9102,7 +9213,8 @@ tenants:
             )
             .await
             .unwrap();
-        assert_eq!(unauth_start.status(), StatusCode::FORBIDDEN);
+        assert_eq!(unauth_start.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth_start.headers().get(WWW_AUTHENTICATE).is_some());
 
         let non_admin_tok =
             issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "read:users")
@@ -9348,7 +9460,8 @@ tenants:
             )
             .await
             .unwrap();
-        assert_eq!(unauth_get.status(), StatusCode::FORBIDDEN);
+        assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth_get.headers().get(WWW_AUTHENTICATE).is_some());
 
         let report_res = app
             .clone()
@@ -11921,7 +12034,8 @@ tenants:
             )
             .await
             .unwrap();
-        assert_eq!(ui_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(ui_res.status(), StatusCode::UNAUTHORIZED);
+        assert!(ui_res.headers().get(WWW_AUTHENTICATE).is_some());
 
         // 6. MfaService::complete_mfa_challenge
         let pending_id = Uuid::new_v4();
@@ -13440,5 +13554,711 @@ tenants:
             app.oneshot(flow_req2).await.unwrap().status(),
             StatusCode::TOO_MANY_REQUESTS
         );
+    }
+
+    fn collect_schema_refs(val: &serde_json::Value, refs: &mut Vec<String>) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                    refs.push(r.clone());
+                }
+                for v in map.values() {
+                    collect_schema_refs(v, refs);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_schema_refs(item, refs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn openapi_all_schema_refs_resolve_in_components() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = doc["components"]["schemas"].as_object().unwrap();
+        let mut refs = Vec::new();
+        collect_schema_refs(&doc, &mut refs);
+        assert!(
+            !refs.is_empty(),
+            "expected at least one $ref in OpenAPI spec"
+        );
+
+        let mut missing = Vec::new();
+        for r in refs {
+            if let Some(name) = r.strip_prefix("#/components/schemas/")
+                && !schemas.contains_key(name)
+            {
+                missing.push(name.to_owned());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "unresolved OpenAPI schema $refs: {missing:?}"
+        );
+
+        // Verify key Phase 4 routes & security schemes are present.
+        assert!(doc["components"]["securitySchemes"]["bearer_auth"].is_object());
+        assert!(doc["paths"]["/t/{tenant_slug}/oauth/authorize"]["get"].is_object());
+        assert!(doc["paths"]["/t/{tenant_slug}/oauth/authorize"]["post"].is_object());
+        assert!(doc["paths"]["/t/{tenant_slug}/oauth/userinfo"]["get"]["security"].is_array());
+        assert!(doc["paths"]["/t/{tenant_slug}/oauth/userinfo"]["post"]["security"].is_array());
+        assert!(doc["paths"]["/t/{tenant_slug}/admin/global-contracts"]["get"].is_object());
+        assert!(doc["paths"]["/t/{tenant_slug}/admin/global-contracts/{slug}"]["put"].is_object());
+        assert!(
+            doc["paths"]["/t/{tenant_slug}/admin/global-contracts/{slug}"]["delete"].is_object()
+        );
+        assert!(doc["paths"]["/admin/global-contracts"].is_null());
+        assert!(doc["paths"]["/admin/global-contracts/{slug}"].is_null());
+        assert!(schemas.contains_key("UpdateUserRequest"));
+        assert!(schemas.contains_key("SetGroupMembersRequest"));
+
+        // Verify authorize GET declares OAuth query params.
+        let params = doc["paths"]["/t/{tenant_slug}/oauth/authorize"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let param_names: BTreeSet<&str> =
+            params.iter().filter_map(|p| p["name"].as_str()).collect();
+        for expected in [
+            "response_type",
+            "client_id",
+            "redirect_uri",
+            "scope",
+            "state",
+            "nonce",
+            "code_challenge",
+            "code_challenge_method",
+            "request_uri",
+            "resource",
+            "prompt",
+            "acr_values",
+        ] {
+            assert!(
+                param_names.contains(expected),
+                "GET /oauth/authorize missing query param {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn not_found_returns_404_for_missing_user_contract_resource_and_auth_flow() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let bearer = format!("Bearer {admin_tok}");
+        let missing_id = Uuid::new_v4();
+
+        for (method, uri, body) in [
+            ("GET", format!("/t/dev/admin/users/{missing_id}"), None),
+            (
+                "DELETE",
+                "/t/dev/admin/contracts/missing-contract".into(),
+                None,
+            ),
+            (
+                "DELETE",
+                format!("/t/dev/admin/resources/{missing_id}"),
+                None,
+            ),
+            ("GET", "/t/dev/admin/auth-flows/missing-flow".into(), None),
+            (
+                "PUT",
+                "/t/dev/admin/auth-flows/missing-flow".into(),
+                Some(
+                    serde_json::json!({
+                        "display_name": "Missing",
+                        "root": { "type": "authenticator", "id": "pw", "kind": "password" }
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                "DELETE",
+                "/t/dev/admin/auth-flows/missing-flow".into(),
+                None,
+            ),
+        ] {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header(AUTHORIZATION, &bearer);
+            let req = if let Some(b) = body {
+                builder = builder.header(CONTENT_TYPE, "application/json");
+                builder.body(Body::from(b)).unwrap()
+            } else {
+                builder.body(Body::empty()).unwrap()
+            };
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for {method} {uri}"
+            );
+            let json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(res.into_body(), 16_384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(json["error"], "not_found");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_and_invalid_bearer_return_401_www_authenticate_while_insufficient_scope_returns_403()
+     {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // Missing, malformed, and invalid tokens on admin and userinfo return 401 + WWW-Authenticate.
+        for (method, uri) in [
+            ("GET", "/t/dev/admin/clients"),
+            ("GET", "/t/dev/oauth/userinfo"),
+            ("POST", "/t/dev/oauth/userinfo"),
+        ] {
+            for auth_hdr in [None, Some("Basic abc"), Some("Bearer not-a-valid-jwt")] {
+                let mut builder = Request::builder().method(method).uri(uri);
+                if let Some(val) = auth_hdr {
+                    builder = builder.header(AUTHORIZATION, val);
+                }
+                let res = app
+                    .clone()
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "expected 401 for {method} {uri} auth={auth_hdr:?}"
+                );
+                let www = res
+                    .headers()
+                    .get(WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    www.starts_with("Bearer "),
+                    "expected Bearer WWW-Authenticate header for {method} {uri}, got {www:?}"
+                );
+            }
+        }
+
+        // Valid token lacking rciam:admin returns 403 Forbidden.
+        let low_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "read:users")
+                .await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, format!("Bearer {low_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn token_and_device_authorization_parse_repeated_resource_form_params() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let admin_bearer = format!("Bearer {admin_tok}");
+
+        for (identifier, name) in [
+            ("https://api-a.example.com", "API A"),
+            ("https://api-b.example.com", "API B"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/admin/resources")
+                        .header(AUTHORIZATION, &admin_bearer)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "identifier": identifier,
+                                "name": name,
+                                "enabled": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+        }
+
+        // Register a public device client allowed to access both resources.
+        let client_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "multi-rs-dev",
+                            "name": "Multi Resource Device",
+                            "kind": "public",
+                            "auth_method": "none",
+                            "allowed_grants": ["urn:ietf:params:oauth:grant-type:device_code"],
+                            "allowed_scopes": "openid",
+                            "resource_policy": {
+                                "mode": "allow_list",
+                                "rules": [
+                                    { "resource_identifier": "https://api-a.example.com" },
+                                    { "resource_identifier": "https://api-b.example.com" }
+                                ]
+                            },
+                            "consent_required": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(client_res.status(), StatusCode::CREATED);
+
+        // Register a confidential client allowed to access both resources via client_credentials.
+        let cc_client_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/clients")
+                    .header(AUTHORIZATION, &admin_bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "multi-rs-cc",
+                            "name": "Multi Resource Service",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic",
+                            "secret": "cc-secret",
+                            "allowed_grants": ["client_credentials"],
+                            "allowed_scopes": "read:users",
+                            "resource_policy": {
+                                "mode": "allow_list",
+                                "rules": [
+                                    { "resource_identifier": "https://api-a.example.com" },
+                                    { "resource_identifier": "https://api-b.example.com" }
+                                ]
+                            },
+                            "consent_required": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cc_client_res.status(), StatusCode::CREATED);
+
+        // 1. Repeated `resource=` params on POST /oauth/token (client_credentials).
+        let basic_auth = format!("Basic {}", STANDARD.encode("multi-rs-cc:cc-secret"));
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(AUTHORIZATION, &basic_auth)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=client_credentials&scope=read:users&resource=https%3A%2F%2Fapi-a.example.com&resource=https%3A%2F%2Fapi-b.example.com",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let at_payload: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(
+                    tok_json["access_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            at_payload["aud"],
+            serde_json::json!(["https://api-a.example.com", "https://api-b.example.com"])
+        );
+
+        // 2. Repeated `resource=` params on POST /oauth/device_authorization -> both recorded and issued in token `aud`.
+        let dev_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device_authorization")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "client_id=multi-rs-dev&scope=openid&resource=https%3A%2F%2Fapi-a.example.com&resource=https%3A%2F%2Fapi-b.example.com",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_res.status(), StatusCode::OK);
+        let dev_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let device_code = dev_json["device_code"].as_str().unwrap();
+        let user_code = dev_json["user_code"].as_str().unwrap();
+
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let approve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/device")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "user_code={user_code}&decision=approve"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_res.status(), StatusCode::OK);
+
+        let dev_tok_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=multi-rs-dev&device_code={device_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dev_tok_res.status(), StatusCode::OK);
+        let dev_tok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dev_tok_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dev_at_payload: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(
+                    dev_tok_json["access_token"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .nth(1)
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            dev_at_payload["aud"],
+            serde_json::json!(["https://api-a.example.com", "https://api-b.example.com"])
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_global_contract_route_and_permissions() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let tenant_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let global_tok = issue_client_credentials_token(
+            &app,
+            "dev-confidential",
+            "dev-secret",
+            "rciam:admin:global",
+        )
+        .await;
+
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/global-contracts/base-profile")
+                    .header(AUTHORIZATION, format!("Bearer {global_tok}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "display_name": "Base Profile",
+                            "claims": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        // Tenant-only admin is rejected (403).
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/global-contracts/base-profile")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Missing global contract returns 404.
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/global-contracts/does-not-exist")
+                    .header(AUTHORIZATION, format!("Bearer {global_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // Delete existing global contract returns 204.
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/global-contracts/base-profile")
+                    .header(AUTHORIZATION, format!("Bearer {global_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        // Re-deleting via subdomain root route returns 404 from delete_global_contract handler.
+        let deleted_again = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/admin/global-contracts/base-profile")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, format!("Bearer {global_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted_again.status(), StatusCode::NOT_FOUND);
+        let del_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(deleted_again.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_body["error"], "not_found");
+        assert!(
+            del_body["error_description"]
+                .as_str()
+                .is_some_and(|s| s.contains("base-profile"))
+        );
+    }
+
+    #[tokio::test]
+    async fn subdomain_root_routes_resources_and_auth_flow_work() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let bearer = format!("Bearer {admin_tok}");
+        let host = "dev.auth.example.com";
+
+        // 1. Subdomain root /admin/resources CRUD.
+        let create_rs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/resources")
+                    .header(axum::http::header::HOST, host)
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "identifier": "https://root-api.example.com",
+                            "name": "Root API",
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_rs.status(), StatusCode::CREATED);
+        let rs_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_rs.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let rs_id = rs_json["id"].as_str().unwrap();
+
+        let list_rs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/resources")
+                    .header(axum::http::header::HOST, host)
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_rs.status(), StatusCode::OK);
+        let list_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_rs.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json.as_array().unwrap().len(), 1);
+
+        let del_rs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/resources/{rs_id}"))
+                    .header(axum::http::header::HOST, host)
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_rs.status(), StatusCode::NO_CONTENT);
+
+        // 2. Subdomain root /auth/flow/start, GET /auth/flow/{id}, POST /auth/flow/{id}/step.
+        let start_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/auth/flow/start")
+                    .header(axum::http::header::HOST, host)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_res.status(), StatusCode::OK);
+        let start_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(start_json["status"], "prompt");
+        let flow_id = start_json["prompt"]["flow_session_id"].as_str().unwrap();
+
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/flow/{flow_id}"))
+                    .header(axum::http::header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+
+        let step_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/auth/flow/{flow_id}/step"))
+                    .header(axum::http::header::HOST, host)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "password",
+                            "email": "alice@example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(step_res.status(), StatusCode::OK);
+        let step_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(step_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(step_json["status"], "completed");
     }
 }

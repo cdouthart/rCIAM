@@ -872,10 +872,7 @@ pub async fn get_user(
     let user_uuid = Uuid::parse_str(user_id_raw)
         .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
     let user_id = UserId::from_uuid(user_uuid);
-    let user = admin
-        .get_user(tenant.id, user_id)
-        .await?
-        .ok_or_else(|| DomainError::Validation("user not found".into()))?;
+    let user = admin.get_user(tenant.id, user_id).await?;
     let groups = admin.list_groups_for_user(tenant.id, user_id).await?;
     Ok(Json(UserSummaryDto {
         id: user.id.as_uuid(),
@@ -2221,8 +2218,9 @@ pub async fn list_contracts(
 /// Lists global token contracts.
 #[utoipa::path(
     get,
-    path = "/admin/global-contracts",
+    path = "/t/{tenant_slug}/admin/global-contracts",
     tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
     security(("bearer_auth" = ["rciam:admin:global"])),
     responses(
         (status = 200, description = "Global token contracts", body = [TokenContractDto]),
@@ -2293,9 +2291,12 @@ pub async fn upsert_contract(
 /// Creates or updates a global token contract (requires `rciam:admin:global`).
 #[utoipa::path(
     put,
-    path = "/admin/global-contracts/{slug}",
+    path = "/t/{tenant_slug}/admin/global-contracts/{slug}",
     tag = "admin",
-    params(("slug" = String, Path, description = "Global contract slug")),
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Global contract slug")
+    ),
     request_body = UpsertTokenContractRequest,
     security(("bearer_auth" = ["rciam:admin:global"])),
     responses(
@@ -2336,6 +2337,35 @@ pub async fn upsert_global_contract(
     Ok(Json(TokenContractDto::from(saved)))
 }
 
+/// Deletes a global token contract (requires `rciam:admin:global`).
+#[utoipa::path(
+    delete,
+    path = "/t/{tenant_slug}/admin/global-contracts/{slug}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("slug" = String, Path, description = "Global contract slug")
+    ),
+    security(("bearer_auth" = ["rciam:admin:global"])),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn delete_global_contract(
+    auth: Authorized<GlobalAdmin>,
+    PathParams(params): PathParams,
+    State(admin): State<AdminService>,
+) -> Result<StatusCode, AppError> {
+    let slug = params
+        .get("slug")
+        .cloned()
+        .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
+    admin.delete_global_contract(&auth.context(), &slug).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Deletes a tenant-scoped token contract.
 #[utoipa::path(
     delete,
@@ -2361,14 +2391,10 @@ pub async fn delete_contract(
         .get("slug")
         .cloned()
         .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
-    if admin
+    admin
         .delete_contract(&ctx, Some(ctx.tenant.id), &slug)
-        .await?
-    {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(DomainError::Validation(format!("token contract '{slug}' not found")).into())
-    }
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Dry-run evaluates a global or tenant token contract against a sample `AuthContext`.
@@ -2554,11 +2580,8 @@ pub async fn delete_resource(
         .ok_or_else(|| DomainError::Validation("missing resource id".into()))?;
     let id = Uuid::parse_str(raw_id)
         .map_err(|_| DomainError::Validation("invalid resource id".into()))?;
-    if admin.delete_resource(&auth.context(), id).await? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(DomainError::Validation("resource not found".into()).into())
-    }
+    admin.delete_resource(&auth.context(), id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -2992,7 +3015,7 @@ pub async fn get_auth_flow(
     let flow = match admin.get_auth_flow_by_slug(auth.tenant.id, slug).await? {
         Some(f) => f,
         None => rciam_application::builtin_flow(auth.tenant.id, slug)
-            .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?,
+            .ok_or_else(|| DomainError::NotFound(format!("auth flow '{slug}' not found")))?,
     };
     Ok(Json(flow.into()))
 }
@@ -3025,7 +3048,7 @@ pub async fn update_auth_flow(
     let existing = admin
         .get_auth_flow_by_slug(auth.tenant.id, slug)
         .await?
-        .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
+        .ok_or_else(|| DomainError::NotFound(format!("auth flow '{slug}' not found")))?;
     let flow = AuthFlow {
         id: existing.id,
         tenant_id: auth.tenant.id,
@@ -3066,10 +3089,18 @@ pub async fn delete_auth_flow(
     let slug = params
         .get("slug")
         .ok_or_else(|| DomainError::Validation("missing auth flow slug".into()))?;
-    let existing = admin
-        .get_auth_flow_by_slug(auth.tenant.id, slug)
-        .await?
-        .ok_or_else(|| DomainError::Validation(format!("auth flow '{slug}' not found")))?;
+    let existing = match admin.get_auth_flow_by_slug(auth.tenant.id, slug).await? {
+        Some(f) => f,
+        None => {
+            if rciam_application::builtin_flow(auth.tenant.id, slug).is_some() {
+                return Err(DomainError::Validation(
+                    "cannot delete built-in authentication flow".into(),
+                )
+                .into());
+            }
+            return Err(DomainError::NotFound(format!("auth flow '{slug}' not found")).into());
+        }
+    };
     admin.delete_auth_flow(&auth.context(), existing.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

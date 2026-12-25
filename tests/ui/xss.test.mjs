@@ -8,16 +8,52 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const appJsPath = path.join(repoRoot, "ui/app.js");
-const indexHtmlPath = path.join(repoRoot, "ui/index.html");
+const uiDir = path.join(repoRoot, "ui");
+const appJsPath = path.join(uiDir, "app.js");
+const indexHtmlPath = path.join(uiDir, "index.html");
 const appJsSource = fs.readFileSync(appJsPath, "utf8");
 const indexHtmlSource = fs.readFileSync(indexHtmlPath, "utf8");
 
 const require = createRequire(import.meta.url);
 const durationHelpers = require("../../ui/duration.js");
 
+function collectModuleFiles(dir) {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectModuleFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".js")) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+const MODULE_ORDER = [
+  "js/state.js",
+  "js/dom.js",
+  "js/validation.js",
+  "js/api.js",
+  "js/modal.js",
+  "js/nav.js",
+  "js/views/users-groups.js",
+  "js/views/auth-flows.js",
+  "js/views/policy.js",
+  "app.js",
+];
+
+function stripEsModuleSyntax(source) {
+  return source
+    .replace(/^\s*import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*import\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
+}
+
 function createFakeElement(tagName = "div", id = "") {
-  return {
+  const classes = new Set();
+  const el = {
     tagName: tagName.toUpperCase(),
     id,
     value: "",
@@ -27,17 +63,29 @@ function createFakeElement(tagName = "div", id = "") {
     href: "",
     textContent: "",
     innerHTML: "",
+    offsetParent: {},
     style: { setProperty() {} },
     dataset: {},
     attributes: {},
     children: [],
+    focused: false,
+    focus() { this.focused = true; },
     classList: {
-      add() {},
-      remove() {},
-      toggle() {},
-      contains() { return false; },
+      add(...names) { names.forEach((n) => classes.add(n)); },
+      remove(...names) { names.forEach((n) => classes.delete(n)); },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) { classes.delete(name); return false; }
+          classes.add(name); return true;
+        }
+        if (force) classes.add(name);
+        else classes.delete(name);
+        return Boolean(force);
+      },
+      contains(name) { return classes.has(name); },
     },
     setAttribute(k, v) { this.attributes[k] = String(v); },
+    getAttribute(k) { return this.attributes[k] ?? null; },
     removeAttribute(k) { delete this.attributes[k]; },
     appendChild(child) { this.children.push(child); return child; },
     querySelector() { return null; },
@@ -45,6 +93,7 @@ function createFakeElement(tagName = "div", id = "") {
     addEventListener() {},
     remove() {},
   };
+  return el;
 }
 
 function loadAppContext({ search = "", pathname = "/" } = {}) {
@@ -95,6 +144,7 @@ function loadAppContext({ search = "", pathname = "/" } = {}) {
       return {
         ok: false,
         status: 401,
+        headers: { get: () => null },
         text: async () => "",
         json: async () => ({ authenticated: false }),
       };
@@ -103,14 +153,16 @@ function loadAppContext({ search = "", pathname = "/" } = {}) {
       return {
         ok: true,
         status: 200,
+        headers: { get: () => null },
         text: async () => JSON.stringify({ settings: { hooks: {} } }),
         json: async () => ({ settings: { hooks: {} } }),
       };
     }
-    if (/\/(tenants|clients|resources|users|sessions|groups|keys|idps|auth-flows|scopes\/global|contracts|global-contracts)$/.test(url)) {
+    if (/\/(tenants|clients|resources|users|sessions|groups|keys|idps|auth-flows|scopes\/global|contracts|global-contracts)(\?.*)?$/.test(url)) {
       return {
         ok: true,
         status: 200,
+        headers: { get: (k) => (k === "X-Total-Count" ? "0" : null) },
         text: async () => "[]",
         json: async () => [],
       };
@@ -118,6 +170,7 @@ function loadAppContext({ search = "", pathname = "/" } = {}) {
     return {
       ok: true,
       status: 200,
+      headers: { get: () => null },
       text: async () => "{}",
       json: async () => ({}),
     };
@@ -125,9 +178,11 @@ function loadAppContext({ search = "", pathname = "/" } = {}) {
 
   const context = vm.createContext({
     ...durationHelpers,
+    rciamDuration: durationHelpers,
     console,
     URL,
     URLSearchParams,
+    AbortController,
     Date,
     Math,
     JSON,
@@ -154,7 +209,12 @@ function loadAppContext({ search = "", pathname = "/" } = {}) {
   });
   context.globalThis = context;
 
-  vm.runInContext(appJsSource, context, { filename: "ui/app.js" });
+  for (const rel of MODULE_ORDER) {
+    const filePath = path.join(uiDir, rel);
+    const raw = fs.readFileSync(filePath, "utf8");
+    const stripped = stripEsModuleSyntax(raw);
+    vm.runInContext(stripped, context, { filename: `ui/${rel}` });
+  }
   const appState = vm.runInContext("state", context);
 
   return {
@@ -188,14 +248,19 @@ describe("CAR-08: XSS escaping and static hardening", () => {
     assert.ok(!escapedBreakout.includes("'"));
   });
 
-  it("ui/app.js contains zero dynamic inline event-handler string interpolations", () => {
-    const dynamicInlineHandlerRe = /on(click|change|input|submit|keydown|keyup|error|load)="[^"]*\$\{/gi;
-    const matches = appJsSource.match(dynamicInlineHandlerRe) || [];
-    assert.deepEqual(matches, []);
+  it("ui/index.html, ui/app.js, and ui/js/**/*.js contain zero inline event handlers or inline scripts", () => {
+    const anyInlineHandlerRe = /\bon(click|change|input|submit|keydown|keyup|error|load|blur)=/gi;
+    assert.deepEqual(indexHtmlSource.match(anyInlineHandlerRe) || [], []);
 
-    const anyInlineHandlerRe = /\bon(click|change|input|submit|keydown|keyup|onerror|onload)=/gi;
-    const anyMatches = appJsSource.match(anyInlineHandlerRe) || [];
-    assert.deepEqual(anyMatches, []);
+    const inlineScripts = indexHtmlSource.match(/<script(?![^>]*\bsrc=)[^>]*>/gi) || [];
+    assert.deepEqual(inlineScripts, []);
+
+    const allJsFiles = [appJsPath, ...collectModuleFiles(path.join(uiDir, "js"))];
+    for (const file of allJsFiles) {
+      const src = fs.readFileSync(file, "utf8");
+      const matches = src.match(anyInlineHandlerRe) || [];
+      assert.deepEqual(matches, [], `inline event handler found in ${path.relative(repoRoot, file)}`);
+    }
   });
 
   it("window message listener validates event.origin === window.location.origin", () => {
@@ -262,7 +327,7 @@ describe("CAR-08: XSS escaping and static hardening", () => {
     ctx.renderClients();
     assertEscaped(getEl("clientsTable").innerHTML, "renderClients");
 
-    state.keys = [{ id: xss, algorithm: xss, status: "active", created_at: "2026-01-01T00:00:00Z" }];
+    state.keys = [{ id: xss, algorithm: xss, key_use: "sig", status: "active", created_at: "2026-01-01T00:00:00Z" }];
     ctx.renderKeys();
     assertEscaped(getEl("keysTable").innerHTML, "renderKeys(keysTable)");
     assertEscaped(getEl("clientCredentialKeysTable").innerHTML, "renderKeys(clientCredentialKeysTable)");
@@ -404,7 +469,7 @@ describe("CAR-06 (UI): Redacted captcha & external API secret handling", () => {
   });
 
   it("dispatches delegated data-action click and change events without inline handlers", () => {
-    const { ctx, state, documentListeners, getEl } = loadAppContext();
+    const { state, documentListeners, getEl } = loadAppContext();
     state.tenants = [{ slug: "acme", display_name: "Acme", issuer: "https://acme.test", enabled: true, settings: {} }];
 
     const clickHandlers = documentListeners.get("click") || [];
@@ -429,7 +494,7 @@ describe("CAR-06 (UI): Redacted captcha & external API secret handling", () => {
   });
 
   it("preserves existing secrets when saving blank inputs with *_configured=true", async () => {
-    const { ctx, state, getEl, fetchCalls } = loadAppContext();
+    const { ctx, state, fetchCalls } = loadAppContext();
     state.tenant = "dev";
     state.settings = {
       require_pkce_for_public_clients: true,

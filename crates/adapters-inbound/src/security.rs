@@ -1,12 +1,8 @@
 use std::marker::PhantomData;
 
-use axum::body::Body;
-use axum::extract::{FromRef, FromRequestParts, State};
-use axum::http::Request;
+use axum::extract::{FromRef, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::middleware::Next;
-use axum::response::Response;
 
 use rciam_application::{AdminService, TenantService};
 use rciam_domain::error::DomainError;
@@ -106,64 +102,6 @@ where
             _spec: PhantomData,
         })
     }
-}
-
-/// Reusable Axum route middleware for enforcing a [`SecurityPolicy`] at the router level.
-///
-/// On success, inserts [`PrincipalClaims`] and [`RequestContext`] into request extensions
-/// for downstream handlers.
-pub async fn require_security_policy<St>(
-    State((state, policy)): State<(St, SecurityPolicy)>,
-    mut req: Request<Body>,
-    next: Next,
-) -> Result<Response, AppError>
-where
-    St: Send + Sync + 'static,
-    TenantService: FromRef<St>,
-    AdminService: FromRef<St>,
-{
-    let (mut parts, body) = req.into_parts();
-    let TenantContext(tenant) = TenantContext::from_request_parts(&mut parts, &state).await?;
-    let (scheme, token) = extract_auth_from_headers(&parts.headers)?;
-    let dpop_proof = parts
-        .headers
-        .get("DPoP")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    let htu = format!(
-        "{}{}",
-        tenant
-            .issuer
-            .as_str()
-            .trim_end_matches("/t/")
-            .split("/t/")
-            .next()
-            .unwrap_or(tenant.issuer.as_str()),
-        parts.uri.path()
-    );
-    let admin = AdminService::from_ref(&state);
-    let principal = admin
-        .authorize_with_dpop(
-            &tenant,
-            scheme,
-            token,
-            dpop_proof,
-            parts.method.as_str(),
-            &htu,
-            &policy,
-        )
-        .await?;
-    tracing::debug!(
-        sub = %principal.subject,
-        tenant_slug = %tenant.slug.as_str(),
-        tenant_id = %tenant.id,
-        "request authorized"
-    );
-    let ctx = RequestContext::new(tenant, principal.clone());
-    parts.extensions.insert(principal);
-    parts.extensions.insert(ctx);
-    req = Request::from_parts(parts, body);
-    Ok(next.run(req).await)
 }
 
 fn extract_auth_from_headers(

@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use axum::extract::FromRef;
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use rciam_adapters_inbound::TemplateEngine;
 use rciam_adapters_outbound::postgres::auth_flow_repo::{
@@ -29,10 +31,10 @@ use rciam_application::{
     TenantService, TokenContractService, TokenExchangeGrantHandler, TokenService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
-use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::mfa::EmailSender;
 use rciam_domain::ports::repositories::{
-    CacheTopic, ClientRepository, FederationStateRepository, TenantRepository, UserRepository,
+    CacheTopic, ClientRepository, FederationStateRepository, RegistrationChallengeStore,
+    TenantRepository, UserRepository,
 };
 use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 
@@ -53,9 +55,8 @@ pub struct AppState {
     pub registration_service: RegistrationService,
     pub token_contract_service: TokenContractService,
     pub templates: TemplateEngine,
-    pub client_repo: Arc<dyn ClientRepository>,
-    pub user_repo: Arc<dyn UserRepository>,
-    pub secret_hasher: Arc<dyn SecretHasher>,
+    #[from_ref(skip)]
+    hooks: HookPipeline,
 }
 
 impl AppState {
@@ -131,6 +132,8 @@ impl AppState {
             config_base_url,
             global_admin_tenant,
             env_secret.as_deref(),
+            None,
+            None,
             false,
         )
     }
@@ -146,6 +149,8 @@ impl AppState {
         config_base_url: Option<IssuerUrl>,
         global_admin_tenant: Option<TenantSlug>,
         configured_dpop_nonce_secret: Option<&str>,
+        configured_registration_hmac_secret: Option<&str>,
+        registration_challenge_store: Option<Arc<dyn RegistrationChallengeStore>>,
         allow_localhost_outbound_http: bool,
     ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
@@ -312,14 +317,18 @@ impl AppState {
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
-        let registration_service = RegistrationService::new(
+        let mut registration_service = RegistrationService::new(
             user_repo.clone(),
             email_verification_repo,
             crypto.clone(),
             email_sender.clone(),
             Arc::new(HttpCaptchaVerifier::new()),
         )
+        .with_hmac_secret(configured_registration_hmac_secret.or(configured_dpop_nonce_secret))
         .with_audit_publisher(audit_publisher.clone());
+        if let Some(store) = registration_challenge_store {
+            registration_service = registration_service.with_challenge_store(store);
+        }
 
         let device_service = DeviceAuthorizationService::new(
             client_repo.clone(),
@@ -364,7 +373,7 @@ impl AppState {
             passkeys,
             crypto.clone(),
             crypto.clone(),
-            hooks,
+            hooks.clone(),
         )
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher);
@@ -420,14 +429,6 @@ impl AppState {
         .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher);
 
-        spawn_state_cache_invalidation_listener(
-            pool,
-            tenant_service.clone(),
-            key_manager.clone(),
-            token_contract_service.clone(),
-            admin_service.clone(),
-        );
-
         Self {
             tenant_service,
             key_manager,
@@ -443,10 +444,25 @@ impl AppState {
             registration_service,
             token_contract_service,
             templates: TemplateEngine::default(),
-            client_repo,
-            user_repo,
-            secret_hasher: crypto,
+            hooks,
         }
+    }
+
+    /// Spawns the PostgreSQL `LISTEN rciam_cache_invalidation` task managed by `shutdown`.
+    pub fn spawn_cache_invalidation_listener(
+        &self,
+        pool: PgPool,
+        shutdown: CancellationToken,
+    ) -> JoinHandle<()> {
+        spawn_state_cache_invalidation_listener(
+            pool,
+            self.tenant_service.clone(),
+            self.key_manager.clone(),
+            self.token_contract_service.clone(),
+            self.admin_service.clone(),
+            self.hooks.clone(),
+            shutdown,
+        )
     }
 }
 
@@ -457,35 +473,58 @@ struct CacheInvalidationPayload {
     published_at_ms: Option<i64>,
 }
 
+async fn sleep_or_shutdown(duration: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => true,
+        () = tokio::time::sleep(duration) => false,
+    }
+}
+
 fn spawn_state_cache_invalidation_listener(
     pool: PgPool,
     tenant_service: TenantService,
     key_manager: KeyManagerService,
     token_contract_service: TokenContractService,
     admin_service: AdminService,
-) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-
-    handle.spawn(async move {
-        loop {
+    hooks: HookPipeline,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        'outer: loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
             tenant_service.invalidate_all();
             key_manager.invalidate_all();
             token_contract_service.invalidate_all();
             admin_service.invalidate_discovery();
-            let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
-                Ok(listener) => listener,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to connect cache invalidation listener");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
+            hooks.invalidate_all_client_credentials();
+            let mut listener = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                res = sqlx::postgres::PgListener::connect_with(&pool) => match res {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to connect cache invalidation listener");
+                        if sleep_or_shutdown(Duration::from_secs(2), &shutdown).await {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             };
             listener.eager_reconnect(false);
-            if let Err(e) = listener.listen("rciam_cache_invalidation").await {
+            let listened = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                res = listener.listen("rciam_cache_invalidation") => res,
+            };
+            if let Err(e) = listened {
                 tracing::warn!(error = %e, "failed to LISTEN on cache invalidation channel");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if sleep_or_shutdown(Duration::from_secs(2), &shutdown).await {
+                    break;
+                }
                 continue;
             }
             if let Err(err) = admin_service.reload_global_settings().await {
@@ -495,50 +534,80 @@ fn spawn_state_cache_invalidation_listener(
             key_manager.invalidate_all();
             token_contract_service.invalidate_all();
             admin_service.invalidate_discovery();
+            hooks.invalidate_all_client_credentials();
             tracing::info!("listening for cluster cache invalidation events");
 
             loop {
-                let notif = match listener.try_recv().await {
-                    Ok(Some(notif)) => notif,
-                    Ok(None) => {
-                        tracing::warn!("cache invalidation listener disconnected");
-                        break;
+                let notif = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        tracing::info!("cache invalidation listener shutting down");
+                        break 'outer;
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "cache invalidation listener failed");
-                        break;
+                    res = listener.try_recv() => match res {
+                        Ok(Some(notif)) => notif,
+                        Ok(None) => {
+                            tracing::warn!("cache invalidation listener disconnected");
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "cache invalidation listener failed");
+                            break;
+                        }
                     }
                 };
                 match serde_json::from_str::<CacheInvalidationPayload>(notif.payload()) {
                     Ok(payload) => {
-                      match CacheTopic::from_wire(&payload.topic) {
-                        Some(CacheTopic::Tenant) => {
-                            if let Err(err) = admin_service.reload_global_settings().await {
-                                tracing::warn!(error = %err, "failed to reload global settings");
+                        match CacheTopic::from_wire(&payload.topic) {
+                            Some(CacheTopic::Tenant) => {
+                                if let Err(err) = admin_service.reload_global_settings().await {
+                                    tracing::warn!(error = %err, "failed to reload global settings");
+                                }
+                                tenant_service.invalidate_all();
+                                admin_service.invalidate_discovery();
+                                if payload.tenant_id.as_uuid().is_nil() {
+                                    hooks.invalidate_all_client_credentials();
+                                } else {
+                                    hooks.invalidate_tenant_client_credentials(payload.tenant_id);
+                                }
+                                tracing::debug!(tenant_id = %payload.tenant_id, "invalidated tenant cache");
                             }
-                            tenant_service.invalidate_all();
-                            admin_service.invalidate_discovery();
-                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated tenant cache");
+                            Some(CacheTopic::Jwks) => {
+                                key_manager.invalidate_tenant(payload.tenant_id);
+                                if payload.tenant_id.as_uuid().is_nil() {
+                                    hooks.invalidate_all_client_credentials();
+                                } else {
+                                    hooks.invalidate_tenant_client_credentials(payload.tenant_id);
+                                }
+                                tracing::debug!(tenant_id = %payload.tenant_id, "invalidated key manager cache");
+                            }
+                            Some(CacheTopic::Clients) => {
+                                if payload.tenant_id.as_uuid().is_nil() {
+                                    hooks.invalidate_all_client_credentials();
+                                } else {
+                                    hooks.invalidate_tenant_client_credentials(payload.tenant_id);
+                                }
+                                tracing::debug!(tenant_id = %payload.tenant_id, "invalidated hook client credentials cache");
+                            }
+                            Some(CacheTopic::TokenContracts) => {
+                                token_contract_service.invalidate_all();
+                                tracing::debug!(tenant_id = %payload.tenant_id, "invalidated token contract cache");
+                            }
+                            Some(CacheTopic::AuthFlows | CacheTopic::GlobalScopes) => {
+                                admin_service.invalidate_discovery();
+                            }
+                            _ => {
+                                tracing::debug!(
+                                    topic = payload.topic,
+                                    "ignored cache invalidation topic"
+                                );
+                            }
                         }
-                        Some(CacheTopic::Jwks) => {
-                            key_manager.invalidate_tenant(payload.tenant_id);
-                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated key manager cache");
+                        if let Some(delay_ms) = payload.published_at_ms.and_then(|published| {
+                            chrono::Utc::now().timestamp_millis().checked_sub(published)
+                        }) {
+                            tracing::debug!(delay_ms, "cache invalidation applied");
                         }
-                        Some(CacheTopic::TokenContracts) => {
-                            token_contract_service.invalidate_all();
-                            tracing::debug!(tenant_id = %payload.tenant_id, "invalidated token contract cache");
-                        }
-                        Some(CacheTopic::AuthFlows | CacheTopic::GlobalScopes) => {
-                            admin_service.invalidate_discovery();
-                        }
-                        _ => {
-                            tracing::debug!(topic = payload.topic, "ignored cache invalidation topic");
-                        }
-                      }
-                      if let Some(delay_ms) = payload.published_at_ms.and_then(|published|
-                          chrono::Utc::now().timestamp_millis().checked_sub(published)) {
-                          tracing::debug!(delay_ms, "cache invalidation applied");
-                      }
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, payload = notif.payload(), "invalid cache invalidation payload");
@@ -549,9 +618,12 @@ fn spawn_state_cache_invalidation_listener(
             key_manager.invalidate_all();
             token_contract_service.invalidate_all();
             admin_service.invalidate_discovery();
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            hooks.invalidate_all_client_credentials();
+            if sleep_or_shutdown(Duration::from_secs(2), &shutdown).await {
+                break;
+            }
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -761,8 +833,13 @@ mod tests {
             .run(&pool_a)
             .await
             .unwrap();
+        let shutdown = CancellationToken::new();
         let first = AppState::new(pool_a.clone());
         let second = AppState::new(pool_b.clone());
+        let first_listener =
+            first.spawn_cache_invalidation_listener(pool_a.clone(), shutdown.clone());
+        let second_listener =
+            second.spawn_cache_invalidation_listener(pool_b.clone(), shutdown.clone());
 
         async fn listener_pid(pool: &PgPool, name: &str, previous: Option<i32>) -> i32 {
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -874,5 +951,8 @@ mod tests {
             .delete_global_scope(&admin_ctx, &missed_scope)
             .await
             .unwrap();
+        shutdown.cancel();
+        first_listener.await.unwrap();
+        second_listener.await.unwrap();
     }
 }

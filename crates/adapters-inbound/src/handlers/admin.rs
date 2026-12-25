@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use rciam_application::admin::{UpsertClientInput, UpsertIdpInput};
 use rciam_application::{
     AdminService, AdminSessionInfo, BootstrapManifest, FederationService, compute_next_rotation_at,
     effective_rotation_policy, supports_secret_rotation,
@@ -26,8 +27,7 @@ use rciam_domain::models::client::{
 };
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
-    FederationProtocol, IdentityProvider, OidcClientAuthMethod, OidcDiscoveryMetadata,
-    OidcIdpConfig, SamlIdpConfig,
+    FederationProtocol, OidcClientAuthMethod, OidcDiscoveryMetadata, OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
@@ -35,10 +35,9 @@ use rciam_domain::models::tenant::TenantSettings;
 use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
 use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, UserId};
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
-use rciam_domain::values::web::{EmailAddress, IssuerUrl, RedirectUri, TenantSlug};
+use rciam_domain::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
 use crate::error::AppError;
-use crate::extractors::TenantContext;
 use crate::security::{Authorized, GlobalAdmin, TenantAdmin};
 
 /// Extracts path parameters without triggering `utoipa-gen`'s `Path<HashMap<_, _>>` panic
@@ -236,148 +235,32 @@ pub async fn upsert_client(
     State(admin): State<AdminService>,
     Json(body): Json<UpsertClientRequest>,
 ) -> Result<StatusCode, AppError> {
-    let tenant = &auth.tenant;
-    let now = Utc::now();
-    let client_id = ClientId::parse(body.id)?;
-    let existing = admin.find_client(tenant.id, &client_id).await?;
-
-    let secret_changed = body.secret.as_ref().is_some_and(|s| !s.is_empty());
-    let secret_hash = match body.secret.filter(|s| !s.is_empty()) {
-        Some(s) => Some(admin.hash_secret(&SecretString::from(s)).await?),
-        None => existing.as_ref().and_then(|c| c.secret_hash.clone()),
-    };
-    let redirect_uris = body
-        .redirect_uris
-        .into_iter()
-        .map(RedirectUri::parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    let token_contract = match body.token_contract {
-        Some(raw) if !raw.trim().is_empty() => {
-            Some(ContractRef::parse(&raw).map_err(DomainError::Validation)?)
-        }
-        Some(_) => None,
-        None => existing.as_ref().and_then(|c| c.token_contract.clone()),
-    };
-    let auth_flow_slug = match body.auth_flow_slug {
-        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
-        Some(_) => None,
-        None => existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
-    };
-    let admin_email = match body.admin_email {
-        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
-        Some(_) => None,
-        None => existing.as_ref().and_then(|c| c.admin_email.clone()),
-    };
-    let policy_changed = match body.secret_rotation_policy {
-        Some(new_policy) => new_policy != existing.as_ref().and_then(|c| c.secret_rotation_policy),
-        None => false,
-    };
-    let secret_rotation_policy = match body.secret_rotation_policy {
-        Some(new_policy) => new_policy,
-        None => existing.as_ref().and_then(|c| c.secret_rotation_policy),
-    };
-    let mut webhook_cleared = false;
-    let secret_rotation_webhook_url = match body.secret_rotation_webhook_url {
-        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
-        Some(_) => {
-            webhook_cleared = true;
-            None
-        }
-        None => existing
-            .as_ref()
-            .and_then(|c| c.secret_rotation_webhook_url.clone()),
-    };
-    let secret_rotation_webhook_secret = match body.secret_rotation_webhook_secret {
-        Some(raw) if !raw.is_empty() => Some(SecretString::from(raw)),
-        Some(_) => None,
-        None if webhook_cleared => None,
-        None => existing
-            .as_ref()
-            .and_then(|c| c.secret_rotation_webhook_secret.clone()),
-    };
-    let (previous_secret_hash, previous_secret_expires_at) = if secret_changed {
-        (None, None)
-    } else {
-        (
-            existing
-                .as_ref()
-                .and_then(|c| c.previous_secret_hash.clone()),
-            existing.as_ref().and_then(|c| c.previous_secret_expires_at),
-        )
-    };
-    let effective_policy =
-        secret_rotation_policy.unwrap_or(tenant.settings.client_secret_rotation.policy);
-    let created_at = existing.as_ref().map_or(now, |c| c.created_at);
-    let is_secret_client = body.kind == ClientKind::Confidential
-        && matches!(
-            body.auth_method,
-            ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost
-        );
-    let client_secret_rotated_at = if secret_changed {
-        Some(now)
-    } else {
-        existing
-            .as_ref()
-            .and_then(|c| c.client_secret_rotated_at)
-            .or_else(|| is_secret_client.then_some(created_at))
-    };
-    let client_secret_expires_at = if is_secret_client {
-        if secret_changed || policy_changed || existing.is_none() {
-            effective_policy.next_rotation_from(client_secret_rotated_at.unwrap_or(now))
-        } else {
-            existing.as_ref().and_then(|c| c.client_secret_expires_at)
-        }
-    } else {
-        None
-    };
-    let client_secret_rotation_notified_at = if secret_changed || policy_changed {
-        None
-    } else {
-        existing
-            .as_ref()
-            .and_then(|c| c.client_secret_rotation_notified_at)
-    };
-    let client = Client {
-        id: client_id,
-        tenant_id: tenant.id,
+    let input = UpsertClientInput {
+        id: body.id,
         name: body.name,
         kind: body.kind,
         auth_method: body.auth_method,
-        secret_hash,
-        jwks: match body.jwks {
-            Some(Some(v)) if !v.is_null() => Some(v),
-            Some(_) => None,
-            None => existing.as_ref().and_then(|c| c.jwks.clone()),
-        },
-        jwks_uri: match body.jwks_uri {
-            Some(Some(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(_) => None,
-            None => existing.as_ref().and_then(|c| c.jwks_uri.clone()),
-        },
-        redirect_uris,
+        secret: body.secret,
+        redirect_uris: body.redirect_uris,
         allowed_grants: body.allowed_grants,
-        allowed_scopes: ScopeSet::parse_space_delimited(&body.allowed_scopes)?,
+        allowed_scopes: body.allowed_scopes,
         resource_policy: body.resource_policy,
         consent_required: body.consent_required,
         dpop_bound_access_tokens: body.dpop_bound_access_tokens,
         enabled: body.enabled,
         obo_policy: body.obo_policy,
-        token_contract,
-        auth_flow_slug,
-        software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
-        admin_email,
-        secret_rotation_policy,
-        secret_rotation_webhook_url,
-        secret_rotation_webhook_secret,
-        previous_secret_hash,
-        previous_secret_expires_at,
-        client_secret_rotated_at,
-        client_secret_expires_at,
-        client_secret_rotation_notified_at,
-        created_at,
-        updated_at: now,
+        token_contract: body.token_contract,
+        auth_flow_slug: body.auth_flow_slug,
+        jwks: body.jwks,
+        jwks_uri: body.jwks_uri,
+        admin_email: body.admin_email,
+        secret_rotation_policy: body.secret_rotation_policy,
+        secret_rotation_webhook_url: body.secret_rotation_webhook_url,
+        secret_rotation_webhook_secret: body.secret_rotation_webhook_secret,
     };
-    admin.upsert_client(&auth.context(), &client).await?;
+    admin
+        .upsert_client_from_input(&auth.context(), input)
+        .await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -406,14 +289,15 @@ pub struct ClientAssignmentsDto {
     )
 )]
 pub async fn get_client_assignments(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
     PathParams(params): PathParams,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<ClientAssignmentsDto>, AppError> {
     let raw_cid = params.get("client_id").map_or("", String::as_str);
     let client_id = ClientId::parse(raw_cid.to_owned())?;
-    let assignments = admin.get_client_assignments(tenant.id, &client_id).await?;
+    let assignments = admin
+        .get_client_assignments(auth.tenant.id, &client_id)
+        .await?;
     Ok(Json(ClientAssignmentsDto {
         user_ids: assignments.user_ids.iter().map(UserId::as_uuid).collect(),
         group_ids: assignments.group_ids.iter().map(GroupId::as_uuid).collect(),
@@ -877,10 +761,9 @@ pub async fn create_user(
     )
 )]
 pub async fn get_user(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
     PathParams(params): PathParams,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<UserSummaryDto>, AppError> {
     let user_id_raw = params
         .get("user_id")
@@ -888,8 +771,8 @@ pub async fn get_user(
     let user_uuid = Uuid::parse_str(user_id_raw)
         .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
     let user_id = UserId::from_uuid(user_uuid);
-    let user = admin.get_user(tenant.id, user_id).await?;
-    let groups = admin.list_groups_for_user(tenant.id, user_id).await?;
+    let user = admin.get_user(auth.tenant.id, user_id).await?;
+    let groups = admin.list_groups_for_user(auth.tenant.id, user_id).await?;
     Ok(Json(UserSummaryDto {
         id: user.id.as_uuid(),
         email: user.email.as_str().to_owned(),
@@ -1059,12 +942,11 @@ pub struct GroupMembersResponseDto {
     )
 )]
 pub async fn list_groups(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<Vec<GroupSummaryDto>>, AppError> {
-    let groups = admin.list_groups(tenant.id).await?;
-    let counts = admin.count_group_members(tenant.id).await?;
+    let groups = admin.list_groups(auth.tenant.id).await?;
+    let counts = admin.count_group_members(auth.tenant.id).await?;
     Ok(Json(
         groups
             .into_iter()
@@ -1351,12 +1233,11 @@ pub struct KeySummaryDto {
     )
 )]
 pub async fn list_keys(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<Vec<KeySummaryDto>>, AppError> {
-    let sig_keys = admin.list_keys(tenant.id).await?;
-    let enc_keys = admin.list_encryption_keys(tenant.id).await?;
+    let sig_keys = admin.list_keys(auth.tenant.id).await?;
+    let enc_keys = admin.list_encryption_keys(auth.tenant.id).await?;
     let mut out: Vec<KeySummaryDto> = sig_keys
         .into_iter()
         .map(|k| KeySummaryDto {
@@ -1597,11 +1478,10 @@ pub struct UpsertIdpRequest {
     )
 )]
 pub async fn list_idps(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<Vec<IdpSummaryDto>>, AppError> {
-    let idps = admin.list_idps(tenant.id).await?;
+    let idps = admin.list_idps(auth.tenant.id).await?;
     Ok(Json(
         idps.into_iter()
             .map(|i| IdpSummaryDto {
@@ -1651,34 +1531,17 @@ pub async fn upsert_idp(
     auth: Authorized<TenantAdmin>,
     Json(body): Json<UpsertIdpRequest>,
 ) -> Result<StatusCode, AppError> {
-    let ctx = auth.context();
-    let existing = admin.find_idp(ctx.tenant.id, &body.slug).await?;
-    let prev_oidc = existing.as_ref().and_then(|e| e.oidc.as_ref());
-
-    let oidc = body.oidc.map(|mut o| {
-        if o.client_secret.is_none() {
-            o.client_secret = prev_oidc.and_then(|p| p.client_secret.clone());
-        }
-        if o.private_key_pem.is_none() {
-            o.private_key_pem = prev_oidc.and_then(|p| p.private_key_pem.clone());
-        }
-        o
-    });
-
-    let idp = IdentityProvider {
-        id: existing.as_ref().map_or_else(Uuid::new_v4, |e| e.id),
-        tenant_id: ctx.tenant.id,
+    let input = UpsertIdpInput {
         slug: body.slug,
         display_name: body.display_name,
         protocol: body.protocol,
-        oidc,
+        oidc: body.oidc,
         saml: body.saml,
         attribute_mapping: body.attribute_mapping,
         tags: body.tags,
         enabled: body.enabled,
-        created_at: existing.map_or_else(Utc::now, |e| e.created_at),
     };
-    admin.upsert_idp(&ctx, &idp).await?;
+    admin.upsert_idp_from_input(&auth.context(), input).await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -1694,11 +1557,8 @@ pub async fn upsert_idp(
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
-pub async fn get_hooks(
-    TenantContext(tenant): TenantContext,
-    _auth: Authorized<TenantAdmin>,
-) -> Result<Json<TenantHookScripts>, AppError> {
-    Ok(Json(tenant.settings.hooks))
+pub async fn get_hooks(auth: Authorized<TenantAdmin>) -> Result<Json<TenantHookScripts>, AppError> {
+    Ok(Json(auth.tenant.settings.hooks))
 }
 
 /// Updates JS and REST lifecycle hook configurations for the tenant.
@@ -1803,12 +1663,6 @@ pub async fn upsert_tenant(
 ) -> Result<(StatusCode, Json<TenantSummaryDto>), AppError> {
     let slug = TenantSlug::parse(body.slug)?;
     let issuer = IssuerUrl::parse(body.issuer)?;
-    if let Some(ref settings) = body.settings {
-        settings
-            .branding
-            .validate()
-            .map_err(DomainError::Validation)?;
-    }
     let t = admin
         .upsert_tenant(
             &auth.context(),
@@ -1846,9 +1700,9 @@ pub async fn upsert_tenant(
     )
 )]
 pub async fn get_tenant_settings(
-    TenantContext(tenant): TenantContext,
-    _auth: Authorized<TenantAdmin>,
+    auth: Authorized<TenantAdmin>,
 ) -> Result<Json<TenantSummaryDto>, AppError> {
+    let tenant = auth.tenant;
     Ok(Json(TenantSummaryDto {
         id: tenant.id.as_uuid(),
         slug: tenant.slug.as_str().to_owned(),
@@ -1878,16 +1732,6 @@ pub async fn update_tenant_settings(
     auth: Authorized<TenantAdmin>,
     Json(settings): Json<TenantSettings>,
 ) -> Result<Json<TenantSettings>, AppError> {
-    if settings.allowed_grants.is_empty() {
-        return Err(DomainError::Validation(
-            "at least one OAuth 2.0 grant type must be enabled for the tenant".into(),
-        )
-        .into());
-    }
-    settings
-        .branding
-        .validate()
-        .map_err(DomainError::Validation)?;
     let updated = admin
         .update_tenant_settings(&auth.context(), settings)
         .await?;
@@ -1924,11 +1768,11 @@ pub struct EffectiveScopesDto {
     )
 )]
 pub async fn list_effective_scopes(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
 ) -> Result<Json<EffectiveScopesDto>, AppError> {
     let global = admin.list_global_scopes().await?;
+    let tenant = auth.tenant;
     let effective = tenant.settings.effective_scopes(&global);
     Ok(Json(EffectiveScopesDto {
         global,
@@ -2378,11 +2222,9 @@ pub struct TestTokenContractResponse {
 )]
 pub async fn list_contracts(
     auth: Authorized<TenantAdmin>,
-    TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
 ) -> Result<Json<Vec<TokenContractDto>>, AppError> {
-    let _ = auth;
-    let items = admin.list_contracts(Some(tenant.id)).await?;
+    let items = admin.list_contracts(Some(auth.tenant.id)).await?;
     Ok(Json(
         items.into_iter().map(TokenContractDto::from).collect(),
     ))
@@ -2589,17 +2431,19 @@ pub async fn delete_contract(
 )]
 pub async fn test_contract(
     auth: Authorized<TenantAdmin>,
-    TenantContext(tenant): TenantContext,
     PathParams(params): PathParams,
     State(admin): State<AdminService>,
     Json(body): Json<TestTokenContractRequest>,
 ) -> Result<Json<TestTokenContractResponse>, AppError> {
-    let _ = auth;
     let slug = params
         .get("slug")
         .cloned()
         .ok_or_else(|| DomainError::Validation("missing contract slug".into()))?;
-    let scope_tenant = if body.global { None } else { Some(tenant.id) };
+    let scope_tenant = if body.global {
+        None
+    } else {
+        Some(auth.tenant.id)
+    };
     let evaluated = admin
         .test_contract(scope_tenant, &slug, &body.context)
         .await?;
@@ -2694,7 +2538,6 @@ pub async fn list_resources(
 )]
 pub async fn upsert_resource(
     auth: Authorized<TenantAdmin>,
-    TenantContext(tenant): TenantContext,
     State(admin): State<AdminService>,
     Json(body): Json<UpsertResourceRequest>,
 ) -> Result<(StatusCode, Json<ResourceDto>), AppError> {
@@ -2713,7 +2556,7 @@ pub async fn upsert_resource(
     let now = Utc::now();
     let resource = Resource {
         id: body.id.unwrap_or_else(Uuid::new_v4),
-        tenant_id: tenant.id,
+        tenant_id: auth.tenant.id,
         identifier,
         name,
         description: body.description,

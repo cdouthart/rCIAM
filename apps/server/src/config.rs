@@ -268,18 +268,61 @@ impl Default for SmtpConfig {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
     /// Optional secret used to derive HMAC-SHA256 DPoP nonces across replicas.
     /// Env override: `RCIAM_SECURITY__DPOP_NONCE_SECRET`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
     pub dpop_nonce_secret: Option<String>,
+    /// Optional master encryption key (base64 or hex) used for encrypting secrets at rest.
+    /// Falls back to legacy `RCIAM_CRYPTO__MASTER_KEY` via [`Self::effective_master_key`].
+    /// Env override: `RCIAM_SECURITY__MASTER_KEY`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub master_key: Option<String>,
+    /// Identifier for the active master key. Defaults to `"k1"`.
+    /// Env override: `RCIAM_SECURITY__MASTER_KEY_ID`.
+    #[serde(default = "default_master_key_id")]
+    pub master_key_id: String,
+    /// Optional secret used to sign self-registration form and built-in CAPTCHA tokens across replicas.
+    /// Env override: `RCIAM_SECURITY__REGISTRATION_HMAC_SECRET`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub registration_hmac_secret: Option<String>,
     /// Opt-in flag allowing loopback outbound HTTP (`localhost`, `127.0.0.1`, `::1`) for local
     /// development and functional test harnesses while still blocking RFC1918/metadata IPs.
     /// Env override: `RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP`.
     #[serde(default)]
     pub allow_localhost_outbound_http: bool,
+}
+
+fn default_master_key_id() -> String {
+    "k1".to_owned()
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            dpop_nonce_secret: None,
+            master_key: None,
+            master_key_id: default_master_key_id(),
+            registration_hmac_secret: None,
+            allow_localhost_outbound_http: false,
+        }
+    }
+}
+
+impl SecurityConfig {
+    /// Returns `security.master_key` (`RCIAM_SECURITY__MASTER_KEY`), falling back to
+    /// `RCIAM_CRYPTO__MASTER_KEY` when unset or blank.
+    #[must_use]
+    pub fn effective_master_key(&self) -> Option<String> {
+        self.master_key.clone().or_else(|| {
+            std::env::var("RCIAM_CRYPTO__MASTER_KEY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    }
 }
 
 impl std::fmt::Debug for SecurityConfig {
@@ -288,6 +331,15 @@ impl std::fmt::Debug for SecurityConfig {
             .field(
                 "dpop_nonce_secret",
                 &self.dpop_nonce_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "master_key",
+                &self.master_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("master_key_id", &self.master_key_id)
+            .field(
+                "registration_hmac_secret",
+                &self.registration_hmac_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "allow_localhost_outbound_http",
@@ -832,6 +884,9 @@ max_connections = 10
             },
             security: SecurityConfig {
                 dpop_nonce_secret: Some("supersecret_dpop".into()),
+                master_key: Some("supersecret_master_key".into()),
+                master_key_id: "k1".into(),
+                registration_hmac_secret: Some("supersecret_reg_hmac".into()),
                 allow_localhost_outbound_http: false,
             },
         };
@@ -843,9 +898,35 @@ max_connections = 10
             "supersecret_smtp",
             "supersecret_fed",
             "supersecret_dpop",
+            "supersecret_master_key",
+            "supersecret_reg_hmac",
         ] {
             assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
         }
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn security_config_defaults_and_effective_master_key() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+
+[security]
+master_key = "primary-key-value"
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.security.master_key_id, "k1");
+        assert_eq!(
+            cfg.security.effective_master_key().as_deref(),
+            Some("primary-key-value")
+        );
     }
 }

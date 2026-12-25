@@ -70,6 +70,20 @@ impl HookPipeline {
         self
     }
 
+    /// Clears all cached external-API `client_credentials` tokens across all tenants.
+    pub fn invalidate_all_client_credentials(&self) {
+        if let Ok(mut guard) = self.client_credentials_cache.write() {
+            guard.clear();
+        }
+    }
+
+    /// Clears cached external-API `client_credentials` tokens for a single tenant.
+    pub fn invalidate_tenant_client_credentials(&self, tenant_id: TenantId) {
+        if let Ok(mut guard) = self.client_credentials_cache.write() {
+            guard.retain(|(tid, _), _| *tid != tenant_id);
+        }
+    }
+
     #[must_use]
     pub fn build_context(
         tenant: &Tenant,
@@ -363,5 +377,53 @@ mod tests {
             target.get("custom_org"),
             Some(&serde_json::Value::String("engineering".into()))
         );
+    }
+
+    #[test]
+    fn invalidate_client_credentials_clears_expected_entries() {
+        struct NoopEngine;
+        #[async_trait::async_trait]
+        impl ScriptEngine for NoopEngine {
+            async fn run_hook(
+                &self,
+                _stage: HookStage,
+                _script: &str,
+                ctx: AuthContext,
+                _apis: &[ResolvedExternalApi],
+            ) -> Result<AuthContext, DomainError> {
+                Ok(ctx)
+            }
+        }
+
+        let pipeline = HookPipeline::new(Arc::new(NoopEngine));
+        let tenant_a = TenantId::new();
+        let tenant_b = TenantId::new();
+        let future_exp = Utc::now().timestamp() + 300;
+        {
+            let mut guard = pipeline.client_credentials_cache.write().unwrap();
+            guard.insert(
+                (tenant_a, "billing".to_owned()),
+                ("tok-a-1".to_owned(), future_exp),
+            );
+            guard.insert(
+                (tenant_a, "crm".to_owned()),
+                ("tok-a-2".to_owned(), future_exp),
+            );
+            guard.insert(
+                (tenant_b, "billing".to_owned()),
+                ("tok-b-1".to_owned(), future_exp),
+            );
+        }
+
+        pipeline.invalidate_tenant_client_credentials(tenant_a);
+        {
+            let guard = pipeline.client_credentials_cache.read().unwrap();
+            assert!(!guard.contains_key(&(tenant_a, "billing".to_owned())));
+            assert!(!guard.contains_key(&(tenant_a, "crm".to_owned())));
+            assert!(guard.contains_key(&(tenant_b, "billing".to_owned())));
+        }
+
+        pipeline.invalidate_all_client_credentials();
+        assert!(pipeline.client_credentials_cache.read().unwrap().is_empty());
     }
 }

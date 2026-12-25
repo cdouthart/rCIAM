@@ -64,12 +64,6 @@ jobs:
           dockerfile: docker/mcp.Dockerfile
           config: .hadolint.yaml
 
-      - name: Lint UI Dockerfile (hadolint)
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: docker/ui.Dockerfile
-          config: .hadolint.yaml
-
       - name: Install Go for actionlint
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -256,16 +250,6 @@ jobs:
           cache-from: type=gha,scope=rciam-mcp
           cache-to: type=gha,mode=max,scope=rciam-mcp
 
-      - name: Build rciam-ui image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/ui.Dockerfile
-          load: true
-          tags: rciam-ui:local
-          cache-from: type=gha,scope=rciam-ui
-          cache-to: type=gha,mode=max,scope=rciam-ui
-
       - name: Verify server image contains the application
         run: docker run --rm rciam-server:local --print-openapi | jq -e '.openapi | startswith("3.1")'
 
@@ -273,11 +257,6 @@ jobs:
         run: |
           test "$(docker run --rm --entrypoint id rciam-mcp:local -u)" = "65532"
           docker run --rm rciam-mcp:local --help | grep -q "rciam-mcp"
-
-      - name: Verify UI image runs as non-root
-        run: |
-          test "$(docker run --rm --entrypoint id rciam-ui:local -u)" = "101"
-          docker run --rm --add-host rciam:127.0.0.1 --entrypoint nginx rciam-ui:local -t
 
       - name: Install Trivy
         env:
@@ -316,17 +295,6 @@ jobs:
         with:
           skip-setup-trivy: true
           image-ref: rciam-mcp:local
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-
-      - name: Scan rciam-ui image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          skip-setup-trivy: true
-          image-ref: rciam-ui:local
           format: table
           exit-code: "1"
           ignore-unfixed: true

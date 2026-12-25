@@ -1,10 +1,10 @@
 # rCIAM MCP Server (`rciam-mcp`)
 
-`rciam-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for inspecting and (optionally) managing **rCIAM** tenants, OAuth 2.0/OIDC clients, scopes, resources, users, groups, sessions, identity providers, public signing keys, token contracts, and authentication flows.
+`rciam-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for inspecting and (optionally) managing **rCIAM** tenants, OAuth 2.0/OIDC clients, scopes, resources, users, groups, sessions, identity providers, public signing/encryption keys, token contracts, and authentication flows.
 
-It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, talks exclusively to rCIAM's REST API over HTTP, and forwards caller `Authorization: Bearer <token>` headers verbatim so all tenant isolation, rate limits, and audit events remain enforced by `rciam-server`.
+It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, talks exclusively to rCIAM's REST API over HTTP, and forwards caller `Authorization: Bearer <token>` headers (matching `Bearer` case-insensitively) so all tenant isolation, rate limits, and audit events remain enforced by `rciam-server`.
 
-## RFC 9728 Protected Resource Metadata
+## RFC 9728 Protected Resource Metadata & Transport Hardening
 
 `rciam-server` exposes RFC 9728 OAuth 2.0 Protected Resource Metadata at:
 
@@ -17,6 +17,10 @@ In Streamable HTTP mode, `rciam-mcp` exposes its own RFC 9728 metadata at both:
 - `GET /.well-known/oauth-protected-resource/mcp`
 
 and responds to unauthenticated `/mcp` requests with `401 Unauthorized` and a `WWW-Authenticate: Bearer resource_metadata="..."` header so MCP clients can automatically discover the rCIAM authorization server.
+
+- **Split Internal vs. Public Authorization Server URLs:** When `rciam-mcp` reaches `rciam-server` over an internal container/cluster URL (`MCP_RCIAM_URL=http://rciam:8080`), configure `MCP_RCIAM_PUBLIC_URL` (e.g., `http://localhost:8080` or `https://auth.example.com`) so RFC 9728 `authorization_servers` advertises the externally reachable issuer URL (with `/t/{tenant_slug}` appended when `MCP_TENANT` is set).
+- **DNS Rebinding & Cross-Origin Protection:** Streamable HTTP mode derives allowed `Host` authorities from `MCP_PUBLIC_URL` (adding loopback defaults `localhost`, `127.0.0.1`, and `[::1]` when `MCP_PUBLIC_URL` is a loopback address) plus any comma-separated entries in `MCP_ALLOWED_HOSTS`. Browser `Origin` headers are rejected with `403 Forbidden` by default unless explicitly allowlisted via `MCP_ALLOWED_ORIGINS` (non-browser MCP clients that omit `Origin` are permitted).
+- **Secret Hygiene & Startup Validation:** `MCP_RCIAM_URL`, `MCP_PUBLIC_URL`, and `MCP_RCIAM_PUBLIC_URL` are validated as `http://` or `https://` URLs with a host at startup, `MCP_TENANT` is validated as a safe path slug, and `MCP_BEARER_TOKEN` is stored in `secrecy::SecretString` with `[REDACTED]` `Debug` formatting (and is never attached in Streamable HTTP mode).
 
 ## Modes & Transports
 
@@ -65,13 +69,15 @@ Mounts the MCP Streamable HTTP endpoint at `/mcp` with `/healthz` and `/.well-kn
 ```bash
 cargo run --bin rciam-mcp -- \
   --transport http \
-  --bind-addr 127.0.0.1:8090 \
-  --rciam-url http://127.0.0.1:8080 \
-  --public-url http://127.0.0.1:8090 \
+  --bind-addr 0.0.0.0:8090 \
+  --rciam-url http://rciam.internal:8080 \
+  --rciam-public-url https://auth.example.com \
+  --public-url https://mcp.example.com \
+  --allowed-hosts mcp.example.com \
   --tenant admin
 ```
 
-Callers pass their own `Authorization: Bearer <token>` header on every request. (Sender-constrained `DPoP` proofs cannot be forwarded verbatim across HTTP hops because RFC 9449 binds `htm`/`htu` to the downstream URL; `rciam-mcp` rejects `DPoP` headers with `401 Unauthorized`.) For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
+Callers pass their own `Authorization: Bearer <token>` header on every request (`Bearer` and `DPoP` schemes are matched case-insensitively). Sender-constrained `DPoP` proofs cannot be forwarded verbatim across HTTP hops because RFC 9449 binds `htm`/`htu` to the downstream URL; `rciam-mcp` rejects `DPoP` headers with `401 Unauthorized` and an RFC 9728 `WWW-Authenticate` challenge. For agentic delegation flows, use RFC 8693 Token Exchange (see [Agentic Flows Guide](agentic-flows.md)) so rCIAM preserves the `act` actor chain in audit logs.
 
 ### 3. Containers (Docker / Podman) & Local Compose
 
@@ -82,34 +88,95 @@ Native builds target Linux (`x86_64` and `aarch64`). On macOS, Windows, and othe
 - `make build` builds `rciam-server`, `rciam-bff`, and `rciam-mcp` (Linux native).
 - `make run-mcp` runs `rciam-mcp` locally.
 - `make docker-build-mcp` builds the `rciam-mcp:local` image from `docker/mcp.Dockerfile` (override with `DOCKER=podman` for Podman).
-- `docker compose up --build` (or `podman compose up --build`) starts `rciam-mcp` in Streamable HTTP mode at `http://localhost:8090/mcp` (health check at `http://localhost:8090/healthz`).
+- `docker compose up --build` (or `podman compose up --build`) starts `rciam-mcp` in Streamable HTTP mode at `http://localhost:8090/mcp` (health check at `http://localhost:8090/healthz`), pre-configured with `MCP_RCIAM_URL=http://rciam:8080`, `MCP_RCIAM_PUBLIC_URL=http://localhost:8080`, and `MCP_ALLOWED_HOSTS` covering both host and internal Compose service names.
 
 ## Configuration
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
-| `MCP_TRANSPORT` | `--transport` | `stdio` | `stdio` or `http` |
-| `MCP_BIND_ADDR` | `--bind-addr` | `127.0.0.1:8090` | Listen address for HTTP mode |
-| `MCP_RCIAM_URL` | `--rciam-url` | `http://127.0.0.1:8080` | Base URL of `rciam-server` |
-| `MCP_PUBLIC_URL` | `--public-url` | `http://<bind-addr>` | Public URL advertised in RFC 9728 metadata |
-| `MCP_TENANT` | `--tenant` | unset | Default tenant slug when omitted in tool calls |
-| `MCP_BEARER_TOKEN` | `--bearer-token` | unset | Optional static token for `stdio` mode (never logged) |
+| `MCP_TRANSPORT` | `--transport` | `stdio` | `stdio` or `http` (`streamable-http`) |
+| `MCP_BIND_ADDR` | `--bind-addr` | `127.0.0.1:8090` | Listen socket address for Streamable HTTP mode |
+| `MCP_RCIAM_URL` | `--rciam-url` | `http://127.0.0.1:8080` | Base `http(s)://` URL of `rciam-server` used for API calls |
+| `MCP_RCIAM_PUBLIC_URL` | `--rciam-public-url` | falls back to `MCP_RCIAM_URL` | External `http(s)://` rCIAM URL advertised in RFC 9728 `authorization_servers` |
+| `MCP_PUBLIC_URL` | `--public-url` | `http://<bind-addr>` | Public `http(s)://` URL of `rciam-mcp` advertised in RFC 9728 `resource` & `WWW-Authenticate` |
+| `MCP_ALLOWED_HOSTS` | `--allowed-hosts` | derived from `MCP_PUBLIC_URL` (+ loopback defaults when loopback) | Comma-separated additional `Host` / `host:port` authorities accepted on `/mcp` |
+| `MCP_ALLOWED_ORIGINS` | `--allowed-origins` | empty (rejects all browser `Origin` headers) | Comma-separated allowed browser `Origin` values (e.g., `https://console.example.com:443`) |
+| `MCP_TENANT` | `--tenant` | unset | Default tenant slug when omitted in tool calls (validated at startup) |
+| `MCP_BEARER_TOKEN` | `--bearer-token` | unset | Optional static token for `stdio` mode (`SecretString`, redacted in `Debug`, never used in HTTP mode) |
 | `MCP_ALLOW_WRITES` | `--allow-writes` / `--read-only` | `false` | Opt-in flag enabling curated mutating tools |
 
-## Tools & Resources
+## Resources & Resource Templates
 
-### Resources (when `MCP_TENANT` is configured)
+### URI Resource Templates (`resources/templates/list` — always available)
 
-- `rciam://{tenant}/discovery` — OIDC Discovery / OAuth 2.0 AS metadata
-- `rciam://{tenant}/settings` — Tenant policy settings
-- `rciam://{tenant}/scopes` — Effective scopes
+- `rciam://{tenant}/discovery` — OIDC Discovery / OAuth 2.0 Authorization Server metadata (`GET /t/{tenant}/.well-known/openid-configuration`)
+- `rciam://{tenant}/settings` — Tenant metadata and redacted policy settings (`GET /t/{tenant}/admin/tenant/settings`)
+- `rciam://{tenant}/scopes` — Global, tenant, and effective OAuth/OIDC scopes (`GET /t/{tenant}/admin/scopes`)
+- `rciam://{tenant}/jwks` — Public JSON Web Key Set (`GET /t/{tenant}/.well-known/jwks.json`)
+
+### Concrete Resources (`resources/list` — populated when `MCP_TENANT` is configured)
+
+When `MCP_TENANT` is set (for example `admin`), `resources/list` pre-populates concrete `rciam://{MCP_TENANT}/{discovery,settings,scopes,jwks}` entries. Any tenant's resource can always be read directly via `resources/read` using the `rciam://{tenant}/...` templates above.
+
+## Tools
+
+All write and dry-run payload tools publish typed JSON Schema 2020-12 `inputSchema` definitions generated via `schemars` matching the core OpenAPI 3.1 DTOs in `crates/adapters-inbound`.
 
 ### Read-Only & Diagnostic Tools (always enabled)
 
-`get_discovery`, `get_protected_resource_metadata`, `list_tenants`, `get_global_settings`, `get_tenant_settings`, `list_effective_scopes`, `list_clients`, `get_client_assignments`, `get_client_secret_rotation`, `list_resources`, `list_users` (supports optional `limit`/`offset` pagination), `get_user`, `list_groups`, `list_sessions` (transient federated sessions have a nil `user_id` and set `upstream_idp_slug`), `list_idps`, `discover_oidc_idp`, `list_keys` (public metadata only), `list_contracts`, `list_global_contracts`, `test_contract`, `list_auth_flows`, `get_auth_flow`.
+- **Metadata & Keys:** `get_discovery`, `get_protected_resource_metadata`, `get_jwks`, `list_keys` (public signing/encryption key metadata only; private key material is never exposed).
+- **Platform & Tenant Settings:** `list_tenants` (requires `rciam:admin:global`), `get_global_settings` (requires `rciam:admin:global`), `get_tenant_settings`, `list_effective_scopes`.
+- **Clients & Protected Resources:** `list_clients` (secrets never returned), `get_client_assignments`, `get_client_secret_rotation` (webhook secrets never returned), `list_resources`.
+- **Users, Groups & Sessions:** `list_users` (`limit` validated in `1..=200`, `offset >= 0`), `get_user`, `list_groups`, `list_sessions` (transient federated sessions carry a nil `user_id` and populate `upstream_idp_slug`).
+- **Federation Diagnostics:** `list_idps`, `discover_oidc_idp` (marked with `openWorldHint: true` because `rciam-server` queries an external OIDC issuer URL), `get_idp_dry_run` (`GET /t/{tenant}/admin/idps/{slug}/dry-run/{dry_run_id}` — inspects status and captured claim-mapping diagnostics for an IdP dry-run session).
+- **Token Contracts & Auth Flows:** `list_contracts`, `list_global_contracts` (requires `rciam:admin:global`), `test_contract` (read-only dry-run evaluation against a typed `AuthContext`), `list_auth_flows`, `get_auth_flow`.
 
 ### Curated Write Tools (only when `--allow-writes` / `MCP_ALLOW_WRITES=true`)
 
-`upsert_client`, `set_client_assignments`, `update_client_secret_rotation`, `delete_client_secret_webhook`, `upsert_resource`, `upsert_group`, `revoke_session`, `extend_session`, `upsert_contract`, `upsert_global_contract`, `update_tenant_settings`.
+- `upsert_client` (`POST /t/{tenant}/admin/clients`) — **Safety guards:**
+  - Always rejects payloads containing `secret_rotation_webhook_secret` (plaintext webhook signing secrets are prohibited on `upsert_client`).
+  - If the payload includes a non-null `secret`, queries `GET /t/{tenant}/admin/clients` first and **rejects** the call if a client with the same `id` already exists so live client credentials cannot be silently overwritten via MCP. Creating a brand-new confidential client or updating non-secret fields on an existing client (with `secret` omitted or `null`) remains permitted.
+- `set_client_assignments` (`PUT /t/{tenant}/admin/clients/{client_id}/assignments`) — Replaces local user/group login restrictions on a client.
+- `update_client_secret_rotation` (`PUT /t/{tenant}/admin/clients/{client_id}/secret-rotation`) — Updates automatic `client_secret` rotation policy, admin notification email, and/or webhook settings.
+- `delete_client_secret_webhook` (`DELETE /t/{tenant}/admin/clients/{client_id}/secret-rotation/webhook`) — Unregisters a client's secret-rotation webhook.
+- `upsert_resource` (`POST /t/{tenant}/admin/resources`) — Creates or updates an RFC 8707 protected resource definition.
+- `upsert_group` (`POST /t/{tenant}/admin/groups`) — Creates or updates a tenant group definition.
+- `revoke_session` (`DELETE /t/{tenant}/admin/sessions/{session_id}`) — Revokes a single active session by UUID.
+- `extend_session` (`POST /t/{tenant}/admin/sessions/{session_id}/extend`) — Extends an active session's expiry.
+- `upsert_contract` (`PUT /t/{tenant}/admin/contracts/{slug}`) — Creates or updates a tenant-scoped token contract (type-checked CEL/path/static claim rules).
+- `upsert_global_contract` (`PUT /t/{tenant}/admin/global-contracts/{slug}`) — Creates or updates a global token contract (requires `rciam:admin:global`).
+- `update_tenant_settings` (`PUT /t/{tenant}/admin/tenant/settings`) — **Safety guards:**
+  - Always rejects payloads containing `hooks` or `external_apis` keys (JavaScript hook scripts and external REST API credentials/endpoints cannot be mutated through MCP).
+  - Fetches the tenant's current settings via `GET /t/{tenant}/admin/tenant/settings` and merges **only** the caller-provided top-level policy keys onto the existing `TenantSettings` object before `PUT`ting, preventing partial payloads from wiping existing branding, policies, hooks, or external API configurations.
 
-High-risk operations (manual client secret rotation via `POST /admin/clients/{client_id}/rotate-secret` which rotates live credentials and returns plaintext secrets, signing key rotation/deactivation, JavaScript hook deployment, global server base URL mutation via `PUT /admin/settings`, raw config import/export, and bulk destructive deletes) are intentionally excluded from `rciam-mcp`.
+## Excluded Core Admin Endpoints & Safety Rationale
+
+Every administrative route in `crates/adapters-inbound/src/router.rs` not listed under the tools above is intentionally excluded from `rciam-mcp` to prevent plaintext credential leakage in LLM transcripts, arbitrary script deployment, cryptographic signing disruption, authentication-flow weakening, or high-blast-radius destructive mutations:
+
+| Method & Core Route | Safety Rationale for Exclusion |
+| --- | --- |
+| `POST /t/{tenant_slug}/admin/clients/{client_id}/rotate-secret` | Immediately rotates a live `client_secret` and returns the new plaintext secret in the response, risking credential exposure in LLM context and logs (and overwriting live client secrets via `upsert_client` is likewise blocked). |
+| `POST /t/{tenant_slug}/admin/users` | Creates local user identities and accepts plaintext user `password` fields, risking password exposure in prompts/transcripts and unauthorized account provisioning. |
+| `PUT /t/{tenant_slug}/admin/users/{user_id}` | Mutates user credentials (`password`), email address, email-verification status, and account enablement, risking account takeover or user lockout. |
+| `PUT /t/{tenant_slug}/admin/users/{user_id}/groups` | Direct user group-membership assignment can escalate user authorization privileges and group-derived JWT claims. |
+| `PUT /t/{tenant_slug}/admin/users/{user_id}/tags` | User selection tags control runtime authentication flow, IdP, and policy selection; mutating tags via an agent risks bypassing step-up or routing controls. |
+| `PUT /t/{tenant_slug}/admin/groups/{group_id}/members` | Bulk replacement of all members in a group can grant or revoke group-gated privileges across many users in one operation. |
+| `POST /t/{tenant_slug}/admin/keys/generate` | Generates new active tenant signing or encryption keys, altering the tenant JWKS and token cryptographic state. |
+| `POST /t/{tenant_slug}/admin/keys/{key_id}/deactivate` | Deactivates tenant cryptographic keys; accidental deactivation can break token verification or decryption for relying parties. |
+| `POST /t/{tenant_slug}/admin/keys/rotate` | Rotates all active signing or encryption keys for a tenant; high-impact cryptographic lifecycle action reserved for human operators or dedicated automation. |
+| `POST /t/{tenant_slug}/admin/idps` | Creates or updates upstream OIDC/SAML federation trust roots and handles sensitive credentials (`client_secret`, `private_key_pem`, SAML X.509 certificates). |
+| `POST /t/{tenant_slug}/admin/idps/{idp_slug}/dry-run` | Initiates an interactive browser-based upstream IdP login redirect/callback flow unsuitable for headless MCP execution (inspect existing dry-run sessions via `get_idp_dry_run`). |
+| `GET /t/{tenant_slug}/admin/hooks` | Returns raw server-side JavaScript lifecycle hook source code and REST hook wiring (policy metadata without secrets remains inspectable via `get_tenant_settings`). |
+| `PUT /t/{tenant_slug}/admin/hooks` | Deploys executable JavaScript (`rquickjs`) and outbound REST hook endpoints into the authentication/token pipeline (code-execution and SSRF/exfiltration risk; `hooks` and `external_apis` are also blocked in `update_tenant_settings`). |
+| `POST /t/{tenant_slug}/admin/tenants` | Creates tenants or mutates tenant issuer URLs, enablement state, and full embedded `TenantSettings` (including hooks/external APIs) with tenant-wide or platform-wide blast radius. |
+| `GET /t/{tenant_slug}/admin/scopes/global` | Global scope definitions are already surfaced in the `global` field of `list_effective_scopes` (`GET /t/{tenant_slug}/admin/scopes`); the standalone global scope catalog endpoints are paired with global scope mutations. |
+| `POST /t/{tenant_slug}/admin/scopes/global` | Mutates instance-wide global custom OAuth scopes affecting every tenant on the platform. |
+| `DELETE /t/{tenant_slug}/admin/scopes/global/{name}` | Destructive deletion of an instance-wide global custom OAuth scope across all tenants. |
+| `POST /t/{tenant_slug}/admin/config/import` | Bulk declarative bootstrap manifest import (with `overwrite` support) capable of overwriting tenants, users, clients, secrets, IdPs, and hooks across the entire platform. |
+| `GET /t/{tenant_slug}/admin/config/export` | Bulk multi-tenant configuration export dumping users, clients, IdPs, hooks, and platform topology in a single manifest. |
+| `PUT /t/{tenant_slug}/admin/settings` | Mutates the global `server_base_url`, rewriting OIDC issuer URLs, discovery metadata, and federation callback URLs across every tenant. |
+| `DELETE /t/{tenant_slug}/admin/contracts/{slug}` | Destructive deletion of a token contract that active clients, protected resources, or tenant defaults may depend on. |
+| `DELETE /t/{tenant_slug}/admin/resources/{id}` | Destructive deletion of an RFC 8707 protected resource definition referenced by client resource policies and token audiences. |
+| `POST /t/{tenant_slug}/admin/auth-flows` | Creates custom authentication decision trees (MFA, passkey, IdP, and step-up routing); misconfiguration can weaken authentication requirements. |
+| `PUT /t/{tenant_slug}/admin/auth-flows/{slug}` | Modifies live authentication flow graphs (e.g., removing MFA or step-up branches), risking authentication bypass or tenant lockout. |
+| `DELETE /t/{tenant_slug}/admin/auth-flows/{slug}` | Destructive deletion of a custom authentication flow that clients or tenant defaults may reference. |

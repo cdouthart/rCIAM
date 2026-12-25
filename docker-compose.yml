@@ -101,7 +101,9 @@ services:
       MCP_TRANSPORT: "http"
       MCP_BIND_ADDR: "0.0.0.0:8090"
       MCP_RCIAM_URL: "http://rciam:8080"
+      MCP_RCIAM_PUBLIC_URL: "http://localhost:8080"
       MCP_PUBLIC_URL: "http://localhost:8090"
+      MCP_ALLOWED_HOSTS: "localhost,localhost:8090,127.0.0.1,127.0.0.1:8090,mcp,mcp:8090"
       MCP_TENANT: "admin"
       MCP_ALLOW_WRITES: "${MCP_ALLOW_WRITES:-false}"
     ports:

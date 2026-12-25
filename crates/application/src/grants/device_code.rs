@@ -525,8 +525,10 @@ impl GrantHandler for DeviceCodeGrantHandler {
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
-        let ttl = ctx.tenant.settings.access_token_ttl_secs;
-        let exp = now_ts.saturating_add(i64::try_from(ttl).unwrap_or(900));
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
+        let exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&record.scope);
 
         let effective_resources = downscope_resources(&ctx.resources, &record.resources)?;
@@ -558,6 +560,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::DeviceCode,
             &scope_list,
             Some(&user),
@@ -602,7 +605,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
         Ok(TokenResponse {
             access_token,
             token_type,
-            expires_in: ttl,
+            expires_in: access_ttl,
             scope: (!scope_str.is_empty()).then_some(scope_str),
             refresh_token,
             id_token: None,

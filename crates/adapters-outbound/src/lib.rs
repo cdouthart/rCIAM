@@ -16,7 +16,7 @@ pub use audit::{
 };
 pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
-pub use crypto::CryptoProvider;
+pub use crypto::{CryptoProvider, HttpClientJwksFetcher};
 pub use federation::state::ValkeyFederationStateRepository;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
 pub use mfa::{

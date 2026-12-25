@@ -9,14 +9,15 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
     PostgresAuthFlowRepository, PostgresAuthFlowSessionRepository,
 };
 use rciam_adapters_outbound::{
-    CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpOidcFederationClient,
-    HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender, PostgresCacheInvalidator,
-    PostgresClientRepository, PostgresConsentRepository, PostgresEmailVerificationRepository,
-    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
-    PostgresKeyRepository, PostgresMfaRepository, PostgresResourceRepository,
-    PostgresSessionRepository, PostgresTenantRepository, PostgresTokenContractRepository,
-    PostgresTokenRepository, PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient,
-    TotpAdapter, WebAuthnPasskeyProvider,
+    CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher,
+    HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender,
+    PostgresCacheInvalidator, PostgresClientRepository, PostgresConsentRepository,
+    PostgresEmailVerificationRepository, PostgresFederationRepository,
+    PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
+    PostgresMfaRepository, PostgresResourceRepository, PostgresSessionRepository,
+    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
+    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, TotpAdapter,
+    WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -176,6 +177,10 @@ impl AppState {
             HttpCimdResolver::new(Duration::from_secs(300))
                 .with_allow_localhost(allow_localhost_outbound_http),
         );
+        let jwks_fetcher = Arc::new(
+            HttpClientJwksFetcher::new(Duration::from_secs(300))
+                .with_allow_localhost(allow_localhost_outbound_http),
+        );
         let crypto = Arc::new(CryptoProvider::new());
         let totp = Arc::new(TotpAdapter::new());
         let passkeys = Arc::new(WebAuthnPasskeyProvider::new());
@@ -247,13 +252,15 @@ impl AppState {
         ));
         registry.register(Arc::new(
             JwtBearerGrantHandler::new(key_manager.clone(), crypto.clone())
-                .with_tokens(token_repo.clone()),
+                .with_tokens(token_repo.clone())
+                .with_token_contracts(token_contract_service.clone()),
         ));
         let saml_fed_client = Arc::new(Saml2SpClient::new());
         registry.register(Arc::new(
             Saml2BearerGrantHandler::new(key_manager.clone(), crypto.clone())
                 .with_saml_verifier(saml_fed_client.clone())
-                .with_federation_repo(fed_repo.clone()),
+                .with_federation_repo(fed_repo.clone())
+                .with_token_contracts(token_contract_service.clone()),
         ));
 
         let token_service = TokenService::new(
@@ -267,6 +274,7 @@ impl AppState {
         .with_sessions(session_repo.clone())
         .with_keys(key_manager.clone())
         .with_resources(resource_repo.clone())
+        .with_jwks_fetcher(jwks_fetcher.clone())
         .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone());
 
@@ -283,6 +291,7 @@ impl AppState {
         )
         .with_consents(consent_repo.clone())
         .with_resources(resource_repo.clone())
+        .with_jwks_fetcher(jwks_fetcher)
         .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
@@ -581,6 +590,146 @@ mod tests {
             Some(CacheTopic::Jwks)
         );
         assert_eq!(CacheTopic::from_wire("unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn http_client_jwks_fetcher_and_private_key_jwt_e2e_resolves_jwks_uri_and_blocks_ssrf() {
+        use rciam_application::audit::NoopAuditPublisher;
+        use rciam_application::client_auth::{
+            JWT_BEARER_ASSERTION_TYPE, authenticate_client_with_options,
+        };
+        use rciam_domain::error::{DomainError, OAuthErrorCode};
+        use rciam_domain::models::audit::TenantRef;
+        use rciam_domain::models::client::{Client, ClientAuthMethod, ClientKind, ClientOboPolicy};
+        use rciam_domain::models::key::SigningAlgorithm;
+        use rciam_domain::models::resource::ClientResourcePolicy;
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{ClientId, KeyId};
+        use rciam_domain::values::oauth::ScopeSet;
+        use std::collections::BTreeSet;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let key = crypto
+            .generate_signing_key(
+                tenant_id,
+                KeyId::parse("client-ed-1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks_payload = serde_json::json!({ "keys": [key.public_jwk] }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    jwks_payload.len(),
+                    jwks_payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let now = chrono::Utc::now();
+        let client_id = ClientId::parse("jwks-uri-svc").unwrap();
+        let aud = "https://auth.example.com/t/acme/oauth/token".to_owned();
+        let assertion = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": client_id.as_str(),
+                    "sub": client_id.as_str(),
+                    "aud": aud,
+                    "iat": now.timestamp(),
+                    "exp": now.timestamp() + 60,
+                    "jti": "test-jti-jwks-uri-1",
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut client = Client {
+            id: client_id,
+            tenant_id,
+            name: "JWKS URI Client".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::PrivateKeyJwt,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: Some(format!("http://{addr}/jwks.json")),
+            redirect_uris: Vec::new(),
+            allowed_grants: BTreeSet::new(),
+            allowed_scopes: ScopeSet::default(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let fetcher =
+            HttpClientJwksFetcher::new(Duration::from_secs(300)).with_allow_localhost(true);
+        authenticate_client_with_options(
+            &client,
+            None,
+            Some(JWT_BEARER_ASSERTION_TYPE),
+            Some(&assertion),
+            std::slice::from_ref(&aud),
+            &crypto,
+            &crypto,
+            TenantRef::system(),
+            &NoopAuditPublisher,
+            None,
+            Some(&fetcher),
+        )
+        .await
+        .unwrap();
+
+        // SSRF check: cloud metadata endpoint 169.254.169.254 is blocked even when allow_localhost=true.
+        client.jwks_uri = Some("http://169.254.169.254/latest/meta-data/jwks.json".into());
+        let err = authenticate_client_with_options(
+            &client,
+            None,
+            Some(JWT_BEARER_ASSERTION_TYPE),
+            Some(&assertion),
+            std::slice::from_ref(&aud),
+            &crypto,
+            &crypto,
+            TenantRef::system(),
+            &NoopAuditPublisher,
+            None,
+            Some(&fetcher),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

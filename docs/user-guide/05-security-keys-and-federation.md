@@ -6,10 +6,11 @@ Navigate to **Security & Federation → Signing Keys (JWKS)** to manage the acti
 
 ![Signing Keys and Client Credential Keys](assets/05-signing-keys.png)
 
-### Tenant Token Signing Keys (Published JWKS)
-These keys sign Access and ID tokens for the tenant and are published at `/.well-known/jwks.json`.
-- **+ Generate Active Key**: Creates a new active signing key.
-- **Rotate All Keys**: Opens a confirmation showing the selected tenant and the configured deactivated-key JWKS grace period. Confirming deactivates the tenant's active signing keys, generates a replacement using the tenant's configured signing algorithm, and retains the previous keys in JWKS until the grace period expires. Cancel, Escape, or closing the confirmation makes no change.
+### Tenant Token Signing & Encryption Keys (Published JWKS)
+These keys sign Access and ID tokens (or provide post-quantum key encapsulation) for the tenant and are published at `/.well-known/jwks.json`. The table's **Use** column distinguishes signing keys (`sig`) from encryption keys (`enc`).
+- **Key Generation Algorithm**: Use the algorithm selector next to **+ Generate Active Key** to pick **Tenant default (sig)**, a specific signing (`sig`) algorithm (`EdDSA`, `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), or a post-quantum encryption (`enc`) algorithm (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`).
+- **+ Generate Active Key**: Creates a new active key using the selected algorithm and corresponding `key_use` (`sig` or `enc`).
+- **Rotate All Keys**: Opens a confirmation showing the selected tenant, algorithm/`key_use` selector, and the configured deactivated-key JWKS grace period. Confirming deactivates the tenant's active keys, generates a replacement using the chosen algorithm (or the tenant's configured default), and retains the previous keys in JWKS until the grace period expires. Cancel, Escape, or closing the confirmation makes no change.
 - **Deactivate**: Moves an `active` key into its retirement grace period.
 
 ### Client Credential Public Keys (`private_key_jwt`)
@@ -45,10 +46,10 @@ Switch **Protocol** to **SAML 2.0 (Service Provider)**:
 - **Attribute / Claim Mappings**, **Tags**, and **Identity Provider Enabled**.
 
 ### Configuring Attribute / Claim Mappings
-In the **Attribute / Claim Mappings** section of the Identity Provider modal, click **+ Add Claim Mapping** to map upstream OIDC claims or SAML `<saml:AttributeStatement>` attributes onto local JIT user attributes:
+In the **Attribute / Claim Mappings** section of the Identity Provider modal, click **+ Add Claim Mapping** to map upstream OIDC claims or SAML `<saml:AttributeStatement>` attributes onto the transient federated session's mapped attributes:
 
 - **Source Claim / Attribute** (`source_claim`): Exact claim key in the upstream OIDC `id_token` (e.g. `department`, `groups`) or SAML `<saml:Attribute Name="...">` identifier (e.g. `Department` or `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/department`).
-- **Target User Attribute** (`target_attribute`): Destination key written to `user.attributes.<target_attribute>` during federated sign-in (e.g. `department`, `idp_groups`), making it directly available to **Token Contracts** (`user.attributes.<target_attribute>`) and **JS Lifecycle Hooks** (`ctx.user.attributes`).
+- **Target Attribute** (`target_attribute`): Destination key stored on the transient federated session (alongside `upstream_idp_slug` and live `upstream_claims`) without creating a local `users` row, making it directly available to **Token Contracts** and **JS Lifecycle Hooks** (`ctx.user.attributes`).
 
 ### Running IDP Dry-Run Diagnostics
 Before (or after) enabling an external Identity Provider for end users, you can execute a live end-to-end **Dry Run** to verify upstream credentials, certificates, redirect/ACS registration, and attribute mappings:
@@ -57,10 +58,10 @@ Before (or after) enabling an external Identity Provider for end users, you can 
    - Dry runs work even when **Identity Provider Enabled** is unchecked, allowing you to validate a new IdP before exposing it on tenant login screens.
 2. **Standard Callback / ACS Reuse & Zero Side Effects**:
    - Dry runs reuse the tenant's standard registered OIDC Redirect URI (`/t/{tenant}/federation/oidc/{slug}/callback`) or SAML Assertion Consumer Service URL (`/t/{tenant}/federation/saml/{slug}/acs`), routed via short-lived `state` / `RelayState` — no extra callback URLs need to be registered at the upstream IdP.
-   - Completing authentication in the popup window performs **zero user or session side effects**: no JIT user records are created or updated, no `post_auth` hooks run, and your active Admin Console session cookie (`rciam_sid`) is never overwritten.
+   - Completing authentication in the popup window performs **zero user or session side effects**: no transient federated session is persisted, no local `users` rows are created or updated, no `post_auth` hooks run, and your active Admin Console session cookie (`rciam_sid`) is never overwritten.
    - If the browser blocks the popup window, click **Open IDP Login Window** in the diagnostic modal.
 3. **Inspecting the Diagnostic Report**:
    - **Outcome & Upstream Errors**: Displays whether authentication succeeded cleanly, succeeded with missing claims/warnings, or failed — surfacing the exact failure stage (`authorization_callback`, `token_exchange`, `id_token_verification`, `saml_response_validation`), OAuth/SAML error code, HTTP status, and error description. Token endpoint error bodies and free-form descriptions are not retained.
    - **OIDC / OAuth 2.0 Payloads**: Shows authorization callback parameters, token endpoint HTTP status and OAuth metadata (`token_type`, `expires_in`, `scope`, token presence flags), granular `id_token` verification badges (`Signature`, `Issuer`, `Audience`, `Nonce`, `Not Expired`), decoded `id_token` JWT header & payload JSON (even when signature, `iss`, or `aud` verification fails), and decoded JWT `access_token` header & payload (or an opaque token indicator). Raw secret tokens are never persisted or rendered.
-   - **SAML 2.0 Assertions & XML**: Shows `<samlp:Status>` (`StatusCode` and `StatusMessage`), `<saml:Assertion>` metadata (`Issuer`, `NameID` & format, `SessionIndex`, `AuthnInstant`, `NotBefore`/`NotOnOrAfter` conditions, `<saml:Audience>` restrictions), XML signature presence & X.509 certificate match status against the configured PEM, extracted `<saml:AttributeStatement>` attributes, and the decoded `<samlp:Response>` XML. This is inspection only: the XML signature is not cryptographically verified, so the dry run cannot report success.
+   - **SAML 2.0 Assertions & XML**: Shows `<samlp:Status>` (`StatusCode` and `StatusMessage`), `<saml:Assertion>` metadata (`Issuer`, `NameID` & format, `SessionIndex`, `AuthnInstant`, `NotBefore`/`NotOnOrAfter` conditions, `<saml:Audience>` restrictions), full **XML-DSig cryptographic signature verification** and X.509 certificate match status against the configured IdP signing PEM, extracted `<saml:AttributeStatement>` attributes, and the decoded `<samlp:Response>` XML.
    - **Claim Mapping Evaluation & Actionable Advice**: Evaluates every configured `source_claim → target_attribute` rule alongside core identity and logout claims (`sub`/`NameID`, `email`, `display_name`, `sid`/`SessionIndex`). When a mapped claim is missing, rCIAM highlights candidate claim names actually present in the upstream response (such as case-insensitive or URI-prefixed matches), flags missing OIDC scopes (e.g. `email` or `profile`), and lets you click **Edit IDP & Mappings** to adjust mappings and **Save & Dry Run** again immediately.

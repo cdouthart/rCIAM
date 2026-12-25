@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use crate::client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
 use crate::schemas::{
     ExtendSessionToolInput, SetClientAssignmentsToolInput, TestContractToolInput,
-    UpdateClientSecretRotationToolInput, UpdateTenantSettingsToolInput, UpsertClientToolInput,
-    UpsertContractToolInput, UpsertGlobalContractToolInput, UpsertGroupToolInput,
-    UpsertResourceToolInput, tool_schema,
+    UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateTenantSettingsToolInput,
+    UpsertClientToolInput, UpsertContractToolInput, UpsertGlobalContractToolInput,
+    UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
 };
 
 /// Top-level `TenantSettings` policy keys permitted through `update_tenant_settings`.
@@ -114,6 +114,21 @@ impl RciamMcpServer {
         val.as_u64()
             .map(Some)
             .ok_or_else(|| format!("invalid parameter '{key}': expected a non-negative integer"))
+    }
+
+    fn optional_string(args: Option<&JsonObject>, key: &str) -> Result<Option<String>, String> {
+        let Some(val) = args.and_then(|m| m.get(key)) else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        val.as_str()
+            .map(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .ok_or_else(|| format!("invalid parameter '{key}': expected a string"))
     }
 
     fn require_uuid(args: Option<&JsonObject>, key: &str) -> Result<String, String> {
@@ -334,7 +349,7 @@ impl RciamMcpServer {
             ),
             Self::make_tool(
                 "list_users",
-                "List users in a tenant (supports optional limit in 1..=200 and offset pagination).",
+                "List users in a tenant (supports optional limit in 1..=200, offset pagination, and case-insensitive search).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -352,6 +367,10 @@ impl RciamMcpServer {
                             "type": "integer",
                             "minimum": 0,
                             "description": "Pagination offset"
+                        },
+                        "search": {
+                            "type": "string",
+                            "description": "Optional case-insensitive filter on email or display name"
                         }
                     }
                 }),
@@ -374,6 +393,19 @@ impl RciamMcpServer {
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_group_members",
+                "List member users currently assigned to a group.",
+                json!({
+                    "type": "object",
+                    "required": ["group_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "group_id": { "type": "string", "description": "Group UUID" }
+                    }
+                }),
                 ro.clone(),
             ),
             Self::make_tool(
@@ -438,7 +470,7 @@ impl RciamMcpServer {
             ),
             Self::make_tool(
                 "list_global_contracts",
-                "List global token contracts across tenants (requires rciam:admin:global).",
+                "List global token contracts across tenants (requires rciam:admin).",
                 Self::tenant_schema(),
                 ro.clone(),
             ),
@@ -512,6 +544,12 @@ impl RciamMcpServer {
                     "upsert_group",
                     "Create or update a group in a tenant.",
                     tool_schema::<UpsertGroupToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "update_group",
+                    "Update an existing tenant group's name and description by UUID.",
+                    tool_schema::<UpdateGroupToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
@@ -658,6 +696,9 @@ impl RciamMcpServer {
                 if let Some(offset) = Self::optional_u64(args, "offset")? {
                     query.push(("offset", offset.to_string()));
                 }
+                if let Some(search) = Self::optional_string(args, "search")? {
+                    query.push(("search", search));
+                }
                 let url = self.client.build_tenant_url_with_query(
                     &tenant,
                     &["admin", "users"],
@@ -678,6 +719,14 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "groups"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_group_members" => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id, "members"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_sessions" => {
@@ -843,6 +892,15 @@ impl RciamMcpServer {
                     .client
                     .build_tenant_url(&tenant, &["admin", "groups"])?;
                 self.client.post_json(&url, auth, &payload).await
+            }
+            "update_group" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id])?;
+                self.client.put_json(&url, auth, &payload).await
             }
             "revoke_session" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
@@ -1103,6 +1161,7 @@ mod tests {
             "get_client_assignments",
             "get_client_secret_rotation",
             "get_idp_dry_run",
+            "get_group_members",
             "list_global_contracts",
             "test_contract",
         ] {
@@ -1110,10 +1169,12 @@ mod tests {
         }
         for name in [
             "upsert_client",
+            "update_group",
             "update_global_settings",
             "set_client_assignments",
             "update_client_secret_rotation",
             "delete_client_secret_webhook",
+            "update_group",
             "upsert_global_contract",
             "revoke_session",
             "rotate_client_secret",
@@ -1179,7 +1240,7 @@ mod tests {
         assert!(!tools.iter().any(|t| t.name == "rotate_client_secret"));
         assert!(!tools.iter().any(|t| t.name == "update_global_settings"));
 
-        // Verify all 10 write/test tools expose non-opaque typed payload schemas via schemars.
+        // Verify all 11 write/test tools expose non-opaque typed payload schemas via schemars.
         for (tool_name, expected_payload_field) in [
             ("test_contract", "context"),
             ("upsert_client", "auth_method"),
@@ -1187,6 +1248,7 @@ mod tests {
             ("update_client_secret_rotation", "policy"),
             ("upsert_resource", "identifier"),
             ("upsert_group", "name"),
+            ("update_group", "name"),
             ("extend_session", "extend_by_secs"),
             ("upsert_contract", "claims"),
             ("upsert_global_contract", "claims"),
@@ -1245,6 +1307,7 @@ mod tests {
             "set_client_assignments",
             "update_client_secret_rotation",
             "delete_client_secret_webhook",
+            "update_group",
             "upsert_global_contract",
         ] {
             let err = server
@@ -1364,6 +1427,17 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("expected a valid UUID"));
 
+        let mut group_args = JsonObject::new();
+        group_args.insert("group_id".into(), json!("not-a-uuid"));
+        group_args.insert("payload".into(), json!({ "name": "eng" }));
+        for tool in ["get_group_members", "update_group"] {
+            let err = server
+                .dispatch_tool(tool, Some(&group_args), &ForwardedAuth::default())
+                .await
+                .unwrap_err();
+            assert!(err.contains("expected a valid UUID"), "tool {tool}: {err}");
+        }
+
         let mut session_args = JsonObject::new();
         session_args.insert("session_id".into(), json!("../keys/rotate"));
         let err = server
@@ -1479,6 +1553,8 @@ mod tests {
         });
         let rotation_body = json!({ "policy": "90_days", "admin_email": "ops@example.com" });
         let contract_body = json!({ "display_name": "Base Claims", "claims": [] });
+        let group_body = json!({ "name": "platform-eng", "description": "Platform team" });
+        let group_id = "00000000-0000-0000-0000-000000000099";
         let dry_run_id = "00000000-0000-0000-0000-000000000042";
 
         server.dispatch_tool("get_jwks", None, &auth).await.unwrap();
@@ -1496,7 +1572,28 @@ mod tests {
         server
             .dispatch_tool(
                 "list_users",
-                Some(&make_args(json!({ "limit": 25, "offset": 50 }))),
+                Some(&make_args(
+                    json!({ "limit": 25, "offset": 50, "search": "alice smith" }),
+                )),
+                &auth,
+            )
+            .await
+            .unwrap();
+        server
+            .dispatch_tool(
+                "get_group_members",
+                Some(&make_args(json!({ "group_id": group_id }))),
+                &auth,
+            )
+            .await
+            .unwrap();
+        server
+            .dispatch_tool(
+                "update_group",
+                Some(&make_args(json!({
+                    "group_id": group_id,
+                    "payload": group_body.clone()
+                }))),
                 &auth,
             )
             .await
@@ -1586,9 +1683,21 @@ mod tests {
             },
             Captured {
                 method: "GET".into(),
-                path_and_query: "/t/dev/admin/users?limit=25&offset=50".into(),
+                path_and_query: "/t/dev/admin/users?limit=25&offset=50&search=alice+smith".into(),
                 auth: Some("Bearer test-token".into()),
                 body: None,
+            },
+            Captured {
+                method: "GET".into(),
+                path_and_query: format!("/t/dev/admin/groups/{group_id}/members"),
+                auth: Some("Bearer test-token".into()),
+                body: None,
+            },
+            Captured {
+                method: "PUT".into(),
+                path_and_query: format!("/t/dev/admin/groups/{group_id}"),
+                auth: Some("Bearer test-token".into()),
+                body: Some(group_body),
             },
             Captured {
                 method: "GET".into(),

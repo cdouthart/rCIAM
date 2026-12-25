@@ -150,6 +150,36 @@ pub trait UserRepository: Send + Sync {
         email: &EmailAddress,
     ) -> Result<Option<User>, DomainError>;
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
+    /// Lists tenant users with pagination and optional case-insensitive search on email or display name.
+    async fn list_for_tenant_paginated(
+        &self,
+        tenant_id: TenantId,
+        limit: usize,
+        offset: usize,
+        search: Option<&str>,
+    ) -> Result<(Vec<User>, u64), DomainError> {
+        let users = self.list_for_tenant(tenant_id).await?;
+        let needle = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let mut filtered: Vec<User> = match needle {
+            Some(q) => users
+                .into_iter()
+                .filter(|u| {
+                    u.email.as_str().to_lowercase().contains(&q)
+                        || u.display_name
+                            .as_deref()
+                            .is_some_and(|dn| dn.to_lowercase().contains(&q))
+                })
+                .collect(),
+            None => users,
+        };
+        filtered.sort_by(|a, b| a.email.as_str().cmp(b.email.as_str()));
+        let total = filtered.len() as u64;
+        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
+    }
     async fn upsert(&self, user: &User) -> Result<(), DomainError>;
     async fn update_user(&self, user: &User) -> Result<(), DomainError>;
     async fn update_password(
@@ -179,6 +209,35 @@ pub trait UserRepository: Send + Sync {
         tenant_id: TenantId,
     ) -> Result<HashMap<GroupId, usize>, DomainError>;
     async fn upsert_group(&self, group: &Group) -> Result<(), DomainError>;
+    /// Updates an existing group's name and description by `(tenant_id, id)`.
+    /// Returns `Ok(false)` if no matching group exists in the tenant.
+    async fn update_group(&self, _group: &Group) -> Result<bool, DomainError> {
+        Err(DomainError::Internal(
+            "update_group not implemented for UserRepository".into(),
+        ))
+    }
+    /// Lists all users currently assigned to `group_id` within `tenant_id`.
+    async fn list_group_members(
+        &self,
+        _tenant_id: TenantId,
+        _group_id: GroupId,
+    ) -> Result<Vec<User>, DomainError> {
+        Err(DomainError::Internal(
+            "list_group_members not implemented for UserRepository".into(),
+        ))
+    }
+    /// Incrementally adds and/or removes members for `group_id` without replacing existing members.
+    async fn patch_group_members(
+        &self,
+        _tenant_id: TenantId,
+        _group_id: GroupId,
+        _add_user_ids: &[UserId],
+        _remove_user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        Err(DomainError::Internal(
+            "patch_group_members not implemented for UserRepository".into(),
+        ))
+    }
     async fn set_user_groups(
         &self,
         tenant_id: TenantId,

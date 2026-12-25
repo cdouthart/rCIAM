@@ -40,10 +40,11 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CSRF_HEADER_EXPECTED_VALUE: &str = "rciam-console";
-const BFF_CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const BFF_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
+const X_TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count");
 const X_REQUESTED_WITH: HeaderName = HeaderName::from_static("x-requested-with");
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -871,6 +872,7 @@ struct AdminResponseMeta {
     request_id: Option<HeaderValue>,
     traceparent: Option<HeaderValue>,
     retry_after: Option<HeaderValue>,
+    total_count: Option<HeaderValue>,
     bytes: axum::body::Bytes,
 }
 
@@ -910,6 +912,7 @@ async fn send_admin_request(
     let request_id = headers.get(&X_REQUEST_ID).cloned();
     let traceparent = headers.get(&TRACEPARENT).cloned();
     let retry_after = headers.get(RETRY_AFTER).cloned();
+    let total_count = headers.get(&X_TOTAL_COUNT).cloned();
     let bytes = upstream
         .bytes()
         .await
@@ -920,17 +923,20 @@ async fn send_admin_request(
         request_id,
         traceparent,
         retry_after,
+        total_count,
         bytes,
     })
 }
 
-fn is_global_only_admin_subpath(subpath: &str) -> bool {
+fn is_global_only_admin_request(method: &Method, subpath: &str) -> bool {
     let clean = subpath.trim_matches('/');
+    if clean == "global-contracts" {
+        return *method != Method::GET;
+    }
     clean == "tenants"
         || clean.starts_with("tenants/")
         || clean == "scopes/global"
         || clean.starts_with("scopes/global/")
-        || clean == "global-contracts"
         || clean.starts_with("global-contracts/")
         || clean == "config"
         || clean.starts_with("config/")
@@ -941,6 +947,7 @@ fn is_global_only_admin_subpath(subpath: &str) -> bool {
 fn resolve_proxy_target(
     base_url: &str,
     sess: &BffSession,
+    method: &Method,
     raw_path: &str,
 ) -> Result<String, (StatusCode, String)> {
     if raw_path.contains('\\')
@@ -1002,7 +1009,7 @@ fn resolve_proxy_target(
                     ),
                 ));
             }
-            if is_global_only_admin_subpath(admin_sub) {
+            if is_global_only_admin_request(method, admin_sub) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "tenant session cannot access global admin endpoints".into(),
@@ -1017,7 +1024,7 @@ fn resolve_proxy_target(
 
     let sess_tenant =
         TenantSlug::parse(&sess.tenant).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    if sess.mode == ConsoleMode::Tenant && is_global_only_admin_subpath(trimmed) {
+    if sess.mode == ConsoleMode::Tenant && is_global_only_admin_request(method, trimmed) {
         return Err((
             StatusCode::FORBIDDEN,
             "tenant session cannot access global admin endpoints".into(),
@@ -1073,10 +1080,11 @@ async fn bff_api_proxy(
         ));
     };
 
+    let method = req.method().clone();
     // Inspect raw URI path before Axum's Path<String> percent-decoding so `%2e`/`%2f`/`%5c`
     // traversal attempts cannot evade validation.
     let raw_subpath = req.uri().path().strip_prefix("/bff/api/").unwrap_or(&path);
-    let mut target = resolve_proxy_target(&st.cfg.rciam_internal_url, &sess, raw_subpath)?;
+    let mut target = resolve_proxy_target(&st.cfg.rciam_internal_url, &sess, &method, raw_subpath)?;
     if let Some(query) = req.uri().query()
         && !query.is_empty()
     {
@@ -1084,7 +1092,6 @@ async fn bff_api_proxy(
         target.push_str(query);
     }
 
-    let method = req.method().clone();
     let fwd = AdminForwardHeaders {
         content_type: req.headers().get(CONTENT_TYPE).cloned(),
         accept: req.headers().get(ACCEPT).cloned(),
@@ -1135,6 +1142,9 @@ async fn bff_api_proxy(
     }
     if let Some(ra) = resp.retry_after {
         out.headers_mut().insert(RETRY_AFTER, ra);
+    }
+    if let Some(tc) = resp.total_count {
+        out.headers_mut().insert(X_TOTAL_COUNT, tc);
     }
     Ok(out)
 }
@@ -1715,27 +1725,41 @@ mod tests {
         );
         let app = build_router(state);
 
-        for forbidden_uri in [
-            "/bff/api/tenants",
-            "/bff/api/scopes/global",
-            "/bff/api/global-contracts",
-            "/bff/api/settings",
-            "/bff/api/t/other/admin/clients",
-            "/bff/api/t/acme/admin/tenants",
-            "/bff/api/t/acme/admin/settings",
+        for (method, forbidden_uri) in [
+            (Method::GET, "/bff/api/tenants"),
+            (Method::GET, "/bff/api/scopes/global"),
+            (Method::PUT, "/bff/api/global-contracts/base"),
+            (Method::DELETE, "/bff/api/global-contracts/base"),
+            (Method::POST, "/bff/api/global-contracts"),
+            (Method::GET, "/bff/api/settings"),
+            (Method::GET, "/bff/api/t/other/admin/clients"),
+            (Method::GET, "/bff/api/t/acme/admin/tenants"),
+            (Method::GET, "/bff/api/t/acme/admin/settings"),
+            (Method::PUT, "/bff/api/t/acme/admin/global-contracts/base"),
+            (
+                Method::DELETE,
+                "/bff/api/t/acme/admin/global-contracts/base",
+            ),
         ] {
+            let mut builder = Request::builder()
+                .method(method.clone())
+                .uri(forbidden_uri)
+                .header(COOKIE, format!("{BFF_SID_COOKIE}={sid}"));
+            if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+                builder = builder
+                    .header(&X_REQUESTED_WITH, "rciam-console")
+                    .header(ORIGIN, "http://localhost:3000");
+            }
             let res = app
                 .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(forbidden_uri)
-                        .header(COOKIE, format!("{BFF_SID_COOKIE}={sid}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(builder.body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(res.status(), StatusCode::FORBIDDEN, "uri={forbidden_uri}");
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "method={method} uri={forbidden_uri}"
+            );
         }
     }
 
@@ -1987,8 +2011,13 @@ mod tests {
             "t/BAD_SLUG/admin/users",
             "t/a/admin/users",
         ] {
-            let err =
-                resolve_proxy_target("http://127.0.0.1:8080", &global_sess, bad_path).unwrap_err();
+            let err = resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &global_sess,
+                &Method::GET,
+                bad_path,
+            )
+            .unwrap_err();
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "path={bad_path}");
         }
 
@@ -1999,8 +2028,13 @@ mod tests {
             "t/acme/admin",
             "t/acme/admin/",
         ] {
-            let err = resolve_proxy_target("http://127.0.0.1:8080", &global_sess, non_admin_path)
-                .unwrap_err();
+            let err = resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &global_sess,
+                &Method::GET,
+                non_admin_path,
+            )
+            .unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "path={non_admin_path}");
         }
 
@@ -2016,19 +2050,79 @@ mod tests {
             "t/acme/admin/tenants/",
             "t/acme/admin/config/export/",
         ] {
-            let err = resolve_proxy_target("http://127.0.0.1:8080", &tenant_sess, global_only)
-                .unwrap_err();
+            let err = resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::GET,
+                global_only,
+            )
+            .unwrap_err();
             assert_eq!(err.0, StatusCode::FORBIDDEN, "path={global_only}");
         }
 
+        // Tenant session may GET global-contracts (read-only) but not mutate them.
+        assert_eq!(
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::GET,
+                "global-contracts"
+            )
+            .unwrap(),
+            "http://127.0.0.1:8080/t/acme/admin/global-contracts"
+        );
+        assert_eq!(
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::GET,
+                "t/acme/admin/global-contracts/"
+            )
+            .unwrap(),
+            "http://127.0.0.1:8080/t/acme/admin/global-contracts"
+        );
+        assert_eq!(
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::PUT,
+                "global-contracts/base"
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::DELETE,
+                "global-contracts/base"
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
         // Valid admin paths still resolve cleanly.
         assert_eq!(
-            resolve_proxy_target("http://127.0.0.1:8080", &tenant_sess, "t/acme/admin/users")
-                .unwrap(),
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &tenant_sess,
+                &Method::GET,
+                "t/acme/admin/users"
+            )
+            .unwrap(),
             "http://127.0.0.1:8080/t/acme/admin/users"
         );
         assert_eq!(
-            resolve_proxy_target("http://127.0.0.1:8080", &global_sess, "config/export/").unwrap(),
+            resolve_proxy_target(
+                "http://127.0.0.1:8080",
+                &global_sess,
+                &Method::GET,
+                "config/export/"
+            )
+            .unwrap(),
             "http://127.0.0.1:8080/t/dev/admin/config/export"
         );
     }
@@ -2569,6 +2663,8 @@ mod tests {
             health_res.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
             BFF_CSP_HEADER
         );
+        assert!(BFF_CSP_HEADER.contains("script-src 'self';"));
+        assert!(!BFF_CSP_HEADER.contains("script-src 'self' 'unsafe-inline'"));
         assert!(health_res.headers().get(CACHE_CONTROL).is_none());
 
         let me_res = app
@@ -2908,5 +3004,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn bff_api_proxy_forwards_x_total_count_and_allows_tenant_get_global_contracts() {
+        let mock_app = Router::new()
+            .route(
+                "/t/acme/admin/users",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [
+                            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                            (X_TOTAL_COUNT, HeaderValue::from_static("137")),
+                        ],
+                        "[]",
+                    )
+                }),
+            )
+            .route(
+                "/t/acme/admin/global-contracts",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                        r#"[{"slug":"base"}]"#,
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let state = test_bff_state(format!("http://{addr}"));
+        let sid = Uuid::new_v4();
+        state.sessions.write().await.insert(
+            sid,
+            BffSession {
+                mode: ConsoleMode::Tenant,
+                tenant: "acme".into(),
+                scopes: vec!["rciam:admin".into()],
+                access_token: "tok".into(),
+                refresh_token: None,
+                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            },
+        );
+        let app = build_router(state);
+
+        let users_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bff/api/users?limit=10&offset=0&search=ali")
+                    .header(COOKIE, format!("{BFF_SID_COOKIE}={sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(users_res.status(), StatusCode::OK);
+        assert_eq!(users_res.headers().get(&X_TOTAL_COUNT).unwrap(), "137");
+
+        let gc_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/bff/api/global-contracts")
+                    .header(COOKIE, format!("{BFF_SID_COOKIE}={sid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gc_res.status(), StatusCode::OK);
     }
 }

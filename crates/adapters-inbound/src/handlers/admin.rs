@@ -145,8 +145,11 @@ pub struct UpsertClientRequest {
     pub token_contract: Option<String>,
     #[serde(default)]
     pub auth_flow_slug: Option<String>,
-    pub jwks: Option<serde_json::Value>,
-    pub jwks_uri: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<Object>)]
+    pub jwks: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub jwks_uri: Option<Option<String>>,
     #[serde(default)]
     pub admin_email: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -341,12 +344,16 @@ pub async fn upsert_client(
         kind: body.kind,
         auth_method: body.auth_method,
         secret_hash,
-        jwks: body
-            .jwks
-            .or_else(|| existing.as_ref().and_then(|c| c.jwks.clone())),
-        jwks_uri: body
-            .jwks_uri
-            .or_else(|| existing.as_ref().and_then(|c| c.jwks_uri.clone())),
+        jwks: match body.jwks {
+            Some(Some(v)) if !v.is_null() => Some(v),
+            Some(_) => None,
+            None => existing.as_ref().and_then(|c| c.jwks.clone()),
+        },
+        jwks_uri: match body.jwks_uri {
+            Some(Some(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(_) => None,
+            None => existing.as_ref().and_then(|c| c.jwks_uri.clone()),
+        },
         redirect_uris,
         allowed_grants: body.allowed_grants,
         allowed_scopes: ScopeSet::parse_space_delimited(&body.allowed_scopes)?,
@@ -746,6 +753,8 @@ pub struct UpdateUserRequest {
 pub struct ListUsersQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub search: Option<String>,
 }
 
 /// Lists users for the tenant (paginated).
@@ -756,26 +765,29 @@ pub struct ListUsersQuery {
     params(
         ("tenant_slug" = String, Path, description = "Tenant slug"),
         ("limit" = Option<usize>, Query, description = "Page size (max 200)"),
-        ("offset" = Option<usize>, Query, description = "Offset")
+        ("offset" = Option<usize>, Query, description = "Offset"),
+        ("search" = Option<String>, Query, description = "Case-insensitive filter on email or display name")
     ),
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
-        (status = 200, description = "Tenant users", body = [UserSummaryDto]),
+        (status = 200, description = "Tenant users", body = [UserSummaryDto], headers(("x-total-count" = u64, description = "Total matching users in tenant"))),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
 pub async fn list_users(
-    TenantContext(tenant): TenantContext,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
-    _auth: Authorized<TenantAdmin>,
     Query(query): Query<ListUsersQuery>,
-) -> Result<Json<Vec<UserSummaryDto>>, AppError> {
-    let users = admin.list_users(tenant.id).await?;
+) -> Result<(HeaderMap, Json<Vec<UserSummaryDto>>), AppError> {
     let offset = query.offset.unwrap_or(0);
-    let limit = query.limit.unwrap_or(200).min(200);
-    let page: Vec<_> = users.into_iter().skip(offset).take(limit).collect();
+    let limit = query.limit.unwrap_or(200).clamp(1, 200);
+    let (page, total) = admin
+        .list_users_paginated(auth.tenant.id, limit, offset, query.search.as_deref())
+        .await?;
     let user_ids: Vec<UserId> = page.iter().map(|u| u.id).collect();
-    let groups_map = admin.list_groups_for_users(tenant.id, &user_ids).await?;
+    let groups_map = admin
+        .list_groups_for_users(auth.tenant.id, &user_ids)
+        .await?;
     let out = page
         .into_iter()
         .map(|u| {
@@ -793,7 +805,11 @@ pub async fn list_users(
             }
         })
         .collect();
-    Ok(Json(out))
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&total.to_string()) {
+        headers.insert("x-total-count", val);
+    }
+    Ok((headers, Json(out)))
 }
 
 /// Creates a local user in the tenant.
@@ -1015,6 +1031,21 @@ pub struct SetGroupMembersRequest {
     pub user_ids: Vec<Uuid>,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PatchGroupMembersRequest {
+    #[serde(default)]
+    pub add_user_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub remove_user_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupMembersResponseDto {
+    pub group_id: Uuid,
+    pub user_ids: Vec<Uuid>,
+    pub users: Vec<UserSummaryDto>,
+}
+
 /// Lists groups defined for the tenant.
 #[utoipa::path(
     get,
@@ -1079,6 +1110,148 @@ pub async fn upsert_group(
             member_count: counts.get(&g.id).copied().unwrap_or(0),
         }),
     ))
+}
+
+/// Updates an existing tenant group's name and description.
+#[utoipa::path(
+    put,
+    path = "/t/{tenant_slug}/admin/groups/{group_id}",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("group_id" = Uuid, Path, description = "Group UUID")
+    ),
+    request_body = UpsertGroupRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Group updated", body = GroupSummaryDto),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Group not found", body = crate::error::ErrorResponseBody),
+        (status = 409, description = "Group name already exists", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn update_group(
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    auth: Authorized<TenantAdmin>,
+    Json(body): Json<UpsertGroupRequest>,
+) -> Result<Json<GroupSummaryDto>, AppError> {
+    let raw_gid = params.get("group_id").map_or("", String::as_str);
+    let gid = Uuid::parse_str(raw_gid)
+        .map(GroupId::from_uuid)
+        .map_err(|_| DomainError::Validation("invalid group_id UUID".into()))?;
+    let ctx = auth.context();
+    let g = admin
+        .update_group(&ctx, gid, body.name, body.description)
+        .await?;
+    let counts = admin.count_group_members(ctx.tenant.id).await?;
+    Ok(Json(GroupSummaryDto {
+        id: g.id.as_uuid(),
+        name: g.name,
+        description: g.description,
+        member_count: counts.get(&g.id).copied().unwrap_or(0),
+    }))
+}
+
+/// Lists member users currently assigned to a group.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/groups/{group_id}/members",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("group_id" = Uuid, Path, description = "Group UUID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Group members", body = GroupMembersResponseDto),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Group not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn get_group_members(
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    auth: Authorized<TenantAdmin>,
+) -> Result<Json<GroupMembersResponseDto>, AppError> {
+    let raw_gid = params.get("group_id").map_or("", String::as_str);
+    let gid = Uuid::parse_str(raw_gid)
+        .map(GroupId::from_uuid)
+        .map_err(|_| DomainError::Validation("invalid group_id UUID".into()))?;
+    let ctx = auth.context();
+    let members = admin.list_group_members(&ctx, gid).await?;
+    let member_ids: Vec<UserId> = members.iter().map(|u| u.id).collect();
+    let groups_map = admin
+        .list_groups_for_users(ctx.tenant.id, &member_ids)
+        .await?;
+    let user_ids = member_ids.iter().map(UserId::as_uuid).collect();
+    let users = members
+        .into_iter()
+        .map(|u| {
+            let user_groups = groups_map.get(&u.id).map(Vec::as_slice).unwrap_or(&[]);
+            UserSummaryDto {
+                id: u.id.as_uuid(),
+                email: u.email.as_str().to_owned(),
+                email_verified: u.email_verified,
+                display_name: u.display_name,
+                enabled: u.enabled,
+                groups: user_groups.iter().map(|g| g.name.clone()).collect(),
+                group_ids: user_groups.iter().map(|g| g.id.as_uuid()).collect(),
+                tags: u.tags,
+                attributes: u.attributes,
+            }
+        })
+        .collect();
+    Ok(Json(GroupMembersResponseDto {
+        group_id: gid.as_uuid(),
+        user_ids,
+        users,
+    }))
+}
+
+/// Incrementally adds and/or removes members for a group without replacing existing members.
+#[utoipa::path(
+    patch,
+    path = "/t/{tenant_slug}/admin/groups/{group_id}/members",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("group_id" = Uuid, Path, description = "Group UUID")
+    ),
+    request_body = PatchGroupMembersRequest,
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 204, description = "Group members patched"),
+        (status = 400, description = "Validation error", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody),
+        (status = 404, description = "Group not found", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn patch_group_members(
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    auth: Authorized<TenantAdmin>,
+    Json(body): Json<PatchGroupMembersRequest>,
+) -> Result<StatusCode, AppError> {
+    let raw_gid = params.get("group_id").map_or("", String::as_str);
+    let gid = Uuid::parse_str(raw_gid)
+        .map(GroupId::from_uuid)
+        .map_err(|_| DomainError::Validation("invalid group_id UUID".into()))?;
+    let add_ids: Vec<UserId> = body
+        .add_user_ids
+        .into_iter()
+        .map(UserId::from_uuid)
+        .collect();
+    let remove_ids: Vec<UserId> = body
+        .remove_user_ids
+        .into_iter()
+        .map(UserId::from_uuid)
+        .collect();
+    admin
+        .patch_group_members(&auth.context(), gid, &add_ids, &remove_ids)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Replaces member users for a group.
@@ -2221,14 +2394,14 @@ pub async fn list_contracts(
     path = "/t/{tenant_slug}/admin/global-contracts",
     tag = "admin",
     params(("tenant_slug" = String, Path, description = "Tenant slug")),
-    security(("bearer_auth" = ["rciam:admin:global"])),
+    security(("bearer_auth" = ["rciam:admin"])),
     responses(
         (status = 200, description = "Global token contracts", body = [TokenContractDto]),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
 )]
 pub async fn list_global_contracts(
-    auth: Authorized<GlobalAdmin>,
+    auth: Authorized<TenantAdmin>,
     State(admin): State<AdminService>,
 ) -> Result<Json<Vec<TokenContractDto>>, AppError> {
     let _ = auth;

@@ -25,8 +25,9 @@ use crate::error::ErrorResponseBody;
 use crate::handlers::admin::{
     AuthFlowDto, BootstrapImportSummaryDto, ClientAssignmentsDto, ClientSecretRotationStatusDto,
     ClientSummaryDto, CreateUserRequest, EffectiveScopesDto, ExtendSessionRequest,
-    GlobalSettingsDto, GroupSummaryDto, IdpDryRunSessionDto, IdpSummaryDto, KeyOperationRequestDto,
-    KeySummaryDto, OidcDiscoverRequest, OidcDiscoveryMetadataDto, OidcIdpSummaryDto,
+    GlobalSettingsDto, GroupMembersResponseDto, GroupSummaryDto, IdpDryRunSessionDto,
+    IdpSummaryDto, KeyOperationRequestDto, KeySummaryDto, OidcDiscoverRequest,
+    OidcDiscoveryMetadataDto, OidcIdpSummaryDto, PatchGroupMembersRequest,
     RotateClientSecretResponse, SessionSummaryDto, SetGroupMembersRequest, SetUserGroupsRequest,
     SetUserTagsRequest, TenantSummaryDto, TestTokenContractRequest, TestTokenContractResponse,
     TokenContractDto, UpdateClientSecretRotationRequest, UpdateGlobalSettingsRequest,
@@ -116,6 +117,9 @@ impl Modify for SecurityAddon {
         admin::set_user_tags,
         admin::list_groups,
         admin::upsert_group,
+        admin::update_group,
+        admin::get_group_members,
+        admin::patch_group_members,
         admin::set_group_members,
         admin::list_keys,
         admin::generate_key,
@@ -201,6 +205,8 @@ impl Modify for SecurityAddon {
         ExtendSessionRequest,
         SetUserGroupsRequest,
         SetGroupMembersRequest,
+        PatchGroupMembersRequest,
+        GroupMembersResponseDto,
         SetUserTagsRequest,
         GroupSummaryDto,
         UpsertGroupRequest,
@@ -558,8 +564,14 @@ where
             get(admin::list_groups).post(admin::upsert_group),
         )
         .route(
+            "/admin/groups/{group_id}",
+            axum::routing::put(admin::update_group),
+        )
+        .route(
             "/admin/groups/{group_id}/members",
-            axum::routing::put(admin::set_group_members),
+            get(admin::get_group_members)
+                .patch(admin::patch_group_members)
+                .put(admin::set_group_members),
         )
         .route("/admin/keys", get(admin::list_keys))
         .route("/admin/keys/generate", post(admin::generate_key))
@@ -761,8 +773,14 @@ where
             get(admin::list_groups).post(admin::upsert_group),
         )
         .route(
+            "/t/{tenant_slug}/admin/groups/{group_id}",
+            axum::routing::put(admin::update_group),
+        )
+        .route(
             "/t/{tenant_slug}/admin/groups/{group_id}/members",
-            axum::routing::put(admin::set_group_members),
+            get(admin::get_group_members)
+                .patch(admin::patch_group_members)
+                .put(admin::set_group_members),
         )
         .route("/t/{tenant_slug}/admin/keys", get(admin::list_keys))
         .route(
@@ -1696,6 +1714,70 @@ mod tests {
             let mut guard = self.groups.write().await;
             guard.retain(|g| !(g.tenant_id == group.tenant_id && g.name == group.name));
             guard.push(group.clone());
+            Ok(())
+        }
+        async fn update_group(&self, group: &Group) -> Result<bool, DomainError> {
+            let mut guard = self.groups.write().await;
+            if guard
+                .iter()
+                .any(|g| g.tenant_id == group.tenant_id && g.id != group.id && g.name == group.name)
+            {
+                return Err(DomainError::Conflict(format!(
+                    "group '{}' already exists",
+                    group.name
+                )));
+            }
+            for g in guard.iter_mut() {
+                if g.tenant_id == group.tenant_id && g.id == group.id {
+                    g.name.clone_from(&group.name);
+                    g.description.clone_from(&group.description);
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        async fn list_group_members(
+            &self,
+            tenant_id: TenantId,
+            group_id: GroupId,
+        ) -> Result<Vec<User>, DomainError> {
+            let memberships = self.memberships.read().await;
+            let member_ids: std::collections::HashSet<UserId> = memberships
+                .iter()
+                .filter(|((tid, _uid), gids)| *tid == tenant_id && gids.contains(&group_id))
+                .map(|((_tid, uid), _gids)| *uid)
+                .collect();
+            drop(memberships);
+            let mut out: Vec<User> = self
+                .users
+                .read()
+                .await
+                .iter()
+                .filter(|u| u.tenant_id == tenant_id && member_ids.contains(&u.id))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.email.as_str().cmp(b.email.as_str()));
+            Ok(out)
+        }
+        async fn patch_group_members(
+            &self,
+            tenant_id: TenantId,
+            group_id: GroupId,
+            add_user_ids: &[UserId],
+            remove_user_ids: &[UserId],
+        ) -> Result<(), DomainError> {
+            let mut memberships = self.memberships.write().await;
+            for uid in remove_user_ids {
+                if let Some(gids) = memberships.get_mut(&(tenant_id, *uid)) {
+                    gids.retain(|g| *g != group_id);
+                }
+            }
+            for uid in add_user_ids {
+                let entry = memberships.entry((tenant_id, *uid)).or_default();
+                if !entry.contains(&group_id) {
+                    entry.push(group_id);
+                }
+            }
             Ok(())
         }
         async fn set_user_groups(
@@ -13614,6 +13696,15 @@ tenants:
         assert!(doc["paths"]["/admin/global-contracts/{slug}"].is_null());
         assert!(schemas.contains_key("UpdateUserRequest"));
         assert!(schemas.contains_key("SetGroupMembersRequest"));
+        assert!(schemas.contains_key("PatchGroupMembersRequest"));
+        assert!(schemas.contains_key("GroupMembersResponseDto"));
+        assert!(doc["paths"]["/t/{tenant_slug}/admin/groups/{group_id}"]["put"].is_object());
+        assert!(
+            doc["paths"]["/t/{tenant_slug}/admin/groups/{group_id}/members"]["get"].is_object()
+        );
+        assert!(
+            doc["paths"]["/t/{tenant_slug}/admin/groups/{group_id}/members"]["patch"].is_object()
+        );
 
         // Verify authorize GET declares OAuth query params.
         let params = doc["paths"]["/t/{tenant_slug}/oauth/authorize"]["get"]["parameters"]
@@ -14260,5 +14351,583 @@ tenants:
         )
         .unwrap();
         assert_eq!(step_json["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn phase5_users_pagination_search_and_x_total_count() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let bearer = format!("Bearer {admin_tok}");
+
+        // Seed additional users (alice@example.com already exists from setup_app).
+        for (email, display_name) in [
+            ("bob@example.com", "Bob Builder"),
+            ("carol@example.com", "Carol Admin"),
+            ("dave@example.com", "Dave Searchable"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/admin/users")
+                        .header(AUTHORIZATION, &bearer)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "email": email,
+                                "display_name": display_name,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+        }
+
+        // Paginated request: limit=2, offset=1 -> sorted emails: alice, bob, carol, dave -> [bob, carol], x-total-count=4
+        let page_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/users?limit=2&offset=1")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_res.status(), StatusCode::OK);
+        assert_eq!(
+            page_res
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()),
+            Some("4")
+        );
+        let page_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(page_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let emails: Vec<&str> = page_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["email"].as_str().unwrap())
+            .collect();
+        assert_eq!(emails, vec!["bob@example.com", "carol@example.com"]);
+
+        // Case-insensitive search matching display_name.
+        let search_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/users?search=SEARCHABLE")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_res.status(), StatusCode::OK);
+        assert_eq!(
+            search_res
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let search_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(search_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_json.as_array().unwrap().len(), 1);
+        assert_eq!(search_json[0]["email"], "dave@example.com");
+
+        // Limit clamped to [1, 200] so limit=0 returns 1 item with full x-total-count.
+        let clamped_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/users?limit=0")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamped_res.status(), StatusCode::OK);
+        assert_eq!(
+            clamped_res
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()),
+            Some("4")
+        );
+        let clamped_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(clamped_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clamped_json.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn phase5_group_edit_and_non_destructive_members_patch() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let bearer = format!("Bearer {admin_tok}");
+
+        // Create two groups.
+        let g1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/groups")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "alpha", "description": "Initial" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g1_res.status(), StatusCode::CREATED);
+        let g1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(g1_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let g1_id = g1["id"].as_str().unwrap();
+
+        let g2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/admin/groups")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "beta", "description": "Second" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g2_res.status(), StatusCode::CREATED);
+
+        // Rename alpha -> alpha-renamed succeeds via root /admin/groups/{id} route.
+        let rename_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/admin/groups/{g1_id}"))
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "alpha-renamed", "description": "Updated" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rename_res.status(), StatusCode::OK);
+        let renamed: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(rename_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(renamed["name"], "alpha-renamed");
+        assert_eq!(renamed["description"], "Updated");
+
+        // Conflict when renaming to another existing group's name.
+        let conflict_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/groups/{g1_id}"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "beta" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+
+        // Missing group returns 404.
+        let missing_id = Uuid::new_v4();
+        let not_found_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/dev/admin/groups/{missing_id}"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "name": "ghost" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found_res.status(), StatusCode::NOT_FOUND);
+
+        // Create 3 users, patch add first 2, then patch add 3rd & remove 1st -> preserves 2nd and 3rd.
+        let mut user_ids = Vec::new();
+        for email in ["u1@example.com", "u2@example.com", "u3@example.com"] {
+            let u_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/admin/users")
+                        .header(AUTHORIZATION, &bearer)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "email": email }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(u_res.status(), StatusCode::CREATED);
+            let u_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(u_res.into_body(), 16_384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            user_ids.push(u_json["id"].as_str().unwrap().to_owned());
+        }
+
+        let patch1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/t/dev/admin/groups/{g1_id}/members"))
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "add_user_ids": [user_ids[0], user_ids[1]]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch1.status(), StatusCode::NO_CONTENT);
+
+        let patch2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/admin/groups/{g1_id}/members"))
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "add_user_ids": [user_ids[2]],
+                            "remove_user_ids": [user_ids[0]]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch2.status(), StatusCode::NO_CONTENT);
+
+        let get_members = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/admin/groups/{g1_id}/members"))
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_members.status(), StatusCode::OK);
+        let members_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_members.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(members_json["group_id"], g1_id);
+        let member_emails: Vec<&str> = members_json["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["email"].as_str().unwrap())
+            .collect();
+        assert_eq!(member_emails, vec!["u2@example.com", "u3@example.com"]);
+        assert_eq!(members_json["user_ids"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn phase5_tenant_admin_can_read_global_contracts_but_cannot_mutate() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let tenant_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let global_tok = issue_client_credentials_token(
+            &app,
+            "dev-confidential",
+            "dev-secret",
+            "rciam:admin:global",
+        )
+        .await;
+
+        let put_global = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/global-contracts/shared-base")
+                    .header(AUTHORIZATION, format!("Bearer {global_tok}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "display_name": "Shared Base", "claims": [] })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_global.status(), StatusCode::OK);
+
+        // Tenant-only admin CAN list global contracts.
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/admin/global-contracts")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            list_json
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["slug"] == "shared-base")
+        );
+
+        // Tenant-only admin CANNOT PUT or DELETE global contracts.
+        let put_forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/t/dev/admin/global-contracts/shared-base")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_tok}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "display_name": "Hijack", "claims": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_forbidden.status(), StatusCode::FORBIDDEN);
+
+        let del_forbidden = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/t/dev/admin/global-contracts/shared-base")
+                    .header(AUTHORIZATION, format!("Bearer {tenant_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_forbidden.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn phase5_upsert_client_jwks_and_jwks_uri_tri_state_clearing() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+        let admin_tok =
+            issue_client_credentials_token(&app, "dev-confidential", "dev-secret", "rciam:admin")
+                .await;
+        let bearer = format!("Bearer {admin_tok}");
+
+        let inline_jwks =
+            serde_json::json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "abc" }] });
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clients")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "tri-state-client",
+                            "name": "Tri State Client",
+                            "kind": "confidential",
+                            "auth_method": "private_key_jwt",
+                            "jwks": inline_jwks,
+                            "jwks_uri": "https://client.example.com/.well-known/jwks.json"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+
+        // Omit both jwks and jwks_uri -> preserves existing values.
+        let preserve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clients")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "tri-state-client",
+                            "name": "Tri State Renamed",
+                            "kind": "confidential",
+                            "auth_method": "private_key_jwt"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserve_res.status(), StatusCode::CREATED);
+
+        let list1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/clients")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let clients1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list1.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let c1 = clients1
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "tri-state-client")
+            .unwrap();
+        assert_eq!(c1["jwks"], inline_jwks);
+        assert_eq!(
+            c1["jwks_uri"],
+            "https://client.example.com/.well-known/jwks.json"
+        );
+
+        // Explicitly pass null -> clears both jwks and jwks_uri.
+        let clear_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clients")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "tri-state-client",
+                            "name": "Tri State Cleared",
+                            "kind": "confidential",
+                            "auth_method": "private_key_jwt",
+                            "jwks": null,
+                            "jwks_uri": null
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), StatusCode::CREATED);
+
+        let list2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/clients")
+                    .header(axum::http::header::HOST, "dev.auth.example.com")
+                    .header(AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let clients2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list2.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let c2 = clients2
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "tri-state-client")
+            .unwrap();
+        assert!(c2["jwks"].is_null());
+        assert!(c2["jwks_uri"].is_null());
     }
 }

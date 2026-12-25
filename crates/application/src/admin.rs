@@ -1079,6 +1079,18 @@ impl AdminService {
         self.users.list_for_tenant(tenant_id).await
     }
 
+    pub async fn list_users_paginated(
+        &self,
+        tenant_id: TenantId,
+        limit: usize,
+        offset: usize,
+        search: Option<&str>,
+    ) -> Result<(Vec<User>, u64), DomainError> {
+        self.users
+            .list_for_tenant_paginated(tenant_id, limit, offset, search)
+            .await
+    }
+
     pub async fn get_user(
         &self,
         tenant_id: TenantId,
@@ -1400,6 +1412,109 @@ impl AdminService {
         }
         self.users
             .set_group_members(tenant_id, group_id, user_ids)
+            .await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::GroupUpdated {
+                group_id,
+                group_name: group.name,
+            },
+        ));
+        Ok(())
+    }
+
+    pub async fn update_group(
+        &self,
+        ctx: &RequestContext,
+        group_id: GroupId,
+        name: String,
+        description: Option<String>,
+    ) -> Result<Group, DomainError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Validation("group name is required".into()));
+        }
+        let tenant_id = ctx.tenant.id;
+        let groups = self.users.list_groups(tenant_id).await?;
+        let Some(existing) = groups.iter().find(|g| g.id == group_id).cloned() else {
+            return Err(DomainError::NotFound(format!(
+                "group '{}' not found",
+                group_id.as_uuid()
+            )));
+        };
+        if groups.iter().any(|g| g.id != group_id && g.name == trimmed) {
+            return Err(DomainError::Conflict(format!(
+                "group '{trimmed}' already exists"
+            )));
+        }
+        let updated = Group {
+            id: existing.id,
+            tenant_id,
+            name: trimmed.to_owned(),
+            description,
+            created_at: existing.created_at,
+        };
+        if !self.users.update_group(&updated).await? {
+            return Err(DomainError::NotFound(format!(
+                "group '{}' not found",
+                group_id.as_uuid()
+            )));
+        }
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::by_id(tenant_id),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::GroupUpdated {
+                group_id: updated.id,
+                group_name: updated.name.clone(),
+            },
+        ));
+        Ok(updated)
+    }
+
+    pub async fn list_group_members(
+        &self,
+        ctx: &RequestContext,
+        group_id: GroupId,
+    ) -> Result<Vec<User>, DomainError> {
+        let tenant_id = ctx.tenant.id;
+        let groups = self.users.list_groups(tenant_id).await?;
+        if !groups.iter().any(|g| g.id == group_id) {
+            return Err(DomainError::NotFound(format!(
+                "group '{}' not found",
+                group_id.as_uuid()
+            )));
+        }
+        self.users.list_group_members(tenant_id, group_id).await
+    }
+
+    pub async fn patch_group_members(
+        &self,
+        ctx: &RequestContext,
+        group_id: GroupId,
+        add_user_ids: &[UserId],
+        remove_user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        let tenant_id = ctx.tenant.id;
+        let groups = self.users.list_groups(tenant_id).await?;
+        let group = groups
+            .into_iter()
+            .find(|g| g.id == group_id)
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("group '{}' not found", group_id.as_uuid()))
+            })?;
+        for uid in add_user_ids {
+            if self.users.find_by_id(tenant_id, *uid).await?.is_none() {
+                return Err(DomainError::Validation(format!(
+                    "user '{}' not found in tenant",
+                    uid.as_uuid()
+                )));
+            }
+        }
+        self.users
+            .patch_group_members(tenant_id, group_id, add_user_ids, remove_user_ids)
             .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,

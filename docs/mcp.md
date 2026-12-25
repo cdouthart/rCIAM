@@ -127,9 +127,9 @@ All write and dry-run payload tools publish typed JSON Schema 2020-12 `inputSche
 - **Metadata & Keys:** `get_discovery`, `get_protected_resource_metadata`, `get_jwks`, `list_keys` (public signing/encryption key metadata only; private key material is never exposed).
 - **Platform & Tenant Settings:** `list_tenants` (requires `rciam:admin:global`), `get_global_settings` (requires `rciam:admin:global`), `get_tenant_settings`, `list_effective_scopes`.
 - **Clients & Protected Resources:** `list_clients` (secrets never returned), `get_client_assignments`, `get_client_secret_rotation` (webhook secrets never returned), `list_resources`.
-- **Users, Groups & Sessions:** `list_users` (`limit` validated in `1..=200`, `offset >= 0`), `get_user`, `list_groups`, `list_sessions` (transient federated sessions carry a nil `user_id` and populate `upstream_idp_slug`).
+- **Users, Groups & Sessions:** `list_users` (`limit` validated in `1..=200`, `offset >= 0`, optional case-insensitive `search` on email or display name), `get_user`, `list_groups`, `get_group_members`, `list_sessions` (transient federated sessions carry a nil `user_id` and populate `upstream_idp_slug`).
 - **Federation Diagnostics:** `list_idps`, `discover_oidc_idp` (marked with `openWorldHint: true` because `rciam-server` queries an external OIDC issuer URL), `get_idp_dry_run` (`GET /t/{tenant}/admin/idps/{slug}/dry-run/{dry_run_id}` — inspects status and captured claim-mapping diagnostics for an IdP dry-run session).
-- **Token Contracts & Auth Flows:** `list_contracts`, `list_global_contracts` (requires `rciam:admin:global`), `test_contract` (read-only dry-run evaluation against a typed `AuthContext`), `list_auth_flows`, `get_auth_flow`.
+- **Token Contracts & Auth Flows:** `list_contracts`, `list_global_contracts` (requires `rciam:admin`), `test_contract` (read-only dry-run evaluation against a typed `AuthContext`), `list_auth_flows`, `get_auth_flow`.
 
 ### Curated Write Tools (only when `--allow-writes` / `MCP_ALLOW_WRITES=true`)
 
@@ -141,6 +141,7 @@ All write and dry-run payload tools publish typed JSON Schema 2020-12 `inputSche
 - `delete_client_secret_webhook` (`DELETE /t/{tenant}/admin/clients/{client_id}/secret-rotation/webhook`) — Unregisters a client's secret-rotation webhook.
 - `upsert_resource` (`POST /t/{tenant}/admin/resources`) — Creates or updates an RFC 8707 protected resource definition.
 - `upsert_group` (`POST /t/{tenant}/admin/groups`) — Creates or updates a tenant group definition.
+- `update_group` (`PUT /t/{tenant}/admin/groups/{group_id}`) — Updates an existing tenant group's name and description by UUID.
 - `revoke_session` (`DELETE /t/{tenant}/admin/sessions/{session_id}`) — Revokes a single active session by UUID.
 - `extend_session` (`POST /t/{tenant}/admin/sessions/{session_id}/extend`) — Extends an active session's expiry.
 - `upsert_contract` (`PUT /t/{tenant}/admin/contracts/{slug}`) — Creates or updates a tenant-scoped token contract (type-checked CEL/path/static claim rules).
@@ -160,6 +161,7 @@ Every administrative route in `crates/adapters-inbound/src/router.rs` not listed
 | `PUT /t/{tenant_slug}/admin/users/{user_id}` | Mutates user credentials (`password`), email address, email-verification status, and account enablement, risking account takeover or user lockout. |
 | `PUT /t/{tenant_slug}/admin/users/{user_id}/groups` | Direct user group-membership assignment can escalate user authorization privileges and group-derived JWT claims. |
 | `PUT /t/{tenant_slug}/admin/users/{user_id}/tags` | User selection tags control runtime authentication flow, IdP, and policy selection; mutating tags via an agent risks bypassing step-up or routing controls. |
+| `PATCH /t/{tenant_slug}/admin/groups/{group_id}/members` | Incremental addition/removal of group members can still grant or revoke group-gated privileges across users; excluded alongside bulk member replacement (current members remain inspectable via `get_group_members`). |
 | `PUT /t/{tenant_slug}/admin/groups/{group_id}/members` | Bulk replacement of all members in a group can grant or revoke group-gated privileges across many users in one operation. |
 | `POST /t/{tenant_slug}/admin/keys/generate` | Generates new active tenant signing or encryption keys, altering the tenant JWKS and token cryptographic state. |
 | `POST /t/{tenant_slug}/admin/keys/{key_id}/deactivate` | Deactivates tenant cryptographic keys; accidental deactivation can break token verification or decryption for relying parties. |

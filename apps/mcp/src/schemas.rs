@@ -462,6 +462,17 @@ pub struct UpsertGroupToolInput {
     pub payload: UpsertGroupPayload,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateGroupToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Group UUID.
+    pub group_id: String,
+    /// `UpsertGroupRequest` JSON body.
+    pub payload: UpsertGroupPayload,
+}
+
 // ============================================================================
 // 7. extend_session (`ExtendSessionRequest`)
 // ============================================================================

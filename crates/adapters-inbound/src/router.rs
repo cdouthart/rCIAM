@@ -6627,6 +6627,35 @@ tenants:
             + parts[1].trim().parse::<u32>().unwrap())
         .to_string();
 
+        let fetch_captcha = || async {
+            let page = app
+                .clone()
+                .oneshot(Request::builder().uri(loc).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                axum::body::to_bytes(page.into_body(), 65_536)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            let cap_tok_marker = "name=\"captcha_token\" value=\"";
+            let cap_tok_start = html.find(cap_tok_marker).unwrap() + cap_tok_marker.len();
+            let cap_tok_end = html[cap_tok_start..].find('"').unwrap() + cap_tok_start;
+            let tok = html[cap_tok_start..cap_tok_end].to_owned();
+
+            let q_marker = "Security Check: What is ";
+            let q_start = html.find(q_marker).unwrap() + q_marker.len();
+            let q_end = html[q_start..].find('?').unwrap() + q_start;
+            let parts: Vec<&str> = html[q_start..q_end].split(" + ").collect();
+            let ans = (parts[0].trim().parse::<u32>().unwrap()
+                + parts[1].trim().parse::<u32>().unwrap())
+            .to_string();
+            (tok, ans)
+        };
+
         let allowed_peer =
             axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 5], 12345)));
         let blocked_peer =
@@ -6708,6 +6737,7 @@ tenants:
             .unwrap();
         assert_eq!(bad_domain_res.status(), StatusCode::FORBIDDEN);
 
+        let (weak_cap_tok, weak_cap_ans) = fetch_captcha().await;
         let weak_pw_res = app
             .clone()
             .oneshot(
@@ -6722,8 +6752,8 @@ tenants:
                             "password": "weak",
                             "given_name": "Jane",
                             "family_name": "Doe",
-                            "captcha_response": captcha_ans,
-                            "captcha_token": captcha_token,
+                            "captcha_response": weak_cap_ans,
+                            "captcha_token": weak_cap_tok,
                         })
                         .to_string(),
                     ))
@@ -6733,6 +6763,7 @@ tenants:
             .unwrap();
         assert_eq!(weak_pw_res.status(), StatusCode::BAD_REQUEST);
 
+        let (ok_cap_tok, ok_cap_ans) = fetch_captcha().await;
         let ok_reg = app
             .clone()
             .oneshot(
@@ -6750,8 +6781,8 @@ tenants:
                             "family_name": "Doe",
                             "preferred_username": "janed",
                             "locale": "en-US",
-                            "captcha_response": captcha_ans,
-                            "captcha_token": captcha_token,
+                            "captcha_response": ok_cap_ans,
+                            "captcha_token": ok_cap_tok,
                         })
                         .to_string(),
                     ))
@@ -6764,6 +6795,7 @@ tenants:
             .await
             .unwrap();
 
+        let (dup_cap_tok, dup_cap_ans) = fetch_captcha().await;
         let dup_reg = app
             .clone()
             .oneshot(
@@ -6778,8 +6810,8 @@ tenants:
                             "password": "Str0ng!Password99",
                             "given_name": "Jane",
                             "family_name": "Doe",
-                            "captcha_response": captcha_ans,
-                            "captcha_token": captcha_token,
+                            "captcha_response": dup_cap_ans,
+                            "captcha_token": dup_cap_tok,
                         })
                         .to_string(),
                     ))

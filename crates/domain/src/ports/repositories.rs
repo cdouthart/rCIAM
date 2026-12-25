@@ -620,6 +620,29 @@ pub trait FederationStateRepository: Send + Sync {
     ) -> Result<Option<FederationAuthState>, DomainError>;
 }
 
+/// Outbound port for cluster-safe registration challenge replay prevention and rate limiting.
+#[async_trait]
+pub trait RegistrationChallengeStore: Send + Sync {
+    /// Atomically marks a challenge nonce as consumed for `ttl_secs`.
+    /// Returns `Ok(true)` on first use and `Ok(false)` on replay.
+    async fn consume_challenge_nonce(
+        &self,
+        tenant_id: TenantId,
+        nonce: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, DomainError>;
+
+    /// Increments the rate-limit counter for `(tenant_id, key)` within a fixed window.
+    /// Returns `Ok(true)` if within `max_attempts`, `Ok(false)` if rate-limited.
+    async fn check_rate_limit(
+        &self,
+        tenant_id: TenantId,
+        key: &str,
+        max_attempts: u32,
+        window_secs: u64,
+    ) -> Result<bool, DomainError>;
+}
+
 /// Cache invalidation topics shared by publishers and listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTopic {

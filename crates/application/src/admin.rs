@@ -14,9 +14,11 @@ use rciam_domain::models::auth_context::{AuthContext, ExternalApiAuth, TenantHoo
 use rciam_domain::models::auth_flow::AuthFlow;
 use rciam_domain::models::client::{
     Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
+    ClientSecretRotationPolicy,
 };
 use rciam_domain::models::federation::{
-    FederationProtocol, IdentityProvider, OidcDiscoveryMetadata,
+    AttributeMappingRule, FederationProtocol, IdentityProvider, OidcDiscoveryMetadata,
+    OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
@@ -28,7 +30,7 @@ use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::{
     ScopeDefinition, Tenant, TenantSettings, default_global_scopes, validate_cidr,
 };
-use rciam_domain::models::token_contract::{ContractScope, TokenContract};
+use rciam_domain::models::token_contract::{ContractRef, ContractScope, TokenContract};
 use rciam_domain::models::user::{Group, User};
 use rciam_domain::ports::audit::AuditPublisher;
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
@@ -73,6 +75,77 @@ pub struct AdminSessionInfo {
     pub user_email: Option<String>,
     pub user_display_name: Option<String>,
     pub idle_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Input payload for creating or updating an OAuth/OIDC client while preserving
+/// existing credentials, tri-state fields, and secret-rotation metadata.
+#[derive(Debug, Clone)]
+pub struct UpsertClientInput {
+    pub id: String,
+    pub name: String,
+    pub kind: ClientKind,
+    pub auth_method: ClientAuthMethod,
+    pub secret: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub allowed_grants: BTreeSet<GrantType>,
+    pub allowed_scopes: String,
+    pub resource_policy: ClientResourcePolicy,
+    pub consent_required: bool,
+    pub dpop_bound_access_tokens: bool,
+    pub enabled: bool,
+    pub obo_policy: ClientOboPolicy,
+    pub token_contract: Option<String>,
+    pub auth_flow_slug: Option<String>,
+    pub jwks: Option<Option<serde_json::Value>>,
+    pub jwks_uri: Option<Option<String>>,
+    pub admin_email: Option<String>,
+    pub secret_rotation_policy: Option<Option<ClientSecretRotationPolicy>>,
+    pub secret_rotation_webhook_url: Option<String>,
+    pub secret_rotation_webhook_secret: Option<String>,
+}
+
+/// Input payload for creating or updating an external IdP while preserving
+/// existing secrets when omitted.
+#[derive(Debug, Clone)]
+pub struct UpsertIdpInput {
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: FederationProtocol,
+    pub oidc: Option<OidcIdpConfig>,
+    pub saml: Option<SamlIdpConfig>,
+    pub attribute_mapping: Vec<AttributeMappingRule>,
+    pub tags: rciam_domain::models::TagMap,
+    pub enabled: bool,
+}
+
+/// Resolves the secret for the auto-provisioned `rciam-admin-bff` client.
+///
+/// When `bff_public_url` points to a non-loopback host and `allow_dev_secret` is `false`,
+/// `env_secret` must be explicitly configured to a non-empty value other than `"bff-dev-secret"`.
+pub fn resolve_bff_client_secret(
+    bff_public_url: &str,
+    env_secret: Option<&str>,
+    allow_dev_secret: bool,
+) -> Result<String, DomainError> {
+    let is_loopback = url::Url::parse(bff_public_url)
+        .ok()
+        .and_then(|u| {
+            u.host().map(|host| match host {
+                url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            })
+        })
+        .unwrap_or(false);
+    let trimmed = env_secret.map(str::trim).filter(|s| !s.is_empty());
+
+    if !is_loopback && !allow_dev_secret && matches!(trimmed, None | Some("bff-dev-secret")) {
+        return Err(DomainError::Validation(
+            "BFF_CLIENT_SECRET must be set to a strong non-default secret when BFF_PUBLIC_URL is non-localhost".into(),
+        ));
+    }
+
+    Ok(trimmed.unwrap_or("bff-dev-secret").to_owned())
 }
 
 /// Management API service for tenant-scoped clients, users, keys, IdPs, and JS hooks.
@@ -712,6 +785,10 @@ impl AdminService {
             resolved_settings.attributes = attrs;
         }
         resolved_settings
+            .branding
+            .validate()
+            .map_err(DomainError::Validation)?;
+        resolved_settings
             .client_secret_rotation
             .validate()
             .map_err(DomainError::Validation)?;
@@ -806,6 +883,15 @@ impl AdminService {
         {
             tenant.issuer = raw.issuer;
         }
+        if settings.allowed_grants.is_empty() {
+            return Err(DomainError::Validation(
+                "at least one OAuth 2.0 grant type must be enabled for the tenant".into(),
+            ));
+        }
+        settings
+            .branding
+            .validate()
+            .map_err(DomainError::Validation)?;
         settings
             .password_policy
             .validate_policy()
@@ -893,6 +979,159 @@ impl AdminService {
         client_id: &ClientId,
     ) -> Result<Option<Client>, DomainError> {
         self.clients.find(tenant_id, client_id).await
+    }
+
+    /// Creates or updates an OAuth/OIDC client from an admin input payload,
+    /// merging existing secrets, tri-state fields, and secret-rotation schedules.
+    pub async fn upsert_client_from_input(
+        &self,
+        ctx: &RequestContext,
+        input: UpsertClientInput,
+    ) -> Result<(), DomainError> {
+        let tenant = &ctx.tenant;
+        let now = Utc::now();
+        let client_id = ClientId::parse(input.id)?;
+        let existing = self.find_client(tenant.id, &client_id).await?;
+
+        let secret_changed = input.secret.as_ref().is_some_and(|s| !s.is_empty());
+        let secret_hash = match input.secret.filter(|s| !s.is_empty()) {
+            Some(s) => Some(self.hash_secret(&SecretString::from(s)).await?),
+            None => existing.as_ref().and_then(|c| c.secret_hash.clone()),
+        };
+        let redirect_uris = input
+            .redirect_uris
+            .into_iter()
+            .map(RedirectUri::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let token_contract = match input.token_contract {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(ContractRef::parse(&raw).map_err(DomainError::Validation)?)
+            }
+            Some(_) => None,
+            None => existing.as_ref().and_then(|c| c.token_contract.clone()),
+        };
+        let auth_flow_slug = match input.auth_flow_slug {
+            Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+            Some(_) => None,
+            None => existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
+        };
+        let admin_email = match input.admin_email {
+            Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+            Some(_) => None,
+            None => existing.as_ref().and_then(|c| c.admin_email.clone()),
+        };
+        let policy_changed = match input.secret_rotation_policy {
+            Some(new_policy) => {
+                new_policy != existing.as_ref().and_then(|c| c.secret_rotation_policy)
+            }
+            None => false,
+        };
+        let secret_rotation_policy = match input.secret_rotation_policy {
+            Some(new_policy) => new_policy,
+            None => existing.as_ref().and_then(|c| c.secret_rotation_policy),
+        };
+        let mut webhook_cleared = false;
+        let secret_rotation_webhook_url = match input.secret_rotation_webhook_url {
+            Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+            Some(_) => {
+                webhook_cleared = true;
+                None
+            }
+            None => existing
+                .as_ref()
+                .and_then(|c| c.secret_rotation_webhook_url.clone()),
+        };
+        let secret_rotation_webhook_secret = match input.secret_rotation_webhook_secret {
+            Some(raw) if !raw.is_empty() => Some(SecretString::from(raw)),
+            Some(_) => None,
+            None if webhook_cleared => None,
+            None => existing
+                .as_ref()
+                .and_then(|c| c.secret_rotation_webhook_secret.clone()),
+        };
+        let (previous_secret_hash, previous_secret_expires_at) = if secret_changed {
+            (None, None)
+        } else {
+            (
+                existing
+                    .as_ref()
+                    .and_then(|c| c.previous_secret_hash.clone()),
+                existing.as_ref().and_then(|c| c.previous_secret_expires_at),
+            )
+        };
+        let effective_policy =
+            secret_rotation_policy.unwrap_or(tenant.settings.client_secret_rotation.policy);
+        let created_at = existing.as_ref().map_or(now, |c| c.created_at);
+        let is_secret_client = input.kind == ClientKind::Confidential
+            && matches!(
+                input.auth_method,
+                ClientAuthMethod::ClientSecretBasic | ClientAuthMethod::ClientSecretPost
+            );
+        let client_secret_rotated_at = if secret_changed {
+            Some(now)
+        } else {
+            existing
+                .as_ref()
+                .and_then(|c| c.client_secret_rotated_at)
+                .or_else(|| is_secret_client.then_some(created_at))
+        };
+        let client_secret_expires_at = if is_secret_client {
+            if secret_changed || policy_changed || existing.is_none() {
+                effective_policy.next_rotation_from(client_secret_rotated_at.unwrap_or(now))
+            } else {
+                existing.as_ref().and_then(|c| c.client_secret_expires_at)
+            }
+        } else {
+            None
+        };
+        let client_secret_rotation_notified_at = if secret_changed || policy_changed {
+            None
+        } else {
+            existing
+                .as_ref()
+                .and_then(|c| c.client_secret_rotation_notified_at)
+        };
+        let client = Client {
+            id: client_id,
+            tenant_id: tenant.id,
+            name: input.name,
+            kind: input.kind,
+            auth_method: input.auth_method,
+            secret_hash,
+            jwks: match input.jwks {
+                Some(Some(v)) if !v.is_null() => Some(v),
+                Some(_) => None,
+                None => existing.as_ref().and_then(|c| c.jwks.clone()),
+            },
+            jwks_uri: match input.jwks_uri {
+                Some(Some(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Some(_) => None,
+                None => existing.as_ref().and_then(|c| c.jwks_uri.clone()),
+            },
+            redirect_uris,
+            allowed_grants: input.allowed_grants,
+            allowed_scopes: ScopeSet::parse_space_delimited(&input.allowed_scopes)?,
+            resource_policy: input.resource_policy,
+            consent_required: input.consent_required,
+            dpop_bound_access_tokens: input.dpop_bound_access_tokens,
+            enabled: input.enabled,
+            obo_policy: input.obo_policy,
+            token_contract,
+            auth_flow_slug,
+            software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
+            admin_email,
+            secret_rotation_policy,
+            secret_rotation_webhook_url,
+            secret_rotation_webhook_secret,
+            previous_secret_hash,
+            previous_secret_expires_at,
+            client_secret_rotated_at,
+            client_secret_expires_at,
+            client_secret_rotation_notified_at,
+            created_at,
+            updated_at: now,
+        };
+        self.upsert_client(ctx, &client).await
     }
 
     pub async fn upsert_client(
@@ -1724,6 +1963,42 @@ impl AdminService {
             .await
     }
 
+    /// Creates or updates an external IdP from an admin input payload,
+    /// preserving existing OIDC secrets and identity metadata when omitted.
+    pub async fn upsert_idp_from_input(
+        &self,
+        ctx: &RequestContext,
+        input: UpsertIdpInput,
+    ) -> Result<(), DomainError> {
+        let existing = self.find_idp(ctx.tenant.id, &input.slug).await?;
+        let prev_oidc = existing.as_ref().and_then(|e| e.oidc.as_ref());
+
+        let oidc = input.oidc.map(|mut o| {
+            if o.client_secret.is_none() {
+                o.client_secret = prev_oidc.and_then(|p| p.client_secret.clone());
+            }
+            if o.private_key_pem.is_none() {
+                o.private_key_pem = prev_oidc.and_then(|p| p.private_key_pem.clone());
+            }
+            o
+        });
+
+        let idp = IdentityProvider {
+            id: existing.as_ref().map_or_else(uuid::Uuid::new_v4, |e| e.id),
+            tenant_id: ctx.tenant.id,
+            slug: input.slug,
+            display_name: input.display_name,
+            protocol: input.protocol,
+            oidc,
+            saml: input.saml,
+            attribute_mapping: input.attribute_mapping,
+            tags: input.tags,
+            enabled: input.enabled,
+            created_at: existing.map_or_else(Utc::now, |e| e.created_at),
+        };
+        self.upsert_idp(ctx, &idp).await
+    }
+
     pub(crate) async fn upsert_idp_with_actor(
         &self,
         idp: &IdentityProvider,
@@ -1909,11 +2184,14 @@ impl AdminService {
         if let Some(svc) = &self.contract_service {
             svc.invalidate_all();
         }
-        if let Some(tid) = saved.tenant_id {
-            self.invalidator
-                .notify(CacheTopic::TokenContracts, tid)
-                .await?;
-        }
+        self.invalidator
+            .notify(
+                CacheTopic::TokenContracts,
+                saved
+                    .tenant_id
+                    .unwrap_or_else(|| TenantId::from_uuid(uuid::Uuid::nil())),
+            )
+            .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             saved
@@ -2353,15 +2631,18 @@ impl AdminService {
             return Ok(());
         }
 
+        let bff_public_url =
+            std::env::var("BFF_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".into());
+        let env_secret = std::env::var("BFF_CLIENT_SECRET").ok();
+        let allow_dev_secret =
+            std::env::var("BFF_ALLOW_DEV_SECRET").ok().as_deref() == Some("true");
         let raw_secret =
-            std::env::var("BFF_CLIENT_SECRET").unwrap_or_else(|_| "bff-dev-secret".into());
+            resolve_bff_client_secret(&bff_public_url, env_secret.as_deref(), allow_dev_secret)?;
         let secret_hash = self
             .hasher
             .hash_secret(&SecretString::from(raw_secret))
             .await?;
 
-        let bff_public_url =
-            std::env::var("BFF_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".into());
         let callback_uri = format!("{}/bff/callback", bff_public_url.trim_end_matches('/'));
         let redirect_uri = RedirectUri::parse(callback_uri)?;
 
@@ -2524,4 +2805,520 @@ fn extract_unverified_issuer(bearer_token: &str) -> Option<IssuerUrl> {
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
     let iss_str = payload.get("iss").and_then(|v| v.as_str())?;
     IssuerUrl::parse(iss_str).ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use rciam_domain::models::key::{EncryptionKey, KeyStatus, SigningKey};
+    use rciam_domain::models::user::Group;
+    use rciam_domain::ports::crypto::SecretHasher;
+
+    use super::*;
+
+    #[test]
+    fn resolve_bff_client_secret_guards_non_localhost_urls() {
+        // Non-localhost with unset / empty / default secret must fail when dev override is off.
+        for bad in [None, Some(""), Some("   "), Some("bff-dev-secret")] {
+            assert!(
+                resolve_bff_client_secret("https://admin.example.com", bad, false).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // Non-localhost succeeds with explicit non-default secret.
+        assert_eq!(
+            resolve_bff_client_secret("https://admin.example.com", Some("strong-secret"), false)
+                .unwrap(),
+            "strong-secret"
+        );
+
+        // Non-localhost succeeds when allow_dev_secret is explicitly enabled.
+        assert_eq!(
+            resolve_bff_client_secret("https://admin.example.com", None, true).unwrap(),
+            "bff-dev-secret"
+        );
+
+        // Loopback URLs allow default dev secret.
+        for url in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            assert_eq!(
+                resolve_bff_client_secret(url, None, false).unwrap(),
+                "bff-dev-secret"
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingInvalidator(Mutex<Vec<(CacheTopic, TenantId)>>);
+
+    #[async_trait]
+    impl CacheInvalidator for RecordingInvalidator {
+        async fn notify(&self, topic: CacheTopic, tenant_id: TenantId) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push((topic, tenant_id));
+            Ok(())
+        }
+    }
+
+    struct StubTenants;
+    #[async_trait]
+    impl TenantRepository for StubTenants {
+        async fn find_by_id(&self, _: TenantId) -> Result<Option<Tenant>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_slug(&self, _: &TenantSlug) -> Result<Option<Tenant>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_issuer(&self, _: &IssuerUrl) -> Result<Option<Tenant>, DomainError> {
+            Ok(None)
+        }
+        async fn list_all(&self) -> Result<Vec<Tenant>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &Tenant) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubClients;
+    #[async_trait]
+    impl ClientRepository for StubClients {
+        async fn find(&self, _: TenantId, _: &ClientId) -> Result<Option<Client>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<Client>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &Client) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubUsers;
+    #[async_trait]
+    impl UserRepository for StubUsers {
+        async fn find_by_id(&self, _: TenantId, _: UserId) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_email(
+            &self,
+            _: TenantId,
+            _: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_user(&self, _: &User) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_groups_for_users(
+            &self,
+            _: TenantId,
+            _: &[UserId],
+        ) -> Result<HashMap<UserId, Vec<Group>>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn list_groups(&self, _: TenantId) -> Result<Vec<Group>, DomainError> {
+            Ok(vec![])
+        }
+        async fn count_group_members(
+            &self,
+            _: TenantId,
+        ) -> Result<HashMap<GroupId, usize>, DomainError> {
+            Ok(HashMap::new())
+        }
+        async fn upsert_group(&self, _: &Group) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_user_groups(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: &[GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _: TenantId,
+            _: GroupId,
+            _: &[UserId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubKeys;
+    #[async_trait]
+    impl KeyRepository for StubKeys {
+        async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct StubFederation;
+    #[async_trait]
+    impl FederationRepository for StubFederation {
+        async fn find_idp_by_slug(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<IdentityProvider>, DomainError> {
+            Ok(None)
+        }
+        async fn list_idps(&self, _: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+            Ok(vec![])
+        }
+        async fn upsert_idp(&self, _: &IdentityProvider) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_state(
+            &self,
+            _: &rciam_domain::models::federation::FederationAuthState,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_state(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::federation::FederationAuthState>, DomainError>
+        {
+            Ok(None)
+        }
+    }
+
+    struct StubCrypto;
+    #[async_trait]
+    impl TokenSigner for StubCrypto {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<rciam_domain::models::token::DpopProofClaims, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        fn sha256_hex(&self, _: &str) -> String {
+            String::new()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            String::new()
+        }
+        fn verify_pkce_s256(
+            &self,
+            _: &rciam_domain::values::oauth::CodeVerifier,
+            _: &rciam_domain::values::oauth::PkceChallenge,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[async_trait]
+    impl SecretHasher for StubCrypto {
+        async fn hash_secret(&self, secret: &SecretString) -> Result<SecretString, DomainError> {
+            Ok(secret.clone())
+        }
+        async fn verify_secret(
+            &self,
+            _: &SecretString,
+            _: &SecretString,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Default)]
+    struct StubContracts(Mutex<Vec<TokenContract>>);
+    #[async_trait]
+    impl TokenContractRepository for StubContracts {
+        async fn find_by_slug(
+            &self,
+            tenant_id: Option<TenantId>,
+            slug: &str,
+        ) -> Result<Option<TokenContract>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.tenant_id == tenant_id && c.slug == slug)
+                .cloned())
+        }
+        async fn list_global(&self) -> Result<Vec<TokenContract>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.tenant_id.is_none())
+                .cloned()
+                .collect())
+        }
+        async fn list_for_tenant(
+            &self,
+            tenant_id: TenantId,
+        ) -> Result<Vec<TokenContract>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.tenant_id == Some(tenant_id))
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, contract: &TokenContract) -> Result<TokenContract, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            guard.retain(|c| !(c.tenant_id == contract.tenant_id && c.slug == contract.slug));
+            guard.push(contract.clone());
+            Ok(contract.clone())
+        }
+        async fn delete(
+            &self,
+            tenant_id: Option<TenantId>,
+            slug: &str,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|c| !(c.tenant_id == tenant_id && c.slug == slug));
+            Ok(guard.len() < before)
+        }
+    }
+
+    #[tokio::test]
+    async fn global_contract_upsert_and_delete_notify_cluster_with_nil_tenant() {
+        let invalidator = Arc::new(RecordingInvalidator::default());
+        let contracts = Arc::new(StubContracts::default());
+        let crypto = Arc::new(StubCrypto);
+        let keys_repo = Arc::new(StubKeys);
+        let key_manager = KeyManagerService::new(keys_repo.clone(), crypto.clone());
+        let contract_service = TokenContractService::new(contracts.clone());
+        let admin = AdminService::new(
+            Arc::new(StubTenants),
+            Arc::new(StubClients),
+            Arc::new(StubUsers),
+            keys_repo,
+            Arc::new(StubFederation),
+            key_manager,
+            crypto.clone(),
+            crypto,
+            invalidator.clone(),
+        )
+        .with_token_contracts(contracts, contract_service);
+
+        let now = Utc::now();
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("admin").unwrap(),
+            display_name: "Admin".into(),
+            issuer: IssuerUrl::parse("https://auth.example.com/t/admin").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let ctx = RequestContext::new(
+            tenant,
+            PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "global-admin",
+                "scope": "rciam:admin:global"
+            })),
+        );
+        let contract = TokenContract {
+            id: uuid::Uuid::new_v4(),
+            tenant_id: None,
+            slug: "global-base".into(),
+            display_name: "Global Base".into(),
+            extends: None,
+            claims: vec![],
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        admin.upsert_contract(&ctx, contract).await.unwrap();
+        admin
+            .delete_contract(&ctx, None, "global-base")
+            .await
+            .unwrap();
+
+        let events = invalidator.0.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    CacheTopic::TokenContracts,
+                    TenantId::from_uuid(uuid::Uuid::nil())
+                ),
+                (
+                    CacheTopic::TokenContracts,
+                    TenantId::from_uuid(uuid::Uuid::nil())
+                ),
+            ]
+        );
+    }
 }

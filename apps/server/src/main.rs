@@ -11,6 +11,7 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
+use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
     InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
     ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
@@ -68,6 +69,8 @@ async fn main() -> anyhow::Result<()> {
         global_admin_tenant = ?global_admin_tenant.as_ref().map(TenantSlug::as_str),
         trusted_proxies = ?cfg.server.trusted_proxies,
         dpop_nonce_secret_configured = cfg.security.dpop_nonce_secret.is_some(),
+        master_key_configured = cfg.security.effective_master_key().is_some(),
+        registration_hmac_secret_configured = cfg.security.registration_hmac_secret.is_some(),
         "starting rCIAM server"
     );
 
@@ -97,6 +100,21 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let registration_challenge_store = match &cfg.federation_state.valkey_url {
+        Some(url) if !cfg.federation_state.valkey_cluster => Some(Arc::new(
+            ValkeyRegistrationChallengeStore::connect(url)
+                .await
+                .context("failed to initialize registration challenge store")?,
+        )
+            as Arc<dyn rciam_domain::ports::repositories::RegistrationChallengeStore>),
+        Some(_) => {
+            tracing::warn!(
+                "Valkey cluster mode enabled; using in-memory registration challenge store"
+            );
+            None
+        }
+        None => None,
+    };
     let router_options = RouterOptions {
         audit_publisher: Some(audit_publisher.clone()),
         pii_hasher: Some(pii_hasher.clone()),
@@ -112,6 +130,8 @@ async fn main() -> anyhow::Result<()> {
         config_base_url,
         global_admin_tenant,
         cfg.security.dpop_nonce_secret.as_deref(),
+        cfg.security.registration_hmac_secret.as_deref(),
+        registration_challenge_store,
         cfg.security.allow_localhost_outbound_http,
     );
     state
@@ -119,12 +139,6 @@ async fn main() -> anyhow::Result<()> {
         .reload_global_settings()
         .await
         .context("failed to load persisted global settings")?;
-    let worker_handles = workers::spawn_workers(
-        pool,
-        audit_workers,
-        Some(state.secret_rotation_service.clone()),
-        shutdown.clone(),
-    );
 
     if let Some(bootstrap) = &cfg.bootstrap
         && bootstrap.enabled
@@ -132,8 +146,16 @@ async fn main() -> anyhow::Result<()> {
         seed_bootstrap(&state, &bootstrap.dir).await?;
     }
 
-    let app = build_router_with_options(state, router_options).layer(TraceLayer::new_for_http());
+    let app =
+        build_router_with_options(state.clone(), router_options).layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(cfg.server.bind_addr).await?;
+    let mut worker_handles = workers::spawn_workers(
+        pool.clone(),
+        audit_workers,
+        Some(state.secret_rotation_service.clone()),
+        shutdown.clone(),
+    );
+    worker_handles.push(state.spawn_cache_invalidation_listener(pool, shutdown.clone()));
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
     let server_shutdown = shutdown.clone();

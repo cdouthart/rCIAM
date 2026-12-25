@@ -77,13 +77,17 @@ services:
       dockerfile: docker/bff.Dockerfile
     container_name: rciam-bff
     depends_on:
-      - rciam
+      rciam:
+        condition: service_started
+      valkey:
+        condition: service_healthy
     environment:
       BFF_BIND_ADDR: "0.0.0.0:3000"
       BFF_RCIAM_INTERNAL_URL: "http://rciam:8080"
       BFF_PUBLIC_URL: "http://localhost:3000"
       BFF_CLIENT_ID: "rciam-admin-bff"
       BFF_CLIENT_SECRET: "bff-dev-secret"
+      BFF_VALKEY_URL: "redis://valkey:6379"
       BFF_UI_DIR: "/app/ui"
       BFF_GLOBAL_TENANT: "admin"
     ports:

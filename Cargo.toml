@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/jwt",
     "crates/domain",
     "crates/application",
     "crates/adapters-inbound",

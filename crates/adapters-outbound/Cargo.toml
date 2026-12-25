@@ -13,6 +13,7 @@ test-utils = []
 
 [dependencies]
 rciam-domain = { path = "../domain", version = "0.1.0" }
+rciam-jwt = { path = "../jwt", version = "0.1.0" }
 aes-gcm.workspace = true
 argon2.workspace = true
 async-trait.workspace = true

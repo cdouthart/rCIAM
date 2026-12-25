@@ -1,4 +1,7 @@
+mod session_store;
+
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,8 +22,12 @@ use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rciam_domain::values::web::TenantSlug;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use session_store::{
+    BffSession, BffSessionStore, DEFAULT_BFF_MAX_SESSIONS, DEFAULT_BFF_SESSION_TTL_SECS,
+    InMemoryBffSessionStore, ValkeyBffSessionStore,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::services::{ServeDir, ServeFile};
@@ -51,9 +58,52 @@ const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const DPOP: HeaderName = HeaderName::from_static("dpop");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+const DEV_CLIENT_SECRET: &str = "bff-dev-secret";
+
+fn validate_tenant_slug(raw: &str) -> Result<String, String> {
+    let valid_len = (2..=63).contains(&raw.len());
+    let valid_chars = raw
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let valid_edges = !raw.starts_with('-') && !raw.ends_with('-');
+    if !valid_len || !valid_chars || !valid_edges {
+        return Err(format!(
+            "invalid tenant slug '{raw}': must be 2..=63 lowercase alphanumeric or '-' chars"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_bff_client_secret(
+    public_url: &str,
+    raw_secret: Option<&str>,
+    allow_dev_secret: bool,
+) -> Result<SecretString, String> {
+    let parsed = url::Url::parse(public_url.trim())
+        .map_err(|e| format!("invalid BFF_PUBLIC_URL '{public_url}': {e}"))?;
+    let is_loopback = matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    );
+    let trimmed = raw_secret.map(str::trim).filter(|s| !s.is_empty());
+
+    if !is_loopback && !allow_dev_secret {
+        return match trimmed {
+            Some(s) if s != DEV_CLIENT_SECRET => Ok(SecretString::from(s.to_owned())),
+            _ => Err(
+                "BFF_CLIENT_SECRET must be set to a non-default secret for non-localhost BFF_PUBLIC_URL (set BFF_ALLOW_DEV_SECRET=true only for isolated testing)".into(),
+            ),
+        };
+    }
+
+    Ok(SecretString::from(
+        trimmed.unwrap_or(DEV_CLIENT_SECRET).to_owned(),
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum ConsoleMode {
+pub(crate) enum ConsoleMode {
     Global,
     Tenant,
 }
@@ -64,11 +114,38 @@ struct BffConfig {
     rciam_internal_url: String,
     public_url: String,
     client_id: String,
-    client_secret: String,
+    client_secret: SecretString,
     global_tenant: String,
     scope: String,
     ui_dir: String,
     max_body_bytes: usize,
+    session_ttl_secs: u64,
+    max_sessions: usize,
+    valkey_url: Option<String>,
+    valkey_cluster: bool,
+}
+
+impl fmt::Debug for BffConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BffConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("rciam_internal_url", &self.rciam_internal_url)
+            .field("public_url", &self.public_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("global_tenant", &self.global_tenant)
+            .field("scope", &self.scope)
+            .field("ui_dir", &self.ui_dir)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("max_sessions", &self.max_sessions)
+            .field(
+                "valkey_url",
+                &self.valkey_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("valkey_cluster", &self.valkey_cluster)
+            .finish()
+    }
 }
 
 impl BffConfig {
@@ -87,21 +164,58 @@ impl BffConfig {
             Err(std::env::VarError::NotPresent) => DEFAULT_MAX_BODY_BYTES,
             Err(e) => return Err(format!("invalid BFF_MAX_BODY_BYTES: {e}")),
         };
+        let session_ttl_secs = match std::env::var("BFF_SESSION_TTL_SECS") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid BFF_SESSION_TTL_SECS: {raw}"))?,
+            Err(std::env::VarError::NotPresent) => DEFAULT_BFF_SESSION_TTL_SECS,
+            Err(e) => return Err(format!("invalid BFF_SESSION_TTL_SECS: {e}")),
+        };
+        let max_sessions = match std::env::var("BFF_MAX_SESSIONS") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid BFF_MAX_SESSIONS: {raw}"))?,
+            Err(std::env::VarError::NotPresent) => DEFAULT_BFF_MAX_SESSIONS,
+            Err(e) => return Err(format!("invalid BFF_MAX_SESSIONS: {e}")),
+        };
+        let public_url =
+            std::env::var("BFF_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".into());
+        let raw_secret = std::env::var("BFF_CLIENT_SECRET").ok();
+        let allow_dev_secret = std::env::var("BFF_ALLOW_DEV_SECRET")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let client_secret =
+            validate_bff_client_secret(&public_url, raw_secret.as_deref(), allow_dev_secret)?;
+        let valkey_url = std::env::var("BFF_VALKEY_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let valkey_cluster = std::env::var("BFF_VALKEY_CLUSTER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
         Ok(Self {
             bind_addr,
             rciam_internal_url: std::env::var("BFF_RCIAM_INTERNAL_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
-            public_url: std::env::var("BFF_PUBLIC_URL")
-                .unwrap_or_else(|_| "http://localhost:3000".into()),
+            public_url,
             client_id: std::env::var("BFF_CLIENT_ID").unwrap_or_else(|_| "rciam-admin-bff".into()),
-            client_secret: std::env::var("BFF_CLIENT_SECRET")
-                .unwrap_or_else(|_| "bff-dev-secret".into()),
+            client_secret,
             global_tenant: std::env::var("BFF_GLOBAL_TENANT").unwrap_or_else(|_| "dev".into()),
             scope: std::env::var("BFF_SCOPE").unwrap_or_else(|_| {
                 "openid profile email offline_access rciam:admin rciam:admin:global".into()
             }),
             ui_dir: std::env::var("BFF_UI_DIR").unwrap_or_else(|_| "ui".into()),
             max_body_bytes,
+            session_ttl_secs,
+            max_sessions,
+            valkey_url,
+            valkey_cluster,
         })
     }
 
@@ -112,16 +226,6 @@ impl BffConfig {
     fn expected_origin(&self) -> Option<String> {
         parse_origin(&self.public_url)
     }
-}
-
-#[derive(Clone)]
-struct BffSession {
-    mode: ConsoleMode,
-    tenant: String,
-    scopes: Vec<String>,
-    access_token: String,
-    refresh_token: Option<String>,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,8 +242,30 @@ struct StoredPkceTx {
 struct BffState {
     cfg: BffConfig,
     http: reqwest::Client,
-    sessions: Arc<RwLock<HashMap<Uuid, BffSession>>>,
+    sessions: Arc<dyn BffSessionStore>,
+    refresh_locks: Arc<RwLock<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     pkce_txs: Arc<RwLock<HashMap<Uuid, StoredPkceTx>>>,
+}
+
+impl BffState {
+    async fn refresh_lock_for(&self, sid: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.refresh_locks.read().await.get(&sid).cloned() {
+            return lock;
+        }
+        let mut guard = self.refresh_locks.write().await;
+        if guard.len() >= self.cfg.max_sessions {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(sid)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn remove_refresh_lock(&self, sid: Uuid) {
+        self.refresh_locks.write().await.remove(&sid);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,16 +347,16 @@ fn clear_root_cookie(name: &'static str, secure: bool) -> Cookie<'static> {
         .build()
 }
 
-fn allowed_return_to(mode: ConsoleMode, tenant: &TenantSlug) -> String {
+fn allowed_return_to(mode: ConsoleMode, tenant: &str) -> String {
     match mode {
         ConsoleMode::Global => "/console".to_owned(),
-        ConsoleMode::Tenant => format!("/t/{}/console", tenant.as_str()),
+        ConsoleMode::Tenant => format!("/t/{tenant}/console"),
     }
 }
 
 fn validate_return_to(
     mode: ConsoleMode,
-    tenant: &TenantSlug,
+    tenant: &str,
     return_to: &str,
 ) -> Result<(), (StatusCode, String)> {
     let expected = allowed_return_to(mode, tenant);
@@ -372,8 +498,8 @@ async fn bff_login(
     let mode = q.mode.unwrap_or(ConsoleMode::Global);
     let (tenant, scope, return_to) = match mode {
         ConsoleMode::Global => {
-            let slug = TenantSlug::parse(&st.cfg.global_tenant)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let slug = validate_tenant_slug(&st.cfg.global_tenant)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             let ret = allowed_return_to(ConsoleMode::Global, &slug);
             (slug, st.cfg.scope.clone(), ret)
         }
@@ -386,8 +512,7 @@ async fn bff_login(
                     StatusCode::BAD_REQUEST,
                     "tenant query parameter is required for tenant mode".into(),
                 ))?;
-            let slug = TenantSlug::parse(raw_slug)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let slug = validate_tenant_slug(&raw_slug).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             let ret = allowed_return_to(ConsoleMode::Tenant, &slug);
             (
                 slug,
@@ -473,7 +598,7 @@ async fn bff_callback(
             .filter(|tx| tx.expires_at > now)
             .filter(|tx| q.state.as_deref().is_none_or(|s| s == tx.state))
             .and_then(|tx| {
-                let slug = TenantSlug::parse(&tx.tenant).ok()?;
+                let slug = validate_tenant_slug(&tx.tenant).ok()?;
                 validate_return_to(tx.mode, &slug, &tx.return_to).ok()?;
                 Some(tx.return_to.clone())
             })
@@ -503,10 +628,10 @@ async fn bff_callback(
             .into_response();
     }
 
-    let validated_tenant = match TenantSlug::parse(&tx.tenant) {
+    let validated_tenant = match validate_tenant_slug(&tx.tenant) {
         Ok(slug) => slug,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, jar.remove(clear_tx), e.to_string()).into_response();
+            return (StatusCode::BAD_REQUEST, jar.remove(clear_tx), e).into_response();
         }
     };
     if let Err((status, msg)) = validate_return_to(tx.mode, &validated_tenant, &tx.return_to) {
@@ -545,7 +670,11 @@ async fn bff_callback(
         st.cfg.rciam_internal_url.trim_end_matches('/'),
         validated_tenant.as_str()
     );
-    let basic = STANDARD.encode(format!("{}:{}", st.cfg.client_id, st.cfg.client_secret));
+    let basic = STANDARD.encode(format!(
+        "{}:{}",
+        st.cfg.client_id,
+        st.cfg.client_secret.expose_secret()
+    ));
 
     let res = match st
         .http
@@ -602,17 +731,19 @@ async fn bff_callback(
         };
 
     let sid = Uuid::new_v4();
-    st.sessions.write().await.insert(
-        sid,
-        BffSession {
-            mode: tx.mode,
-            tenant: validated_tenant.as_str().to_owned(),
-            scopes,
-            access_token: tok.access_token,
-            refresh_token: tok.refresh_token,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-        },
-    );
+    st.sessions
+        .insert(
+            sid,
+            BffSession::new(
+                tx.mode,
+                validated_tenant,
+                scopes,
+                tok.access_token,
+                tok.refresh_token,
+                st.cfg.session_ttl_secs,
+            ),
+        )
+        .await;
 
     let sid_cookie = build_sid_cookie(sid, secure);
 
@@ -630,8 +761,7 @@ async fn bff_me(State(st): State<BffState>, jar: CookieJar) -> Response {
     else {
         return Json(serde_json::json!({ "authenticated": false })).into_response();
     };
-    let guard = st.sessions.read().await;
-    match guard.get(&sid) {
+    match st.sessions.get(sid).await {
         Some(sess) => Json(serde_json::json!({
             "authenticated": true,
             "mode": sess.mode,
@@ -648,7 +778,8 @@ async fn bff_logout(State(st): State<BffState>, jar: CookieJar) -> (CookieJar, S
         .get(BFF_SID_COOKIE)
         .and_then(|c| Uuid::parse_str(c.value()).ok())
     {
-        st.sessions.write().await.remove(&sid)
+        st.remove_refresh_lock(sid).await;
+        st.sessions.remove(sid).await
     } else {
         None
     };
@@ -660,7 +791,11 @@ async fn bff_logout(State(st): State<BffState>, jar: CookieJar) -> (CookieJar, S
 
     if let Some(rt) = sess.as_ref().and_then(|s| s.refresh_token.as_ref()) {
         let revoke_url = format!("{base}/t/{tenant}/oauth/revoke");
-        let basic = STANDARD.encode(format!("{}:{}", st.cfg.client_id, st.cfg.client_secret));
+        let basic = STANDARD.encode(format!(
+            "{}:{}",
+            st.cfg.client_id,
+            st.cfg.client_secret.expose_secret()
+        ));
         let _ = st
             .http
             .post(revoke_url)
@@ -747,16 +882,17 @@ async fn refresh_session_token(
     sid: Uuid,
     failed_access_token: &str,
 ) -> Result<String, (String, Option<String>)> {
-    let Some(sess_for_lock) = st.sessions.read().await.get(&sid).cloned() else {
+    if st.sessions.get(sid).await.is_none() {
         return Err((
             "Your BFF session has expired. Please sign in again.".into(),
             None,
         ));
-    };
+    }
 
-    let _guard = sess_for_lock.refresh_lock.lock().await;
+    let refresh_lock = st.refresh_lock_for(sid).await;
+    let _guard = refresh_lock.lock().await;
 
-    let Some(current) = st.sessions.read().await.get(&sid).cloned() else {
+    let Some(current) = st.sessions.get(sid).await else {
         return Err((
             "Your BFF session has expired. Please sign in again.".into(),
             None,
@@ -769,7 +905,8 @@ async fn refresh_session_token(
     }
 
     let Some(rt) = current.refresh_token.clone() else {
-        st.sessions.write().await.remove(&sid);
+        st.sessions.remove(sid).await;
+        st.remove_refresh_lock(sid).await;
         return Err((
             "Your access token has expired and no refresh token is available. Please sign in again."
                 .into(),
@@ -782,7 +919,11 @@ async fn refresh_session_token(
         st.cfg.rciam_internal_url.trim_end_matches('/'),
         current.tenant
     );
-    let basic = STANDARD.encode(format!("{}:{}", st.cfg.client_id, st.cfg.client_secret));
+    let basic = STANDARD.encode(format!(
+        "{}:{}",
+        st.cfg.client_id,
+        st.cfg.client_secret.expose_secret()
+    ));
 
     let res = match st
         .http
@@ -824,7 +965,8 @@ async fn refresh_session_token(
                 }
             });
         tracing::warn!(status = %status, detail = %detail, tenant = %current.tenant, "BFF refresh token rejected");
-        st.sessions.write().await.remove(&sid);
+        st.sessions.remove(sid).await;
+        st.remove_refresh_lock(sid).await;
         return Err((
             format!(
                 "Your session has expired and could not be refreshed ({detail}). Please sign in again."
@@ -836,7 +978,8 @@ async fn refresh_session_token(
     let tok: TokenResponse = match res.json().await {
         Ok(t) => t,
         Err(e) => {
-            st.sessions.write().await.remove(&sid);
+            st.sessions.remove(sid).await;
+            st.remove_refresh_lock(sid).await;
             return Err((
                 format!("Invalid refresh token response from server: {e}"),
                 Some(current.tenant),
@@ -847,13 +990,9 @@ async fn refresh_session_token(
     let refreshed_scopes = extract_scopes_from_jwt_payload(&tok.access_token);
     let new_access = tok.access_token.clone();
     let new_refresh = tok.refresh_token.or(Some(rt));
-    if let Some(entry) = st.sessions.write().await.get_mut(&sid) {
-        entry.access_token = tok.access_token;
-        entry.refresh_token = new_refresh;
-        if let Some(scopes) = refreshed_scopes {
-            entry.scopes = scopes;
-        }
-    }
+    st.sessions
+        .update_tokens(sid, tok.access_token, new_refresh, refreshed_scopes)
+        .await;
 
     Ok(new_access)
 }
@@ -985,8 +1124,8 @@ fn resolve_proxy_target(
         let Some((target_tenant, rest)) = after_t.split_once('/') else {
             return Err((StatusCode::BAD_REQUEST, "invalid tenant proxy path".into()));
         };
-        let validated_tenant = TenantSlug::parse(target_tenant)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let validated_tenant =
+            validate_tenant_slug(target_tenant).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let Some(admin_sub) = rest.strip_prefix("admin/") else {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -1023,7 +1162,7 @@ fn resolve_proxy_target(
     }
 
     let sess_tenant =
-        TenantSlug::parse(&sess.tenant).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        validate_tenant_slug(&sess.tenant).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if sess.mode == ConsoleMode::Tenant && is_global_only_admin_request(method, trimmed) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1070,7 +1209,7 @@ async fn bff_api_proxy(
         ));
     };
 
-    let Some(sess) = st.sessions.read().await.get(&sid).cloned() else {
+    let Some(sess) = st.sessions.get(sid).await else {
         return Ok(reauth_error_response(
             jar,
             secure,
@@ -1158,7 +1297,7 @@ async fn rciam_proxy(
         && let Some((slug, rest)) = after_t.split_once('/')
         && rest == "console"
     {
-        TenantSlug::parse(slug).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        validate_tenant_slug(slug).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let index_path = format!("{}/index.html", st.cfg.ui_dir.trim_end_matches('/'));
         let bytes = tokio::fs::read(&index_path).await.map_err(|e| {
             (
@@ -1249,11 +1388,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = BffConfig::from_env()?;
     let bind_addr = cfg.bind_addr;
     let http = build_http_client()?;
+    let sessions: Arc<dyn BffSessionStore> = if let Some(ref valkey_url) = cfg.valkey_url {
+        tracing::info!(
+            cluster = cfg.valkey_cluster,
+            ttl_secs = cfg.session_ttl_secs,
+            "connecting BFF session store to Valkey"
+        );
+        Arc::new(ValkeyBffSessionStore::connect(valkey_url, cfg.valkey_cluster).await?)
+    } else {
+        tracing::warn!(
+            max_sessions = cfg.max_sessions,
+            ttl_secs = cfg.session_ttl_secs,
+            "BFF_VALKEY_URL not configured; using bounded in-memory session store"
+        );
+        Arc::new(InMemoryBffSessionStore::new(cfg.max_sessions))
+    };
 
     let state = BffState {
         cfg,
         http,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
+        sessions,
+        refresh_locks: Arc::new(RwLock::new(HashMap::new())),
         pkce_txs: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -1356,40 +1511,35 @@ async fn verify_admin_access_token(
         .and_then(|v| v.as_array())
         .ok_or((StatusCode::BAD_GATEWAY, "JWKS missing keys array".into()))?;
 
-    let header =
-        rciam_adapters_outbound::crypto::jwt::decode_header(access_token).map_err(|e| {
-            (
-                StatusCode::FORBIDDEN,
-                format!("invalid admin access token header: {e}"),
-            )
-        })?;
-    let jwk = rciam_adapters_outbound::crypto::jwt::find_jwk_in_list(keys, header.kid.as_deref())
-        .ok_or((
+    let header = rciam_jwt::decode_header(access_token).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("invalid admin access token header: {e}"),
+        )
+    })?;
+    let jwk = rciam_jwt::find_jwk_in_list(keys, header.kid.as_deref()).ok_or((
         StatusCode::FORBIDDEN,
         "admin access token signing key not found in instance JWKS".into(),
     ))?;
 
-    let decoding_key = rciam_adapters_outbound::crypto::jwt::ParsedDecodingKey::from_jwk(jwk)
-        .map_err(|e| {
-            (
-                StatusCode::FORBIDDEN,
-                format!("unsupported JWK for admin token: {e}"),
-            )
-        })?;
+    let decoding_key = rciam_jwt::ParsedDecodingKey::from_jwk(jwk).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("unsupported JWK for admin token: {e}"),
+        )
+    })?;
 
-    let mut validation = rciam_adapters_outbound::crypto::jwt::JwtValidation::new(header.alg);
+    let mut validation = rciam_jwt::JwtValidation::new(header.alg);
     validation.expected_issuers = vec![disc.issuer.clone()];
     validation.expected_audiences = vec![disc.issuer];
     validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
 
-    let claims =
-        rciam_adapters_outbound::crypto::jwt::decode_jws(access_token, &decoding_key, &validation)
-            .map_err(|e| {
-                (
-                    StatusCode::FORBIDDEN,
-                    format!("admin access token verification failed: {e}"),
-                )
-            })?;
+    let claims = rciam_jwt::decode_jws(access_token, &decoding_key, &validation).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("admin access token verification failed: {e}"),
+        )
+    })?;
 
     let scopes = extract_token_scopes(&claims);
     verify_mode_scopes(&scopes, mode)?;
@@ -1553,6 +1703,23 @@ mod tests {
         (format!("http://{addr}"), refresh_calls)
     }
 
+    fn test_session(
+        mode: ConsoleMode,
+        tenant: &str,
+        scopes: &[&str],
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) -> BffSession {
+        BffSession::new(
+            mode,
+            tenant.into(),
+            scopes.iter().map(|s| (*s).to_owned()).collect(),
+            access_token.into(),
+            refresh_token.map(str::to_owned),
+            DEFAULT_BFF_SESSION_TTL_SECS,
+        )
+    }
+
     fn test_bff_state_with_public_url(upstream_url: String, public_url: String) -> BffState {
         BffState {
             cfg: BffConfig {
@@ -1560,16 +1727,87 @@ mod tests {
                 rciam_internal_url: upstream_url,
                 public_url,
                 client_id: "rciam-admin-bff".into(),
-                client_secret: "secret".into(),
+                client_secret: SecretString::from("secret".to_owned()),
                 global_tenant: "dev".into(),
                 scope: "openid profile email offline_access rciam:admin rciam:admin:global".into(),
                 ui_dir: "ui".into(),
                 max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                session_ttl_secs: DEFAULT_BFF_SESSION_TTL_SECS,
+                max_sessions: DEFAULT_BFF_MAX_SESSIONS,
+                valkey_url: None,
+                valkey_cluster: false,
             },
             http: build_http_client().unwrap(),
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(InMemoryBffSessionStore::new(DEFAULT_BFF_MAX_SESSIONS)),
+            refresh_locks: Arc::new(RwLock::new(HashMap::new())),
             pkce_txs: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    #[test]
+    fn validate_bff_client_secret_rejects_default_on_non_localhost() {
+        for prod_url in [
+            "https://console.acme.example",
+            "https://admin.example.com:8443/app",
+            "http://console.internal:3000",
+        ] {
+            assert!(
+                validate_bff_client_secret(prod_url, None, false).is_err(),
+                "expected error for unset secret on {prod_url}"
+            );
+            assert!(
+                validate_bff_client_secret(prod_url, Some("   "), false).is_err(),
+                "expected error for whitespace secret on {prod_url}"
+            );
+            assert!(
+                validate_bff_client_secret(prod_url, Some("bff-dev-secret"), false).is_err(),
+                "expected error for dev secret on {prod_url}"
+            );
+            let ok =
+                validate_bff_client_secret(prod_url, Some("super-strong-secret"), false).unwrap();
+            assert_eq!(ok.expose_secret(), "super-strong-secret");
+            let allowed = validate_bff_client_secret(prod_url, None, true).unwrap();
+            assert_eq!(allowed.expose_secret(), "bff-dev-secret");
+        }
+
+        for local_url in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            let defaulted = validate_bff_client_secret(local_url, None, false).unwrap();
+            assert_eq!(defaulted.expose_secret(), "bff-dev-secret");
+            let custom =
+                validate_bff_client_secret(local_url, Some("local-secret"), false).unwrap();
+            assert_eq!(custom.expose_secret(), "local-secret");
+        }
+
+        assert!(validate_bff_client_secret("not a url", Some("strong"), false).is_err());
+    }
+
+    #[test]
+    fn bff_config_debug_redacts_secret_and_valkey_url() {
+        let cfg = BffConfig {
+            bind_addr: "127.0.0.1:3000".parse().unwrap(),
+            rciam_internal_url: "http://127.0.0.1:8080".into(),
+            public_url: "https://console.acme.example".into(),
+            client_id: "rciam-admin-bff".into(),
+            client_secret: SecretString::from("my-top-secret-client-credential".to_owned()),
+            global_tenant: "admin".into(),
+            scope: "openid".into(),
+            ui_dir: "ui".into(),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            session_ttl_secs: DEFAULT_BFF_SESSION_TTL_SECS,
+            max_sessions: DEFAULT_BFF_MAX_SESSIONS,
+            valkey_url: Some("redis://:valkey-pass@valkey.internal:6379".into()),
+            valkey_cluster: false,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("my-top-secret-client-credential"));
+        assert!(!rendered.contains("valkey-pass"));
+        assert!(!rendered.contains("valkey.internal"));
+        assert!(rendered.contains("client_secret: \"[REDACTED]\""));
+        assert!(rendered.contains("valkey_url: Some(\"[REDACTED]\")"));
     }
 
     fn test_bff_state(upstream_url: String) -> BffState {
@@ -1583,17 +1821,19 @@ mod tests {
         let (upstream_url, refresh_calls) = spawn_mock_upstream(true).await;
         let state = test_bff_state(upstream_url);
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "expired-token".into(),
-                refresh_token: Some("rt-1".into()),
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "expired-token",
+                    Some("rt-1"),
+                ),
+            )
+            .await;
         let app = build_router(state.clone());
 
         let mut handles = Vec::new();
@@ -1619,7 +1859,7 @@ mod tests {
         }
 
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
-        let updated = state.sessions.read().await.get(&sid).cloned().unwrap();
+        let updated = state.sessions.get(sid).await.unwrap();
         assert_eq!(updated.access_token, "fresh-token");
         assert_eq!(updated.refresh_token.as_deref(), Some("rt-2"));
     }
@@ -1629,17 +1869,19 @@ mod tests {
         let (upstream_url, _) = spawn_mock_upstream(false).await;
         let state = test_bff_state(upstream_url);
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "expired-token".into(),
-                refresh_token: Some("rt-expired".into()),
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "expired-token",
+                    Some("rt-expired"),
+                ),
+            )
+            .await;
         let app = build_router(state.clone());
 
         let res = app
@@ -1659,7 +1901,7 @@ mod tests {
         assert_eq!(json["error"], "access_token_expired");
         assert_eq!(json["reauth_required"], true);
         assert_eq!(json["tenant"], "dev");
-        assert!(state.sessions.read().await.get(&sid).is_none());
+        assert!(state.sessions.get(sid).await.is_none());
     }
 
     #[tokio::test]
@@ -1712,17 +1954,13 @@ mod tests {
     async fn tenant_mode_proxy_blocks_global_paths_and_other_tenants() {
         let state = test_bff_state("http://127.0.0.1:8080".into());
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Tenant,
-                tenant: "acme".into(),
-                scopes: vec!["rciam:admin".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(ConsoleMode::Tenant, "acme", &["rciam:admin"], "tok", None),
+            )
+            .await;
         let app = build_router(state);
 
         for (method, forbidden_uri) in [
@@ -1812,17 +2050,19 @@ mod tests {
 
         let state = test_bff_state(format!("http://{addr}"));
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "tok".into(),
-                refresh_token: Some("rt-1".into()),
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "tok",
+                    Some("rt-1"),
+                ),
+            )
+            .await;
         let app = build_router(state.clone());
 
         let res = app
@@ -1843,7 +2083,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        assert!(state.sessions.read().await.get(&sid).is_none());
+        assert!(state.sessions.get(sid).await.is_none());
         let expected_basic = format!("Basic {}", STANDARD.encode("rciam-admin-bff:secret"));
         assert_eq!(
             captured_revoke_auth.lock().unwrap().as_deref(),
@@ -1908,17 +2148,19 @@ mod tests {
 
         let state = test_bff_state(format!("http://{addr}"));
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "tok",
+                    None,
+                ),
+            )
+            .await;
         let app = build_router(state);
 
         let res = app
@@ -1972,22 +2214,14 @@ mod tests {
 
     #[test]
     fn resolve_proxy_target_blocks_traversal_and_non_admin_paths() {
-        let global_sess = BffSession {
-            mode: ConsoleMode::Global,
-            tenant: "dev".into(),
-            scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-            access_token: "tok".into(),
-            refresh_token: None,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        let tenant_sess = BffSession {
-            mode: ConsoleMode::Tenant,
-            tenant: "acme".into(),
-            scopes: vec!["rciam:admin".into()],
-            access_token: "tok".into(),
-            refresh_token: None,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-        };
+        let global_sess = test_session(
+            ConsoleMode::Global,
+            "dev",
+            &["rciam:admin", "rciam:admin:global"],
+            "tok",
+            None,
+        );
+        let tenant_sess = test_session(ConsoleMode::Tenant, "acme", &["rciam:admin"], "tok", None);
 
         for bad_path in [
             "..",
@@ -2131,17 +2365,19 @@ mod tests {
     async fn bff_api_proxy_rejects_traversal_and_non_admin_routes_over_http() {
         let state = test_bff_state("http://127.0.0.1:8080".into());
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "tok",
+                    None,
+                ),
+            )
+            .await;
         let app = build_router(state);
 
         for (uri, expected) in [
@@ -2745,17 +2981,19 @@ mod tests {
 
         let state = test_bff_state(format!("http://{addr}"));
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "tok",
+                    None,
+                ),
+            )
+            .await;
         let app = build_router(state);
 
         let res = app
@@ -2932,23 +3170,25 @@ mod tests {
 
         let state = test_bff_state(format!("http://{addr}"));
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "old-token".into(),
-                refresh_token: Some("rt-old".into()),
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "old-token",
+                    Some("rt-old"),
+                ),
+            )
+            .await;
 
         let new_tok = refresh_session_token(&state, sid, "old-token")
             .await
             .unwrap();
         assert_eq!(new_tok, refreshed_jwt);
-        let sess = state.sessions.read().await.get(&sid).cloned().unwrap();
+        let sess = state.sessions.get(sid).await.unwrap();
         assert_eq!(sess.scopes, vec!["openid", "profile", "rciam:admin"]);
     }
 
@@ -2977,17 +3217,19 @@ mod tests {
         let mut state = test_bff_state("http://127.0.0.1:8080".into());
         state.cfg.max_body_bytes = 16;
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Global,
-                tenant: "dev".into(),
-                scopes: vec!["rciam:admin".into(), "rciam:admin:global".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(
+                    ConsoleMode::Global,
+                    "dev",
+                    &["rciam:admin", "rciam:admin:global"],
+                    "tok",
+                    None,
+                ),
+            )
+            .await;
         let app = build_router(state);
 
         let res = app
@@ -3041,17 +3283,13 @@ mod tests {
 
         let state = test_bff_state(format!("http://{addr}"));
         let sid = Uuid::new_v4();
-        state.sessions.write().await.insert(
-            sid,
-            BffSession {
-                mode: ConsoleMode::Tenant,
-                tenant: "acme".into(),
-                scopes: vec!["rciam:admin".into()],
-                access_token: "tok".into(),
-                refresh_token: None,
-                refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
+        state
+            .sessions
+            .insert(
+                sid,
+                test_session(ConsoleMode::Tenant, "acme", &["rciam:admin"], "tok", None),
+            )
+            .await;
         let app = build_router(state);
 
         let users_res = app

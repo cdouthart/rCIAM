@@ -9,12 +9,14 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-rciam-adapters-outbound = { path = "../../crates/adapters-outbound", version = "0.1.0" }
-rciam-domain = { path = "../../crates/domain", version = "0.1.0" }
+rciam-jwt = { path = "../../crates/jwt", version = "0.1.0" }
+async-trait.workspace = true
 axum.workspace = true
 axum-extra.workspace = true
 base64.workspace = true
+redis.workspace = true
 reqwest.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -27,4 +29,3 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
-

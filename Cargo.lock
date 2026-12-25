@@ -2544,6 +2544,7 @@ dependencies = [
  "p256",
  "pkcs8 0.11.0",
  "rciam-domain",
+ "rciam-jwt",
  "redis",
  "reqwest",
  "rquickjs",
@@ -2590,12 +2591,14 @@ dependencies = [
 name = "rciam-bff"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "axum-extra",
  "base64 0.23.1",
- "rciam-adapters-outbound",
- "rciam-domain",
+ "rciam-jwt",
+ "redis",
  "reqwest",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2620,6 +2623,29 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "rciam-jwt"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "chrono",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf 0.13.0",
+ "ml-dsa",
+ "ml-kem",
+ "p256",
+ "pkcs8 0.11.0",
+ "rsa 0.10.0",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "signature 3.0.0",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -13,7 +13,12 @@ use rciam_domain::models::federation::{
 };
 use rciam_domain::ports::repositories::FederationRepository;
 use rciam_domain::values::ids::TenantId;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
+
+use crate::secret_cipher::SecretCipher;
+
+const AAD_OIDC_CLIENT_SECRET: &[u8] = b"identity_providers.oidc.client_secret";
+const AAD_OIDC_PRIVATE_KEY_PEM: &[u8] = b"identity_providers.oidc.private_key_pem";
 
 #[derive(Debug, FromRow)]
 struct IdpRow {
@@ -29,52 +34,67 @@ struct IdpRow {
     created_at: DateTime<Utc>,
 }
 
-impl TryFrom<IdpRow> for IdentityProvider {
-    type Error = DomainError;
-
-    fn try_from(row: IdpRow) -> Result<Self, Self::Error> {
-        let protocol: FederationProtocol =
-            serde_json::from_value(serde_json::Value::String(row.protocol))
-                .map_err(|e| DomainError::Internal(format!("corrupt federation protocol: {e}")))?;
-
-        let (oidc, saml) = match protocol {
-            FederationProtocol::Oidc => (
-                Some(
-                    serde_json::from_value::<OidcIdpConfig>(row.config_json).map_err(|e| {
-                        DomainError::Internal(format!("corrupt OIDC IdP config: {e}"))
-                    })?,
-                ),
-                None,
-            ),
-            FederationProtocol::Saml2 => (
-                None,
-                Some(
-                    serde_json::from_value::<SamlIdpConfig>(row.config_json).map_err(|e| {
-                        DomainError::Internal(format!("corrupt SAML IdP config: {e}"))
-                    })?,
-                ),
-            ),
+fn decrypt_oidc_config(
+    value: serde_json::Value,
+    cipher: &SecretCipher,
+) -> Result<OidcIdpConfig, DomainError> {
+    let mut oidc: OidcIdpConfig = serde_json::from_value(value)
+        .map_err(|e| DomainError::Internal(format!("corrupt OIDC IdP config: {e}")))?;
+    if let Some(secret) = oidc.client_secret.take() {
+        let raw = secret.expose_secret();
+        let decrypted = if raw.is_empty() {
+            String::new()
+        } else {
+            cipher.decrypt(AAD_OIDC_CLIENT_SECRET, raw)?
         };
-
-        let attribute_mapping: Vec<AttributeMappingRule> =
-            serde_json::from_value(row.attribute_mapping)
-                .map_err(|e| DomainError::Internal(format!("corrupt attribute_mapping: {e}")))?;
-        let tags: TagMap = serde_json::from_value(row.tags).unwrap_or_default();
-
-        Ok(Self {
-            id: row.id,
-            tenant_id: TenantId::from_uuid(row.tenant_id),
-            slug: row.slug,
-            display_name: row.display_name,
-            protocol,
-            oidc,
-            saml,
-            attribute_mapping,
-            tags,
-            enabled: row.enabled,
-            created_at: row.created_at,
-        })
+        oidc.client_secret = Some(SecretString::from(decrypted));
     }
+    if let Some(pem) = oidc.private_key_pem.take() {
+        let raw = pem.expose_secret();
+        let decrypted = if raw.is_empty() {
+            String::new()
+        } else {
+            cipher.decrypt(AAD_OIDC_PRIVATE_KEY_PEM, raw)?
+        };
+        oidc.private_key_pem = Some(SecretString::from(decrypted));
+    }
+    Ok(oidc)
+}
+
+fn decode_idp_row(row: IdpRow, cipher: &SecretCipher) -> Result<IdentityProvider, DomainError> {
+    let protocol: FederationProtocol =
+        serde_json::from_value(serde_json::Value::String(row.protocol))
+            .map_err(|e| DomainError::Internal(format!("corrupt federation protocol: {e}")))?;
+
+    let (oidc, saml) = match protocol {
+        FederationProtocol::Oidc => (Some(decrypt_oidc_config(row.config_json, cipher)?), None),
+        FederationProtocol::Saml2 => (
+            None,
+            Some(
+                serde_json::from_value::<SamlIdpConfig>(row.config_json)
+                    .map_err(|e| DomainError::Internal(format!("corrupt SAML IdP config: {e}")))?,
+            ),
+        ),
+    };
+
+    let attribute_mapping: Vec<AttributeMappingRule> =
+        serde_json::from_value(row.attribute_mapping)
+            .map_err(|e| DomainError::Internal(format!("corrupt attribute_mapping: {e}")))?;
+    let tags: TagMap = serde_json::from_value(row.tags).unwrap_or_default();
+
+    Ok(IdentityProvider {
+        id: row.id,
+        tenant_id: TenantId::from_uuid(row.tenant_id),
+        slug: row.slug,
+        display_name: row.display_name,
+        protocol,
+        oidc,
+        saml,
+        attribute_mapping,
+        tags,
+        enabled: row.enabled,
+        created_at: row.created_at,
+    })
 }
 
 #[derive(Debug, FromRow)]
@@ -160,12 +180,22 @@ impl TryFrom<DryRunRow> for FederationDryRunSession {
 #[derive(Clone)]
 pub struct PostgresFederationRepository {
     pool: PgPool,
+    cipher: SecretCipher,
 }
 
 impl PostgresFederationRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            cipher: SecretCipher::noop(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 }
 
@@ -178,8 +208,8 @@ struct PersistedOidcIdpConfig<'a> {
     issuer_url: &'a str,
     client_id: &'a str,
     auth_method: OidcClientAuthMethod,
-    client_secret: Option<&'a str>,
-    private_key_pem: Option<&'a str>,
+    client_secret: Option<String>,
+    private_key_pem: Option<String>,
     private_key_kid: Option<&'a str>,
     authorization_endpoint: &'a str,
     token_endpoint: &'a str,
@@ -190,13 +220,39 @@ struct PersistedOidcIdpConfig<'a> {
     scopes: &'a str,
 }
 
-fn serialize_oidc_config(o: &OidcIdpConfig) -> Result<serde_json::Value, DomainError> {
+fn encrypt_optional_secret(
+    secret: Option<&SecretString>,
+    cipher: &SecretCipher,
+    aad: &[u8],
+) -> Result<Option<String>, DomainError> {
+    match secret {
+        None => Ok(None),
+        Some(s) => {
+            let raw = s.expose_secret();
+            if raw.is_empty() {
+                Ok(Some(String::new()))
+            } else {
+                cipher.encrypt(aad, raw).map(Some)
+            }
+        }
+    }
+}
+
+fn serialize_oidc_config(
+    o: &OidcIdpConfig,
+    cipher: &SecretCipher,
+) -> Result<serde_json::Value, DomainError> {
+    let client_secret =
+        encrypt_optional_secret(o.client_secret.as_ref(), cipher, AAD_OIDC_CLIENT_SECRET)?;
+    let private_key_pem =
+        encrypt_optional_secret(o.private_key_pem.as_ref(), cipher, AAD_OIDC_PRIVATE_KEY_PEM)?;
+
     serde_json::to_value(PersistedOidcIdpConfig {
         issuer_url: &o.issuer_url,
         client_id: &o.client_id,
         auth_method: o.auth_method,
-        client_secret: o.client_secret.as_ref().map(ExposeSecret::expose_secret),
-        private_key_pem: o.private_key_pem.as_ref().map(ExposeSecret::expose_secret),
+        client_secret,
+        private_key_pem,
         private_key_kid: o.private_key_kid.as_deref(),
         authorization_endpoint: &o.authorization_endpoint,
         token_endpoint: &o.token_endpoint,
@@ -226,7 +282,7 @@ impl FederationRepository for PostgresFederationRepository {
         .await
         .map_err(db_err)?;
 
-        row.map(IdentityProvider::try_from).transpose()
+        row.map(|r| decode_idp_row(r, &self.cipher)).transpose()
     }
 
     async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
@@ -239,7 +295,9 @@ impl FederationRepository for PostgresFederationRepository {
         .await
         .map_err(db_err)?;
 
-        rows.into_iter().map(IdentityProvider::try_from).collect()
+        rows.into_iter()
+            .map(|r| decode_idp_row(r, &self.cipher))
+            .collect()
     }
 
     async fn upsert_idp(&self, idp: &IdentityProvider) -> Result<(), DomainError> {
@@ -248,7 +306,7 @@ impl FederationRepository for PostgresFederationRepository {
                 let Some(o) = &idp.oidc else {
                     return Err(DomainError::Validation("missing oidc config".into()));
                 };
-                ("oidc", serialize_oidc_config(o)?)
+                ("oidc", serialize_oidc_config(o, &self.cipher)?)
             }
             FederationProtocol::Saml2 => (
                 "saml2",
@@ -443,8 +501,8 @@ mod tests {
             scopes: "openid profile email".into(),
         };
 
-        let json = serialize_oidc_config(&cfg).unwrap();
-        let restored: OidcIdpConfig = serde_json::from_value(json).unwrap();
+        let json = serialize_oidc_config(&cfg, &SecretCipher::noop()).unwrap();
+        let restored = decrypt_oidc_config(json, &SecretCipher::noop()).unwrap();
         assert_eq!(
             restored.end_session_endpoint.as_deref(),
             Some("https://idp.example.com/logout")
@@ -466,5 +524,67 @@ mod tests {
             Some("pem-data")
         );
         assert_eq!(restored.private_key_kid.as_deref(), Some("kid-1"));
+    }
+
+    #[test]
+    fn oidc_config_encrypts_and_decrypts_secrets_with_cipher() {
+        let cipher = SecretCipher::from_master_key("k1", "federation-master-key-012345").unwrap();
+        let cfg = OidcIdpConfig {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "rciam-rp".into(),
+            auth_method: OidcClientAuthMethod::PrivateKeyJwt,
+            client_secret: Some(SecretString::from("super-secret".to_owned())),
+            private_key_pem: Some(SecretString::from("pem-data".to_owned())),
+            private_key_kid: Some("kid-1".into()),
+            authorization_endpoint: "https://idp.example.com/authorize".into(),
+            token_endpoint: "https://idp.example.com/token".into(),
+            jwks_uri: "https://idp.example.com/jwks".into(),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: false,
+            scopes: "openid profile email".into(),
+        };
+
+        let json = serialize_oidc_config(&cfg, &cipher).unwrap();
+        let raw_secret = json["client_secret"].as_str().unwrap();
+        let raw_pem = json["private_key_pem"].as_str().unwrap();
+        assert!(raw_secret.starts_with("enc:v1:k1:"));
+        assert!(raw_pem.starts_with("enc:v1:k1:"));
+        assert!(!raw_secret.contains("super-secret"));
+        assert!(!raw_pem.contains("pem-data"));
+
+        let restored = decrypt_oidc_config(json.clone(), &cipher).unwrap();
+        assert_eq!(
+            restored
+                .client_secret
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("super-secret")
+        );
+        assert_eq!(
+            restored
+                .private_key_pem
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("pem-data")
+        );
+
+        // Wrong AAD (swapping the two ciphertexts) must fail authentication.
+        let mut swapped = json;
+        let s = swapped["client_secret"].clone();
+        let p = swapped["private_key_pem"].clone();
+        swapped["client_secret"] = p;
+        swapped["private_key_pem"] = s;
+        assert!(decrypt_oidc_config(swapped, &cipher).is_err());
+
+        // Empty strings are preserved without encrypting.
+        let empty_cfg = OidcIdpConfig {
+            client_secret: Some(SecretString::from(String::new())),
+            private_key_pem: Some(SecretString::from(String::new())),
+            ..cfg
+        };
+        let empty_json = serialize_oidc_config(&empty_cfg, &cipher).unwrap();
+        assert_eq!(empty_json["client_secret"].as_str(), Some(""));
+        assert_eq!(empty_json["private_key_pem"].as_str(), Some(""));
     }
 }

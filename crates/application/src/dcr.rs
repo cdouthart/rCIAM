@@ -31,6 +31,9 @@ use rciam_domain::values::web::{RedirectUri, TenantSlug};
 use crate::audit::NoopAuditPublisher;
 use crate::keys::KeyManagerService;
 
+const MAX_DCR_REDIRECT_URIS: usize = 64;
+const MAX_DCR_RESOURCES: usize = 64;
+
 /// Input metadata for an RFC 7591 Dynamic Client Registration request.
 #[derive(Debug, Clone)]
 pub struct DcrInput {
@@ -265,6 +268,14 @@ impl DynamicClientRegistrationService {
         }
 
         // Redirect URIs validation
+        if input.redirect_uris.len() > MAX_DCR_REDIRECT_URIS {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRedirectUri,
+                description: format!(
+                    "redirect_uris exceeds maximum of {MAX_DCR_REDIRECT_URIS} entries"
+                ),
+            });
+        }
         let mut redirect_uris = Vec::with_capacity(input.redirect_uris.len());
         for raw_uri in &input.redirect_uris {
             let parsed = RedirectUri::parse(raw_uri.clone()).map_err(|e| DomainError::OAuth {
@@ -367,6 +378,12 @@ impl DynamicClientRegistrationService {
             input.resource.clone()
         };
 
+        if requested_resources.len() > MAX_DCR_RESOURCES {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClientMetadata,
+                description: format!("resource exceeds maximum of {MAX_DCR_RESOURCES} entries"),
+            });
+        }
         let mut validated_resources = Vec::with_capacity(requested_resources.len());
         for raw in &requested_resources {
             let parsed =

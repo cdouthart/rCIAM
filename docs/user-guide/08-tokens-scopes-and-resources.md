@@ -9,12 +9,16 @@ Navigate to **Customization → Tenant Settings** to configure tenant-wide token
 - **Token & Session Lifetimes**: Duration fields display and accept Unicode CLDR narrow format (e.g. `15m`, `12h`, `1d`, `7d`, `1m 30s`) as well as plain seconds. Covers Access Token TTL, ID Token TTL, Refresh Token TTL, Deactivated Key JWKS Grace, Session Max TTL (default `12h`), and optional Session Inactivity Timeout.
 - **Core Token Flags & Grants**: `Enforce PKCE (S256) for public clients`, `Include groups claim in Access Tokens`, `Include groups claim in ID Tokens`, and **Enabled OAuth 2.0 Grant Types**.
 - **Token Exchange & Agentic OBO Policy (RFC 8693)**: Toggle Token Exchange, Require Scope Downscoping, Allow Impersonation (no `act`), Require `actor_token`, Max Delegation Depth, Max Exchanged Token TTL, Blocked Scopes, and Allowed Target Audiences.
-- **DPoP Proof-of-Possession Policy (RFC 9449)**: DPoP Enabled, Require DPoP for Public Clients, Require `DPoP-Nonce`, Proof Max Age, Allowed DPoP Algorithms.
+- **Default Cryptographic Algorithms & Token Contract**: Configure the tenant defaults used when generating keys or issuing tokens without a resource/client override:
+  - **Default Signing Algorithm** (`default_signing_algorithm`): `EdDSA`, `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`.
+  - **Default Encryption Algorithm** (`default_encryption_algorithm`, optional): `None (signing only)` or post-quantum `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`.
+  - **Default Token Contract** (`default_token_contract`): `None (built-in claims)` or any global/tenant token contract.
+- **DPoP Proof-of-Possession Policy (RFC 9449)**: DPoP Enabled, Require DPoP for Public Clients, Require `DPoP-Nonce`, Proof Max Age, and Allowed DPoP Algorithms (including classical `ES256`, `ES384`, `EdDSA`, `RS256` and post-quantum `ML-DSA-*` algorithms).
 - **Pushed Authorization Requests (RFC 9126)**: PAR Enabled, Require PAR (reject unpushed `/authorize`), Request URI TTL.
 - **Client Secret Rotation Policy**: Tenant-wide defaults for confidential clients using `client_secret_basic` or `client_secret_post`, including default rotation interval (`manual`, `30_days`, `60_days`, `90_days`, `180_days`, or `365_days`), previous secret grace period (`0s`–`7d`), fallback admin email, fallback `https://` webhook URL, and fallback HMAC-SHA256 webhook signing secret (leave blank to preserve an existing secret, or check **Clear stored fallback signing secret** to remove it).
 - **Tenant Attributes (JSON)**: Custom key-value JSON exposed as `ctx.tenant.attributes` in all lifecycle hooks.
 
-Click **Save Tenant Settings** to apply changes.
+Click **Save Tenant Settings** to review and apply changes in this view. *(Other policy sections—such as **DCR Policy**, **CIMD Policy**, **User Registration & Password Policy**, **Resource Policy**, and **Branding & Theme**—are saved independently on their respective pages.)*
 
 ---
 
@@ -24,7 +28,7 @@ Navigate to **Customization → Scope Management** to manage standard and custom
 
 ![Scope Management](assets/08-scope-management.png)
 
-- **Global Scopes (Global-only)**: View standard OIDC scopes and add/remove global custom scopes available to all tenants.
+- **Global Scopes**: View standard OIDC scopes and global custom scopes available to all tenants. Tenant-scoped admins can inspect these read-only; adding or removing global scopes requires **Global Admin** (`rciam:admin:global`).
 - **Tenant-Specific Custom Scopes**: Add or remove custom scopes scoped exclusively to the active tenant.
 
 ---

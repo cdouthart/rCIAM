@@ -276,7 +276,7 @@ impl DynamicClientRegistrationService {
                 ),
             });
         }
-        let mut redirect_uris = Vec::with_capacity(input.redirect_uris.len());
+        let mut redirect_uris = Vec::new();
         for raw_uri in &input.redirect_uris {
             let parsed = RedirectUri::parse(raw_uri.clone()).map_err(|e| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidRedirectUri,
@@ -384,7 +384,7 @@ impl DynamicClientRegistrationService {
                 description: format!("resource exceeds maximum of {MAX_DCR_RESOURCES} entries"),
             });
         }
-        let mut validated_resources = Vec::with_capacity(requested_resources.len());
+        let mut validated_resources = Vec::new();
         for raw in &requested_resources {
             let parsed =
                 ResourceIndicator::parse(raw.as_str()).map_err(|e| DomainError::OAuth {

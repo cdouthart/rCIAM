@@ -765,6 +765,20 @@ pub trait AuthFlowSessionRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Option<AuthFlowSession>, DomainError>;
     async fn update(&self, session: &AuthFlowSession) -> Result<(), DomainError>;
+    /// Atomically increments `failed_attempts` for the session and returns the new value,
+    /// or `None` if the session no longer exists.
+    async fn increment_failed_attempts(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<u32>, DomainError> {
+        let Some(mut session) = self.find_by_id(tenant_id, id).await? else {
+            return Ok(None);
+        };
+        session.failed_attempts = session.failed_attempts.saturating_add(1);
+        self.update(&session).await?;
+        Ok(Some(session.failed_attempts))
+    }
     async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
     async fn cleanup_expired(&self, before: DateTime<Utc>) -> Result<u64, DomainError>;
 }

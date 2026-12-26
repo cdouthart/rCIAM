@@ -1488,6 +1488,15 @@ fn verify_signature_bytes(
             "trailing bytes after X.509 DER certificate".into(),
         ));
     }
+    let now_asn1 =
+        x509_parser::time::ASN1Time::from_timestamp(Utc::now().timestamp()).map_err(|_| {
+            XmlDsigError::InvalidCertificate("failed to compute current ASN.1 time".into())
+        })?;
+    if !cert.validity().is_valid_at(now_asn1) {
+        return Err(XmlDsigError::InvalidCertificate(
+            "IdP X.509 certificate is expired or not yet valid".into(),
+        ));
+    }
     let spki_der = cert.tbs_certificate.subject_pki.raw;
 
     match alg {

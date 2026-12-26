@@ -394,6 +394,26 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         Ok(())
     }
 
+    async fn increment_failed_attempts(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<u32>, DomainError> {
+        let row: Option<(i32,)> = sqlx::query_as(
+            "UPDATE auth_flow_sessions \
+             SET failed_attempts = failed_attempts + 1 \
+             WHERE tenant_id = $1 AND id = $2 \
+             RETURNING failed_attempts",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(row.map(|(count,)| u32::try_from(count.max(0)).unwrap_or(u32::MAX)))
+    }
+
     async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError> {
         let res = sqlx::query("DELETE FROM auth_flow_sessions WHERE tenant_id = $1 AND id = $2")
             .bind(tenant_id.as_uuid())

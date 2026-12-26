@@ -116,10 +116,20 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let secret_cipher = match cfg.security.effective_master_key() {
-        Some(raw_key) => SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
-            .context(
-                "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
-            )?,
+        Some(raw_key) => {
+            let mut cipher = SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
+                .context(
+                    "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
+                )?;
+            for (retired_id, retired_key) in &cfg.security.retired_master_keys {
+                cipher = cipher
+                    .with_retired_key(retired_id, retired_key)
+                    .with_context(|| {
+                        format!("invalid security.retired_master_keys entry '{retired_id}'")
+                    })?;
+            }
+            cipher
+        }
         None => {
             tracing::warn!(
                 "security.master_key (RCIAM_SECURITY__MASTER_KEY) is unset; secrets at rest in PostgreSQL are stored without envelope encryption"

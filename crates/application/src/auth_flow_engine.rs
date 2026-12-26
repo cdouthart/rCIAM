@@ -421,8 +421,13 @@ impl AuthFlowEngine {
                 metadata,
             }) => (completed, metadata),
             Err(StepExecutionError::VerificationFailed(err)) => {
-                flow_session.failed_attempts = flow_session.failed_attempts.saturating_add(1);
-                if flow_session.failed_attempts >= MAX_FLOW_FAILED_ATTEMPTS {
+                let failed_attempts = self
+                    .flow_sessions
+                    .increment_failed_attempts(tenant.id, flow_session.id)
+                    .await?
+                    .unwrap_or(MAX_FLOW_FAILED_ATTEMPTS);
+                flow_session.failed_attempts = failed_attempts;
+                if failed_attempts >= MAX_FLOW_FAILED_ATTEMPTS {
                     self.flow_sessions
                         .delete(tenant.id, flow_session.id)
                         .await?;
@@ -436,8 +441,6 @@ impl AuthFlowEngine {
                             reason_code: "max_failed_attempts_exceeded".into(),
                         },
                     ));
-                } else {
-                    self.flow_sessions.update(&flow_session).await?;
                 }
                 return Err(err);
             }

@@ -284,6 +284,10 @@ pub struct SecurityConfig {
     /// Env override: `RCIAM_SECURITY__MASTER_KEY_ID`.
     #[serde(default = "default_master_key_id")]
     pub master_key_id: String,
+    /// Optional map of retired `key_id -> raw_key` entries kept decrypt-only for
+    /// zero-downtime master-key rotation.
+    #[serde(default)]
+    pub retired_master_keys: std::collections::BTreeMap<String, String>,
     /// Optional secret used to sign self-registration form and built-in CAPTCHA tokens across replicas.
     /// Env override: `RCIAM_SECURITY__REGISTRATION_HMAC_SECRET`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
@@ -305,6 +309,7 @@ impl Default for SecurityConfig {
             dpop_nonce_secret: None,
             master_key: None,
             master_key_id: default_master_key_id(),
+            retired_master_keys: std::collections::BTreeMap::new(),
             registration_hmac_secret: None,
             allow_localhost_outbound_http: false,
         }
@@ -337,6 +342,14 @@ impl std::fmt::Debug for SecurityConfig {
                 &self.master_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("master_key_id", &self.master_key_id)
+            .field(
+                "retired_master_keys",
+                &self
+                    .retired_master_keys
+                    .keys()
+                    .map(|k| (k.as_str(), "[REDACTED]"))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
             .field(
                 "registration_hmac_secret",
                 &self.registration_hmac_secret.as_ref().map(|_| "[REDACTED]"),
@@ -886,6 +899,7 @@ max_connections = 10
                 dpop_nonce_secret: Some("supersecret_dpop".into()),
                 master_key: Some("supersecret_master_key".into()),
                 master_key_id: "k1".into(),
+                retired_master_keys: std::collections::BTreeMap::new(),
                 registration_hmac_secret: Some("supersecret_reg_hmac".into()),
                 allow_localhost_outbound_http: false,
             },

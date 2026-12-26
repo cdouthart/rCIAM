@@ -542,4 +542,4 @@ If `dpop.require_nonce = true` and no valid `DPoP-Nonce` was included, rCIAM res
 | `invalid_scope` | 400 | Requested scope is in `blocked_scopes`, missing from client's `allowed_scopes`, or exceeds `subject_token` scopes when `require_scope_downscoping = true`. |
 | `invalid_target` | 400 | RFC 8707 `resource` parameter is not permitted by `allowed_audiences` or resource policy. |
 
-All token issuance, token exchange, DCR, and admin policy changes emit structured, PII-safe audit events. See [Audit Events & SIEM Integration](file:///home/cdouthart/dev/rCIAM/docs/audit-events.md) for details.
+All token issuance, token exchange, DCR, and admin policy changes emit structured, PII-safe audit events. See [Audit Events & SIEM Integration](audit-events.md) for details.

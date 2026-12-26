@@ -1,7 +1,7 @@
 tenants:
   - slug: admin
     display_name: "rCIAM Admin Tenant"
-    issuer: "http://localhost:8080/t/amdin"
+    issuer: "http://localhost:8080/t/admin"
     enabled: true
     clients:
       - id: admin-confidential

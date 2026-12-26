@@ -304,6 +304,7 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
 
   it("enrolls TOTP inline during local-mfa-required flow and verifies TOTP on subsequent login", async () => {
     let enrolledTotpSecret;
+    let enrollStep;
 
     // Step 1: Inline TOTP enrollment via acr_values=urn:rciam:loa:2
     const enrollSession = await newIsolatedContext(browser);
@@ -331,7 +332,7 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
       enrolledTotpSecret = (await page.textContent("#totp-secret")).trim();
       assert.ok(enrolledTotpSecret.length >= 16);
 
-      const enrollStep = Math.floor(Date.now() / 1000 / 30);
+      enrollStep = Math.floor(Date.now() / 1000 / 30);
       const totpCode = generateTotp(enrolledTotpSecret, { timestampMs: enrollStep * 30_000 });
       await page.fill("#code", totpCode);
       await Promise.all([

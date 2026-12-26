@@ -5,11 +5,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rCIAM Admin Console</title>
-  <link rel="stylesheet" href="/styles.css?v=20261223" />
+  <link rel="stylesheet" href="/styles.css?v=20261225" />
 </head>
 
 <body>
-  <div id="loginGate" class="login-gate">
+  <a href="#mainContent" class="skip-link">Skip to main content</a>
+  <div id="loginGate" class="login-gate" style="display:none;">
     <div class="brand" style="justify-content:center;border:0;padding:0;margin-bottom:0.5rem;">
       <div class="brand-badge">r</div>
       <div id="loginGateTitle" class="brand-title">Global Admin Console</div>
@@ -17,7 +18,7 @@
     <p id="loginGateSubtitle" style="color:var(--muted);font-size:0.9rem;">Sign in to manage this platform and its
       identity settings.</p>
     <div id="loginError" class="login-error" style="display:none;" role="alert"></div>
-    <button id="loginGateBtn" class="btn" style="width:100%;margin-top:1rem;" onclick="startBffLogin()">Sign in to administer rCIAM</button>
+    <button id="loginGateBtn" class="btn" style="width:100%;margin-top:1rem;" data-action="start-bff-login">Sign in to administer rCIAM</button>
   </div>
 
   <div id="appShell" class="layout" style="display:none;">
@@ -27,51 +28,55 @@
         <div class="brand-title">rCIAM Admin</div>
       </div>
 
-      <div class="nav-section">Overview</div>
-      <button class="nav-item active" data-view="dashboard" onclick="switchView('dashboard')">Dashboard</button>
+      <nav aria-label="Primary">
+        <div class="nav-section">Overview</div>
+        <button type="button" class="nav-item active" data-view="dashboard" aria-current="page" data-action="switch-view">Dashboard</button>
 
-      <div class="nav-section">Identity &amp; Access</div>
-      <button class="nav-item" data-view="tenants" data-global-only="true" onclick="switchView('tenants')">Tenants</button>
-      <button class="nav-item" data-view="clients" onclick="switchView('clients')">Applications / Clients</button>
-      <button class="nav-item" data-view="dcr" onclick="switchView('dcr')">Dynamic Client Reg. (DCR)</button>
-      <button class="nav-item" data-view="cimd" onclick="switchView('cimd')">CIMD Policy</button>
-      <button class="nav-item" data-view="users" onclick="switchView('users')">Users</button>
-      <button class="nav-item" data-view="sessions" onclick="switchView('sessions')">User Sessions</button>
-      <button class="nav-item" data-view="registration" onclick="switchView('registration')">User Registration</button>
-      <button class="nav-item" data-view="groups" onclick="switchView('groups')">Groups</button>
+        <div class="nav-section">Identity &amp; Access</div>
+        <button type="button" class="nav-item" data-view="tenants" data-global-only="true" data-action="switch-view">Tenants</button>
+        <button type="button" class="nav-item" data-view="clients" data-action="switch-view">Applications / Clients</button>
+        <button type="button" class="nav-item" data-view="dcr" data-action="switch-view">Dynamic Client Reg. (DCR)</button>
+        <button type="button" class="nav-item" data-view="cimd" data-action="switch-view">CIMD Policy</button>
+        <button type="button" class="nav-item" data-view="users" data-action="switch-view">Users</button>
+        <button type="button" class="nav-item" data-view="sessions" data-action="switch-view">User Sessions</button>
+        <button type="button" class="nav-item" data-view="registration" data-action="switch-view">User Registration</button>
+        <button type="button" class="nav-item" data-view="groups" data-action="switch-view">Groups</button>
 
-      <div class="nav-section">Security &amp; Federation</div>
-      <button class="nav-item" data-view="keys" onclick="switchView('keys')">Signing Keys (JWKS)</button>
-      <button class="nav-item" data-view="idps" onclick="switchView('idps')">Identity Providers</button>
-      <button class="nav-item" data-view="auth-flows" onclick="switchView('auth-flows')">Authentication Flows</button>
+        <div class="nav-section">Security &amp; Federation</div>
+        <button type="button" class="nav-item" data-view="keys" data-action="switch-view">Signing Keys (JWKS)</button>
+        <button type="button" class="nav-item" data-view="idps" data-action="switch-view">Identity Providers</button>
+        <button type="button" class="nav-item" data-view="auth-flows" data-action="switch-view">Authentication Flows</button>
 
-      <div class="nav-section">Customization</div>
-      <button class="nav-item" data-view="branding" onclick="switchView('branding')">Branding &amp; Theme</button>
-      <button class="nav-item" data-view="policies" onclick="switchView('policies')">Tenant Settings</button>
-      <button class="nav-item" data-view="scopes" onclick="switchView('scopes')">Scope Management</button>
-      <button class="nav-item" data-view="resources" onclick="switchView('resources')">Resources (RFC 8707)</button>
-      <button class="nav-item" data-view="contracts" onclick="switchView('contracts')">Token Contracts</button>
-      <button class="nav-item" data-view="hooks" onclick="switchView('hooks')">JS Lifecycle Hooks</button>
+        <div class="nav-section">Customization</div>
+        <button type="button" class="nav-item" data-view="branding" data-action="switch-view">Branding &amp; Theme</button>
+        <button type="button" class="nav-item" data-view="policies" data-action="switch-view">Tenant Settings</button>
+        <button type="button" class="nav-item" data-view="scopes" data-action="switch-view">Scope Management</button>
+        <button type="button" class="nav-item" data-view="resources" data-action="switch-view">Resources (RFC 8707)</button>
+        <button type="button" class="nav-item" data-view="contracts" data-action="switch-view">Token Contracts</button>
+        <button type="button" class="nav-item" data-view="hooks" data-action="switch-view">JS Lifecycle Hooks</button>
 
-      <div class="nav-section" data-global-only="true">Platform</div>
-      <button class="nav-item" data-view="server-settings" data-global-only="true" onclick="switchView('server-settings')">Server Settings</button>
+        <div class="nav-section" data-global-only="true">Platform</div>
+        <button type="button" class="nav-item" data-view="server-settings" data-global-only="true" data-action="switch-view">Server Settings</button>
+      </nav>
     </aside>
+    <div id="sidebarBackdrop" class="sidebar-backdrop" data-action="close-mobile-nav"></div>
 
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
           <button id="mobileNavToggle" type="button" class="btn btn-secondary btn-sm mobile-nav-toggle"
-            aria-controls="adminSidebar" aria-expanded="false" onclick="toggleMobileNavigation()">Menu</button>
-          <span style="color:var(--muted);font-size:0.85rem;">Active Tenant:</span>
+            aria-controls="adminSidebar" aria-expanded="false" data-action="toggle-mobile-nav">Menu</button>
+          <span class="topbar-context-label">Active Tenant:</span>
           <span id="activeTenantBadge" class="badge badge-blue">dev</span>
-          <select id="tenantSwitcher" onchange="switchActiveTenant(this.value)" style="display:none;width:auto;margin-top:0;padding:0.3rem 0.6rem;font-size:0.85rem;"></select>
+          <label for="tenantSwitcher" class="sr-only">Switch active tenant</label>
+          <select id="tenantSwitcher" aria-label="Active tenant" data-action="switch-active-tenant" style="display:none;width:auto;margin-top:0;padding:0.3rem 0.6rem;font-size:0.85rem;"></select>
         </div>
         <div class="topbar-right">
-          <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank"
+          <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank" rel="noopener noreferrer"
             class="btn btn-secondary btn-sm" style="text-decoration:none;">OIDC Discovery</a>
-          <a href="/rapidoc" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none;">OpenAPI 3.1
+          <a href="/rapidoc" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm" style="text-decoration:none;">OpenAPI 3.1
             (RapiDoc)</a>
-          <button class="btn btn-secondary btn-sm" onclick="bffLogout()">Sign Out</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="bff-logout">Sign Out</button>
         </div>
       </header>
 
@@ -81,15 +86,14 @@
           <span id="errorBannerMsg"></span>
         </div>
         <div class="error-banner-actions">
-          <button id="errorBannerReauthBtn" class="btn btn-sm" style="display:none;"
-            onclick="reauthenticateBff()">Re-authenticate</button>
-          <button id="errorBannerRetryBtn" class="btn btn-secondary btn-sm" style="display:none;"
-            onclick="retryRefreshAll()">Retry</button>
-          <button class="btn btn-secondary btn-sm" onclick="dismissErrorBanner()">Dismiss</button>
+          <button id="errorBannerReauthBtn" class="btn btn-sm" style="display:none;" data-action="reauthenticate-bff">Re-authenticate</button>
+          <button id="errorBannerRetryBtn" class="btn btn-secondary btn-sm" style="display:none;" data-action="retry-refresh-all">Retry</button>
+          <button class="btn btn-secondary btn-sm" data-action="dismiss-error-banner">Dismiss</button>
         </div>
       </div>
 
-      <main class="content">
+      <main id="mainContent" class="content" tabindex="-1">
+        <h1 class="sr-only">rCIAM Admin Console</h1>
         <!-- Dashboard -->
         <section id="view-dashboard" class="view">
           <div class="view-header">
@@ -156,8 +160,8 @@
                 </div>
               </div>
               <div class="toolbar">
-                <button class="btn" onclick="saveServerSettings()">Save Server Settings</button>
-                <button class="btn btn-secondary" onclick="clearServerBaseUrl()">Clear Override</button>
+                <button class="btn" data-action="save-server-settings">Save Server Settings</button>
+                <button class="btn btn-secondary" data-action="clear-server-base-url">Clear Override</button>
               </div>
             </div>
           </div>
@@ -168,10 +172,10 @@
           <div class="view-header">
             <h2>Tenants</h2>
             <div class="toolbar">
-              <button class="btn btn-secondary" onclick="openConfigImportModal()">Import JSON/YAML</button>
-              <button class="btn btn-secondary" onclick="exportConfig('json')">Export JSON</button>
-              <button class="btn btn-secondary" onclick="exportConfig('yaml')">Export YAML</button>
-              <button class="btn" onclick="openTenantModal()">+ New Tenant</button>
+              <button class="btn btn-secondary" data-action="open-config-import-modal">Import JSON/YAML</button>
+              <button class="btn btn-secondary" data-action="export-config" data-format="json">Export JSON</button>
+              <button class="btn btn-secondary" data-action="export-config" data-format="yaml">Export YAML</button>
+              <button class="btn" data-action="open-tenant-modal">+ New Tenant</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -198,9 +202,8 @@
           <div class="view-header">
             <h2>Applications &amp; OAuth Clients</h2>
             <div class="toolbar">
-              <input id="clientSearch" class="search-input" type="text" placeholder="Filter clients..."
-                oninput="renderClients()" />
-              <button class="btn" onclick="openClientModal()">+ New Client</button>
+              <input id="clientSearch" class="search-input" type="text" placeholder="Filter clients..." data-action="render-clients" / aria-label="Search clients">
+              <button class="btn" data-action="open-client-modal">+ New Client</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -294,7 +297,7 @@
             <textarea id="polDcrSoftwareJwks" rows="3" style="font-family:monospace;"
               placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "sw-1", "x": "..."}]}'></textarea>
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="saveTenantPolicy('DCR policy updated.')">Save DCR Policy</button>
+              <button class="btn" data-action="save-dcr-policy">Save DCR Policy</button>
             </div>
           </div>
         </section>
@@ -328,6 +331,10 @@
                 <label>Allowed CIMD Scopes (space-separated, empty = all tenant scopes)</label>
                 <input id="polCimdAllowedScopes" type="text" placeholder="openid profile email" />
               </div>
+              <div>
+                <label>Blocked CIMD Scopes (space-separated)</label>
+                <input id="polCimdBlockedScopes" type="text" placeholder="rciam:admin rciam:admin:global rciam:dcr" />
+              </div>
             </div>
             <label style="margin-top:1rem;">Allowed CIMD Grant Types (empty = authorization_code, refresh_token)</label>
             <div id="polCimdGrantsGrid" class="checkbox-grid"></div>
@@ -358,7 +365,7 @@
               </div>
             </div>
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="saveTenantPolicy('CIMD policy updated.')">Save CIMD Policy</button>
+              <button class="btn" data-action="save-cimd-policy">Save CIMD Policy</button>
             </div>
           </div>
         </section>
@@ -368,10 +375,10 @@
           <div class="view-header">
             <h2>Users</h2>
             <div class="toolbar">
-              <input id="userSearch" class="search-input" type="text" placeholder="Search email or name..."
-                oninput="renderUsers()" />
-              <button class="btn btn-secondary" onclick="openBatchUserTagsModal()">Apply Tags to Selected</button>
-              <button class="btn" onclick="openUserModal()">+ Create User</button>
+              <input id="userSearch" class="search-input" type="text" aria-label="Search users" placeholder="Search email or name..."
+                data-action="render-users" />
+              <button type="button" class="btn btn-secondary" data-action="open-batch-user-tags-modal">Apply Tags to Selected</button>
+              <button type="button" class="btn" data-action="open-user-modal">+ Create User</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -391,6 +398,13 @@
               </thead>
               <tbody id="usersTable"></tbody>
             </table>
+            <div class="pagination-bar" style="margin-top:0.75rem;">
+              <span id="usersPaginationInfo" class="subtitle">Showing 0 of 0</span>
+              <div class="pagination-controls">
+                <button type="button" id="usersPrevPageBtn" class="btn btn-secondary btn-sm" data-action="users-prev-page" disabled>Previous</button>
+                <button type="button" id="usersNextPageBtn" class="btn btn-secondary btn-sm" data-action="users-next-page" disabled>Next</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -398,13 +412,13 @@
         <section id="view-user-detail" class="view" style="display:none;">
           <div class="view-header">
             <div>
-              <button class="btn btn-secondary btn-sm" onclick="switchView('users')" style="margin-bottom:0.5rem;">&larr; Back to Users</button>
+              <button class="btn btn-secondary btn-sm" data-action="switch-view" data-view="users" style="margin-bottom:0.5rem;">&larr; Back to Users</button>
               <h2 id="udTitle" style="margin:0;">User Details</h2>
               <p class="subtitle" id="udSubtitle" style="margin:0.2rem 0 0;"></p>
             </div>
             <div class="toolbar">
-              <button class="btn btn-secondary" id="udManageTagsBtn" onclick="openCurrentUserTags()">Tags</button>
-              <button class="btn" id="udEditBtn" onclick="openCurrentUserEdit()">Edit User</button>
+              <button class="btn btn-secondary" id="udManageTagsBtn" data-action="open-current-user-tags">Tags</button>
+              <button class="btn" id="udEditBtn" data-action="open-current-user-edit">Edit User</button>
             </div>
           </div>
           <div class="detail-grid">
@@ -424,12 +438,12 @@
             <div class="card">
               <div class="card-section-header">
                 <h3>Group Memberships <span id="udGroupCount" class="badge badge-slate">0</span></h3>
-                <button class="btn btn-secondary btn-sm" onclick="openCurrentUserGroups()">Manage Checklist</button>
+                <button class="btn btn-secondary btn-sm" data-action="open-current-user-groups">Manage Checklist</button>
               </div>
               <div id="udGroupChips" class="chip-list" style="margin-bottom:1rem;"></div>
               <div class="add-member-row">
                 <select id="udAddGroupSelect" aria-label="Select group to add"></select>
-                <button class="btn btn-sm" onclick="addCurrentUserToSelectedGroup()">Add to Group</button>
+                <button class="btn btn-sm" data-action="add-current-user-to-selected-group">Add to Group</button>
               </div>
             </div>
           </div>
@@ -441,20 +455,20 @@
             <h2>Active User Sessions</h2>
             <div class="toolbar">
               <input id="sessionSearch" class="search-input" type="text"
-                placeholder="Search user email or session ID..." oninput="renderSessions()" />
+                placeholder="Search user email or session ID..." data-action="render-sessions" / aria-label="Search sessions">
               <select id="sessionExtendSecs" style="width:auto;">
                 <option value="1800">Extend +30m</option>
                 <option value="3600" selected>Extend +1h</option>
                 <option value="14400">Extend +4h</option>
                 <option value="43200">Extend +12h</option>
               </select>
-              <button class="btn btn-secondary" onclick="loadSessions()">Refresh</button>
+              <button class="btn btn-secondary" data-action="load-sessions">Refresh</button>
             </div>
           </div>
           <div class="card"
             style="margin-bottom:1rem;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
             <div id="sessionPolicySummary" style="color:var(--muted);font-size:0.9rem;"></div>
-            <button class="btn btn-secondary btn-sm" onclick="switchView('policies')">Configure Session Policy</button>
+            <button class="btn btn-secondary btn-sm" data-action="switch-view" data-view="policies">Configure Session Policy</button>
           </div>
           <div class="card table-wrap">
             <table>
@@ -523,8 +537,7 @@
               <div>
                 <label for="polRegVerifTtl">Verification Token TTL</label>
                 <input id="polRegVerifTtl" type="text" data-duration-unit="s" data-duration-min="60" value="1d" placeholder="1d"
-                  title="Unicode CLDR narrow duration (e.g. 1d, 12h, 15m, 1m 30s) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 1d, 12h, 15m, 1m 30s) or raw seconds" data-action="normalize-duration-input" />
               </div>
             </div>
             <div class="grid-2">
@@ -535,8 +548,7 @@
               <div>
                 <label for="polRegRateWindow">IP Throttle Window</label>
                 <input id="polRegRateWindow" type="text" data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
-                  title="Unicode CLDR narrow duration (e.g. 5m, 1m 30s, 1h) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 5m, 1m 30s, 1h) or raw seconds" data-action="normalize-duration-input" />
               </div>
             </div>
             <div class="grid-2">
@@ -552,8 +564,7 @@
               <div>
                 <label for="polRegBotMinSecs">Min Form Submit Time</label>
                 <input id="polRegBotMinSecs" type="text" data-duration-unit="s" data-duration-min="0" value="2s" placeholder="2s"
-                  title="Unicode CLDR narrow duration (e.g. 2s, 0s, 1m) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 2s, 0s, 1m) or raw seconds" data-action="normalize-duration-input" />
               </div>
             </div>
             <div class="grid-2">
@@ -562,7 +573,7 @@
                 <input id="polRegCaptchaSiteKey" type="text" placeholder="site-key" />
               </div>
               <div>
-                <label>CAPTCHA Secret Key (external providers)</label>
+                <label for="polRegCaptchaSecretKey">CAPTCHA Secret Key (external providers)<span id="polRegCaptchaSecretKeyBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
                 <input id="polRegCaptchaSecretKey" type="password" placeholder="secret-key" />
               </div>
             </div>
@@ -594,7 +605,7 @@
             <input id="polPwForbidden" type="text" placeholder="Password123!, Welcome1!" />
 
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="saveTenantPolicy('User registration policy updated.')">Save Registration
+              <button class="btn" data-action="save-registration-policy">Save Registration
                 Policy</button>
             </div>
           </div>
@@ -604,7 +615,7 @@
         <section id="view-groups" class="view" style="display:none;">
           <div class="view-header">
             <h2>Groups</h2>
-            <button class="btn" onclick="openGroupModal()">+ New Group</button>
+            <button class="btn" data-action="open-group-modal">+ New Group</button>
           </div>
           <div class="card table-wrap">
             <table>
@@ -626,7 +637,7 @@
         <section id="view-group-detail" class="view" style="display:none;">
           <div class="view-header">
             <div>
-              <button class="btn btn-secondary btn-sm" onclick="switchView('groups')" style="margin-bottom:0.5rem;">&larr; Back to Groups</button>
+              <button class="btn btn-secondary btn-sm" data-action="switch-view" data-view="groups" style="margin-bottom:0.5rem;">&larr; Back to Groups</button>
               <h2 id="gdTitle" style="margin:0;">Group Details</h2>
               <p class="subtitle" id="gdSubtitle" style="margin:0.2rem 0 0;"></p>
             </div>
@@ -640,12 +651,11 @@
           <div class="card" style="margin-bottom:1rem;">
             <div class="card-section-header">
               <h3>Add Users to Group</h3>
-              <input id="gdUserSearch" class="search-input" type="text" placeholder="Filter available users..."
-                oninput="renderGroupDetailAvailableUsers()" />
+              <input id="gdUserSearch" class="search-input" type="text" placeholder="Filter available users..." data-action="render-group-detail-available-users" / aria-label="Filter available users">
             </div>
             <div id="gdAvailableUsers" class="checkbox-grid" style="margin-bottom:0.85rem;"></div>
             <div style="display:flex; justify-content:flex-end;">
-              <button class="btn btn-sm" onclick="addSelectedUsersToCurrentGroup()">Add Selected Users</button>
+              <button class="btn btn-sm" data-action="add-selected-users-to-current-group">Add Selected Users</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -679,8 +689,25 @@
               </p>
             </div>
             <div class="toolbar">
-              <button class="btn" onclick="generateActiveKey()">+ Generate Active Key</button>
-              <button class="btn btn-secondary" onclick="rotateActiveKey()">Rotate All Keys</button>
+              <label for="keyGenAlgorithm" class="sr-only">Key algorithm</label>
+              <select id="keyGenAlgorithm" aria-label="Key generation algorithm" style="width:auto;margin-top:0;padding:0.35rem 0.6rem;font-size:0.85rem;">
+                <option value="">Tenant default (sig)</option>
+                <optgroup label="Signing (sig)">
+                  <option value="EdDSA">EdDSA (Ed25519)</option>
+                  <option value="ES256">ES256 (ECDSA P-256)</option>
+                  <option value="RS256">RS256 (RSA 2048)</option>
+                  <option value="ML-DSA-44">ML-DSA-44 (PQ)</option>
+                  <option value="ML-DSA-65">ML-DSA-65 (PQ)</option>
+                  <option value="ML-DSA-87">ML-DSA-87 (PQ)</option>
+                </optgroup>
+                <optgroup label="Encryption (enc)">
+                  <option value="ML-KEM-512">ML-KEM-512 (PQ)</option>
+                  <option value="ML-KEM-768">ML-KEM-768 (PQ)</option>
+                  <option value="ML-KEM-1024">ML-KEM-1024 (PQ)</option>
+                </optgroup>
+              </select>
+              <button type="button" class="btn" data-action="generate-active-key">+ Generate Active Key</button>
+              <button type="button" class="btn btn-secondary" data-action="rotate-active-key">Rotate All Keys</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -689,6 +716,7 @@
                 <tr>
                   <th>Key ID (kid)</th>
                   <th>Algorithm</th>
+                  <th>Use</th>
                   <th>Status</th>
                   <th>Created At</th>
                   <th>Grace Period Until</th>
@@ -732,7 +760,7 @@
         <section id="view-idps" class="view" style="display:none;">
           <div class="view-header">
             <h2>External Identity Providers</h2>
-            <button class="btn" onclick="openIdpModal()">+ Add Identity Provider</button>
+            <button class="btn" data-action="open-idp-modal">+ Add Identity Provider</button>
           </div>
           <div class="card table-wrap">
             <table>
@@ -759,7 +787,7 @@
               <h2>Authentication Flows</h2>
               <p style="margin:0.2rem 0 0;font-size:0.86rem;color:var(--muted);">Configure stage-by-stage login, MFA, federation, and custom script journeys.</p>
             </div>
-            <button class="btn" onclick="openAuthFlowModal()">+ New Flow</button>
+            <button class="btn" data-action="open-auth-flow-modal">+ New Flow</button>
           </div>
 
           <div class="card">
@@ -770,7 +798,7 @@
                   <option value="">browser-default (Built-in Default)</option>
                 </select>
               </div>
-              <button class="btn btn-secondary" onclick="saveTenantDefaultAuthFlow()">Save Default Flow</button>
+              <button class="btn btn-secondary" data-action="save-tenant-default-auth-flow">Save Default Flow</button>
             </div>
             <p style="margin:0.5rem 0 0;font-size:0.8rem;color:var(--muted);">
               Resolution order: <code>acr_values</code> query parameter → Client override → Tenant default → <code>browser-default</code>.
@@ -789,8 +817,8 @@
               <p style="color:var(--muted);font-size:0.86rem;margin:0.2rem 0 0;">Customize the tenant sign-in experience, brand identity, color tokens, and layout.</p>
             </div>
             <div class="toolbar">
-              <button type="button" class="btn btn-secondary" onclick="resetBrandingToDefaults()">Reset to Defaults</button>
-              <button type="button" class="btn" onclick="saveBrandingSettings()">Save Branding &amp; Theme</button>
+              <button type="button" class="btn btn-secondary" data-action="reset-branding-to-defaults">Reset to Defaults</button>
+              <button type="button" class="btn" data-action="save-branding-policy">Save Branding &amp; Theme</button>
             </div>
           </div>
 
@@ -804,41 +832,41 @@
                 <div class="row-2">
                   <div>
                     <label for="brandDisplayName">Display Name</label>
-                    <input id="brandDisplayName" type="text" placeholder="e.g. Acme Identity" oninput="updateBrandingPreview()" />
+                    <input id="brandDisplayName" type="text" placeholder="e.g. Acme Identity" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandTagline">Tagline</label>
-                    <input id="brandTagline" type="text" placeholder="e.g. Secure access to your workspace" oninput="updateBrandingPreview()" />
+                    <input id="brandTagline" type="text" placeholder="e.g. Secure access to your workspace" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandLogoUrl">Logo URL</label>
-                    <input id="brandLogoUrl" type="text" placeholder="https://cdn.example.com/logo.svg or /logo.png" oninput="updateBrandingPreview()" />
+                    <input id="brandLogoUrl" type="text" placeholder="https://cdn.example.com/logo.svg or /logo.png" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandLogoAlt">Logo Alt Text</label>
-                    <input id="brandLogoAlt" type="text" placeholder="e.g. Acme Corp logo" oninput="updateBrandingPreview()" />
+                    <input id="brandLogoAlt" type="text" placeholder="e.g. Acme Corp logo" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandFaviconUrl">Favicon URL</label>
-                    <input id="brandFaviconUrl" type="text" placeholder="https://cdn.example.com/favicon.ico" oninput="updateBrandingPreview()" />
+                    <input id="brandFaviconUrl" type="text" placeholder="https://cdn.example.com/favicon.ico" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandFooterText">Footer Text</label>
-                    <input id="brandFooterText" type="text" placeholder="e.g. © 2026 Acme Corp" oninput="updateBrandingPreview()" />
+                    <input id="brandFooterText" type="text" placeholder="e.g. © 2026 Acme Corp" data-action="update-branding-preview" />
                   </div>
                 </div>
                 <div class="row-3" style="margin-top:0.25rem;">
                   <div>
                     <label for="brandSupportUrl">Support URL</label>
-                    <input id="brandSupportUrl" type="text" placeholder="https://support.example.com" oninput="updateBrandingPreview()" />
+                    <input id="brandSupportUrl" type="text" placeholder="https://support.example.com" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandPrivacyUrl">Privacy Policy URL</label>
-                    <input id="brandPrivacyUrl" type="text" placeholder="https://example.com/privacy" oninput="updateBrandingPreview()" />
+                    <input id="brandPrivacyUrl" type="text" placeholder="https://example.com/privacy" data-action="update-branding-preview" />
                   </div>
                   <div>
                     <label for="brandTermsUrl">Terms of Service URL</label>
-                    <input id="brandTermsUrl" type="text" placeholder="https://example.com/terms" oninput="updateBrandingPreview()" />
+                    <input id="brandTermsUrl" type="text" placeholder="https://example.com/terms" data-action="update-branding-preview" />
                   </div>
                 </div>
               </div>
@@ -849,7 +877,7 @@
                 <div class="row-2">
                   <div>
                     <label for="brandPreset">Theme Preset</label>
-                    <select id="brandPreset" onchange="onBrandingThemeOptionChange()">
+                    <select id="brandPreset" data-action="on-branding-theme-option-change">
                       <option value="modern">Modern</option>
                       <option value="minimal">Minimal</option>
                       <option value="corporate">Corporate</option>
@@ -857,7 +885,7 @@
                   </div>
                   <div>
                     <label for="brandColorMode">Color Mode</label>
-                    <select id="brandColorMode" onchange="onBrandingThemeOptionChange()">
+                    <select id="brandColorMode" data-action="on-branding-theme-option-change">
                       <option value="auto">Auto (System Preference)</option>
                       <option value="light">Light</option>
                       <option value="dark">Dark</option>
@@ -865,14 +893,14 @@
                   </div>
                   <div>
                     <label for="brandLayout">Auth Layout</label>
-                    <select id="brandLayout" onchange="updateBrandingPreview()">
+                    <select id="brandLayout" data-action="update-branding-preview">
                       <option value="centered">Centered Card</option>
                       <option value="split_screen">Split Screen</option>
                     </select>
                   </div>
                   <div>
                     <label for="brandBorderRadius">Border Radius</label>
-                    <select id="brandBorderRadius" onchange="updateBrandingPreview()">
+                    <select id="brandBorderRadius" data-action="update-branding-preview">
                       <option value="sharp">Sharp</option>
                       <option value="rounded">Rounded</option>
                       <option value="pill">Pill</option>
@@ -880,7 +908,7 @@
                   </div>
                   <div>
                     <label for="brandFontFamily">Font Family</label>
-                    <select id="brandFontFamily" onchange="updateBrandingPreview()">
+                    <select id="brandFontFamily" data-action="update-branding-preview">
                       <option value="system">System UI</option>
                       <option value="sans">Sans-Serif</option>
                       <option value="serif">Serif</option>
@@ -896,56 +924,56 @@
                     <h3 style="margin:0 0 0.25rem;">Color Tokens</h3>
                     <p style="color:var(--muted);font-size:0.84rem;margin:0;">Override individual palette tokens with CSS hex colors (<code>#RGB</code>, <code>#RRGGBB</code>, or <code>#RRGGBBAA</code>), or reset to the preset default.</p>
                   </div>
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="clearAllBrandColors()">Clear All Overrides</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="clear-all-brand-colors">Clear All Overrides</button>
                 </div>
 
                 <div class="color-tokens-grid">
                   <div class="color-token-field">
                     <label for="brandPrimaryColorHex">Primary Color</label>
                     <div class="color-input-group">
-                      <input id="brandPrimaryColorPicker" type="color" aria-label="Primary color picker" oninput="syncColorFromPicker('PrimaryColor')" />
-                      <input id="brandPrimaryColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('PrimaryColor')" />
-                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('PrimaryColor')">Reset</button>
+                      <input id="brandPrimaryColorPicker" type="color" aria-label="Primary color picker" data-action="sync-color-from-picker" data-suffix="PrimaryColor" />
+                      <input id="brandPrimaryColorHex" type="text" placeholder="Preset default" maxlength="9" data-action="sync-color-from-hex" data-suffix="PrimaryColor" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-action="reset-brand-color" data-suffix="PrimaryColor">Reset</button>
                     </div>
                   </div>
                   <div class="color-token-field">
                     <label for="brandAccentColorHex">Accent Color</label>
                     <div class="color-input-group">
-                      <input id="brandAccentColorPicker" type="color" aria-label="Accent color picker" oninput="syncColorFromPicker('AccentColor')" />
-                      <input id="brandAccentColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('AccentColor')" />
-                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('AccentColor')">Reset</button>
+                      <input id="brandAccentColorPicker" type="color" aria-label="Accent color picker" data-action="sync-color-from-picker" data-suffix="AccentColor" />
+                      <input id="brandAccentColorHex" type="text" placeholder="Preset default" maxlength="9" data-action="sync-color-from-hex" data-suffix="AccentColor" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-action="reset-brand-color" data-suffix="AccentColor">Reset</button>
                     </div>
                   </div>
                   <div class="color-token-field">
                     <label for="brandBackgroundColorHex">Background Color</label>
                     <div class="color-input-group">
-                      <input id="brandBackgroundColorPicker" type="color" aria-label="Background color picker" oninput="syncColorFromPicker('BackgroundColor')" />
-                      <input id="brandBackgroundColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('BackgroundColor')" />
-                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('BackgroundColor')">Reset</button>
+                      <input id="brandBackgroundColorPicker" type="color" aria-label="Background color picker" data-action="sync-color-from-picker" data-suffix="BackgroundColor" />
+                      <input id="brandBackgroundColorHex" type="text" placeholder="Preset default" maxlength="9" data-action="sync-color-from-hex" data-suffix="BackgroundColor" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-action="reset-brand-color" data-suffix="BackgroundColor">Reset</button>
                     </div>
                   </div>
                   <div class="color-token-field">
                     <label for="brandSurfaceColorHex">Surface Color</label>
                     <div class="color-input-group">
-                      <input id="brandSurfaceColorPicker" type="color" aria-label="Surface color picker" oninput="syncColorFromPicker('SurfaceColor')" />
-                      <input id="brandSurfaceColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('SurfaceColor')" />
-                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('SurfaceColor')">Reset</button>
+                      <input id="brandSurfaceColorPicker" type="color" aria-label="Surface color picker" data-action="sync-color-from-picker" data-suffix="SurfaceColor" />
+                      <input id="brandSurfaceColorHex" type="text" placeholder="Preset default" maxlength="9" data-action="sync-color-from-hex" data-suffix="SurfaceColor" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-action="reset-brand-color" data-suffix="SurfaceColor">Reset</button>
                     </div>
                   </div>
                   <div class="color-token-field">
                     <label for="brandTextColorHex">Text Color</label>
                     <div class="color-input-group">
-                      <input id="brandTextColorPicker" type="color" aria-label="Text color picker" oninput="syncColorFromPicker('TextColor')" />
-                      <input id="brandTextColorHex" type="text" placeholder="Preset default" maxlength="9" oninput="syncColorFromHex('TextColor')" />
-                      <button type="button" class="btn btn-secondary btn-sm" onclick="resetBrandColor('TextColor')">Reset</button>
+                      <input id="brandTextColorPicker" type="color" aria-label="Text color picker" data-action="sync-color-from-picker" data-suffix="TextColor" />
+                      <input id="brandTextColorHex" type="text" placeholder="Preset default" maxlength="9" data-action="sync-color-from-hex" data-suffix="TextColor" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-action="reset-brand-color" data-suffix="TextColor">Reset</button>
                     </div>
                   </div>
                 </div>
               </div>
 
               <div style="display:flex;justify-content:flex-end;gap:0.65rem;margin-bottom:1.25rem;">
-                <button type="button" class="btn btn-secondary" onclick="resetBrandingToDefaults()">Reset to Defaults</button>
-                <button type="button" class="btn" onclick="saveBrandingSettings()">Save Branding &amp; Theme</button>
+                <button type="button" class="btn btn-secondary" data-action="reset-branding-to-defaults">Reset to Defaults</button>
+                <button type="button" class="btn" data-action="save-branding-policy">Save Branding &amp; Theme</button>
               </div>
             </div>
 
@@ -957,8 +985,8 @@
                     <div id="brandingPreviewMeta" style="font-size:0.78rem;color:var(--muted);margin-top:0.15rem;">modern · auto · centered</div>
                   </div>
                   <div id="brandingPreviewModeToggle" class="preview-mode-toggle" title="Simulate light or dark system preference when Color Mode is Auto">
-                    <button type="button" class="preview-mode-btn active" data-mode="light" onclick="setBrandingPreviewSimMode('light')">Light</button>
-                    <button type="button" class="preview-mode-btn" data-mode="dark" onclick="setBrandingPreviewSimMode('dark')">Dark</button>
+                    <button type="button" class="preview-mode-btn active" data-mode="light" data-action="set-branding-preview-sim-mode" data-mode="light">Light</button>
+                    <button type="button" class="preview-mode-btn" data-mode="dark" data-action="set-branding-preview-sim-mode" data-mode="dark">Dark</button>
                   </div>
                 </div>
                 <div id="brandingPreviewStage" class="branding-preview-stage"></div>
@@ -979,38 +1007,32 @@
               <div>
                 <label for="polAccessTtl">Access Token TTL</label>
                 <input id="polAccessTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="15m"
-                  title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label for="polIdTtl">ID Token TTL</label>
                 <input id="polIdTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="15m"
-                  title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label for="polRefreshTtl">Refresh Token TTL</label>
                 <input id="polRefreshTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="30d"
-                  title="Unicode CLDR narrow duration (e.g. 30d, 7d, 12h) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 30d, 7d, 12h) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label for="polKeyGrace">Deactivated Key JWKS Grace</label>
                 <input id="polKeyGrace" type="text" data-duration-unit="s" data-duration-min="0" placeholder="1d"
-                  title="Unicode CLDR narrow duration (e.g. 1d, 12h, 0s) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 1d, 12h, 0s) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label for="polSessionMaxTtl">Session Max TTL</label>
                 <input id="polSessionMaxTtl" type="text" data-duration-unit="s" data-duration-min="60" value="12h" placeholder="12h"
-                  title="Unicode CLDR narrow duration (e.g. 12h, 1d, 30m) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 12h, 1d, 30m) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label for="polSessionInactivity">Session Inactivity Timeout (optional)</label>
                 <input id="polSessionInactivity" type="text" data-duration-unit="s" data-duration-min="1" placeholder="Disabled (e.g. 30m)"
-                  title="Unicode CLDR narrow duration (e.g. 30m, 1h) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 30m, 1h) or raw seconds" data-action="normalize-duration-input" />
               </div>
             </div>
             <label class="checkbox-item" style="margin-top:1rem;">
@@ -1047,8 +1069,7 @@
               <div>
                 <label for="polTeMaxTtl">Max Exchanged Token TTL</label>
                 <input id="polTeMaxTtl" type="text" data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
-                  title="Unicode CLDR narrow duration (e.g. 5m, 10m, 1m 30s) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 5m, 10m, 1m 30s) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div>
                 <label>Blocked Scopes (space-separated)</label>
@@ -1058,6 +1079,38 @@
               <div>
                 <label>Allowed Target Audiences (comma-separated, empty = any)</label>
                 <input id="polTeAllowedAudiences" type="text" placeholder="https://api.internal" />
+              </div>
+            </div>
+
+            <hr style="border:none;border-top:1px solid var(--border);margin:1.5rem 0;" />
+            <h3 style="margin:0 0 0.35rem;">Default Cryptographic Algorithms &amp; Token Contract</h3>
+            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Defaults used when generating keys or issuing tokens without a resource/client override.</p>
+            <div class="form-grid" style="margin-bottom:0.5rem;">
+              <div class="field">
+                <label for="polDefaultSigningAlg">Default Signing Algorithm</label>
+                <select id="polDefaultSigningAlg">
+                  <option value="EdDSA">EdDSA (Ed25519)</option>
+                  <option value="ES256">ES256 (ECDSA P-256)</option>
+                  <option value="RS256">RS256 (RSA 2048)</option>
+                  <option value="ML-DSA-44">ML-DSA-44 (PQ)</option>
+                  <option value="ML-DSA-65">ML-DSA-65 (PQ)</option>
+                  <option value="ML-DSA-87">ML-DSA-87 (PQ)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="polDefaultEncryptionAlg">Default Encryption Algorithm (optional)</label>
+                <select id="polDefaultEncryptionAlg">
+                  <option value="">None (signing only)</option>
+                  <option value="ML-KEM-512">ML-KEM-512 (PQ)</option>
+                  <option value="ML-KEM-768">ML-KEM-768 (PQ)</option>
+                  <option value="ML-KEM-1024">ML-KEM-1024 (PQ)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="polDefaultTokenContract">Default Token Contract</label>
+                <select id="polDefaultTokenContract">
+                  <option value="">None (built-in claims)</option>
+                </select>
               </div>
             </div>
 
@@ -1077,11 +1130,12 @@
                 <label for="polDpopMaxAge">Proof Max Age</label>
                 <input id="polDpopMaxAge" type="text" data-duration-unit="s" data-duration-min="5" value="1m" placeholder="1m"
                   title="Unicode CLDR narrow duration (e.g. 1m, 30s, 2m) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  data-action="clear-duration-input-error" />
               </div>
               <div>
-                <label>Allowed DPoP Algorithms (space-separated)</label>
-                <input id="polDpopAlgs" type="text" value="ES256 ES384 EdDSA RS256" />
+                <label for="polDpopAlgs">Allowed DPoP Algorithms (space-separated)</label>
+                <input id="polDpopAlgs" type="text" value="ES256 ES384 EdDSA RS256" data-action="sync-dpop-alg-checkboxes" />
+                <div id="polDpopAlgsGrid" class="checkbox-grid" style="margin-top:0.5rem;"></div>
               </div>
             </div>
 
@@ -1098,8 +1152,7 @@
               <div>
                 <label for="polParTtl">Request URI TTL</label>
                 <input id="polParTtl" type="text" data-duration-unit="s" data-duration-min="10" value="1m 30s" placeholder="1m 30s"
-                  title="Unicode CLDR narrow duration (e.g. 1m 30s, 90s, 2m) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 1m 30s, 90s, 2m) or raw seconds" data-action="normalize-duration-input" />
               </div>
               <div></div>
             </div>
@@ -1124,8 +1177,7 @@
               <div>
                 <label for="polSecRotGrace">Previous Secret Grace Period (max 7d)</label>
                 <input id="polSecRotGrace" type="text" data-duration-unit="s" data-duration-min="0" data-duration-max="604800" value="1d" placeholder="1d"
-                  title="Unicode CLDR narrow duration (e.g. 0s, 12h, 1d, 7d) or raw seconds"
-                  onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                  title="Unicode CLDR narrow duration (e.g. 0s, 12h, 1d, 7d) or raw seconds" data-action="normalize-duration-input" />
               </div>
             </div>
             <div class="row-2" style="margin-top:0.75rem;">
@@ -1135,14 +1187,14 @@
               </div>
               <div>
                 <label for="polSecRotWebhookUrl">Fallback Webhook URL (optional, <code>https://</code>)</label>
-                <input id="polSecRotWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" oninput="clearDurationInputError(this)" />
+                <input id="polSecRotWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" data-action="clear-duration-input-error" />
               </div>
             </div>
             <div style="margin-top:0.75rem;">
               <label for="polSecRotWebhookSecret">Fallback Webhook Signing Secret (HMAC-SHA256, optional)<span id="polSecRotWebhookSecretBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
-              <input id="polSecRotWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" oninput="syncWebhookSecretClearState('polSecRotWebhookSecret', 'polSecRotClearSecret', 'secret')" />
+              <input id="polSecRotWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" data-action="sync-webhook-secret-clear" data-secret-id="polSecRotWebhookSecret" data-clear-id="polSecRotClearSecret" data-source="secret" />
               <label id="polSecRotClearSecretWrap" class="checkbox-item" style="display:none;margin-top:0.4rem;">
-                <input id="polSecRotClearSecret" type="checkbox" onchange="syncWebhookSecretClearState('polSecRotWebhookSecret', 'polSecRotClearSecret', 'clear')" /> Clear stored fallback signing secret
+                <input id="polSecRotClearSecret" type="checkbox" data-action="sync-webhook-secret-clear" data-secret-id="polSecRotWebhookSecret" data-clear-id="polSecRotClearSecret" data-source="clear" /> Clear stored fallback signing secret
               </label>
             </div>
 
@@ -1153,12 +1205,11 @@
             </p>
             <label for="polTenantAttrs">Tenant Attributes (JSON)</label>
             <textarea id="polTenantAttrs" rows="4" style="font-family:monospace;"
-              placeholder='{"customerId": "cust-123"}' aria-describedby="polTenantAttrsError"
-              oninput="clearTenantAttributesError('polTenantAttrs','polTenantAttrsError')"></textarea>
+              placeholder='{"customerId": "cust-123"}' aria-describedby="polTenantAttrsError" data-action="clear-tenant-attributes-error" data-field-id="polTenantAttrs" data-error-id="polTenantAttrsError"></textarea>
             <div id="polTenantAttrsError" class="field-error" role="alert" style="display:none;"></div>
 
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="openTokenPolicyReview()">Save Tenant Settings</button>
+              <button class="btn" data-action="open-token-policy-review">Save Tenant Settings</button>
             </div>
           </div>
         </section>
@@ -1186,12 +1237,12 @@
                 <tbody id="globalScopesTable"></tbody>
               </table>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 2fr auto;gap:0.65rem;align-items:end;margin-top:1rem;">
+            <div id="addGlobalScopeControls" style="display:grid;grid-template-columns:1fr 2fr auto;gap:0.65rem;align-items:end;margin-top:1rem;">
               <div><label style="margin-top:0;">Global Custom Scope Name</label><input id="newGlobalScopeName"
                   type="text" placeholder="read:billing" /></div>
               <div><label style="margin-top:0;">Description</label><input id="newGlobalScopeDesc" type="text"
                   placeholder="Read billing data across tenants" /></div>
-              <button class="btn" onclick="addGlobalScope()">+ Add Global Scope</button>
+              <button class="btn" data-action="add-global-scope">+ Add Global Scope</button>
             </div>
           </div>
 
@@ -1217,7 +1268,7 @@
                   placeholder="read:orders" /></div>
               <div><label style="margin-top:0;">Description</label><input id="newScopeDesc" type="text"
                   placeholder="Read customer orders" /></div>
-              <button class="btn" onclick="addCustomScope()">+ Add Tenant Scope</button>
+              <button class="btn" data-action="add-custom-scope">+ Add Tenant Scope</button>
             </div>
           </div>
         </section>
@@ -1237,7 +1288,7 @@
                   <code>client_credentials</code> JWTs for REST webhooks and <code>rciam.api.*</code> JS helpers.
                 </p>
               </div>
-              <button class="btn btn-sm" onclick="openApiModal()">+ Add API Connection</button>
+              <button class="btn btn-sm" data-action="open-api-modal">+ Add API Connection</button>
             </div>
             <div class="table-wrap">
               <table>
@@ -1256,15 +1307,16 @@
           </div>
 
           <div class="card">
-            <div class="tabs">
-              <button class="tab-btn active" data-stage="pre_auth"
-                onclick="selectHookStage('pre_auth')">pre_auth</button>
-              <button class="tab-btn" data-stage="post_auth" onclick="selectHookStage('post_auth')">post_auth</button>
-              <button class="tab-btn" data-stage="pre_token_issue"
-                onclick="selectHookStage('pre_token_issue')">pre_token_issue</button>
+            <div class="tabs" role="tablist" aria-label="Hook lifecycle stages">
+              <button type="button" id="tab-pre_auth" class="tab-btn active" role="tab" aria-selected="true" aria-controls="hookEditorPanel" data-stage="pre_auth"
+                data-action="select-hook-stage">pre_auth</button>
+              <button type="button" id="tab-post_auth" class="tab-btn" role="tab" aria-selected="false" aria-controls="hookEditorPanel" data-stage="post_auth"
+                data-action="select-hook-stage">post_auth</button>
+              <button type="button" id="tab-pre_token_issue" class="tab-btn" role="tab" aria-selected="false" aria-controls="hookEditorPanel" data-stage="pre_token_issue"
+                data-action="select-hook-stage">pre_token_issue</button>
             </div>
 
-            <div
+            <div id="hookEditorPanel" role="tabpanel" aria-labelledby="tab-pre_auth"
               style="border:1px solid var(--border);border-radius:8px;padding:0.9rem;margin-bottom:1rem;background:var(--bg);">
               <h4 style="margin:0 0 0.5rem;">Optional External REST Webhook (runs before JS hook)</h4>
               <div class="form-grid">
@@ -1280,8 +1332,7 @@
                 <div class="field">
                   <label for="restHookTimeout">Timeout</label>
                   <input id="restHookTimeout" type="text" data-duration-unit="ms" data-duration-min="1" placeholder="5s"
-                    title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms"
-                    onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+                    title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms" data-action="normalize-duration-input" />
                 </div>
                 <div class="field" style="display:flex;align-items:flex-end;">
                   <label class="checkbox-item" style="margin:0;">
@@ -1303,8 +1354,8 @@
             <textarea id="hookEditor" rows="14" style="font-family:monospace;"
               placeholder="Click 'Insert Starter Template' below for example hook scaffolding, data available on ctx, and response helpers."></textarea>
             <div style="margin-top:1rem;display:flex;gap:0.75rem;flex-wrap:wrap;">
-              <button class="btn" onclick="saveHooks()">Save All Hooks</button>
-              <button class="btn btn-secondary" type="button" onclick="insertHookTemplate()">Insert Starter
+              <button class="btn" data-action="save-hooks">Save All Hooks</button>
+              <button class="btn btn-secondary" type="button" data-action="insert-hook-template">Insert Starter
                 Template</button>
             </div>
           </div>
@@ -1315,7 +1366,7 @@
           <div class="view-header">
             <h2>Tenant Resources (RFC 8707)</h2>
             <div class="toolbar">
-              <button class="btn" onclick="openResourceModal()">+ New Resource</button>
+              <button class="btn" data-action="open-resource-modal">+ New Resource</button>
             </div>
           </div>
           <div class="card table-wrap">
@@ -1353,7 +1404,7 @@
               </div>
             </div>
             <div style="margin-top:1.25rem;">
-              <button class="btn" onclick="saveTenantPolicy('Tenant resource policy updated.')">Save Resource
+              <button class="btn" data-action="save-resource-policy">Save Resource
                 Policy</button>
             </div>
           </div>
@@ -1364,8 +1415,8 @@
           <div class="view-header">
             <h2>Token Contracts (Native Path + CEL)</h2>
             <div class="toolbar">
-              <button class="btn btn-secondary" data-global-only="true" onclick="openContractModal(null, true)">+ New Global Contract</button>
-              <button class="btn" onclick="openContractModal(null, false)">+ New Tenant Contract</button>
+              <button class="btn btn-secondary" data-global-only="true" data-action="open-contract-modal" data-global="true">+ New Global Contract</button>
+              <button class="btn" data-action="open-contract-modal" data-global="false">+ New Tenant Contract</button>
             </div>
           </div>
 
@@ -1424,17 +1475,35 @@
     <div class="modal" role="document">
       <div class="modal-header">
         <h3 id="keyRotationModalTitle">Rotate Signing Keys</h3>
-        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close signing key confirmation"
-          onclick="closeModal('keyRotationModal')">X</button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close signing key confirmation" data-action="close-modal" data-modal="keyRotationModal">X</button>
       </div>
 
       <p id="keyRotationTenant" style="margin-top:0;"></p>
       <p>This will deactivate the tenant's active signing keys and generate a new signing key using the tenant's
         configured algorithm.</p>
       <p id="keyRotationGrace">Existing keys remain in the tenant JWKS for the configured grace period.</p>
+      <div class="field" style="margin-top:0.75rem;">
+        <label for="keyRotateAlgorithm">Algorithm (optional)</label>
+        <select id="keyRotateAlgorithm">
+          <option value="">Tenant default (sig)</option>
+          <optgroup label="Signing (sig)">
+            <option value="EdDSA">EdDSA (Ed25519)</option>
+            <option value="ES256">ES256 (ECDSA P-256)</option>
+            <option value="RS256">RS256 (RSA 2048)</option>
+            <option value="ML-DSA-44">ML-DSA-44 (PQ)</option>
+            <option value="ML-DSA-65">ML-DSA-65 (PQ)</option>
+            <option value="ML-DSA-87">ML-DSA-87 (PQ)</option>
+          </optgroup>
+          <optgroup label="Encryption (enc)">
+            <option value="ML-KEM-512">ML-KEM-512 (PQ)</option>
+            <option value="ML-KEM-768">ML-KEM-768 (PQ)</option>
+            <option value="ML-KEM-1024">ML-KEM-1024 (PQ)</option>
+          </optgroup>
+        </select>
+      </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('keyRotationModal')">Cancel</button>
-        <button type="button" id="confirmKeyRotationBtn" class="btn" onclick="confirmKeyRotation()">Rotate Signing Keys</button>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="keyRotationModal">Cancel</button>
+        <button type="button" id="confirmKeyRotationBtn" class="btn" data-action="confirm-key-rotation">Rotate Signing Keys</button>
       </div>
     </div>
   </div>
@@ -1444,15 +1513,13 @@
       <div class="modal" role="document">
         <div class="modal-header">
           <h3 id="tokenPolicyReviewTitle">Review Tenant Settings Changes</h3>
-          <button type="button" class="btn btn-secondary btn-sm" aria-label="Close tenant settings review"
-            onclick="closeModal('tokenPolicyReviewModal')">X</button>
+          <button type="button" class="btn btn-secondary btn-sm" aria-label="Close tenant settings review" data-action="close-modal" data-modal="tokenPolicyReviewModal">X</button>
         </div>
         <p style="margin-top:0;color:var(--muted);">Confirm the effects of the settings you changed.</p>
         <div id="tokenPolicyReviewSummary"></div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" onclick="closeModal('tokenPolicyReviewModal')">Cancel</button>
-          <button type="button" id="confirmTokenPolicyBtn" class="btn"
-            onclick="confirmTenantPolicyReview()">Apply Changes</button>
+          <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="tokenPolicyReviewModal">Cancel</button>
+          <button type="button" id="confirmTokenPolicyBtn" class="btn" data-action="confirm-tenant-policy-review">Apply Changes</button>
         </div>
       </div>
   </div>
@@ -1461,22 +1528,20 @@
   <div id="tenantModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-header">
-        <h3 id="tenantModalTitle">Create / Update Tenant</h3><button class="btn btn-secondary btn-sm"
-          onclick="closeModal('tenantModal')">✕</button>
+        <h3 id="tenantModalTitle">Create / Update Tenant</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="tenantModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <label>Slug</label><input id="tSlug" type="text" placeholder="acme-corp" />
       <label>Display Name</label><input id="tName" type="text" placeholder="Acme Corp" />
       <label>Issuer URL</label><input id="tIssuer" type="text" placeholder="http://localhost:8080/t/acme-corp" />
       <label for="tAttributes">Tenant Attributes (JSON)</label>
       <textarea id="tAttributes" rows="3" style="font-family:monospace;"
-        placeholder='{"customerId": "cust-123"}' aria-describedby="tAttributesError"
-        oninput="clearTenantAttributesError('tAttributes','tAttributesError')"></textarea>
+        placeholder='{"customerId": "cust-123"}' aria-describedby="tAttributesError" data-action="clear-tenant-attributes-error" data-field-id="tAttributes" data-error-id="tAttributesError"></textarea>
       <div id="tAttributesError" class="field-error" role="alert" style="display:none;"></div>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="tEnabled" type="checkbox" checked /> Tenant
         Enabled</label>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('tenantModal')">Cancel</button>
-        <button class="btn" onclick="submitTenant()">Save Tenant</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="tenantModal">Cancel</button>
+        <button class="btn" data-action="submit-tenant">Save Tenant</button>
       </div>
     </div>
   </div>
@@ -1485,8 +1550,7 @@
   <div id="configImportModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-header">
-        <h3>Bulk Configuration Import (JSON / YAML)</h3><button class="btn btn-secondary btn-sm"
-          onclick="closeModal('configImportModal')">✕</button>
+        <h3>Bulk Configuration Import (JSON / YAML)</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="configImportModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Requires <code>rciam:admin:global</code>. Imports
         global scopes, tenants, settings, groups, clients, users, and identity providers.</p>
@@ -1501,7 +1565,7 @@
         </div>
         <div>
           <label>Load from File (.yaml, .yml, .json)</label>
-          <input id="impFile" type="file" accept=".yaml,.yml,.json" onchange="loadConfigImportFile(event)" />
+          <input id="impFile" type="file" accept=".yaml,.yml,.json" data-action="load-config-import-file" />
         </div>
       </div>
       <label class="checkbox-item" style="margin-top:0.75rem;"><input id="impOverwrite" type="checkbox" /> Overwrite
@@ -1510,8 +1574,8 @@
       <textarea id="impPayload" rows="10" style="font-family:monospace;"
         placeholder="tenants:&#10;  - slug: acme&#10;    display_name: Acme Corp&#10;    issuer: http://localhost:8080/t/acme"></textarea>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('configImportModal')">Cancel</button>
-        <button class="btn" onclick="submitConfigImport()">Import Configuration</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="configImportModal">Cancel</button>
+        <button class="btn" data-action="submit-config-import">Import Configuration</button>
       </div>
     </div>
   </div>
@@ -1520,8 +1584,7 @@
   <div id="resourceModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-header">
-        <h3 id="resourceModalTitle">Create / Update Tenant Resource</h3><button class="btn btn-secondary btn-sm"
-          onclick="closeModal('resourceModal')">✕</button>
+        <h3 id="resourceModalTitle">Create / Update Tenant Resource</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="resourceModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <input id="rId" type="hidden" />
       <label>Resource Identifier (RFC 8707 URI without fragment, or opaque ID)</label>
@@ -1536,8 +1599,7 @@
         <div>
           <label for="rTokenTtl">Token TTL Override (optional)</label>
           <input id="rTokenTtl" type="text" data-duration-unit="s" data-duration-min="1" placeholder="Inherit tenant (e.g. 15m)"
-            title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds"
-            onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+            title="Unicode CLDR narrow duration (e.g. 15m, 1h, 1m 30s) or raw seconds" data-action="normalize-duration-input" />
         </div>
         <div>
           <label>Token Contract (optional)</label>
@@ -1549,8 +1611,8 @@
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="rEnabled" type="checkbox" checked /> Resource
         Enabled</label>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('resourceModal')">Cancel</button>
-        <button class="btn" onclick="saveResource()">Save Resource</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="resourceModal">Cancel</button>
+        <button class="btn" data-action="save-resource">Save Resource</button>
       </div>
     </div>
   </div>
@@ -1559,8 +1621,7 @@
   <div id="clientModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-header">
-        <h3 id="clientModalTitle">Register / Update OAuth Client</h3><button class="btn btn-secondary btn-sm"
-          onclick="closeModal('clientModal')">✕</button>
+        <h3 id="clientModalTitle">Register / Update OAuth Client</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="clientModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <label>Client ID</label><input id="cId" type="text" placeholder="my-web-app" />
       <label>Client Name</label><input id="cName" type="text" placeholder="My Web App" />
@@ -1572,7 +1633,7 @@
         <option value="confidential">confidential</option>
       </select>
       <label>Auth Method</label>
-      <select id="cAuth" onchange="updateClientAuthFields()">
+      <select id="cAuth" data-action="update-client-auth-fields">
         <option value="none">none (public)</option>
         <option value="client_secret_basic">client_secret_basic</option>
         <option value="client_secret_post">client_secret_post</option>
@@ -1616,7 +1677,7 @@
         <label>Registered Client Public Keys</label>
         <div id="cJwksList" style="display:flex;flex-direction:column;gap:0.4rem;margin-top:0.35rem;"></div>
         <label>Registered JWKS (JSON)</label>
-        <textarea id="cJwks" rows="4" style="font-family:monospace;" oninput="renderClientJwksList()"
+        <textarea id="cJwks" rows="4" style="font-family:monospace;" data-action="render-client-jwks-list"
           placeholder='{"keys": [{"kty": "OKP", "crv": "Ed25519", "kid": "key-1", "x": "..."}]}'></textarea>
 
         <div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
@@ -1637,10 +1698,7 @@
             </div>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.25rem;"
-            onclick="generateClientKeypair()">Generate Keypair</button>
-          <div id="cKeyGenError"
-            style="display:none;margin-top:0.5rem;padding:0.55rem 0.7rem;border:1px solid var(--red);border-radius:6px;background:rgba(239, 68, 68, 0.12);color:#fca5a5;font-size:0.82rem;">
-          </div>
+            data-action="generate-client-keypair">Generate Keypair</button>
 
           <div id="cGeneratedKeyBox"
             style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--amber);border-radius:8px;background:rgba(245, 158, 11, 0.08);">
@@ -1655,11 +1713,10 @@
             </p>
             <textarea id="cGeneratedPrivKeyPem" rows="4" readonly style="font-family:monospace;"></textarea>
             <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.5rem;">
-              <button type="button" class="btn btn-sm" onclick="downloadGeneratedPrivateKey('pem')">Download Private Key
+              <button type="button" class="btn btn-sm" data-action="download-generated-private-key" data-format="pem">Download Private Key
                 (.pem)</button>
-              <button type="button" class="btn btn-secondary btn-sm"
-                onclick="downloadGeneratedPrivateKey('jwk')">Download Private JWK (.json)</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="copyGeneratedPrivateKey()">Copy
+              <button type="button" class="btn btn-secondary btn-sm" data-action="download-generated-private-key" data-format="jwk">Download Private JWK (.json)</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="copy-generated-private-key">Copy
                 PEM</button>
             </div>
           </div>
@@ -1669,12 +1726,11 @@
           <label style="margin-top:0;">Import Existing Public Key (JWK, JWKS, or SPKI PEM)</label>
           <div class="row-2" style="margin-bottom:0.4rem;">
             <input id="cKeyImportKid" type="text" placeholder="Optional Key ID (kid)" />
-            <input id="cKeyImportFile" type="file" accept=".pem,.jwk,.json,.pub" onchange="loadClientKeyFile(event)" />
+            <input id="cKeyImportFile" type="file" accept=".pem,.jwk,.json,.pub" data-action="load-client-key-file" />
           </div>
           <textarea id="cKeyImportInput" rows="3" style="font-family:monospace;"
             placeholder="Paste -----BEGIN PUBLIC KEY----- PEM or JWK JSON"></textarea>
-          <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;"
-            onclick="importClientKey()">Import Key into JWKS</button>
+          <button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;" data-action="import-client-key">Import Key into JWKS</button>
         </div>
       </div>
       <label>Redirect URIs (one per line)</label><textarea id="cRedirects" rows="3"
@@ -1691,7 +1747,7 @@
       <hr style="border:none;border-top:1px solid var(--border);margin:1rem 0;" />
       <div style="font-weight:600;font-size:0.9rem;margin-bottom:0.35rem;">Resource Access Policy (RFC 8707)</div>
       <label>Access Mode</label>
-      <select id="cResourcePolicyMode" onchange="updateClientResourcePolicyVisibility()">
+      <select id="cResourcePolicyMode" data-action="update-client-resource-policy-visibility">
         <option value="inherit_tenant_default">Inherit Tenant Default</option>
         <option value="allow_list">Allow List (Explicit Rules)</option>
         <option value="deny_list">Deny List (Block Listed)</option>
@@ -1700,7 +1756,7 @@
       <div id="cResourceRulesSection" style="margin-top:0.5rem;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
           <label style="margin:0;">Resource Rules (with optional scope &amp; grant overrides)</label>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="addClientResourceRuleRow()">+ Add
+          <button type="button" class="btn btn-secondary btn-sm" data-action="add-client-resource-rule-row">+ Add
             Rule</button>
         </div>
         <div id="cResourceRulesContainer" style="display:flex;flex-direction:column;gap:0.5rem;"></div>
@@ -1744,8 +1800,8 @@
       </div>
       </details>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('clientModal')">Cancel</button>
-        <button class="btn" onclick="submitClient()">Save Client</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="clientModal">Cancel</button>
+        <button class="btn" data-action="submit-client">Save Client</button>
       </div>
     </div>
   </div>
@@ -1754,7 +1810,7 @@
   <div id="userModal" class="modal-backdrop">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3 id="userModalTitle">Create Local User</h3><button class="btn btn-secondary btn-sm" onclick="closeModal('userModal')">✕</button>
+        <h3 id="userModalTitle">Create Local User</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="userModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <div class="form-grid">
         <div class="field">
@@ -1805,32 +1861,32 @@
         <textarea id="uTags" rows="2" placeholder="siteId=site1,site2"></textarea>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('userModal')">Cancel</button>
-        <button id="userModalSubmitBtn" class="btn" onclick="submitUser()">Create User</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="userModal">Cancel</button>
+        <button id="userModalSubmitBtn" class="btn" data-action="submit-user">Create User</button>
       </div>
     </div>
   </div>
 
-  <!-- Create Group Modal -->
+  <!-- Create / Edit Group Modal -->
   <div id="groupModal" class="modal-backdrop">
     <div class="modal">
       <div class="modal-header">
-        <h3>Create Group</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('groupModal')">✕</button>
+        <h3 id="groupModalTitle">Create Group</h3>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close dialog" data-action="close-modal" data-modal="groupModal">✕</button>
       </div>
       <div class="form-grid">
         <div class="field">
-          <label>Group Name</label>
+          <label for="gName">Group Name</label>
           <input id="gName" type="text" placeholder="admins" />
         </div>
         <div class="field">
-          <label>Description</label>
+          <label for="gDesc">Description</label>
           <input id="gDesc" type="text" placeholder="Optional description" />
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('groupModal')">Cancel</button>
-        <button class="btn" onclick="submitGroup()">Create Group</button>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="groupModal">Cancel</button>
+        <button type="button" id="groupSubmitBtn" class="btn" data-action="submit-group">Create Group</button>
       </div>
     </div>
   </div>
@@ -1840,13 +1896,13 @@
     <div class="modal">
       <div class="modal-header">
         <h3>Manage User Groups</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('userGroupsModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="userGroupsModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.75rem;">User: <strong id="ugUserEmail"></strong></p>
       <div id="ugList" class="checkbox-grid" style="margin-bottom:1rem;"></div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('userGroupsModal')">Cancel</button>
-        <button class="btn" onclick="submitUserGroups()">Save Groups</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="userGroupsModal">Cancel</button>
+        <button class="btn" data-action="submit-user-groups">Save Groups</button>
       </div>
     </div>
   </div>
@@ -1856,7 +1912,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>Manage Client Access</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('clientAssignmentsModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="clientAssignmentsModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.5rem;">Client: <strong id="caClientId"></strong></p>
       <p class="subtitle" style="margin-bottom:1rem;">
@@ -1868,13 +1924,18 @@
         <div id="caGroupsList" class="checkbox-grid"></div>
       </div>
       <div class="field" style="margin-bottom:1rem;">
-        <label>Assigned Local Users</label>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.4rem;">
+          <label for="caUserSearch" style="margin-top:0;">Assigned Local Users</label>
+          <input id="caUserSearch" class="search-input" type="text" aria-label="Search local users to assign"
+            placeholder="Search users..." data-action="search-client-assignment-users" />
+        </div>
+        <div id="caAssignedUsersSummary" style="margin-bottom:0.5rem;"></div>
         <div id="caUsersList" class="checkbox-grid"></div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="clearClientAssignments()">Clear Restrictions</button>
-        <button class="btn btn-secondary" onclick="closeModal('clientAssignmentsModal')">Cancel</button>
-        <button class="btn" onclick="submitClientAssignments()">Save Access</button>
+        <button class="btn btn-secondary" data-action="clear-client-assignments">Clear Restrictions</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="clientAssignmentsModal">Cancel</button>
+        <button class="btn" data-action="submit-client-assignments">Save Access</button>
       </div>
     </div>
   </div>
@@ -1884,7 +1945,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>Client Secret Rotation</h3>
-        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close client secret rotation" onclick="closeModal('clientSecretRotationModal')">✕</button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close client secret rotation" data-action="close-modal" data-modal="clientSecretRotationModal">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.75rem;">Client: <strong id="csrClientId"></strong></p>
 
@@ -1917,23 +1978,23 @@
       </div>
 
       <label for="csrWebhookUrl" style="margin-top:0.75rem;">Rotation Webhook URL (<code>https://</code>, optional)</label>
-      <input id="csrWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" oninput="clearDurationInputError(this)" />
+      <input id="csrWebhookUrl" type="url" placeholder="https://hooks.example.com/rciam/secret-rotated" data-action="clear-duration-input-error" />
 
       <label for="csrWebhookSecret" style="margin-top:0.75rem;">Webhook Signing Secret (HMAC-SHA256, optional)<span id="csrWebhookSecretBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label>
-      <input id="csrWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" oninput="syncWebhookSecretClearState('csrWebhookSecret', 'csrClearWebhookSecret', 'secret')" />
+      <input id="csrWebhookSecret" type="password" placeholder="Optional HMAC-SHA256 signing secret" data-action="sync-webhook-secret-clear" data-secret-id="csrWebhookSecret" data-clear-id="csrClearWebhookSecret" data-source="secret" />
       <label id="csrClearWebhookSecretWrap" class="checkbox-item" style="display:none;margin-top:0.4rem;">
-        <input id="csrClearWebhookSecret" type="checkbox" onchange="syncWebhookSecretClearState('csrWebhookSecret', 'csrClearWebhookSecret', 'clear')" /> Clear stored webhook signing secret
+        <input id="csrClearWebhookSecret" type="checkbox" data-action="sync-webhook-secret-clear" data-secret-id="csrWebhookSecret" data-clear-id="csrClearWebhookSecret" data-source="clear" /> Clear stored webhook signing secret
       </label>
 
       <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.9rem;">
-        <button type="button" class="btn" id="csrSaveBtn" onclick="saveClientSecretRotation()">Save Rotation Config</button>
-        <button type="button" class="btn btn-secondary" id="csrDeleteWebhookBtn" style="display:none;" onclick="deleteClientSecretWebhook()">Unregister Webhook</button>
+        <button type="button" class="btn" id="csrSaveBtn" data-action="save-client-secret-rotation">Save Rotation Config</button>
+        <button type="button" class="btn btn-secondary" id="csrDeleteWebhookBtn" style="display:none;" data-action="delete-client-secret-webhook">Unregister Webhook</button>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border);margin:1.25rem 0;" />
       <h4 style="margin:0 0 0.35rem;">Rotate Client Secret Now</h4>
       <p id="csrRotateDescription" style="margin:0 0 0.75rem;font-size:0.84rem;color:var(--muted);">Generate a new client secret immediately and notify any configured admin email and webhook.</p>
-      <button type="button" class="btn btn-secondary" id="csrStartRotateBtn" onclick="showRotateClientSecretConfirm()">Rotate Secret Now</button>
+      <button type="button" class="btn btn-secondary" id="csrStartRotateBtn" data-action="show-rotate-client-secret-confirm">Rotate Secret Now</button>
 
       <div id="csrRotateConfirmBox" style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--amber);border-radius:8px;background:rgba(245, 158, 11, 0.08);">
         <div style="font-weight:600;font-size:0.88rem;color:#fbbf24;margin-bottom:0.25rem;">Confirm Immediate Rotation</div>
@@ -1941,8 +2002,8 @@
           A new client secret will be generated immediately and shown once. The previous secret remains valid during the tenant grace period (or is invalidated immediately if grace period is 0).
         </p>
         <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-          <button type="button" class="btn btn-secondary btn-sm" onclick="hideRotateClientSecretConfirm()">Cancel</button>
-          <button type="button" class="btn btn-sm" id="csrConfirmRotateBtn" onclick="confirmRotateClientSecret()">Confirm Rotation</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="hide-rotate-client-secret-confirm">Cancel</button>
+          <button type="button" class="btn btn-sm" id="csrConfirmRotateBtn" data-action="confirm-rotate-client-secret">Confirm Rotation</button>
         </div>
       </div>
 
@@ -1953,11 +2014,11 @@
         </p>
         <input id="csrNewSecretValue" type="text" readonly style="font-family:monospace;" />
         <div id="csrRotatedSecretMeta" style="font-size:0.8rem;color:var(--muted);margin-top:0.45rem;"></div>
-        <button type="button" class="btn btn-sm" style="margin-top:0.5rem;" onclick="copyRotatedClientSecret()">Copy Secret</button>
+        <button type="button" class="btn btn-sm" style="margin-top:0.5rem;" data-action="copy-rotated-client-secret">Copy Secret</button>
       </div>
 
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('clientSecretRotationModal')">Close</button>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="clientSecretRotationModal">Close</button>
       </div>
     </div>
   </div>
@@ -1967,14 +2028,14 @@
     <div class="modal">
       <div class="modal-header">
         <h3>Manage User Tags</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('userTagsModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="userTagsModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.75rem;">User: <strong id="utUserEmail"></strong></p>
       <label>Tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="utInput" rows="4" placeholder="siteId=site1,site2"></textarea>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('userTagsModal')">Cancel</button>
-        <button class="btn" onclick="submitUserTags()">Save Tags</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="userTagsModal">Cancel</button>
+        <button class="btn" data-action="submit-user-tags">Save Tags</button>
       </div>
     </div>
   </div>
@@ -1984,15 +2045,14 @@
     <div class="modal">
       <div class="modal-header">
         <h3>Apply Tags to Selected Users</h3>
-        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close batch tag action"
-          onclick="closeModal('batchUserTagsModal')">X</button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close batch tag action" data-action="close-modal" data-modal="batchUserTagsModal">X</button>
       </div>
       <p id="batchUserTagsCount" style="margin-top:0;color:var(--muted);">No users selected.</p>
       <label for="batchUserTagsInput">Replacement tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="batchUserTagsInput" rows="4" placeholder="siteId=site1,site2"></textarea>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('batchUserTagsModal')">Cancel</button>
-        <button type="button" class="btn" onclick="applyBatchUserTags()">Apply Tags</button>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="batchUserTagsModal">Cancel</button>
+        <button type="button" class="btn" data-action="apply-batch-user-tags">Apply Tags</button>
       </div>
     </div>
   </div>
@@ -2002,7 +2062,7 @@
     <div class="modal">
       <div class="modal-header">
         <h3 id="apiModalTitle">Add External API Connection</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('apiModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="apiModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <div class="form-grid">
         <div class="field">
@@ -2016,12 +2076,11 @@
         <div class="field">
           <label for="apiTimeoutMs">Timeout</label>
           <input id="apiTimeoutMs" type="text" data-duration-unit="ms" data-duration-min="1" placeholder="5s"
-            title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms"
-            onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" />
+            title="Unicode CLDR narrow duration (e.g. 5s, 500ms, 1s 500ms) or raw ms" data-action="normalize-duration-input" />
         </div>
         <div class="field">
           <label>Authentication Type</label>
-          <select id="apiAuthType" onchange="toggleApiAuthFields()">
+          <select id="apiAuthType" data-action="toggle-api-auth-fields">
             <option value="none">None</option>
             <option value="basic">Basic Auth</option>
             <option value="api_key">Static API Key</option>
@@ -2032,7 +2091,7 @@
 
       <div id="apiAuthBasic" class="form-grid" style="display:none;margin-top:0.5rem;">
         <div class="field"><label>Username</label><input id="apiBasicUser" type="text" /></div>
-        <div class="field"><label>Password</label><input id="apiBasicPass" type="password" /></div>
+        <div class="field"><label for="apiBasicPass">Password<span id="apiBasicPassBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label><input id="apiBasicPass" type="password" placeholder="Password" /></div>
       </div>
 
       <div id="apiAuthKey" class="form-grid" style="display:none;margin-top:0.5rem;">
@@ -2040,7 +2099,7 @@
         </div>
         <div class="field"><label>Prefix (optional)</label><input id="apiKeyPrefix" type="text"
             placeholder="Bearer or ApiKey" /></div>
-        <div class="field" style="grid-column:span 2;"><label>API Key</label><input id="apiKeyValue" type="password" />
+        <div class="field" style="grid-column:span 2;"><label for="apiKeyValue">API Key<span id="apiKeyValueBadge" class="badge badge-green" style="display:none;margin-left:0.4rem;">Configured</span></label><input id="apiKeyValue" type="password" placeholder="API key secret" />
         </div>
       </div>
 
@@ -2053,13 +2112,12 @@
             placeholder="hooks:write" /></div>
         <div class="field"><label for="apiCcTtl">Token TTL</label><input id="apiCcTtl" type="text"
             data-duration-unit="s" data-duration-min="1" value="5m" placeholder="5m"
-            title="Unicode CLDR narrow duration (e.g. 5m, 15m, 1h) or raw seconds"
-            onblur="normalizeDurationInput(this)" oninput="clearDurationInputError(this)" /></div>
+            title="Unicode CLDR narrow duration (e.g. 5m, 15m, 1h) or raw seconds" data-action="normalize-duration-input" /></div>
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('apiModal')">Cancel</button>
-        <button class="btn" onclick="submitExternalApi()">Save Connection</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="apiModal">Cancel</button>
+        <button class="btn" data-action="submit-external-api">Save Connection</button>
       </div>
     </div>
   </div>
@@ -2068,13 +2126,12 @@
   <div id="idpModal" class="modal-backdrop">
     <div class="modal" style="max-width:680px;width:95vw;">
       <div class="modal-header">
-        <h3 id="idpModalTitle">Add External Identity Provider</h3><button class="btn btn-secondary btn-sm"
-          onclick="closeModal('idpModal')">✕</button>
+        <h3 id="idpModalTitle">Add External Identity Provider</h3><button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="idpModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <label>Slug</label><input id="iSlug" type="text" placeholder="okta-prod" />
       <label>Display Name</label><input id="iName" type="text" placeholder="Okta Workforce" />
       <label>Protocol</label>
-      <select id="iProto" onchange="toggleIdpFields()">
+      <select id="iProto" data-action="toggle-idp-fields">
         <option value="oidc">OIDC (Relying Party)</option>
         <option value="saml2">SAML 2.0 (Service Provider)</option>
       </select>
@@ -2082,12 +2139,12 @@
         <label>Issuer URL</label>
         <div style="display:flex;gap:0.5rem;align-items:center;">
           <input id="iOidcIssuer" type="text" placeholder="https://accounts.google.com" style="flex:1;" />
-          <button type="button" class="btn btn-secondary btn-sm" onclick="discoverOidcMetadata()">Discover
+          <button type="button" class="btn btn-secondary btn-sm" data-action="discover-oidc-metadata">Discover
             Metadata</button>
         </div>
         <label>Client ID</label><input id="iOidcClientId" type="text" />
         <label>Remote Client Auth Method</label>
-        <select id="iOidcAuthMethod" onchange="toggleOidcAuthFields()">
+        <select id="iOidcAuthMethod" data-action="toggle-oidc-auth-fields">
           <option value="client_secret_post">client_secret_post</option>
           <option value="client_secret_basic">client_secret_basic</option>
           <option value="private_key_jwt">private_key_jwt</option>
@@ -2131,7 +2188,7 @@
               <code>user.attributes.&lt;target_attribute&gt;</code>.
             </div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="addIdpClaimMappingRow()">+ Add Claim
+          <button type="button" class="btn btn-secondary btn-sm" data-action="add-idp-claim-mapping-row">+ Add Claim
             Mapping</button>
         </div>
         <div id="iAttrMappingsEmpty" style="color:var(--muted);font-size:0.8rem;margin-top:0.55rem;">
@@ -2146,9 +2203,9 @@
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="iEnabled" type="checkbox" checked /> Identity
         Provider Enabled</label>
       <div class="modal-footer" style="flex-wrap:wrap;">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('idpModal')">Cancel</button>
-        <button type="button" class="btn btn-secondary" onclick="saveAndDryRunIdp()">Save &amp; Dry Run</button>
-        <button type="button" class="btn" onclick="submitIdp()">Save Identity Provider</button>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="idpModal">Cancel</button>
+        <button type="button" class="btn btn-secondary" data-action="save-and-dry-run-idp">Save &amp; Dry Run</button>
+        <button type="button" class="btn" data-action="submit-idp">Save Identity Provider</button>
       </div>
     </div>
   </div>
@@ -2162,7 +2219,7 @@
           <span id="idpDryRunProtoBadge" class="badge badge-blue">OIDC</span>
           <span id="idpDryRunStatusBadge" class="badge badge-amber">Pending</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="closeModal('idpDryRunModal')">✕</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="idpDryRunModal" aria-label="Close dialog">✕</button>
       </div>
       <p style="color:var(--muted);font-size:0.83rem;margin:0 0 0.85rem;">
         Runs an interactive upstream login using the standard federation callback/ACS endpoint with <strong>zero side
@@ -2175,17 +2232,16 @@
             <div id="idpDryRunCallbackLabel" class="dryrun-kv-label">Registered Callback / ACS URL</div>
             <div style="display:flex;align-items:center;gap:0.45rem;margin-top:0.25rem;flex-wrap:wrap;">
               <code id="idpDryRunCallbackUrl" style="word-break:break-all;">—</code>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="copyIdpDryRunCallbackUrl()">Copy
+              <button type="button" class="btn btn-secondary btn-sm" data-action="copy-idp-dry-run-callback-url">Copy
                 URL</button>
             </div>
             <div id="idpDryRunMetaLine" style="font-size:0.78rem;color:var(--muted);margin-top:0.35rem;"></div>
           </div>
           <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
             <a id="idpDryRunOpenLink" href="#" target="rciam_idp_dry_run" class="btn btn-secondary btn-sm"
-              style="text-decoration:none;display:none;" onclick="reopenIdpDryRunPopup(event)">Open IDP Login Window</a>
-            <button type="button" id="idpDryRunRerunBtn" class="btn btn-secondary btn-sm"
-              onclick="rerunActiveIdpDryRun()">Run Again</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp;
+              style="text-decoration:none;display:none;" data-action="reopen-idp-dry-run-popup">Open IDP Login Window</a>
+            <button type="button" id="idpDryRunRerunBtn" class="btn btn-secondary btn-sm" data-action="rerun-active-idp-dry-run">Run Again</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Edit IDP &amp;
               Mappings</button>
           </div>
         </div>
@@ -2199,9 +2255,9 @@
       <div id="idpDryRunBody" style="margin-top:0.85rem;"></div>
 
       <div class="modal-footer" style="flex-wrap:wrap;">
-        <button type="button" class="btn btn-secondary" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
-        <button type="button" class="btn btn-secondary" onclick="rerunActiveIdpDryRun()">Run Again</button>
-        <button type="button" class="btn" onclick="closeModal('idpDryRunModal')">Close</button>
+        <button type="button" class="btn btn-secondary" data-action="edit-idp-from-dry-run">Edit IDP &amp; Mappings</button>
+        <button type="button" class="btn btn-secondary" data-action="rerun-active-idp-dry-run">Run Again</button>
+        <button type="button" class="btn" data-action="close-modal" data-modal="idpDryRunModal">Close</button>
       </div>
     </div>
   </div>
@@ -2211,7 +2267,7 @@
     <div class="modal" style="max-width:960px;width:95vw;">
       <div class="modal-header">
         <h3 id="contractModalTitle">Create / Update Token Contract</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('contractModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="contractModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <div class="row-2">
         <div>
@@ -2230,7 +2286,7 @@
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;margin-bottom:0.4rem;">
         <h4 style="margin:0;">Claim Rules</h4>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="addContractRuleRow()">+ Add Claim Rule</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="add-contract-rule-row">+ Add Claim Rule</button>
       </div>
       <div id="tcRulesList" style="display:flex;flex-direction:column;gap:0.55rem;max-height:260px;overflow-y:auto;">
       </div>
@@ -2247,18 +2303,18 @@
         <div
           style="margin-top:0.65rem;padding-top:0.55rem;border-top:1px solid var(--border);display:flex;gap:0.4rem;flex-wrap:wrap;align-items:center;">
           <span style="color:var(--muted);font-size:0.78rem;">CEL Snippets:</span>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('filter_groups')">Filter
+          <button type="button" class="btn btn-secondary btn-sm" data-action="insert-cel-snippet" data-snippet="filter_groups">Filter
             &amp; Strip Group Prefix</button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('has_fallback')">Attribute
+          <button type="button" class="btn btn-secondary btn-sm" data-action="insert-cel-snippet" data-snippet="has_fallback">Attribute
             with Fallback</button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="insertCelSnippet('has_scope')">Check
+          <button type="button" class="btn btn-secondary btn-sm" data-action="insert-cel-snippet" data-snippet="has_scope">Check
             Scope</button>
         </div>
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('contractModal')">Cancel</button>
-        <button class="btn" onclick="submitContract()">Save Token Contract</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="contractModal">Cancel</button>
+        <button class="btn" data-action="submit-contract">Save Token Contract</button>
       </div>
     </div>
   </div>
@@ -2268,20 +2324,20 @@
     <div class="modal" style="max-width:780px;width:95vw;">
       <div class="modal-header">
         <h3 id="contractTestTitle">Test Token Contract</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('contractTestModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="contractTestModal" type="button" aria-label="Close dialog">✕</button>
       </div>
       <div class="row-2">
         <div>
           <label>Sample User (auto-fills attributes &amp; groups)</label>
-          <select id="tctUserSelect" onchange="populateTestAuthContext()"></select>
+          <select id="tctUserSelect" data-action="populate-test-auth-context"></select>
         </div>
         <div>
           <label>Sample Client</label>
-          <select id="tctClientSelect" onchange="populateTestAuthContext()"></select>
+          <select id="tctClientSelect" data-action="populate-test-auth-context"></select>
         </div>
       </div>
       <label>Scopes (space-separated)</label>
-      <input id="tctScopes" type="text" value="openid profile email" oninput="populateTestAuthContext()" />
+      <input id="tctScopes" type="text" value="openid profile email" data-action="populate-test-auth-context" />
       <label>AuthContext JSON</label>
       <textarea id="tctContextJson" rows="9" style="font-family:monospace;"></textarea>
       <div id="tctResultBox"
@@ -2290,8 +2346,8 @@
         <pre id="tctResultJson" style="margin:0;font-size:0.8rem;white-space:pre-wrap;word-break:break-word;"></pre>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('contractTestModal')">Close</button>
-        <button class="btn" onclick="runContractTest()">Run Dry-Run Evaluation</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="contractTestModal">Close</button>
+        <button class="btn" data-action="run-contract-test">Run Dry-Run Evaluation</button>
       </div>
     </div>
   </div>
@@ -2301,7 +2357,7 @@
     <div class="modal" style="max-width:920px;width:95vw;">
       <div class="modal-header">
         <h3 id="authFlowModalTitle">New Authentication Flow</h3>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('authFlowModal')">✕</button>
+        <button class="btn btn-secondary btn-sm" data-action="close-modal" data-modal="authFlowModal" type="button" aria-label="Close dialog">✕</button>
       </div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.75rem;">
@@ -2314,21 +2370,25 @@
           <input id="afDisplayName" type="text" placeholder="e.g. Corporate MFA Flow" />
         </div>
         <div>
-          <label style="margin-top:0;">ACR Value (optional)</label>
+          <label for="afAcrValue" style="margin-top:0;">ACR Value (optional)</label>
           <input id="afAcrValue" type="text" placeholder="e.g. urn:rciam:corp:2" />
         </div>
+      </div>
+      <div class="field" style="margin-top:0.75rem;">
+        <label for="afDescription" style="margin-top:0;">Description (optional)</label>
+        <input id="afDescription" type="text" placeholder="Describe when this flow is used" />
       </div>
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-top:0.85rem;flex-wrap:wrap;">
         <label class="checkbox-item" style="margin:0;"><input id="afEnabled" type="checkbox" checked /> Flow Enabled</label>
-        <button type="button" id="afRawToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleAuthFlowRawJson()">Show Raw JSON</button>
+        <button type="button" id="afRawToggleBtn" class="btn btn-secondary btn-sm" data-action="toggle-auth-flow-raw-json">Show Raw JSON</button>
       </div>
 
       <div id="afLiveSummary" class="flow-summary-box" style="margin-top:0.85rem;"></div>
 
       <div id="afVisualBuilder" style="margin-top:0.85rem;">
         <div id="afStagesContainer" style="display:flex;flex-direction:column;gap:0.85rem;"></div>
-        <button type="button" class="btn btn-secondary" style="margin-top:0.85rem;width:100%;" onclick="addAuthFlowStage()">+ Add Stage</button>
+        <button type="button" class="btn btn-secondary" style="margin-top:0.85rem;width:100%;" data-action="add-auth-flow-stage">+ Add Stage</button>
       </div>
 
       <div id="afRawJsonSection" style="display:none;margin-top:0.85rem;">
@@ -2337,15 +2397,30 @@
       </div>
 
       <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="closeModal('authFlowModal')">Cancel</button>
-        <button class="btn" onclick="submitAuthFlow()">Save Flow</button>
+        <button class="btn btn-secondary" data-action="close-modal" data-modal="authFlowModal">Cancel</button>
+        <button class="btn" data-action="submit-auth-flow">Save Flow</button>
       </div>
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
-  <script src="/duration.js?v=20261223"></script>
-  <script src="/app.js?v=20261223"></script>
+  <!-- Reusable Destructive Action Confirmation Modal -->
+  <div id="confirmActionModal" class="modal-backdrop">
+    <div class="modal" role="document">
+      <div class="modal-header">
+        <h3 id="confirmActionTitle">Confirm Action</h3>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label="Close dialog" data-action="close-modal" data-modal="confirmActionModal">✕</button>
+      </div>
+      <p id="confirmActionMessage" style="margin-top:0;"></p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="confirmActionModal">Cancel</button>
+        <button type="button" id="confirmActionConfirmBtn" class="btn btn-danger" data-action="confirm-action-submit">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/duration.js?v=20261225"></script>
+  <script type="module" src="/app.js?v=20261225"></script>
 </body>
 
 </html>

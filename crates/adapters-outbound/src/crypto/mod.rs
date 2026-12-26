@@ -29,7 +29,7 @@ use rciam_domain::models::key::{
     EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
 };
 use rciam_domain::models::token::DpopProofClaims;
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{ClientJwksFetcher, SecretHasher, TokenSigner};
 use rciam_domain::values::ids::{ClientId, KeyId, TenantId};
 use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
 
@@ -383,6 +383,18 @@ impl TokenSigner for CryptoProvider {
         expected_client_id: &ClientId,
         expected_audiences: &[String],
     ) -> Result<(), DomainError> {
+        self.verify_private_key_jwt_claims(jwks, assertion, expected_client_id, expected_audiences)
+            .await
+            .map(|_| ())
+    }
+
+    async fn verify_private_key_jwt_claims(
+        &self,
+        jwks: &serde_json::Value,
+        assertion: &str,
+        expected_client_id: &ClientId,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
         let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidClient,
             description: format!("invalid client_assertion header: {e}"),
@@ -413,15 +425,22 @@ impl TokenSigner for CryptoProvider {
         validation.expected_issuers = vec![expected_client_id.as_str().to_owned()];
         validation.expected_audiences = expected_audiences.to_vec();
         validation.expected_sub = Some(expected_client_id.as_str().to_owned());
-        validation.required_spec_claims =
-            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
+        validation.required_spec_claims = vec![
+            "exp".into(),
+            "iss".into(),
+            "sub".into(),
+            "aud".into(),
+            "jti".into(),
+        ];
 
-        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: format!("client_assertion verification failed: {e}"),
-        })?;
+        let claims =
+            decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("client_assertion verification failed: {e}"),
+            })?;
 
-        Ok(())
+        validate_assertion_jti_and_lifetime(&claims, OAuthErrorCode::InvalidClient)?;
+        Ok(claims)
     }
 
     async fn verify_bearer_jwt(
@@ -429,6 +448,18 @@ impl TokenSigner for CryptoProvider {
         jwks: &[serde_json::Value],
         token: &str,
         expected_issuer: &str,
+    ) -> Result<serde_json::Value, DomainError> {
+        let audiences = [expected_issuer.to_owned()];
+        self.verify_bearer_jwt_with_audiences(jwks, token, expected_issuer, &audiences)
+            .await
+    }
+
+    async fn verify_bearer_jwt_with_audiences(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+        expected_audiences: &[String],
     ) -> Result<serde_json::Value, DomainError> {
         let header = decode_header(token).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidRequest,
@@ -447,7 +478,11 @@ impl TokenSigner for CryptoProvider {
 
         let mut validation = JwtValidation::new(header.alg);
         validation.expected_issuers = vec![expected_issuer.to_owned()];
-        validation.expected_audiences = vec![expected_issuer.to_owned()];
+        validation.expected_audiences = if expected_audiences.is_empty() {
+            vec![expected_issuer.to_owned()]
+        } else {
+            expected_audiences.to_vec()
+        };
         validation.required_spec_claims = vec!["exp".into(), "iss".into(), "sub".into()];
 
         decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
@@ -462,33 +497,19 @@ impl TokenSigner for CryptoProvider {
         assertion: &str,
         expected_audience: &str,
     ) -> Result<serde_json::Value, DomainError> {
-        let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("invalid assertion header: {e}"),
-        })?;
+        self.verify_jwt_assertion_inner(jwks, assertion, expected_audience, &[], false)
+            .await
+    }
 
-        let jwk =
-            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: "matching JWK not found for assertion".into(),
-            })?;
-
-        let decoding_key = self
-            .decoding_key_for_jwk(jwk)
-            .map_err(|e| DomainError::OAuth {
-                code: OAuthErrorCode::InvalidGrant,
-                description: format!("unsupported JWK: {e}"),
-            })?;
-
-        let mut validation = JwtValidation::new(header.alg);
-        validation.expected_audiences = vec![expected_audience.to_owned()];
-        validation.required_spec_claims =
-            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()];
-
-        decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidGrant,
-            description: format!("JWT assertion verification failed: {e}"),
-        })
+    async fn verify_jwt_assertion_with_issuers(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        self.verify_jwt_assertion_inner(jwks, assertion, expected_audience, expected_issuers, true)
+            .await
     }
 
     async fn verify_software_statement(
@@ -517,7 +538,6 @@ impl TokenSigner for CryptoProvider {
         let mut validation = JwtValidation::new(header.alg);
         validation.validate_aud = false;
         validation.validate_exp = true;
-        validation.required_spec_claims.clear();
 
         decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
             code: OAuthErrorCode::InvalidSoftwareStatement,
@@ -788,6 +808,117 @@ impl SecretHasher for CryptoProvider {
     }
 }
 
+fn validate_assertion_jti_and_lifetime(
+    claims: &serde_json::Value,
+    error_code: OAuthErrorCode,
+) -> Result<(), DomainError> {
+    const MAX_LIFETIME_SECS: i64 = 300;
+    const SKEW_SECS: i64 = 60;
+
+    let jti_ok = claims
+        .get("jti")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !jti_ok {
+        return Err(DomainError::OAuth {
+            code: error_code,
+            description: "assertion missing non-empty jti claim".into(),
+        });
+    }
+
+    let now = Utc::now().timestamp();
+    let exp = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| DomainError::OAuth {
+            code: error_code,
+            description: "assertion missing integer exp claim".into(),
+        })?;
+    if exp > now.saturating_add(MAX_LIFETIME_SECS + SKEW_SECS) {
+        return Err(DomainError::OAuth {
+            code: error_code,
+            description: "assertion exp exceeds maximum lifetime of 300 seconds".into(),
+        });
+    }
+
+    if let Some(iat_val) = claims.get("iat") {
+        let iat = iat_val.as_i64().ok_or_else(|| DomainError::OAuth {
+            code: error_code,
+            description: "assertion iat claim must be an integer".into(),
+        })?;
+        if iat > now.saturating_add(SKEW_SECS) {
+            return Err(DomainError::OAuth {
+                code: error_code,
+                description: "assertion iat is in the future".into(),
+            });
+        }
+        if exp.saturating_sub(iat) > MAX_LIFETIME_SECS {
+            return Err(DomainError::OAuth {
+                code: error_code,
+                description: "assertion lifetime (exp - iat) exceeds 300 seconds".into(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+impl CryptoProvider {
+    async fn verify_jwt_assertion_inner(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+        strict: bool,
+    ) -> Result<serde_json::Value, DomainError> {
+        let header = decode_header(assertion).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!("invalid assertion header: {e}"),
+        })?;
+
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "matching JWK not found for assertion".into(),
+            })?;
+
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("unsupported JWK: {e}"),
+            })?;
+
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = expected_issuers.to_vec();
+        validation.expected_audiences = vec![expected_audience.to_owned()];
+        validation.required_spec_claims = if strict {
+            vec![
+                "exp".into(),
+                "iss".into(),
+                "sub".into(),
+                "aud".into(),
+                "jti".into(),
+            ]
+        } else {
+            vec!["exp".into(), "iss".into(), "sub".into(), "aud".into()]
+        };
+
+        let claims =
+            decode_jws(assertion, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: format!("JWT assertion verification failed: {e}"),
+            })?;
+
+        if strict {
+            validate_assertion_jti_and_lifetime(&claims, OAuthErrorCode::InvalidGrant)?;
+        }
+
+        Ok(claims)
+    }
+}
+
 fn compute_jwk_thumbprint(
     jwk: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, DomainError> {
@@ -842,6 +973,133 @@ fn compute_jwk_thumbprint(
 
 fn normalize_htu(raw: &str) -> &str {
     raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
+const DEFAULT_CLIENT_JWKS_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_CLIENT_JWKS_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedClientJwks {
+    jwks: serde_json::Value,
+    expires_at: std::time::Instant,
+}
+
+/// SSRF-safe, bounded TTL-cached HTTP fetcher for `client.jwks_uri`.
+pub struct HttpClientJwksFetcher {
+    http: crate::http_ssrf::SsrfHttpClient,
+    cache: tokio::sync::RwLock<HashMap<String, CachedClientJwks>>,
+    ttl: std::time::Duration,
+    max_entries: usize,
+    allow_localhost: bool,
+}
+
+impl Default for HttpClientJwksFetcher {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(
+            DEFAULT_CLIENT_JWKS_CACHE_TTL_SECS,
+        ))
+    }
+}
+
+impl HttpClientJwksFetcher {
+    #[must_use]
+    pub fn new(ttl: std::time::Duration) -> Self {
+        Self::with_max_entries(ttl, DEFAULT_CLIENT_JWKS_CACHE_MAX_ENTRIES)
+    }
+
+    #[must_use]
+    pub fn with_max_entries(ttl: std::time::Duration, max_entries: usize) -> Self {
+        Self {
+            http: crate::http_ssrf::SsrfHttpClient::new(),
+            cache: tokio::sync::RwLock::new(HashMap::new()),
+            ttl,
+            max_entries: max_entries.max(1),
+            allow_localhost: false,
+        }
+    }
+
+    /// Opt-in flag allowing loopback `jwks_uri` targets (`localhost` / `127.0.0.1` / `[::1]`) for local tests.
+    #[must_use]
+    pub const fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+
+    async fn insert_cache(&self, key: String, jwks: serde_json::Value) {
+        let now = std::time::Instant::now();
+        let expires_at = now + self.ttl;
+        let mut cache = self.cache.write().await;
+        if cache.len() >= self.max_entries && !cache.contains_key(&key) {
+            cache.retain(|_, entry| entry.expires_at > now);
+            if cache.len() >= self.max_entries
+                && let Some(earliest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&earliest_key);
+            }
+        }
+        cache.insert(key, CachedClientJwks { jwks, expires_at });
+    }
+}
+
+#[async_trait]
+impl ClientJwksFetcher for HttpClientJwksFetcher {
+    async fn fetch_jwks(
+        &self,
+        jwks_uri: &str,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value, DomainError> {
+        let uri = jwks_uri.trim();
+        if uri.is_empty() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client jwks_uri is empty".into(),
+            });
+        }
+
+        if !force_refresh
+            && let Some(entry) = self.cache.read().await.get(uri)
+            && entry.expires_at > std::time::Instant::now()
+        {
+            return Ok(entry.jwks.clone());
+        }
+
+        let policy =
+            crate::http_ssrf::SsrfPolicy::strict().with_allow_localhost(self.allow_localhost);
+        let resp = self
+            .http
+            .send(crate::http_ssrf::SsrfHttpRequest::get(uri), &policy)
+            .await
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("failed to fetch client jwks_uri: {e}"),
+            })?;
+
+        if !resp.status.is_success() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("client jwks_uri returned HTTP {}", resp.status),
+            });
+        }
+
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: format!("invalid client JWKS JSON: {e}"),
+            })?;
+
+        if !value["keys"].is_array() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "invalid client JWKS: missing keys array".into(),
+            });
+        }
+
+        self.insert_cache(uri.to_owned(), value.clone()).await;
+        Ok(value)
+    }
 }
 
 #[cfg(test)]
@@ -1100,5 +1358,293 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn verify_software_statement_requires_and_enforces_exp() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("ssa-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = vec![key.public_jwk.clone()];
+        let now = Utc::now().timestamp();
+
+        let no_exp = crypto
+            .sign_jwt(&key, &serde_json::json!({ "client_name": "NoExp" }))
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_software_statement(&jwks, &no_exp)
+                .await
+                .is_err()
+        );
+
+        let expired = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({ "client_name": "Expired", "exp": now - 120 }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_software_statement(&jwks, &expired)
+                .await
+                .is_err()
+        );
+
+        let valid = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({ "client_name": "Valid", "exp": now + 120 }),
+            )
+            .await
+            .unwrap();
+        let claims = crypto
+            .verify_software_statement(&jwks, &valid)
+            .await
+            .unwrap();
+        assert_eq!(claims["client_name"], "Valid");
+    }
+
+    #[tokio::test]
+    async fn verify_private_key_jwt_enforces_jti_and_300s_max_lifetime() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("pkjwt-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = serde_json::json!({ "keys": [key.public_jwk] });
+        let client_id = ClientId::parse("svc-client").unwrap();
+        let aud = "https://auth.example.com/oauth/token".to_owned();
+        let now = Utc::now().timestamp();
+
+        let missing_jti = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": "svc-client",
+                    "sub": "svc-client",
+                    "aud": aud,
+                    "iat": now,
+                    "exp": now + 60,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_private_key_jwt_claims(
+                    &jwks,
+                    &missing_jti,
+                    &client_id,
+                    std::slice::from_ref(&aud)
+                )
+                .await
+                .is_err()
+        );
+
+        let too_long_exp = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": "svc-client",
+                    "sub": "svc-client",
+                    "aud": aud,
+                    "iat": now,
+                    "exp": now + 600,
+                    "jti": "jti-too-long",
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crypto
+                .verify_private_key_jwt_claims(
+                    &jwks,
+                    &too_long_exp,
+                    &client_id,
+                    std::slice::from_ref(&aud)
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_bearer_jwt_with_audiences_accepts_resource_audience_and_rejects_unlisted() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("rfc8707-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = vec![key.public_jwk.clone()];
+        let issuer = "https://auth.example.com/t/acme".to_owned();
+        let resource = "https://api.example.com".to_owned();
+        let now = Utc::now().timestamp();
+        let jwt = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "user-1",
+                    "aud": resource,
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Standard verify_bearer_jwt rejects resource-targeted token because aud != issuer.
+        assert!(
+            crypto
+                .verify_bearer_jwt(&jwks, &jwt, &issuer)
+                .await
+                .is_err()
+        );
+
+        // verify_bearer_jwt_with_audiences succeeds when resource is in allowed_audiences.
+        let claims = crypto
+            .verify_bearer_jwt_with_audiences(
+                &jwks,
+                &jwt,
+                &issuer,
+                &[issuer.clone(), resource.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims["sub"], "user-1");
+
+        // Unregistered/wrong audience is rejected.
+        assert!(
+            crypto
+                .verify_bearer_jwt_with_audiences(
+                    &jwks,
+                    &jwt,
+                    &issuer,
+                    &[issuer.clone(), "https://other.example.com".to_owned()],
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_jwks_fetcher_caches_supports_force_refresh_and_blocks_ssrf() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let strict_fetcher = HttpClientJwksFetcher::new(std::time::Duration::from_secs(300));
+        let local_fetcher = HttpClientJwksFetcher::new(std::time::Duration::from_secs(300))
+            .with_allow_localhost(true);
+
+        // Cloud metadata IP MUST be blocked even when allow_localhost is true.
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/jwks.json",
+            "https://169.254.169.254/jwks.json",
+            "http://10.0.0.1/jwks.json",
+        ] {
+            let err1 = strict_fetcher.fetch_jwks(bad_url, false).await.unwrap_err();
+            assert!(matches!(
+                err1,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    ..
+                }
+            ));
+            let err2 = local_fetcher.fetch_jwks(bad_url, false).await.unwrap_err();
+            assert!(matches!(
+                err2,
+                DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    ..
+                }
+            ));
+        }
+
+        let crypto = CryptoProvider::new();
+        let k1 = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("k1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let k2 = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("k2").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+
+        let current_body = Arc::new(RwLock::new(
+            serde_json::json!({ "keys": [k1.public_jwk.clone()] }).to_string(),
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_state = current_body.clone();
+        let hits_state = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hits_state.fetch_add(1, Ordering::SeqCst);
+                let payload = body_state.read().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/jwks.json");
+
+        // Strict fetcher blocks localhost.
+        assert!(strict_fetcher.fetch_jwks(&url, false).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // First fetch populates cache.
+        let doc1 = local_fetcher.fetch_jwks(&url, false).await.unwrap();
+        assert_eq!(doc1["keys"][0]["kid"], "k1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second fetch with force_refresh=false hits cache without network call.
+        let doc2 = local_fetcher.fetch_jwks(&url, false).await.unwrap();
+        assert_eq!(doc2["keys"][0]["kid"], "k1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Rotate key on remote server; force_refresh=true refreshes cache.
+        *current_body.write().unwrap() =
+            serde_json::json!({ "keys": [k2.public_jwk.clone()] }).to_string();
+        let doc3 = local_fetcher.fetch_jwks(&url, true).await.unwrap();
+        assert_eq!(doc3["keys"][0]["kid"], "k2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Invalid JWKS payload without `keys` array is rejected.
+        *current_body.write().unwrap() = serde_json::json!({ "not_keys": [] }).to_string();
+        assert!(local_fetcher.fetch_jwks(&url, true).await.is_err());
     }
 }

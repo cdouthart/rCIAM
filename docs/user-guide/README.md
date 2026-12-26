@@ -23,7 +23,7 @@ The Admin Console supports two distinct operating modes depending on the URL you
 | Entry URL | Mode | Required Scope | Capabilities |
 | :--- | :--- | :--- | :--- |
 | `/` (redirects to `/console`) or `/console` | **Global Admin Console** | `rciam:admin:global` | Full platform access, including the **Tenants** view, **Global Scopes**, **Global Token Contracts**, **Bulk Import/Export**, **Server Settings**, and the Topbar **Tenant Switcher**. |
-| `/t/{tenant}/console` | **Tenant-Scoped Admin Console** | Tenant admin scope | Locked to a single tenant (`{tenant}`). Global-only views and cards (`data-global-only="true"`) are hidden. |
+| `/t/{tenant}/console` | **Tenant-Scoped Admin Console** | Tenant admin scope | Locked to a single tenant (`{tenant}`). Global-only views and cards (`data-global-only="true"`) are hidden, while **Global Scopes** and **Global Token Contracts** may be viewed read-only (mutations remain Global Admin only). |
 
 ### Login Gate
 
@@ -45,7 +45,7 @@ Authentication uses a confidential OIDC Backend-for-Frontend (`rciam-bff`) with 
 
 Once signed in, the console layout consists of:
 
-- **Left Sidebar**: Organized into four sections:
+- **Left Sidebar**: Organized into five sections:
   - **Overview**: Dashboard
   - **Identity & Access**: Tenants *(global-only)*, Applications / Clients, Dynamic Client Reg. (DCR), CIMD Policy, Users, User Sessions, User Registration, Groups
   - **Security & Federation**: Signing Keys (JWKS), Identity Providers, Authentication Flows

@@ -1,6 +1,6 @@
 use axum::Json;
-use axum::http::StatusCode;
-use axum::http::header::RETRY_AFTER;
+use axum::http::header::{RETRY_AFTER, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -33,6 +33,29 @@ impl IntoResponse for AppError {
                 OAuthErrorCode::InvalidRequest.as_str().to_owned(),
                 Some(msg.clone()),
             ),
+            DomainError::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                "not_found".to_owned(),
+                Some(msg.clone()),
+            ),
+            DomainError::Unauthorized {
+                code,
+                description,
+                www_authenticate,
+            } => {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponseBody {
+                        error: code.clone(),
+                        error_description: Some(description.clone()),
+                    }),
+                )
+                    .into_response();
+                if let Ok(hv) = HeaderValue::from_str(www_authenticate) {
+                    resp.headers_mut().insert(WWW_AUTHENTICATE, hv);
+                }
+                return resp;
+            }
             DomainError::TenantNotFound | DomainError::ClientNotFound => (
                 StatusCode::NOT_FOUND,
                 "not_found".to_owned(),

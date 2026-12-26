@@ -29,14 +29,20 @@ pub enum ExternalApiAuth {
     None,
     Basic {
         username: String,
+        #[serde(default)]
         password: String,
+        #[serde(default)]
+        password_configured: bool,
     },
     ApiKey {
         #[serde(default = "default_api_key_header")]
         header_name: String,
         #[serde(default)]
         prefix: Option<String>,
+        #[serde(default)]
         api_key: String,
+        #[serde(default)]
+        api_key_configured: bool,
     },
     ClientCredentials {
         #[serde(default = "default_cc_client_id")]
@@ -50,6 +56,47 @@ pub enum ExternalApiAuth {
     },
 }
 
+impl ExternalApiAuth {
+    /// Returns a redacted copy safe for HTTP API responses and configuration exports.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Basic {
+                username,
+                password,
+                password_configured,
+            } => Self::Basic {
+                username: username.clone(),
+                password: String::new(),
+                password_configured: *password_configured || !password.is_empty(),
+            },
+            Self::ApiKey {
+                header_name,
+                prefix,
+                api_key,
+                api_key_configured,
+            } => Self::ApiKey {
+                header_name: header_name.clone(),
+                prefix: prefix.clone(),
+                api_key: String::new(),
+                api_key_configured: *api_key_configured || !api_key.is_empty(),
+            },
+            Self::ClientCredentials {
+                client_id,
+                audience,
+                scopes,
+                ttl_secs,
+            } => Self::ClientCredentials {
+                client_id: client_id.clone(),
+                audience: audience.clone(),
+                scopes: scopes.clone(),
+                ttl_secs: *ttl_secs,
+            },
+        }
+    }
+}
+
 /// Named external REST API configuration stored per tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalApiConfig {
@@ -59,6 +106,19 @@ pub struct ExternalApiConfig {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub auth: ExternalApiAuth,
+}
+
+impl ExternalApiConfig {
+    /// Returns a redacted copy safe for HTTP API responses and configuration exports.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            base_url: self.base_url.clone(),
+            timeout_ms: self.timeout_ms,
+            auth: self.auth.redacted(),
+        }
+    }
 }
 
 /// Runtime-resolved external API entry with any internally-minted `client_credentials` JWT attached.

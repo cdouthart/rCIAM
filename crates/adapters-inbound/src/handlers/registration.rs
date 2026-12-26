@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::fmt;
 
 use axum::extract::{Query, State};
 use axum::http::header::USER_AGENT;
@@ -17,6 +17,7 @@ use rciam_domain::models::tenant::CaptchaProvider;
 
 use crate::error::AppError;
 use crate::extractors::TenantContext;
+use crate::rate_limit::TrustedClientIp;
 use crate::templates::TemplateEngine;
 
 const GENERIC_PENDING_MSG: &str =
@@ -29,7 +30,7 @@ pub struct RegisterPageQuery {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct RegisterApiRequest {
     pub email: String,
     pub password: String,
@@ -71,13 +72,28 @@ pub struct RegisterApiRequest {
     pub return_to: Option<String>,
 }
 
+impl fmt::Debug for RegisterApiRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterApiRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field(
+                "password_confirm",
+                &self.password_confirm.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("given_name", &self.given_name)
+            .field("family_name", &self.family_name)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RegisterApiResponse {
     pub status: &'static str,
     pub message: &'static str,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RegisterFormInput {
     pub email: String,
     pub password: String,
@@ -125,15 +141,47 @@ pub struct RegisterFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for RegisterFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterFormInput")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field(
+                "password_confirm",
+                &self.password_confirm.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("given_name", &self.given_name)
+            .field("family_name", &self.family_name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct VerifyEmailQuery {
     pub token: Option<String>,
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+impl fmt::Debug for VerifyEmailQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyEmailQuery")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
 pub struct VerifyEmailApiRequest {
     pub token: String,
+}
+
+impl fmt::Debug for VerifyEmailApiRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyEmailApiRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -147,22 +195,6 @@ pub struct ResendVerificationForm {
     pub email: String,
     #[serde(default)]
     pub return_to: Option<String>,
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    for hdr in ["x-forwarded-for", "x-real-ip"] {
-        if let Some(val) = headers
-            .get(hdr)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(ip) = val.parse::<IpAddr>()
-        {
-            return Some(ip);
-        }
-    }
-    None
 }
 
 fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
@@ -257,6 +289,7 @@ pub async fn register_page(
 pub async fn register_api(
     TenantContext(tenant): TenantContext,
     State(reg): State<RegistrationService>,
+    TrustedClientIp(client_ip): TrustedClientIp,
     headers: HeaderMap,
     Json(body): Json<RegisterApiRequest>,
 ) -> Result<(StatusCode, Json<RegisterApiResponse>), AppError> {
@@ -277,7 +310,7 @@ pub async fn register_api(
         birthdate: body.birthdate,
         zoneinfo: body.zoneinfo,
         locale: body.locale,
-        client_ip: extract_client_ip(&headers),
+        client_ip,
         user_agent: extract_user_agent(&headers),
         honeypot: body.website_url,
         form_token: body.form_token,
@@ -301,6 +334,7 @@ pub async fn register_form(
     TenantContext(tenant): TenantContext,
     State(reg): State<RegistrationService>,
     State(templates): State<TemplateEngine>,
+    TrustedClientIp(client_ip): TrustedClientIp,
     headers: HeaderMap,
     Form(form): Form<RegisterFormInput>,
 ) -> Result<Response, AppError> {
@@ -334,7 +368,7 @@ pub async fn register_form(
         birthdate: form.birthdate,
         zoneinfo: form.zoneinfo,
         locale: form.locale,
-        client_ip: extract_client_ip(&headers),
+        client_ip,
         user_agent: extract_user_agent(&headers),
         honeypot: form.website_url,
         form_token: form.form_token,
@@ -436,10 +470,9 @@ pub async fn resend_verification_form(
     TenantContext(tenant): TenantContext,
     State(reg): State<RegistrationService>,
     State(templates): State<TemplateEngine>,
-    headers: HeaderMap,
+    TrustedClientIp(client_ip): TrustedClientIp,
     Form(form): Form<ResendVerificationForm>,
 ) -> Result<Html<String>, AppError> {
-    let client_ip = extract_client_ip(&headers);
     reg.resend_verification(&tenant, &form.email, client_ip, form.return_to.as_deref())
         .await?;
     let return_to = form.return_to.as_deref().unwrap_or("");
@@ -460,4 +493,39 @@ pub async fn resend_verification_form(
         },
     )?;
     Ok(Html(html))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_dtos_redact_secrets_in_debug() {
+        let req = RegisterApiRequest {
+            email: "a@example.com".into(),
+            password: "reg_secret_pw".into(),
+            password_confirm: Some("reg_secret_pw".into()),
+            name: None,
+            given_name: "A".into(),
+            family_name: "B".into(),
+            middle_name: None,
+            nickname: None,
+            preferred_username: None,
+            profile: None,
+            picture: None,
+            website: None,
+            gender: None,
+            birthdate: None,
+            zoneinfo: None,
+            locale: None,
+            website_url: None,
+            form_token: None,
+            captcha_response: None,
+            captcha_token: None,
+            return_to: None,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("reg_secret_pw"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
 }

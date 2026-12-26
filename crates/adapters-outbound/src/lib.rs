@@ -5,9 +5,11 @@ pub mod captcha;
 pub mod cimd;
 pub mod crypto;
 pub mod federation;
+pub mod http_ssrf;
 pub mod mfa;
 pub mod postgres;
 pub mod scripting;
+pub mod secret_cipher;
 pub mod webhook;
 
 pub use audit::{
@@ -15,7 +17,7 @@ pub use audit::{
 };
 pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
-pub use crypto::CryptoProvider;
+pub use crypto::{CryptoProvider, HttpClientJwksFetcher};
 pub use federation::state::ValkeyFederationStateRepository;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
 pub use mfa::{
@@ -40,4 +42,5 @@ pub use postgres::token_contract_repo::PostgresTokenContractRepository;
 pub use postgres::token_repo::PostgresTokenRepository;
 pub use postgres::user_repo::PostgresUserRepository;
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
+pub use secret_cipher::SecretCipher;
 pub use webhook::{HttpWebhookDispatcher, compute_webhook_signature};

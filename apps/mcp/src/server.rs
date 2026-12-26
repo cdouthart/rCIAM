@@ -6,14 +6,51 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, TextContent, Tool, ToolAnnotations,
+    JsonObject, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, TextContent,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
+use crate::schemas::{
+    ExtendSessionToolInput, SetClientAssignmentsToolInput, TestContractToolInput,
+    UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateTenantSettingsToolInput,
+    UpsertClientToolInput, UpsertContractToolInput, UpsertGlobalContractToolInput,
+    UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
+};
+
+/// Top-level `TenantSettings` policy keys permitted through `update_tenant_settings`.
+/// `hooks` and `external_apis` are intentionally excluded by `rciam-mcp` safety policy.
+const ALLOWED_TENANT_SETTINGS_KEYS: &[&str] = &[
+    "access_token_ttl_secs",
+    "id_token_ttl_secs",
+    "refresh_token_ttl_secs",
+    "key_grace_period_secs",
+    "default_signing_algorithm",
+    "default_encryption_algorithm",
+    "require_pkce_for_public_clients",
+    "include_groups_in_access_token",
+    "include_groups_in_id_token",
+    "allowed_grants",
+    "supported_scopes",
+    "resource_policy",
+    "cimd",
+    "token_exchange",
+    "dpop",
+    "par",
+    "dcr",
+    "self_registration",
+    "password_policy",
+    "session_policy",
+    "client_secret_rotation",
+    "branding",
+    "default_token_contract",
+    "default_auth_flow_slug",
+    "attributes",
+];
 
 /// MCP server exposing rCIAM management, diagnostic, and discovery operations.
 #[derive(Clone)]
@@ -79,6 +116,21 @@ impl RciamMcpServer {
             .ok_or_else(|| format!("invalid parameter '{key}': expected a non-negative integer"))
     }
 
+    fn optional_string(args: Option<&JsonObject>, key: &str) -> Result<Option<String>, String> {
+        let Some(val) = args.and_then(|m| m.get(key)) else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        val.as_str()
+            .map(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .ok_or_else(|| format!("invalid parameter '{key}': expected a string"))
+    }
+
     fn require_uuid(args: Option<&JsonObject>, key: &str) -> Result<String, String> {
         let raw = Self::require_string(args, key)?;
         validate_uuid(key, &raw)
@@ -99,7 +151,19 @@ impl RciamMcpServer {
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+            .map(str::trim)
+            .and_then(|h| {
+                if let Some((scheme, rest)) = h.split_once(char::is_whitespace)
+                    && scheme.eq_ignore_ascii_case("bearer")
+                {
+                    let tok = rest.trim();
+                    (!tok.is_empty()).then(|| format!("Bearer {tok}"))
+                } else if !h.is_empty() {
+                    Some(h.to_owned())
+                } else {
+                    None
+                }
+            });
         ForwardedAuth { authorization }
     }
 
@@ -118,6 +182,12 @@ impl RciamMcpServer {
         ann.destructive_hint = Some(false);
         ann.idempotent_hint = Some(true);
         ann.open_world_hint = Some(false);
+        ann
+    }
+
+    fn open_world_read_annotations() -> ToolAnnotations {
+        let mut ann = Self::read_annotations();
+        ann.open_world_hint = Some(true);
         ann
     }
 
@@ -161,6 +231,39 @@ impl RciamMcpServer {
         })
     }
 
+    fn build_resource_templates() -> Vec<ResourceTemplate> {
+        let templates = [
+            (
+                "rciam://{tenant}/discovery",
+                "OIDC Discovery Metadata",
+                "OpenID Connect Discovery / OAuth 2.0 AS metadata document for a tenant",
+            ),
+            (
+                "rciam://{tenant}/settings",
+                "Tenant Settings",
+                "Tenant OAuth, token exchange, CIMD, DPoP, and DCR policy settings",
+            ),
+            (
+                "rciam://{tenant}/scopes",
+                "Effective Scopes",
+                "Effective OAuth/OIDC scopes supported by a tenant",
+            ),
+            (
+                "rciam://{tenant}/jwks",
+                "Tenant JWKS",
+                "Public JSON Web Key Set (JWKS) published for a tenant",
+            ),
+        ];
+        templates
+            .into_iter()
+            .map(|(uri_template, name, desc)| {
+                ResourceTemplate::new(uri_template, name)
+                    .with_description(desc)
+                    .with_mime_type("application/json")
+            })
+            .collect()
+    }
+
     fn build_tools(&self) -> Vec<Tool> {
         let ro = Self::read_annotations();
         let mut tools = vec![
@@ -173,6 +276,12 @@ impl RciamMcpServer {
             Self::make_tool(
                 "get_protected_resource_metadata",
                 "Fetch RFC 9728 OAuth 2.0 Protected Resource Metadata for a tenant.",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_jwks",
+                "Fetch the public JSON Web Key Set (JWKS) published for a tenant.",
                 Self::tenant_schema(),
                 ro.clone(),
             ),
@@ -240,7 +349,7 @@ impl RciamMcpServer {
             ),
             Self::make_tool(
                 "list_users",
-                "List users in a tenant (supports optional limit and offset pagination).",
+                "List users in a tenant (supports optional limit in 1..=200, offset pagination, and case-insensitive search).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -250,14 +359,18 @@ impl RciamMcpServer {
                         },
                         "limit": {
                             "type": "integer",
-                            "minimum": 0,
+                            "minimum": 1,
                             "maximum": 200,
-                            "description": "Maximum users to return (server caps at 200)"
+                            "description": "Maximum users to return (1..=200)"
                         },
                         "offset": {
                             "type": "integer",
                             "minimum": 0,
                             "description": "Pagination offset"
+                        },
+                        "search": {
+                            "type": "string",
+                            "description": "Optional case-insensitive filter on email or display name"
                         }
                     }
                 }),
@@ -283,6 +396,19 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "get_group_members",
+                "List member users currently assigned to a group.",
+                json!({
+                    "type": "object",
+                    "required": ["group_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "group_id": { "type": "string", "description": "Group UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_sessions",
                 "List active sessions in a tenant (transient federated sessions have a nil user_id and set upstream_idp_slug).",
                 Self::tenant_schema(),
@@ -305,6 +431,29 @@ impl RciamMcpServer {
                         "issuer_url": { "type": "string", "description": "External OIDC issuer URL" }
                     }
                 }),
+                Self::open_world_read_annotations(),
+            ),
+            Self::make_tool(
+                "get_idp_dry_run",
+                "Fetch the status and captured diagnostic report for an external IdP dry-run session.",
+                json!({
+                    "type": "object",
+                    "required": ["slug", "dry_run_id"],
+                    "properties": {
+                        "tenant_slug": {
+                            "type": "string",
+                            "description": "Target tenant slug (defaults to MCP_TENANT when configured)"
+                        },
+                        "slug": {
+                            "type": "string",
+                            "description": "Identity provider slug"
+                        },
+                        "dry_run_id": {
+                            "type": "string",
+                            "description": "Dry-run diagnostic session UUID"
+                        }
+                    }
+                }),
                 ro.clone(),
             ),
             Self::make_tool(
@@ -321,22 +470,14 @@ impl RciamMcpServer {
             ),
             Self::make_tool(
                 "list_global_contracts",
-                "List global token contracts across tenants (requires rciam:admin:global).",
+                "List global token contracts across tenants (requires rciam:admin).",
                 Self::tenant_schema(),
                 ro.clone(),
             ),
             Self::make_tool(
                 "test_contract",
                 "Dry-run a token contract against sample claims to inspect resulting JWT claims.",
-                json!({
-                    "type": "object",
-                    "required": ["slug", "payload"],
-                    "properties": {
-                        "tenant_slug": { "type": "string" },
-                        "slug": { "type": "string", "description": "Token contract slug" },
-                        "payload": { "type": "object", "description": "TestTokenContractRequest JSON body" }
-                    }
-                }),
+                tool_schema::<TestContractToolInput>(),
                 ro.clone(),
             ),
             Self::make_tool(
@@ -364,53 +505,20 @@ impl RciamMcpServer {
             tools.extend([
                 Self::make_tool(
                     "upsert_client",
-                    "Create or update an OAuth/OIDC client in a tenant.",
-                    json!({
-                        "type": "object",
-                        "required": ["payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "payload": { "type": "object", "description": "UpsertClientRequest JSON body" }
-                        }
-                    }),
+                    "Create or update an OAuth/OIDC client in a tenant (overwriting an existing client's live secret and setting secret_rotation_webhook_secret are excluded by safety policy).",
+                    tool_schema::<UpsertClientToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
                     "set_client_assignments",
                     "Replace optional local user and group assignments restricting login to a client (empty arrays clear all restrictions).",
-                    json!({
-                        "type": "object",
-                        "required": ["client_id", "payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "client_id": { "type": "string", "description": "OAuth/OIDC client identifier" },
-                            "payload": {
-                                "type": "object",
-                                "description": "ClientAssignmentsDto JSON body (optional user_ids and group_ids arrays of UUID strings; empty arrays clear all restrictions)",
-                                "properties": {
-                                    "user_ids": { "type": "array", "items": { "type": "string" } },
-                                    "group_ids": { "type": "array", "items": { "type": "string" } }
-                                }
-                            }
-                        }
-                    }),
+                    tool_schema::<SetClientAssignmentsToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
                     "update_client_secret_rotation",
                     "Update a client's client_secret rotation policy, admin email, and/or webhook configuration.",
-                    json!({
-                        "type": "object",
-                        "required": ["client_id", "payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "client_id": { "type": "string", "description": "OAuth/OIDC client identifier" },
-                            "payload": {
-                                "type": "object",
-                                "description": "UpdateClientSecretRotationRequest JSON body (optional tri-state policy, admin_email, webhook_url, webhook_secret; null clears, omit keeps current)"
-                            }
-                        }
-                    }),
+                    tool_schema::<UpdateClientSecretRotationToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
@@ -429,27 +537,19 @@ impl RciamMcpServer {
                 Self::make_tool(
                     "upsert_resource",
                     "Create or update an RFC 8707 protected resource indicator in a tenant.",
-                    json!({
-                        "type": "object",
-                        "required": ["payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "payload": { "type": "object", "description": "UpsertResourceRequest JSON body" }
-                        }
-                    }),
+                    tool_schema::<UpsertResourceToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
                     "upsert_group",
                     "Create or update a group in a tenant.",
-                    json!({
-                        "type": "object",
-                        "required": ["payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "payload": { "type": "object", "description": "UpsertGroupRequest JSON body" }
-                        }
-                    }),
+                    tool_schema::<UpsertGroupToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "update_group",
+                    "Update an existing tenant group's name and description by UUID.",
+                    tool_schema::<UpdateGroupToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
@@ -468,56 +568,25 @@ impl RciamMcpServer {
                 Self::make_tool(
                     "extend_session",
                     "Extend an active user session's expiry.",
-                    json!({
-                        "type": "object",
-                        "required": ["session_id", "payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "session_id": { "type": "string", "description": "Session UUID" },
-                            "payload": { "type": "object", "description": "ExtendSessionRequest JSON body" }
-                        }
-                    }),
+                    tool_schema::<ExtendSessionToolInput>(),
                     Self::write_annotations(false, false),
                 ),
                 Self::make_tool(
                     "upsert_contract",
                     "Create or update a token contract in a tenant.",
-                    json!({
-                        "type": "object",
-                        "required": ["slug", "payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "slug": { "type": "string", "description": "Token contract slug" },
-                            "payload": { "type": "object", "description": "UpsertTokenContractRequest JSON body" }
-                        }
-                    }),
+                    tool_schema::<UpsertContractToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
                     "upsert_global_contract",
                     "Create or update a global token contract (requires rciam:admin:global).",
-                    json!({
-                        "type": "object",
-                        "required": ["slug", "payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "slug": { "type": "string", "description": "Global token contract slug" },
-                            "payload": { "type": "object", "description": "UpsertTokenContractRequest JSON body" }
-                        }
-                    }),
+                    tool_schema::<UpsertGlobalContractToolInput>(),
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
                     "update_tenant_settings",
-                    "Replace tenant settings (token exchange, CIMD, DPoP, DCR, TTLs, client secret rotation). Pass the TenantSettings object (the 'settings' field returned by get_tenant_settings).",
-                    json!({
-                        "type": "object",
-                        "required": ["payload"],
-                        "properties": {
-                            "tenant_slug": { "type": "string" },
-                            "payload": { "type": "object", "description": "TenantSettings JSON body" }
-                        }
-                    }),
+                    "Update tenant policy settings (merges caller-provided top-level policy keys onto existing settings; 'hooks' and 'external_apis' are excluded by safety policy).",
+                    tool_schema::<UpdateTenantSettingsToolInput>(),
                     Self::write_annotations(false, true),
                 ),
             ]);
@@ -545,6 +614,13 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &[".well-known", "oauth-protected-resource"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_jwks" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &[".well-known", "jwks.json"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_tenants" => {
@@ -610,10 +686,18 @@ impl RciamMcpServer {
                 let tenant = self.resolve_tenant(args)?;
                 let mut query = Vec::new();
                 if let Some(limit) = Self::optional_u64(args, "limit")? {
+                    if !(1..=200).contains(&limit) {
+                        return Err(format!(
+                            "invalid parameter 'limit': must be between 1 and 200 (got {limit})"
+                        ));
+                    }
                     query.push(("limit", limit.to_string()));
                 }
                 if let Some(offset) = Self::optional_u64(args, "offset")? {
                     query.push(("offset", offset.to_string()));
+                }
+                if let Some(search) = Self::optional_string(args, "search")? {
+                    query.push(("search", search));
                 }
                 let url = self.client.build_tenant_url_with_query(
                     &tenant,
@@ -637,6 +721,14 @@ impl RciamMcpServer {
                     .build_tenant_url(&tenant, &["admin", "groups"])?;
                 self.client.get_json(&url, auth).await
             }
+            "get_group_members" => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id, "members"])?;
+                self.client.get_json(&url, auth).await
+            }
             "list_sessions" => {
                 let tenant = self.resolve_tenant(args)?;
                 let url = self
@@ -658,6 +750,15 @@ impl RciamMcpServer {
                 self.client
                     .post_json(&url, auth, &json!({ "issuer_url": issuer_url }))
                     .await
+            }
+            "get_idp_dry_run" => {
+                let tenant = self.resolve_tenant(args)?;
+                let slug = Self::require_slug(args, "slug")?;
+                let dry_run_id = Self::require_uuid(args, "dry_run_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "idps", &slug, "dry-run", &dry_run_id])?;
+                self.client.get_json(&url, auth).await
             }
             "list_keys" => {
                 let tenant = self.resolve_tenant(args)?;
@@ -706,9 +807,46 @@ impl RciamMcpServer {
             "upsert_client" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
+                let payload_obj = payload
+                    .as_object()
+                    .ok_or_else(|| "missing required JSON object parameter: payload".to_owned())?;
+
+                if payload_obj.contains_key("secret_rotation_webhook_secret") {
+                    return Err(
+                        "safety policy violation: 'secret_rotation_webhook_secret' is excluded from rciam-mcp; plaintext webhook signing secrets must not be sent via upsert_client"
+                            .to_owned(),
+                    );
+                }
+
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "clients"])?;
+
+                if payload_obj.get("secret").is_some_and(|v| !v.is_null()) {
+                    let raw_id = payload_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "missing required string field 'id' in upsert_client payload".to_owned()
+                        })?;
+                    let target_id = validate_client_id("id", raw_id)?;
+                    let existing = self.client.get_json(&url, auth).await?;
+                    let clients = existing.as_array().ok_or_else(|| {
+                        "unexpected response from GET /admin/clients: expected JSON array"
+                            .to_owned()
+                    })?;
+                    if clients
+                        .iter()
+                        .any(|c| c.get("id").and_then(Value::as_str) == Some(target_id))
+                    {
+                        return Err(format!(
+                            "safety policy violation: overwriting an existing client's live secret ('{target_id}') is excluded from rciam-mcp; omit 'secret' to update non-secret fields, or rotate secrets via the Admin Console / core REST API"
+                        ));
+                    }
+                }
+
                 self.client.post_json(&url, auth, &payload).await
             }
             "set_client_assignments" if self.allow_writes => {
@@ -724,6 +862,12 @@ impl RciamMcpServer {
                 let tenant = self.resolve_tenant(args)?;
                 let client_id = Self::require_client_id(args, "client_id")?;
                 let payload = Self::require_object(args, "payload")?;
+                if payload.get("webhook_secret").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "safety policy violation: setting plaintext 'webhook_secret' is excluded from rciam-mcp; omit 'webhook_secret' to keep the existing secret, pass null to clear it, or configure secrets via the Admin Console / core REST API"
+                            .to_owned(),
+                    );
+                }
                 let url = self.client.build_tenant_url(
                     &tenant,
                     &["admin", "clients", &client_id, "secret-rotation"],
@@ -754,6 +898,15 @@ impl RciamMcpServer {
                     .client
                     .build_tenant_url(&tenant, &["admin", "groups"])?;
                 self.client.post_json(&url, auth, &payload).await
+            }
+            "update_group" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id])?;
+                self.client.put_json(&url, auth, &payload).await
             }
             "revoke_session" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
@@ -793,10 +946,63 @@ impl RciamMcpServer {
             "update_tenant_settings" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
                 let payload = Self::require_object(args, "payload")?;
+                let payload_obj = payload
+                    .as_object()
+                    .ok_or_else(|| "missing required JSON object parameter: payload".to_owned())?;
+
+                if payload_obj.contains_key("hooks") || payload_obj.contains_key("external_apis") {
+                    return Err(
+                        "safety policy violation: 'hooks' and 'external_apis' mutations are excluded from rciam-mcp; manage lifecycle hooks and external APIs via the Admin Console or core REST API"
+                            .to_owned(),
+                    );
+                }
+                if payload_obj
+                    .get("self_registration")
+                    .and_then(|sr| sr.get("captcha"))
+                    .and_then(|c| c.get("secret_key"))
+                    .is_some_and(|v| !v.is_null())
+                {
+                    return Err(
+                        "safety policy violation: setting plaintext 'self_registration.captcha.secret_key' is excluded from rciam-mcp; omit 'secret_key' to keep the existing secret, pass null to clear it, or configure it via the Admin Console / core REST API"
+                            .to_owned(),
+                    );
+                }
+                for key in payload_obj.keys() {
+                    if !ALLOWED_TENANT_SETTINGS_KEYS.contains(&key.as_str()) {
+                        return Err(format!(
+                            "unsupported TenantSettings field '{key}' in update_tenant_settings payload"
+                        ));
+                    }
+                }
+
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "tenant", "settings"])?;
-                self.client.put_json(&url, auth, &payload).await
+                let current = self.client.get_json(&url, auth).await?;
+                let mut merged = match current {
+                    Value::Object(mut map) => match map.remove("settings") {
+                        Some(Value::Object(settings_obj)) => settings_obj,
+                        Some(_) => {
+                            return Err(
+                                "unexpected 'settings' field in GET /admin/tenant/settings response"
+                                    .to_owned(),
+                            );
+                        }
+                        None => map,
+                    },
+                    _ => {
+                        return Err(
+                            "unexpected response from GET /admin/tenant/settings: expected JSON object"
+                                .to_owned(),
+                        );
+                    }
+                };
+                for (k, v) in payload_obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+                self.client
+                    .put_json(&url, auth, &Value::Object(merged))
+                    .await
             }
             other if !self.allow_writes => Err(format!(
                 "tool '{other}' is unknown or disabled in read-only mode (pass --allow-writes to enable mutations)"
@@ -816,6 +1022,7 @@ impl RciamMcpServer {
             .map_err(|e| McpError::invalid_params(e, None))?;
         let segments: &[&str] = match resource {
             "discovery" => &[".well-known", "openid-configuration"],
+            "jwks" => &[".well-known", "jwks.json"],
             "settings" => &["admin", "tenant", "settings"],
             "scopes" => &["admin", "scopes"],
             other => {
@@ -897,6 +1104,11 @@ impl ServerHandler for RciamMcpServer {
                 "Effective Scopes",
                 "Effective OAuth/OIDC scopes supported by the tenant",
             ),
+            (
+                format!("rciam://{tenant}/jwks"),
+                "Tenant JWKS",
+                "Public JSON Web Key Set (JWKS) published for the tenant",
+            ),
         ];
         let resources = entries
             .into_iter()
@@ -909,6 +1121,17 @@ impl ServerHandler for RciamMcpServer {
             .collect();
         Ok(ListResourcesResult {
             resources,
+            ..Default::default()
+        })
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult {
+            resource_templates: Self::build_resource_templates(),
             ..Default::default()
         })
     }
@@ -943,14 +1166,19 @@ mod tests {
     }
 
     #[test]
-    fn read_only_mode_excludes_mutating_tools() {
+    fn read_only_mode_excludes_mutating_tools_and_sets_annotations() {
         let server = test_server(Some("dev"), false);
         let tools = server.build_tools();
         for name in [
+            "get_discovery",
+            "get_protected_resource_metadata",
+            "get_jwks",
             "list_clients",
             "get_global_settings",
             "get_client_assignments",
             "get_client_secret_rotation",
+            "get_idp_dry_run",
+            "get_group_members",
             "list_global_contracts",
             "test_contract",
         ] {
@@ -958,10 +1186,12 @@ mod tests {
         }
         for name in [
             "upsert_client",
+            "update_group",
             "update_global_settings",
             "set_client_assignments",
             "update_client_secret_rotation",
             "delete_client_secret_webhook",
+            "update_group",
             "upsert_global_contract",
             "revoke_session",
             "rotate_client_secret",
@@ -976,10 +1206,23 @@ mod tests {
                 .iter()
                 .all(|t| t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true))
         );
+
+        let discover = tools
+            .iter()
+            .find(|t| t.name == "discover_oidc_idp")
+            .unwrap();
+        assert_eq!(
+            discover
+                .annotations
+                .as_ref()
+                .and_then(|a| a.open_world_hint),
+            Some(true),
+            "discover_oidc_idp must advertise open_world_hint = true"
+        );
     }
 
     #[test]
-    fn allow_writes_mode_includes_curated_mutating_tools() {
+    fn allow_writes_mode_includes_curated_mutating_tools_with_typed_schemars_schemas() {
         let server = test_server(Some("dev"), true);
         let tools = server.build_tools();
         let upsert_client = tools.iter().find(|t| t.name == "upsert_client").unwrap();
@@ -1013,6 +1256,64 @@ mod tests {
         }
         assert!(!tools.iter().any(|t| t.name == "rotate_client_secret"));
         assert!(!tools.iter().any(|t| t.name == "update_global_settings"));
+
+        // Verify all 11 write/test tools expose non-opaque typed payload schemas via schemars.
+        for (tool_name, expected_payload_field) in [
+            ("test_contract", "context"),
+            ("upsert_client", "auth_method"),
+            ("set_client_assignments", "user_ids"),
+            ("update_client_secret_rotation", "policy"),
+            ("upsert_resource", "identifier"),
+            ("upsert_group", "name"),
+            ("update_group", "name"),
+            ("extend_session", "extend_by_secs"),
+            ("upsert_contract", "claims"),
+            ("upsert_global_contract", "claims"),
+            ("update_tenant_settings", "access_token_ttl_secs"),
+        ] {
+            let tool = tools.iter().find(|t| t.name == tool_name).unwrap();
+            assert_eq!(
+                tool.input_schema.get("type").and_then(Value::as_str),
+                Some("object"),
+                "{tool_name} root schema type"
+            );
+            let payload_schema = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("payload"))
+                .and_then(Value::as_object)
+                .unwrap();
+            let payload_props = payload_schema.get("properties").and_then(Value::as_object);
+            assert!(
+                payload_props.is_some(),
+                "{tool_name} payload schema must define typed properties"
+            );
+            let payload_props = payload_props.unwrap();
+            assert!(
+                payload_props.contains_key(expected_payload_field),
+                "{tool_name} payload schema missing expected field '{expected_payload_field}': {payload_props:?}"
+            );
+        }
+
+        // Verify safety-excluded fields are omitted from advertised write schemas.
+        let client_payload_props = tools
+            .iter()
+            .find(|t| t.name == "upsert_client")
+            .unwrap()
+            .input_schema["properties"]["payload"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!client_payload_props.contains_key("secret_rotation_webhook_secret"));
+
+        let settings_payload_props = tools
+            .iter()
+            .find(|t| t.name == "update_tenant_settings")
+            .unwrap()
+            .input_schema["properties"]["payload"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!settings_payload_props.contains_key("hooks"));
+        assert!(!settings_payload_props.contains_key("external_apis"));
     }
 
     #[tokio::test]
@@ -1023,6 +1324,7 @@ mod tests {
             "set_client_assignments",
             "update_client_secret_rotation",
             "delete_client_secret_webhook",
+            "update_group",
             "upsert_global_contract",
         ] {
             let err = server
@@ -1034,7 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_traversal_and_fragment_injection_are_rejected() {
+    async fn path_traversal_limit_bounds_and_fragment_injection_are_rejected() {
         let server = test_server(Some("dev"), true);
 
         let mut contract_args = JsonObject::new();
@@ -1092,6 +1394,48 @@ mod tests {
             assert!(err.contains("non-negative integer"), "{key}: {err}");
         }
 
+        for out_of_range_limit in [0_u64, 201_u64, 5_000_u64] {
+            let mut list_args = JsonObject::new();
+            list_args.insert("limit".into(), json!(out_of_range_limit));
+            let err = server
+                .dispatch_tool("list_users", Some(&list_args), &ForwardedAuth::default())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("between 1 and 200"),
+                "expected 1..=200 error for limit={out_of_range_limit}, got: {err}"
+            );
+        }
+
+        let mut dry_run_bad_slug = JsonObject::new();
+        dry_run_bad_slug.insert("slug".into(), json!("../../keys"));
+        dry_run_bad_slug.insert(
+            "dry_run_id".into(),
+            json!("00000000-0000-0000-0000-000000000001"),
+        );
+        let err = server
+            .dispatch_tool(
+                "get_idp_dry_run",
+                Some(&dry_run_bad_slug),
+                &ForwardedAuth::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid slug"));
+
+        let mut dry_run_bad_uuid = JsonObject::new();
+        dry_run_bad_uuid.insert("slug".into(), json!("okta"));
+        dry_run_bad_uuid.insert("dry_run_id".into(), json!("not-a-uuid"));
+        let err = server
+            .dispatch_tool(
+                "get_idp_dry_run",
+                Some(&dry_run_bad_uuid),
+                &ForwardedAuth::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("expected a valid UUID"));
+
         let mut user_args = JsonObject::new();
         user_args.insert("user_id".into(), json!("../../admin/config/export"));
         let err = server
@@ -1099,6 +1443,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("expected a valid UUID"));
+
+        let mut group_args = JsonObject::new();
+        group_args.insert("group_id".into(), json!("not-a-uuid"));
+        group_args.insert("payload".into(), json!({ "name": "eng" }));
+        for tool in ["get_group_members", "update_group"] {
+            let err = server
+                .dispatch_tool(tool, Some(&group_args), &ForwardedAuth::default())
+                .await
+                .unwrap_err();
+            assert!(err.contains("expected a valid UUID"), "tool {tool}: {err}");
+        }
 
         let mut session_args = JsonObject::new();
         session_args.insert("session_id".into(), json!("../keys/rotate"));
@@ -1130,6 +1485,13 @@ mod tests {
                 .await
                 .unwrap(),
             "http://127.0.0.1:8080/t/dev/admin/tenant/settings"
+        );
+        assert_eq!(
+            server
+                .resolve_resource_url("rciam://dev/jwks")
+                .await
+                .unwrap(),
+            "http://127.0.0.1:8080/t/dev/.well-known/jwks.json"
         );
     }
 
@@ -1206,13 +1568,49 @@ mod tests {
             "user_ids": ["00000000-0000-0000-0000-000000000001"],
             "group_ids": []
         });
-        let rotation_body = json!({ "policy": "90d", "admin_email": "ops@example.com" });
+        let rotation_body = json!({ "policy": "90_days", "admin_email": "ops@example.com" });
         let contract_body = json!({ "display_name": "Base Claims", "claims": [] });
+        let group_body = json!({ "name": "platform-eng", "description": "Platform team" });
+        let group_id = "00000000-0000-0000-0000-000000000099";
+        let dry_run_id = "00000000-0000-0000-0000-000000000042";
 
+        server.dispatch_tool("get_jwks", None, &auth).await.unwrap();
+        server
+            .dispatch_tool(
+                "get_idp_dry_run",
+                Some(&make_args(json!({
+                    "slug": "okta-prod",
+                    "dry_run_id": dry_run_id
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap();
         server
             .dispatch_tool(
                 "list_users",
-                Some(&make_args(json!({ "limit": 25, "offset": 50 }))),
+                Some(&make_args(
+                    json!({ "limit": 25, "offset": 50, "search": "alice smith" }),
+                )),
+                &auth,
+            )
+            .await
+            .unwrap();
+        server
+            .dispatch_tool(
+                "get_group_members",
+                Some(&make_args(json!({ "group_id": group_id }))),
+                &auth,
+            )
+            .await
+            .unwrap();
+        server
+            .dispatch_tool(
+                "update_group",
+                Some(&make_args(json!({
+                    "group_id": group_id,
+                    "payload": group_body.clone()
+                }))),
                 &auth,
             )
             .await
@@ -1290,9 +1688,33 @@ mod tests {
         let expected = vec![
             Captured {
                 method: "GET".into(),
-                path_and_query: "/t/dev/admin/users?limit=25&offset=50".into(),
+                path_and_query: "/t/dev/.well-known/jwks.json".into(),
                 auth: Some("Bearer test-token".into()),
                 body: None,
+            },
+            Captured {
+                method: "GET".into(),
+                path_and_query: format!("/t/dev/admin/idps/okta-prod/dry-run/{dry_run_id}"),
+                auth: Some("Bearer test-token".into()),
+                body: None,
+            },
+            Captured {
+                method: "GET".into(),
+                path_and_query: "/t/dev/admin/users?limit=25&offset=50&search=alice+smith".into(),
+                auth: Some("Bearer test-token".into()),
+                body: None,
+            },
+            Captured {
+                method: "GET".into(),
+                path_and_query: format!("/t/dev/admin/groups/{group_id}/members"),
+                auth: Some("Bearer test-token".into()),
+                body: None,
+            },
+            Captured {
+                method: "PUT".into(),
+                path_and_query: format!("/t/dev/admin/groups/{group_id}"),
+                auth: Some("Bearer test-token".into()),
+                body: Some(group_body),
             },
             Captured {
                 method: "GET".into(),
@@ -1344,6 +1766,426 @@ mod tests {
             },
         ];
         assert_eq!(*requests, expected);
+    }
+
+    #[tokio::test]
+    async fn update_tenant_settings_blocks_hooks_and_external_apis_and_merges_partial_updates() {
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use tokio::sync::Mutex;
+
+        let make_args = |val: Value| match val {
+            Value::Object(map) => map,
+            _ => JsonObject::new(),
+        };
+
+        let server_no_http = test_server(Some("dev"), true);
+        for forbidden in [
+            json!({ "payload": { "hooks": { "pre_auth": "console.log(1)" } } }),
+            json!({ "payload": { "external_apis": [{ "name": "crm", "base_url": "https://crm.example" }] } }),
+        ] {
+            let err = server_no_http
+                .dispatch_tool(
+                    "update_tenant_settings",
+                    Some(&make_args(forbidden)),
+                    &ForwardedAuth::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("safety policy"),
+                "expected safety policy error, got: {err}"
+            );
+        }
+
+        let initial_settings = json!({
+            "access_token_ttl_secs": 900,
+            "id_token_ttl_secs": 900,
+            "refresh_token_ttl_secs": 2_592_000,
+            "require_pkce_for_public_clients": true,
+            "allowed_grants": ["authorization_code", "refresh_token"],
+            "branding": {
+                "display_name": "Acme Identity",
+                "primary_color": "#112233"
+            },
+            "hooks": {
+                "pre_token_issue": "ctx.access_token_claims.keep = true;"
+            },
+            "external_apis": [
+                { "name": "crm", "base_url": "https://crm.example.com" }
+            ]
+        });
+
+        let put_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let settings_for_get = initial_settings.clone();
+        let app = Router::new()
+            .route(
+                "/t/dev/admin/tenant/settings",
+                get(move || {
+                    let s = settings_for_get.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "00000000-0000-0000-0000-000000000001",
+                                "slug": "dev",
+                                "display_name": "Dev Tenant",
+                                "issuer": "http://127.0.0.1:8080/t/dev",
+                                "enabled": true,
+                                "settings": s
+                            })),
+                        )
+                    }
+                })
+                .put(
+                    |State(puts): State<Arc<Mutex<Vec<Value>>>>, req: Request| async move {
+                        let bytes = axum::body::to_bytes(req.into_body(), 65_536).await.unwrap();
+                        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                        puts.lock().await.push(parsed.clone());
+                        (StatusCode::OK, Json(parsed)).into_response()
+                    },
+                ),
+            )
+            .with_state(put_bodies.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RciamClient::new(format!("http://{addr}"), None).unwrap();
+        let server = RciamMcpServer::new(client, Some("dev".into()), true);
+        let auth = ForwardedAuth {
+            authorization: Some("Bearer test-token".into()),
+        };
+
+        server
+            .dispatch_tool(
+                "update_tenant_settings",
+                Some(&make_args(json!({
+                    "payload": {
+                        "access_token_ttl_secs": 1800
+                    }
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap();
+
+        handle.abort();
+
+        let puts = put_bodies.lock().await;
+        assert_eq!(puts.len(), 1);
+        let sent = &puts[0];
+        assert_eq!(sent["access_token_ttl_secs"], 1800);
+        assert_eq!(sent["id_token_ttl_secs"], 900);
+        assert_eq!(sent["branding"]["primary_color"], "#112233");
+        assert_eq!(
+            sent["hooks"]["pre_token_issue"],
+            "ctx.access_token_claims.keep = true;"
+        );
+        assert_eq!(sent["external_apis"][0]["name"], "crm");
+    }
+
+    #[tokio::test]
+    async fn upsert_client_enforces_secret_overwrite_and_webhook_secret_guards() {
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use tokio::sync::Mutex;
+
+        let make_args = |val: Value| match val {
+            Value::Object(map) => map,
+            _ => JsonObject::new(),
+        };
+
+        let posted: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/t/dev/admin/clients",
+                get(|| async {
+                    Json(json!([
+                        {
+                            "id": "existing-confidential",
+                            "name": "Existing Confidential App",
+                            "kind": "confidential",
+                            "auth_method": "client_secret_basic"
+                        }
+                    ]))
+                })
+                .post(
+                    |State(log): State<Arc<Mutex<Vec<Value>>>>, req: Request| async move {
+                        let bytes = axum::body::to_bytes(req.into_body(), 65_536).await.unwrap();
+                        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                        log.lock().await.push(parsed);
+                        StatusCode::CREATED.into_response()
+                    },
+                ),
+            )
+            .with_state(posted.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RciamClient::new(format!("http://{addr}"), None).unwrap();
+        let server = RciamMcpServer::new(client, Some("dev".into()), true);
+        let auth = ForwardedAuth {
+            authorization: Some("Bearer test-token".into()),
+        };
+
+        // 1. Plaintext webhook signing secret is always rejected.
+        let err_webhook_secret = server
+            .dispatch_tool(
+                "upsert_client",
+                Some(&make_args(json!({
+                    "payload": {
+                        "id": "new-client",
+                        "name": "New Client",
+                        "kind": "confidential",
+                        "auth_method": "client_secret_basic",
+                        "secret_rotation_webhook_secret": "plaintext-hmac-secret"
+                    }
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_webhook_secret.contains("secret_rotation_webhook_secret"));
+
+        // 2. Overwriting an existing client's live `secret` is rejected.
+        let err_overwrite = server
+            .dispatch_tool(
+                "upsert_client",
+                Some(&make_args(json!({
+                    "payload": {
+                        "id": "existing-confidential",
+                        "name": "Existing Confidential App",
+                        "kind": "confidential",
+                        "auth_method": "client_secret_basic",
+                        "secret": "overwritten-live-secret"
+                    }
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_overwrite.contains("safety policy"));
+        assert!(err_overwrite.contains("existing-confidential"));
+
+        // 3. Updating non-secret fields on an existing client is allowed.
+        server
+            .dispatch_tool(
+                "upsert_client",
+                Some(&make_args(json!({
+                    "payload": {
+                        "id": "existing-confidential",
+                        "name": "Renamed Existing App",
+                        "kind": "confidential",
+                        "auth_method": "client_secret_basic",
+                        "allowed_scopes": "openid profile"
+                    }
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap();
+
+        // 4. Creating a brand-new client with an initial `secret` is allowed.
+        server
+            .dispatch_tool(
+                "upsert_client",
+                Some(&make_args(json!({
+                    "payload": {
+                        "id": "brand-new-confidential",
+                        "name": "Brand New App",
+                        "kind": "confidential",
+                        "auth_method": "client_secret_basic",
+                        "secret": "initial-secret"
+                    }
+                }))),
+                &auth,
+            )
+            .await
+            .unwrap();
+
+        handle.abort();
+
+        let posts = posted.lock().await;
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0]["id"], "existing-confidential");
+        assert!(posts[0].get("secret").is_none());
+        assert_eq!(posts[1]["id"], "brand-new-confidential");
+        assert_eq!(posts[1]["secret"], "initial-secret");
+    }
+
+    #[test]
+    fn resource_templates_cover_discovery_settings_scopes_and_jwks() {
+        let templates = RciamMcpServer::build_resource_templates();
+        let uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();
+        assert_eq!(
+            uris,
+            vec![
+                "rciam://{tenant}/discovery",
+                "rciam://{tenant}/settings",
+                "rciam://{tenant}/scopes",
+                "rciam://{tenant}/jwks",
+            ]
+        );
+        assert!(
+            templates
+                .iter()
+                .all(|t| t.mime_type.as_deref() == Some("application/json"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_protocol_lists_resources_and_resource_templates_including_jwks() {
+        use axum::body::Body;
+        use axum::http::header::{ACCEPT, CONTENT_TYPE, HOST};
+        use axum::http::{Request, StatusCode};
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        use tower::ServiceExt;
+
+        let svc = StreamableHttpService::new(
+            || {
+                let client = RciamClient::new("http://127.0.0.1:8080".to_owned(), None).unwrap();
+                Ok(RciamMcpServer::new(client, Some("dev".into()), false))
+            },
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default().with_json_response(true),
+        );
+
+        let init_res = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "localhost")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {},
+                                "clientInfo": { "name": "test", "version": "0.1.0" }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let session_id = init_res
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // Send notifications/initialized
+        let _ = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "localhost")
+                    .header("mcp-session-id", &session_id)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Call resources/templates/list
+        let tmpl_res = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "localhost")
+                    .header("mcp-session-id", &session_id)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "resources/templates/list"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tmpl_res.status(), StatusCode::OK);
+        let tmpl_bytes = axum::body::to_bytes(Body::new(tmpl_res.into_body()), 65_536)
+            .await
+            .unwrap();
+        let tmpl_text = String::from_utf8(tmpl_bytes.to_vec()).unwrap();
+        assert!(tmpl_text.contains("rciam://{tenant}/discovery"));
+        assert!(tmpl_text.contains("rciam://{tenant}/settings"));
+        assert!(tmpl_text.contains("rciam://{tenant}/scopes"));
+        assert!(tmpl_text.contains("rciam://{tenant}/jwks"));
+
+        // Call resources/list
+        let res_list = svc
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "localhost")
+                    .header("mcp-session-id", &session_id)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "resources/list"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_list.status(), StatusCode::OK);
+        let res_bytes = axum::body::to_bytes(Body::new(res_list.into_body()), 65_536)
+            .await
+            .unwrap();
+        let res_text = String::from_utf8(res_bytes.to_vec()).unwrap();
+        assert!(res_text.contains("rciam://dev/jwks"));
     }
 
     #[test]

@@ -18,6 +18,10 @@ use rciam_domain::values::ids::{ClientId, GroupId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
+use crate::secret_cipher::SecretCipher;
+
+const AAD_WEBHOOK_SECRET: &[u8] = b"clients.secret_rotation_webhook_secret";
+
 #[derive(Debug, FromRow)]
 struct ClientRow {
     id: String,
@@ -52,89 +56,97 @@ struct ClientRow {
     updated_at: DateTime<Utc>,
 }
 
-impl TryFrom<ClientRow> for Client {
-    type Error = DomainError;
+fn decode_client_row(row: ClientRow, cipher: &SecretCipher) -> Result<Client, DomainError> {
+    let kind: ClientKind = serde_json::from_value(serde_json::Value::String(row.kind))
+        .map_err(|e| DomainError::Internal(format!("corrupt client kind: {e}")))?;
+    let auth_method: ClientAuthMethod =
+        serde_json::from_value(serde_json::Value::String(row.auth_method))
+            .map_err(|e| DomainError::Internal(format!("corrupt client auth_method: {e}")))?;
+    let allowed_grants: BTreeSet<GrantType> = serde_json::from_value(row.allowed_grants)
+        .map_err(|e| DomainError::Internal(format!("corrupt allowed_grants: {e}")))?;
+    let redirect_uris = row
+        .redirect_uris
+        .into_iter()
+        .map(RedirectUri::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let obo_policy: ClientOboPolicy = serde_json::from_value(row.obo_policy)
+        .map_err(|e| DomainError::Internal(format!("corrupt obo_policy: {e}")))?;
+    let resource_policy: ClientResourcePolicy = serde_json::from_value(row.resource_policy)
+        .map_err(|e| DomainError::Internal(format!("corrupt resource_policy: {e}")))?;
+    let token_contract = row
+        .token_contract
+        .as_deref()
+        .map(ContractRef::parse)
+        .transpose()
+        .map_err(|e| DomainError::Internal(format!("corrupt token_contract: {e}")))?;
 
-    fn try_from(row: ClientRow) -> Result<Self, Self::Error> {
-        let kind: ClientKind = serde_json::from_value(serde_json::Value::String(row.kind))
-            .map_err(|e| DomainError::Internal(format!("corrupt client kind: {e}")))?;
-        let auth_method: ClientAuthMethod =
-            serde_json::from_value(serde_json::Value::String(row.auth_method))
-                .map_err(|e| DomainError::Internal(format!("corrupt client auth_method: {e}")))?;
-        let allowed_grants: BTreeSet<GrantType> = serde_json::from_value(row.allowed_grants)
-            .map_err(|e| DomainError::Internal(format!("corrupt allowed_grants: {e}")))?;
-        let redirect_uris = row
-            .redirect_uris
-            .into_iter()
-            .map(RedirectUri::parse)
-            .collect::<Result<Vec<_>, _>>()?;
-        let obo_policy: ClientOboPolicy = serde_json::from_value(row.obo_policy)
-            .map_err(|e| DomainError::Internal(format!("corrupt obo_policy: {e}")))?;
-        let resource_policy: ClientResourcePolicy = serde_json::from_value(row.resource_policy)
-            .map_err(|e| DomainError::Internal(format!("corrupt resource_policy: {e}")))?;
-        let token_contract = row
-            .token_contract
-            .as_deref()
-            .map(ContractRef::parse)
-            .transpose()
-            .map_err(|e| DomainError::Internal(format!("corrupt token_contract: {e}")))?;
-
-        let secret_rotation_policy = row
-            .secret_rotation_policy
-            .map(|raw| {
-                serde_json::from_value::<ClientSecretRotationPolicy>(serde_json::Value::String(raw))
-                    .map_err(|e| {
-                        DomainError::Internal(format!("corrupt secret_rotation_policy: {e}"))
-                    })
-            })
-            .transpose()?;
-
-        Ok(Self {
-            id: ClientId::parse(row.id)?,
-            tenant_id: TenantId::from_uuid(row.tenant_id),
-            name: row.name,
-            kind,
-            auth_method,
-            secret_hash: row.secret_hash.map(SecretString::from),
-            jwks: row.jwks,
-            jwks_uri: row.jwks_uri,
-            redirect_uris,
-            allowed_grants,
-            allowed_scopes: ScopeSet::parse_space_delimited(&row.allowed_scopes)?,
-            resource_policy,
-            consent_required: row.consent_required,
-            dpop_bound_access_tokens: row.dpop_bound_access_tokens,
-            enabled: row.enabled,
-            obo_policy,
-            token_contract,
-            auth_flow_slug: row.auth_flow_slug,
-            software_id: row.software_id,
-            admin_email: row.admin_email,
-            secret_rotation_policy,
-            secret_rotation_webhook_url: row.secret_rotation_webhook_url,
-            secret_rotation_webhook_secret: row
-                .secret_rotation_webhook_secret
-                .map(SecretString::from),
-            previous_secret_hash: row.previous_secret_hash.map(SecretString::from),
-            previous_secret_expires_at: row.previous_secret_expires_at,
-            client_secret_rotated_at: row.client_secret_rotated_at,
-            client_secret_expires_at: row.client_secret_expires_at,
-            client_secret_rotation_notified_at: row.client_secret_rotation_notified_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
+    let secret_rotation_policy = row
+        .secret_rotation_policy
+        .map(|raw| {
+            serde_json::from_value::<ClientSecretRotationPolicy>(serde_json::Value::String(raw))
+                .map_err(|e| DomainError::Internal(format!("corrupt secret_rotation_policy: {e}")))
         })
-    }
+        .transpose()?;
+
+    let secret_rotation_webhook_secret = row
+        .secret_rotation_webhook_secret
+        .map(|stored| cipher.decrypt(AAD_WEBHOOK_SECRET, &stored))
+        .transpose()?
+        .map(SecretString::from);
+
+    Ok(Client {
+        id: ClientId::parse(row.id)?,
+        tenant_id: TenantId::from_uuid(row.tenant_id),
+        name: row.name,
+        kind,
+        auth_method,
+        secret_hash: row.secret_hash.map(SecretString::from),
+        jwks: row.jwks,
+        jwks_uri: row.jwks_uri,
+        redirect_uris,
+        allowed_grants,
+        allowed_scopes: ScopeSet::parse_space_delimited(&row.allowed_scopes)?,
+        resource_policy,
+        consent_required: row.consent_required,
+        dpop_bound_access_tokens: row.dpop_bound_access_tokens,
+        enabled: row.enabled,
+        obo_policy,
+        token_contract,
+        auth_flow_slug: row.auth_flow_slug,
+        software_id: row.software_id,
+        admin_email: row.admin_email,
+        secret_rotation_policy,
+        secret_rotation_webhook_url: row.secret_rotation_webhook_url,
+        secret_rotation_webhook_secret,
+        previous_secret_hash: row.previous_secret_hash.map(SecretString::from),
+        previous_secret_expires_at: row.previous_secret_expires_at,
+        client_secret_rotated_at: row.client_secret_rotated_at,
+        client_secret_expires_at: row.client_secret_expires_at,
+        client_secret_rotation_notified_at: row.client_secret_rotation_notified_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
 }
 
 #[derive(Clone)]
 pub struct PostgresClientRepository {
     pool: PgPool,
+    cipher: SecretCipher,
 }
 
 impl PostgresClientRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            cipher: SecretCipher::noop(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 }
 
@@ -156,7 +168,7 @@ impl ClientRepository for PostgresClientRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        row.map(Client::try_from).transpose()
+        row.map(|r| decode_client_row(r, &self.cipher)).transpose()
     }
 
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
@@ -170,7 +182,9 @@ impl ClientRepository for PostgresClientRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        rows.into_iter().map(Client::try_from).collect()
+        rows.into_iter()
+            .map(|r| decode_client_row(r, &self.cipher))
+            .collect()
     }
 
     async fn upsert(&self, client: &Client) -> Result<(), DomainError> {
@@ -200,6 +214,11 @@ impl ClientRepository for PostgresClientRepository {
         let secret_rotation_policy = client
             .secret_rotation_policy
             .map(ClientSecretRotationPolicy::as_str);
+        let secret_rotation_webhook_secret = client
+            .secret_rotation_webhook_secret
+            .as_ref()
+            .map(|s| self.cipher.encrypt(AAD_WEBHOOK_SECRET, s.expose_secret()))
+            .transpose()?;
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
@@ -256,12 +275,7 @@ impl ClientRepository for PostgresClientRepository {
         .bind(&client.admin_email)
         .bind(secret_rotation_policy)
         .bind(&client.secret_rotation_webhook_url)
-        .bind(
-            client
-                .secret_rotation_webhook_secret
-                .as_ref()
-                .map(|s| s.expose_secret().to_owned()),
-        )
+        .bind(secret_rotation_webhook_secret)
         .bind(
             client
                 .previous_secret_hash

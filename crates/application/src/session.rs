@@ -153,6 +153,23 @@ pub async fn revoke_session_and_tokens_with_audit(
     revoked_by: SessionRevokedBy,
     audit: &dyn AuditPublisher,
 ) -> Result<(), DomainError> {
+    revoke_session_and_tokens_with_actor(
+        sessions, tokens, tenant_id, session_id, revoked_by, None, audit,
+    )
+    .await
+}
+
+/// Revokes a session and all refresh token families linked to it, emitting `Session.Revoked`
+/// attributed to `actor` (defaulting to the session's principal when `None`).
+pub async fn revoke_session_and_tokens_with_actor(
+    sessions: &dyn SessionRepository,
+    tokens: Option<&dyn TokenRepository>,
+    tenant_id: TenantId,
+    session_id: SessionId,
+    revoked_by: SessionRevokedBy,
+    actor: Option<ActorRef>,
+    audit: &dyn AuditPublisher,
+) -> Result<(), DomainError> {
     let existing = sessions.find_by_id(tenant_id, session_id).await?;
     sessions.revoke(tenant_id, session_id).await?;
     if let Some(token_repo) = tokens {
@@ -162,10 +179,11 @@ pub async fn revoke_session_and_tokens_with_audit(
     }
     if let Some(session) = existing {
         let principal = session.principal_id().unwrap_or_else(UserId::new);
+        let audit_actor = actor.unwrap_or_else(|| ActorRef::user(principal));
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
-            Some(ActorRef::user(principal)),
+            Some(audit_actor),
             AuditDetails::SessionRevoked {
                 session_id,
                 user_id: principal,
@@ -311,6 +329,20 @@ mod tests {
             }
             Ok(())
         }
+        async fn revoke_all_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            if let Some(s) = self.0.lock().unwrap().as_mut()
+                && s.tenant_id == tenant_id
+                && s.user_id == Some(user_id)
+                && s.revoked_at.is_none()
+            {
+                s.revoked_at = Some(Utc::now());
+            }
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -340,12 +372,13 @@ mod tests {
         ) -> Result<Option<RefreshTokenRecord>, DomainError> {
             Ok(None)
         }
-        async fn mark_refresh_token_used(
+        async fn consume_refresh_token(
             &self,
+            _: TenantId,
             _: Uuid,
             _: chrono::DateTime<Utc>,
-        ) -> Result<(), DomainError> {
-            Ok(())
+        ) -> Result<bool, DomainError> {
+            Ok(true)
         }
         async fn revoke_refresh_token_family(
             &self,
@@ -369,6 +402,13 @@ mod tests {
             self.revoked_sessions.lock().unwrap().push(session_id);
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
             Ok(())
         }
@@ -383,6 +423,14 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
         ) -> Result<Option<DeviceCodeRecord>, DomainError> {
             Ok(None)
         }

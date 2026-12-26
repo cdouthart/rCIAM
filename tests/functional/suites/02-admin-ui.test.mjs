@@ -410,4 +410,65 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
     await page.waitForSelector("#clientSecretRotationModal.open", { state: "hidden" });
     assert.equal(await page.inputValue("#csrNewSecretValue"), "");
   });
+
+  it("edits an existing group name and description in-place", async () => {
+    await switchConsoleView(page, "groups");
+    const groupRow = page.locator("#groupsTable tr", { hasText: "ft-ui-group" });
+    await groupRow.locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#groupModal.open");
+    assert.equal(await page.textContent("#groupSubmitBtn"), "Save Group");
+
+    await page.fill("#gName", "ft-ui-group-renamed");
+    await page.fill("#gDesc", "Updated via Admin UI functional test");
+    await page.click("#groupSubmitBtn");
+    await page.waitForSelector("#groupModal.open", { state: "hidden" });
+    await page.waitForFunction(() =>
+      document.getElementById("groupsTable")?.textContent?.includes("ft-ui-group-renamed"),
+    );
+
+    const updatedText = await page.locator("#groupsTable tr", { hasText: "ft-ui-group-renamed" }).textContent();
+    assert.ok(updatedText.includes("Updated via Admin UI functional test"));
+
+    // Restore original name so downstream suites see ft-ui-group in token claims.
+    await page.locator("#groupsTable tr", { hasText: "ft-ui-group-renamed" }).locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#groupModal.open");
+    await page.fill("#gName", "ft-ui-group");
+    await page.click("#groupSubmitBtn");
+    await page.waitForSelector("#groupModal.open", { state: "hidden" });
+    await page.waitForFunction(() =>
+      document.getElementById("groupsTable")?.textContent?.includes("ft-ui-group"),
+    );
+  });
+
+  it("persists authentication flow description and Visual Builder stage/MFA settings", async () => {
+    await switchConsoleView(page, "auth-flows");
+    const flowCard = page.locator("#authFlowsList .flow-card", { hasText: "ft-email-otp-flow" });
+    await flowCard.locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#authFlowModal.open");
+
+    await page.fill("#afDescription", "Email OTP flow updated via Visual Builder");
+    const stageReqSelect = page.locator('#afStagesContainer .flow-stage-card').nth(1).locator('select[data-action="update-stage-requirement"]');
+    await stageReqSelect.selectOption("conditional");
+    await page.locator('#afStagesContainer .flow-stage-card').nth(1).locator('input[data-action="toggle-step-mfa-method"][value="email_otp"]').check();
+
+    await page.click('#authFlowModal button:has-text("Save Flow")');
+    await page.waitForSelector("#authFlowModal.open", { state: "hidden" });
+    await page.waitForFunction(() =>
+      document.getElementById("authFlowsList")?.textContent?.includes("Email OTP flow updated via Visual Builder"),
+    );
+
+    await page.locator("#authFlowsList .flow-card", { hasText: "ft-email-otp-flow" }).locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#authFlowModal.open");
+    assert.equal(await page.inputValue("#afDescription"), "Email OTP flow updated via Visual Builder");
+    assert.equal(
+      await page.locator('#afStagesContainer .flow-stage-card').nth(1).locator('select[data-action="update-stage-requirement"]').inputValue(),
+      "conditional",
+    );
+    assert.equal(
+      await page.locator('#afStagesContainer .flow-stage-card').nth(1).locator('input[data-action="toggle-step-mfa-method"][value="email_otp"]').isChecked(),
+      true,
+    );
+    await page.click('#authFlowModal button:has-text("Cancel")');
+    await page.waitForSelector("#authFlowModal.open", { state: "hidden" });
+  });
 });

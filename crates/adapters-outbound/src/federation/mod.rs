@@ -20,8 +20,9 @@ use rciam_domain::models::federation::{
 };
 use rciam_domain::models::key::EncryptionKey;
 use rciam_domain::ports::federation::{
-    OidcCodeExchangeReport, OidcFederationClient, SamlAuthnRequestInfo, SamlFederationClient,
-    SamlInspectionReport,
+    OidcCodeExchangeReport, OidcFederationClient, SamlAssertionVerifier, SamlAuthnRequestInfo,
+    SamlFederationClient, SamlInspectionReport, SamlResponseValidationContext,
+    TrustedSamlCertificate, VerifiedSamlBearerAssertion,
 };
 use rciam_domain::values::web::EmailAddress;
 
@@ -29,11 +30,13 @@ use crate::crypto::jwt::{
     JwtHeader, JwtValidation, ParsedDecodingKey, ParsedEncodingKey, decode_header, decode_jws,
     decrypt_jwe_ml_kem, encode_jws, find_jwk_in_list, is_jwe_compact,
 };
+use crate::http_ssrf::{SsrfHttpClient, SsrfHttpRequest, SsrfPolicy};
 
 /// Upstream OIDC Relying Party HTTP client.
 #[derive(Clone)]
 pub struct HttpOidcFederationClient {
-    http: reqwest::Client,
+    http: SsrfHttpClient,
+    allow_localhost: bool,
     jwks_cache: Arc<Mutex<HashMap<(String, String), CachedJwksSlot>>>,
 }
 
@@ -72,14 +75,23 @@ impl Default for HttpOidcFederationClient {
 impl HttpOidcFederationClient {
     #[must_use]
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
+            http: SsrfHttpClient::new(),
+            allow_localhost: false,
             jwks_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Opt-in flag allowing loopback upstream OIDC targets (`localhost` / `127.0.0.1` / `::1`)
+    /// for local development and tests while still blocking RFC1918/link-local/metadata IPs.
+    #[must_use]
+    pub const fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+
+    const fn ssrf_policy(&self) -> SsrfPolicy {
+        SsrfPolicy::strict().with_allow_localhost(self.allow_localhost)
     }
 
     async fn upstream_jwks(
@@ -152,15 +164,16 @@ impl HttpOidcFederationClient {
         let fetch = async {
             let response = self
                 .http
-                .get(uri)
-                .send()
+                .send(SsrfHttpRequest::get(uri), &self.ssrf_policy())
                 .await
-                .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("upstream JWKS request failed: {e}"))?;
-            let value: serde_json::Value = response
-                .json()
-                .await
+                .map_err(|e| format!("upstream JWKS fetch failed: {e}"))?;
+            if !response.status.is_success() {
+                return Err(format!(
+                    "upstream JWKS request failed: HTTP {}",
+                    response.status
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|e| format!("invalid upstream JWKS JSON: {e}"))?;
             if !value.get("keys").is_some_and(serde_json::Value::is_array) {
                 return Err("upstream JWKS missing keys array".into());
@@ -254,17 +267,30 @@ impl OidcFederationClient for HttpOidcFederationClient {
         code_verifier: Option<&str>,
         decrypt_keys: &[EncryptionKey],
     ) -> Result<FederatedIdentity, DomainError> {
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".into()),
-            ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("client_id", cfg.client_id.clone()),
+        self.exchange_code_with_nonce(cfg, code, redirect_uri, code_verifier, None, decrypt_keys)
+            .await
+    }
+
+    async fn exchange_code_with_nonce(
+        &self,
+        cfg: &OidcIdpConfig,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        expected_nonce: Option<&str>,
+        decrypt_keys: &[EncryptionKey],
+    ) -> Result<FederatedIdentity, DomainError> {
+        let mut form: Vec<(String, String)> = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code.to_owned()),
+            ("redirect_uri".into(), redirect_uri.to_owned()),
+            ("client_id".into(), cfg.client_id.clone()),
         ];
         if let Some(verifier) = code_verifier {
-            form.push(("code_verifier", verifier.to_owned()));
+            form.push(("code_verifier".into(), verifier.to_owned()));
         }
 
-        let mut req = self.http.post(&cfg.token_endpoint);
+        let mut basic_header: Option<String> = None;
         match cfg.auth_method {
             OidcClientAuthMethod::ClientSecretBasic => {
                 let secret = cfg
@@ -273,11 +299,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     .map(ExposeSecret::expose_secret)
                     .unwrap_or("");
                 let basic = STANDARD.encode(format!("{}:{secret}", cfg.client_id));
-                req = req.header("Authorization", format!("Basic {basic}"));
+                basic_header = Some(format!("Basic {basic}"));
             }
             OidcClientAuthMethod::ClientSecretPost => {
                 if let Some(secret) = &cfg.client_secret {
-                    form.push(("client_secret", secret.expose_secret().to_owned()));
+                    form.push(("client_secret".into(), secret.expose_secret().to_owned()));
                 }
             }
             OidcClientAuthMethod::PrivateKeyJwt => {
@@ -295,29 +321,32 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     cfg.private_key_kid.as_deref(),
                 )?;
                 form.push((
-                    "client_assertion_type",
+                    "client_assertion_type".into(),
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
                 ));
-                form.push(("client_assertion", assertion));
+                form.push(("client_assertion".into(), assertion));
             }
         }
 
-        let token_res = req
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| DomainError::Internal(format!("upstream OIDC token error: {e}")))?;
+        let mut req = SsrfHttpRequest::post_form(&cfg.token_endpoint, form);
+        if let Some(auth_val) = basic_header {
+            req = req.header("Authorization", auth_val);
+        }
 
-        if !token_res.status().is_success() {
+        let token_res = self
+            .http
+            .send(req, &self.ssrf_policy())
+            .await
+            .map_err(DomainError::from)?;
+
+        if !token_res.status.is_success() {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: format!("upstream OIDC token HTTP {}", token_res.status()),
+                description: format!("upstream OIDC token HTTP {}", token_res.status),
             });
         }
 
-        let body: UpstreamTokenResponse = token_res
-            .json()
-            .await
+        let body: UpstreamTokenResponse = serde_json::from_slice(&token_res.body)
             .map_err(|e| DomainError::Internal(format!("invalid upstream token JSON: {e}")))?;
 
         let raw_id_token = body.id_token.ok_or_else(|| DomainError::OAuth {
@@ -376,6 +405,38 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 code: OAuthErrorCode::AccessDenied,
                 description: "upstream id_token claims must be a JSON object".into(),
             })?;
+
+        if let Some(expected) = expected_nonce {
+            let actual = claims.get("nonce").and_then(|v| v.as_str());
+            if actual != Some(expected) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "upstream id_token missing or mismatched nonce".into(),
+                });
+            }
+        }
+
+        let multi_aud = claims
+            .get("aud")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.len() > 1);
+        if multi_aud || claims.contains_key("azp") {
+            let azp =
+                claims
+                    .get("azp")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "upstream id_token missing or invalid azp claim".into(),
+                    })?;
+            if azp != cfg.client_id {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "upstream id_token azp does not match client_id".into(),
+                });
+            }
+        }
+
         let subject = claims
             .get("sub")
             .and_then(|v| v.as_str())
@@ -428,17 +489,17 @@ impl OidcFederationClient for HttpOidcFederationClient {
         };
         let mut warnings = Vec::new();
 
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "authorization_code".into()),
-            ("code", code.to_owned()),
-            ("redirect_uri", redirect_uri.to_owned()),
-            ("client_id", cfg.client_id.clone()),
+        let mut form: Vec<(String, String)> = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code.to_owned()),
+            ("redirect_uri".into(), redirect_uri.to_owned()),
+            ("client_id".into(), cfg.client_id.clone()),
         ];
         if let Some(verifier) = code_verifier {
-            form.push(("code_verifier", verifier.to_owned()));
+            form.push(("code_verifier".into(), verifier.to_owned()));
         }
 
-        let mut req = self.http.post(&cfg.token_endpoint);
+        let mut basic_header: Option<String> = None;
         match cfg.auth_method {
             OidcClientAuthMethod::ClientSecretBasic => {
                 let secret = cfg
@@ -453,11 +514,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
                     );
                 }
                 let basic = STANDARD.encode(format!("{}:{secret}", cfg.client_id));
-                req = req.header("Authorization", format!("Basic {basic}"));
+                basic_header = Some(format!("Basic {basic}"));
             }
             OidcClientAuthMethod::ClientSecretPost => {
                 if let Some(secret) = &cfg.client_secret {
-                    form.push(("client_secret", secret.expose_secret().to_owned()));
+                    form.push(("client_secret".into(), secret.expose_secret().to_owned()));
                 } else {
                     warnings.push(
                         "OIDC client_secret is not configured for client_secret_post (public client assumed)."
@@ -491,10 +552,10 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 ) {
                     Ok(assertion) => {
                         form.push((
-                            "client_assertion_type",
+                            "client_assertion_type".into(),
                             "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
                         ));
-                        form.push(("client_assertion", assertion));
+                        form.push(("client_assertion".into(), assertion));
                     }
                     Err(e) => {
                         return OidcCodeExchangeReport {
@@ -517,7 +578,12 @@ impl OidcFederationClient for HttpOidcFederationClient {
             }
         }
 
-        let token_res = match req.form(&form).send().await {
+        let mut req = SsrfHttpRequest::post_form(&cfg.token_endpoint, form);
+        if let Some(auth_val) = basic_header {
+            req = req.header("Authorization", auth_val);
+        }
+
+        let token_res = match self.http.send(req, &self.ssrf_policy()).await {
             Ok(res) => res,
             Err(e) => {
                 return OidcCodeExchangeReport {
@@ -536,11 +602,11 @@ impl OidcFederationClient for HttpOidcFederationClient {
             }
         };
 
-        let status = token_res.status();
+        let status = token_res.status;
         let http_status = status.as_u16();
         details.token_endpoint_http_status = Some(http_status);
 
-        let raw_text = match token_res.text().await {
+        let raw_text = match String::from_utf8(token_res.body) {
             Ok(t) => t,
             Err(e) => {
                 return OidcCodeExchangeReport {
@@ -1015,6 +1081,30 @@ impl OidcFederationClient for HttpOidcFederationClient {
                 description: "logout_token must not contain nonce claim".into(),
             });
         }
+        let iat = claims
+            .get("iat")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing integer iat claim".into(),
+            })?;
+        let now = Utc::now().timestamp();
+        if iat < now.saturating_sub(300) || iat > now.saturating_add(60) {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token iat is outside acceptable window".into(),
+            });
+        }
+        let jti = claims
+            .get("jti")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "logout_token missing non-empty jti claim".into(),
+            })?
+            .to_owned();
         let has_bcl_event = claims
             .get("events")
             .and_then(|v| v.as_object())
@@ -1046,10 +1136,7 @@ impl OidcFederationClient for HttpOidcFederationClient {
         Ok(OidcLogoutClaims {
             sub,
             sid,
-            jti: claims
-                .get("jti")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
+            jti: Some(jti),
         })
     }
 
@@ -1082,28 +1169,43 @@ impl OidcFederationClient for HttpOidcFederationClient {
             candidates.push(format!("{trimmed}/.well-known/oauth-authorization-server"));
         }
 
-        let mut last_err = String::from("no metadata endpoint responded");
+        let mut last_err: Option<DomainError> = None;
         for url in candidates {
-            let resp = match self.http.get(&url).send().await {
+            let resp = match self
+                .http
+                .send(SsrfHttpRequest::get(&url), &self.ssrf_policy())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = format!("GET {url} failed: {e}");
+                    let mapped = DomainError::from(e);
+                    if matches!(mapped, DomainError::Validation(_)) {
+                        return Err(mapped);
+                    }
+                    last_err = Some(DomainError::Internal(format!("GET {url} failed: {mapped}")));
                     continue;
                 }
             };
-            if !resp.status().is_success() {
-                last_err = format!("GET {url} returned HTTP {}", resp.status());
+            if !resp.status.is_success() {
+                last_err = Some(DomainError::Internal(format!(
+                    "GET {url} returned HTTP {}",
+                    resp.status
+                )));
                 continue;
             }
-            let doc: serde_json::Value = match resp.json().await {
+            let doc: serde_json::Value = match serde_json::from_slice(&resp.body) {
                 Ok(v) => v,
                 Err(e) => {
-                    last_err = format!("invalid JSON from {url}: {e}");
+                    last_err = Some(DomainError::Internal(format!(
+                        "invalid JSON from {url}: {e}"
+                    )));
                     continue;
                 }
             };
             let Some(obj) = doc.as_object() else {
-                last_err = format!("metadata from {url} is not a JSON object");
+                last_err = Some(DomainError::Internal(format!(
+                    "metadata from {url} is not a JSON object"
+                )));
                 continue;
             };
 
@@ -1172,20 +1274,35 @@ impl OidcFederationClient for HttpOidcFederationClient {
             });
         }
 
+        let last_err = last_err.map_or_else(
+            || "no metadata endpoint responded".to_owned(),
+            |e| e.to_string(),
+        );
         Err(DomainError::Validation(format!(
             "failed to retrieve OIDC/OAuth metadata for '{issuer_url}': {last_err}"
         )))
     }
 }
 
-/// SAML 2.0 Service Provider adapter.
-#[derive(Clone, Default)]
-pub struct Saml2SpClient;
+/// SAML 2.0 Service Provider adapter with pure-Rust XML-DSig verification and
+/// bounded in-memory assertion-ID replay protection.
+#[derive(Clone)]
+pub struct Saml2SpClient {
+    replay_cache: Arc<xmldsig::SamlAssertionReplayCache>,
+}
+
+impl Default for Saml2SpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Saml2SpClient {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self {
+            replay_cache: Arc::new(xmldsig::SamlAssertionReplayCache::new()),
+        }
     }
 }
 
@@ -1224,13 +1341,28 @@ impl SamlFederationClient for Saml2SpClient {
         Ok(SamlAuthnRequestInfo {
             redirect_url: url.into(),
             authn_request_xml: Some(xml),
+            request_id: Some(id),
         })
     }
 
     async fn parse_saml_response(
         &self,
         saml_response_b64: &str,
-        _idp: &SamlIdpConfig,
+        idp: &SamlIdpConfig,
+    ) -> Result<FederatedIdentity, DomainError> {
+        self.parse_saml_response_with_context(
+            saml_response_b64,
+            idp,
+            &SamlResponseValidationContext::default(),
+        )
+        .await
+    }
+
+    async fn parse_saml_response_with_context(
+        &self,
+        saml_response_b64: &str,
+        idp: &SamlIdpConfig,
+        ctx: &SamlResponseValidationContext<'_>,
     ) -> Result<FederatedIdentity, DomainError> {
         let cleaned_b64: String = saml_response_b64
             .chars()
@@ -1247,55 +1379,245 @@ impl SamlFederationClient for Saml2SpClient {
             description: "SAMLResponse is not valid UTF-8".into(),
         })?;
 
-        if find_xml_open_tag(&xml, "Assertion").is_none() {
+        let doc = xmldsig::parse_xml(&xml).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: format!("SAMLResponse XML validation failed: {e}"),
+        })?;
+
+        let verified =
+            xmldsig::verify_saml_response(&doc, &idp.idp_certificate_pem).map_err(|e| {
+                DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!("SAMLResponse XML-DSig verification failed: {e}"),
+                }
+            })?;
+
+        // 1. Require StatusCode == Success on the verified/parsed Response.
+        let status_code = verified
+            .response
+            .first_child_named(xmldsig::SAMLP_NS, "Status")
+            .and_then(|s| s.first_child_named(xmldsig::SAMLP_NS, "StatusCode"))
+            .and_then(|sc| sc.attr("Value"))
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAMLResponse missing StatusCode".into(),
+            })?;
+        if !is_saml_status_success(status_code) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
-                description: "SAMLResponse missing Assertion".into(),
+                description: format!("SAML IdP returned non-Success status '{status_code}'"),
             });
         }
 
-        if let Some(not_on_or_after) = extract_xml_attr(&xml, "NotOnOrAfter") {
-            let exp =
-                DateTime::parse_from_rfc3339(not_on_or_after).map_err(|_| DomainError::OAuth {
-                    code: OAuthErrorCode::AccessDenied,
-                    description: "invalid SAML NotOnOrAfter".into(),
-                })?;
-            if exp.with_timezone(&Utc) <= Utc::now() {
+        // 2. Extract claims STRICTLY from the verified <saml:Assertion> DOM subtree.
+        let assertion = verified.assertion;
+        let assertion_id = assertion
+            .attr("ID")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAML assertion missing ID attribute".into(),
+            })?;
+
+        let assertion_issuer = assertion
+            .first_child_named(xmldsig::SAML_NS, "Issuer")
+            .and_then(xmldsig::XmlElement::trimmed_text);
+        let response_issuer = verified
+            .response
+            .first_child_named(xmldsig::SAML_NS, "Issuer")
+            .and_then(xmldsig::XmlElement::trimmed_text);
+
+        let expected_idp_entity = idp.entity_id.trim();
+        if !expected_idp_entity.is_empty() {
+            if let Some(ref iss) = assertion_issuer
+                && iss != expected_idp_entity
+            {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::AccessDenied,
-                    description: "SAML assertion expired".into(),
+                    description: format!(
+                        "SAML Assertion Issuer ('{iss}') does not match configured IdP Entity ID ('{expected_idp_entity}')"
+                    ),
+                });
+            }
+            if let Some(ref iss) = response_issuer
+                && iss != expected_idp_entity
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML Response Issuer ('{iss}') does not match configured IdP Entity ID ('{expected_idp_entity}')"
+                    ),
+                });
+            }
+            if assertion_issuer.is_none() && response_issuer.is_none() {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "SAML response/assertion missing Issuer".into(),
                 });
             }
         }
 
-        let subject = extract_xml_tag_text(&xml, "NameID").ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::AccessDenied,
-            description: "SAML assertion missing NameID".into(),
-        })?;
+        let subject_el = assertion
+            .first_child_named(xmldsig::SAML_NS, "Subject")
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAML assertion missing Subject".into(),
+            })?;
+        let subject_conf_data = extract_subject_confirmation_data(subject_el);
 
-        let raw_claims = extract_saml_attributes(&xml);
-        let email = raw_claims
-            .get("email")
-            .and_then(first_json_string)
-            .and_then(|s| EmailAddress::parse(s).ok())
-            .or_else(|| EmailAddress::parse(&subject).ok());
-        let display_name = raw_claims
-            .get("displayName")
-            .or_else(|| raw_claims.get("name"))
-            .and_then(first_json_string)
+        // 3. Validate Destination / SubjectConfirmationData/@Recipient when expected_acs_url is provided.
+        if let Some(expected_acs) = ctx.expected_acs_url.filter(|s| !s.is_empty()) {
+            let resp_dest = verified.response.attr("Destination");
+            let recipient = subject_conf_data.and_then(|scd| scd.attr("Recipient"));
+            if let Some(dest) = resp_dest
+                && dest != expected_acs
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML Response Destination ('{dest}') does not match expected ACS URL ('{expected_acs}')"
+                    ),
+                });
+            }
+            if let Some(rec) = recipient
+                && rec != expected_acs
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML SubjectConfirmationData Recipient ('{rec}') does not match expected ACS URL ('{expected_acs}')"
+                    ),
+                });
+            }
+            if resp_dest.is_none() && recipient.is_none() {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "SAML response missing Destination / Recipient matching ACS URL"
+                        .into(),
+                });
+            }
+        }
+
+        // 4. Validate InResponseTo when expected_in_response_to is provided.
+        if let Some(expected_irt) = ctx.expected_in_response_to.filter(|s| !s.is_empty()) {
+            let resp_irt = verified.response.attr("InResponseTo");
+            let scd_irt = subject_conf_data.and_then(|scd| scd.attr("InResponseTo"));
+            if let Some(irt) = resp_irt
+                && irt != expected_irt
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML Response InResponseTo ('{irt}') does not match expected request ID"
+                    ),
+                });
+            }
+            if let Some(irt) = scd_irt
+                && irt != expected_irt
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML SubjectConfirmationData InResponseTo ('{irt}') does not match expected request ID"
+                    ),
+                });
+            }
+            if resp_irt.is_none() && scd_irt.is_none() {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "SAML response missing expected InResponseTo".into(),
+                });
+            }
+        }
+
+        // 5. Validate Conditions: NotBefore (60s skew), REQUIRED NotOnOrAfter, and Audience.
+        let now = Utc::now();
+        let conditions = assertion
+            .first_child_named(xmldsig::SAML_NS, "Conditions")
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAML assertion missing Conditions".into(),
+            })?;
+
+        if let Some(nbf_str) = conditions.attr("NotBefore") {
+            let nbf = DateTime::parse_from_rfc3339(nbf_str).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid SAML NotBefore timestamp".into(),
+            })?;
+            if now + chrono::Duration::seconds(60) < nbf.with_timezone(&Utc) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "SAML assertion NotBefore is in the future".into(),
+                });
+            }
+        }
+
+        let not_on_or_after_str =
+            conditions
+                .attr("NotOnOrAfter")
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "SAML assertion missing required NotOnOrAfter".into(),
+                })?;
+        let not_on_or_after = DateTime::parse_from_rfc3339(not_on_or_after_str)
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid SAML NotOnOrAfter timestamp".into(),
+            })?
+            .with_timezone(&Utc);
+        if not_on_or_after <= now {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAML assertion expired".into(),
+            });
+        }
+
+        if let Some(expected_sp) = ctx.expected_sp_entity_id.filter(|s| !s.is_empty()) {
+            let audiences = extract_audiences_from_conditions(conditions);
+            if !audiences.iter().any(|a| a == expected_sp) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: format!(
+                        "SAML AudienceRestriction does not include expected SP Entity ID ('{expected_sp}')"
+                    ),
+                });
+            }
+        }
+
+        // 6. Extract NameID, SessionIndex, and Attributes strictly from verified Assertion.
+        let subject = subject_el
+            .first_child_named(xmldsig::SAML_NS, "NameID")
+            .and_then(xmldsig::XmlElement::trimmed_text)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "SAML assertion missing NameID".into(),
+            })?;
+
+        let raw_claims = xmldsig::extract_saml_attributes_from_assertion(assertion);
+        let session_index = assertion
+            .first_child_named(xmldsig::SAML_NS, "AuthnStatement")
+            .and_then(|a| a.attr("SessionIndex"))
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let session_index = extract_xml_attr(&xml, "SessionIndex").map(str::to_owned);
-        let email_verified = email.is_some();
-        Ok(FederatedIdentity {
+        // 7. Assertion-ID replay protection (scoped by IdP issuer).
+        let replay_scope = assertion_issuer
+            .as_deref()
+            .or(response_issuer.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(expected_idp_entity);
+        self.replay_cache
+            .check_and_record(replay_scope, assertion_id, not_on_or_after, now)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: e.to_string(),
+            })?;
+
+        Ok(build_saml_federated_identity(
             subject,
-            email,
-            email_verified,
-            display_name,
             session_index,
-            raw_id_token: None,
             raw_claims,
-        })
+        ))
     }
 
     async fn inspect_saml_response(
@@ -1352,122 +1674,63 @@ impl SamlFederationClient for Saml2SpClient {
 
         details.decoded_xml = Some(xml.clone());
 
-        if let Some((resp_open, _, _)) = find_xml_open_tag(&xml, "Response") {
-            let open_tag = &xml[resp_open.0..resp_open.1];
-            details.response_id = extract_attr_from_open_tag(open_tag, "ID").map(unescape_xml);
-            details.in_response_to =
-                extract_attr_from_open_tag(open_tag, "InResponseTo").map(unescape_xml);
-            details.issue_instant =
-                extract_attr_from_open_tag(open_tag, "IssueInstant").map(unescape_xml);
-            details.destination =
-                extract_attr_from_open_tag(open_tag, "Destination").map(unescape_xml);
-        }
-
-        let assertion_elem = extract_xml_element(&xml, "Assertion");
-        let pre_assertion_slice = match find_xml_open_tag(&xml, "Assertion") {
-            Some(((start, _), _, _)) => &xml[..start],
-            None => xml.as_str(),
-        };
-        details.issuer = extract_xml_tag_text(pre_assertion_slice, "Issuer")
-            .or_else(|| extract_xml_tag_text(&xml, "Issuer"));
-
-        if let Some((_, status_body, _)) = extract_xml_element(&xml, "Status") {
-            if let Some(((sc_start, sc_end), _, _)) = find_xml_open_tag(status_body, "StatusCode") {
-                let sc_open = &status_body[sc_start..sc_end];
-                details.status_code =
-                    extract_attr_from_open_tag(sc_open, "Value").map(unescape_xml);
-            }
-            details.status_message = extract_xml_tag_text(status_body, "StatusMessage");
-        }
-
-        let signature_present = find_xml_open_tag(&xml, "Signature").is_some();
-        let certificate_matches_config = if idp.idp_certificate_pem.trim().is_empty() {
-            warnings.push(
-                "No IdP X.509 certificate (idp_certificate_pem) is configured on this SAML provider."
-                    .into(),
-            );
-            None
-        } else if let Some(expected_cert) = normalize_x509_cert_der(&idp.idp_certificate_pem) {
-            let embedded_certs = extract_all_xml_tag_texts(&xml, "X509Certificate");
-            if embedded_certs.is_empty() {
-                Some(false)
-            } else {
-                Some(
-                    embedded_certs
-                        .iter()
-                        .filter_map(|c| normalize_x509_cert_der(c))
-                        .any(|der| der == expected_cert),
-                )
-            }
-        } else {
-            warnings.push(
-                "Configured idp_certificate_pem could not be parsed as base64/PEM X.509 data."
-                    .into(),
-            );
-            Some(false)
-        };
-
-        if let Some((assert_open, assert_body, _)) = assertion_elem {
-            let assertion_id = extract_attr_from_open_tag(assert_open, "ID").map(unescape_xml);
-            let assertion_issuer = extract_xml_tag_text(assert_body, "Issuer");
-
-            let (subject_name_id, name_id_format) = match extract_xml_element(assert_body, "NameID")
-            {
-                Some((name_open, name_inner, _)) => {
-                    let fmt = extract_attr_from_open_tag(name_open, "Format").map(unescape_xml);
-                    let val = clean_inner_text(name_inner);
-                    (val, fmt)
-                }
-                None => (None, None),
-            };
-
-            let (session_index, authn_instant) =
-                match find_xml_open_tag(assert_body, "AuthnStatement") {
-                    Some(((s, e), _, _)) => {
-                        let authn_open = &assert_body[s..e];
-                        let si = extract_attr_from_open_tag(authn_open, "SessionIndex")
-                            .map(unescape_xml)
-                            .or_else(|| extract_xml_tag_text(assert_body, "SessionIndex"));
-                        let ai = extract_attr_from_open_tag(authn_open, "AuthnInstant")
-                            .map(unescape_xml);
-                        (si, ai)
-                    }
-                    None => (None, None),
+        let doc = match xmldsig::parse_xml(&xml) {
+            Ok(d) => d,
+            Err(e) => {
+                return SamlInspectionReport {
+                    identity: None,
+                    details,
+                    error_stage: Some("saml_response_validation".into()),
+                    error: Some(DryRunErrorDetail {
+                        code: e.diagnostic_code().into(),
+                        description: e.to_string(),
+                        error_uri: None,
+                        http_status: None,
+                        raw_response: None,
+                    }),
+                    warnings,
                 };
+            }
+        };
 
-            let authn_context_class_ref = extract_xml_tag_text(assert_body, "AuthnContextClassRef");
-
-            let (not_before, not_on_or_after) = match find_xml_open_tag(assert_body, "Conditions") {
-                Some(((s, e), _, _)) => {
-                    let cond_open = &assert_body[s..e];
-                    (
-                        extract_attr_from_open_tag(cond_open, "NotBefore").map(unescape_xml),
-                        extract_attr_from_open_tag(cond_open, "NotOnOrAfter").map(unescape_xml),
-                    )
-                }
-                None => (None, None),
-            };
-
-            let audiences = extract_all_xml_tag_texts(assert_body, "Audience");
-            let attributes = extract_saml_attributes(assert_body);
-
-            details.assertion = Some(DecodedSamlAssertion {
-                assertion_id,
-                issuer: assertion_issuer,
-                subject_name_id,
-                name_id_format,
-                session_index,
-                authn_instant,
-                authn_context_class_ref,
-                not_before,
-                not_on_or_after,
-                audiences,
-                signature_present,
-                certificate_matches_config,
-                attributes,
-            });
+        let root = &doc.root;
+        if root.is_named(xmldsig::SAMLP_NS, "Response") {
+            details.response_id = root.attr("ID").map(str::to_owned);
+            details.in_response_to = root.attr("InResponseTo").map(str::to_owned);
+            details.issue_instant = root.attr("IssueInstant").map(str::to_owned);
+            details.destination = root.attr("Destination").map(str::to_owned);
+            details.issuer = root
+                .first_child_named(xmldsig::SAML_NS, "Issuer")
+                .and_then(xmldsig::XmlElement::trimmed_text);
+            if let Some(status) = root.first_child_named(xmldsig::SAMLP_NS, "Status") {
+                details.status_code = status
+                    .first_child_named(xmldsig::SAMLP_NS, "StatusCode")
+                    .and_then(|sc| sc.attr("Value"))
+                    .map(str::to_owned);
+                details.status_message = status
+                    .first_child_named(xmldsig::SAMLP_NS, "StatusMessage")
+                    .and_then(xmldsig::XmlElement::trimmed_text);
+            }
         }
 
+        let first_assertion = root.first_child_named(xmldsig::SAML_NS, "Assertion");
+        let signature_present = root
+            .first_child_named(xmldsig::DS_NS, "Signature")
+            .is_some()
+            || first_assertion
+                .and_then(|a| a.first_child_named(xmldsig::DS_NS, "Signature"))
+                .is_some();
+
+        if let Some(assert_el) = first_assertion {
+            details.assertion = Some(decode_saml_assertion_details(
+                assert_el,
+                signature_present,
+                false,
+                None,
+            ));
+        }
+
+        // Report non-Success SAML Status before signature/assertion checks so IdP errors remain clear.
         if let Some(sc) = details.status_code.as_deref()
             && !is_saml_status_success(sc)
         {
@@ -1496,7 +1759,7 @@ impl SamlFederationClient for Saml2SpClient {
             };
         }
 
-        let Some(assertion) = details.assertion.clone() else {
+        if details.assertion.is_none() {
             return SamlInspectionReport {
                 identity: None,
                 details,
@@ -1512,28 +1775,74 @@ impl SamlFederationClient for Saml2SpClient {
                 }),
                 warnings,
             };
+        }
+
+        // Perform real cryptographic XML-DSig verification (without touching the production replay cache).
+        let verified = match xmldsig::verify_saml_response(&doc, &idp.idp_certificate_pem) {
+            Ok(v) => {
+                details.assertion = Some(decode_saml_assertion_details(
+                    v.assertion,
+                    true,
+                    true,
+                    Some(true),
+                ));
+                v
+            }
+            Err(err) => {
+                if let Some(ref mut a) = details.assertion {
+                    a.signature_verified = false;
+                    a.certificate_matches_config = match &err {
+                        xmldsig::XmlDsigError::MissingCertificate => {
+                            warnings.push(
+                                "No IdP X.509 certificate (idp_certificate_pem) is configured on this SAML provider."
+                                    .into(),
+                            );
+                            None
+                        }
+                        xmldsig::XmlDsigError::InvalidCertificate(_) => {
+                            warnings.push(
+                                "Configured idp_certificate_pem could not be parsed as valid X.509 PEM/DER."
+                                    .into(),
+                            );
+                            Some(false)
+                        }
+                        xmldsig::XmlDsigError::CertificateMismatch
+                        | xmldsig::XmlDsigError::MissingSignature(_)
+                        | xmldsig::XmlDsigError::SignatureInvalid(_) => Some(false),
+                        _ => None,
+                    };
+                }
+                return SamlInspectionReport {
+                    identity: None,
+                    details,
+                    error_stage: Some("saml_response_validation".into()),
+                    error: Some(DryRunErrorDetail {
+                        code: err.diagnostic_code().into(),
+                        description: err.to_string(),
+                        error_uri: None,
+                        http_status: None,
+                        raw_response: None,
+                    }),
+                    warnings,
+                };
+            }
         };
 
-        if certificate_matches_config == Some(false) {
-            let desc = if !signature_present {
-                "SAML response/assertion does not contain an XML <ds:Signature>, but idp_certificate_pem is configured.".to_owned()
-            } else {
-                "Embedded <ds:X509Certificate> in SAML response does not match configured idp_certificate_pem.".to_owned()
-            };
+        let Some(assertion) = details.assertion.clone() else {
             return SamlInspectionReport {
                 identity: None,
                 details,
                 error_stage: Some("saml_response_validation".into()),
                 error: Some(DryRunErrorDetail {
-                    code: "certificate_mismatch".into(),
-                    description: desc,
+                    code: "missing_assertion".into(),
+                    description: "Verified SAML assertion details unavailable.".into(),
                     error_uri: None,
                     http_status: None,
                     raw_response: None,
                 }),
                 warnings,
             };
-        }
+        };
 
         if let Some(dest) = details.destination.as_deref() {
             if !expected_acs_url.is_empty() && dest != expected_acs_url {
@@ -1606,10 +1915,22 @@ impl SamlFederationClient for Saml2SpClient {
                     warnings,
                 };
             }
-        } else {
-            warnings.push(
-                "SAML Assertion omitted <saml:AudienceRestriction> / <saml:Audience>.".into(),
-            );
+        } else if !expected_sp_entity_id.is_empty() {
+            return SamlInspectionReport {
+                identity: None,
+                details,
+                error_stage: Some("saml_response_validation".into()),
+                error: Some(DryRunErrorDetail {
+                    code: "audience_mismatch".into(),
+                    description: format!(
+                        "SAML Assertion omitted <saml:AudienceRestriction> / <saml:Audience> matching '{expected_sp_entity_id}'."
+                    ),
+                    error_uri: None,
+                    http_status: None,
+                    raw_response: None,
+                }),
+                warnings,
+            };
         }
 
         let now = Utc::now();
@@ -1654,8 +1975,8 @@ impl SamlFederationClient for Saml2SpClient {
             }
         }
 
-        if let Some(ref exp_str) = assertion.not_on_or_after {
-            match DateTime::parse_from_rfc3339(exp_str) {
+        match assertion.not_on_or_after.as_deref() {
+            Some(exp_str) => match DateTime::parse_from_rfc3339(exp_str) {
                 Ok(exp) => {
                     if exp.with_timezone(&Utc) <= now {
                         return SamlInspectionReport {
@@ -1692,10 +2013,27 @@ impl SamlFederationClient for Saml2SpClient {
                         warnings,
                     };
                 }
+            },
+            None => {
+                return SamlInspectionReport {
+                    identity: None,
+                    details,
+                    error_stage: Some("saml_response_validation".into()),
+                    error: Some(DryRunErrorDetail {
+                        code: "missing_not_on_or_after".into(),
+                        description:
+                            "SAML Assertion <saml:Conditions> is missing required NotOnOrAfter"
+                                .into(),
+                        error_uri: None,
+                        http_status: None,
+                        raw_response: None,
+                    }),
+                    warnings,
+                };
             }
         }
 
-        if assertion.subject_name_id.is_none() {
+        let Some(subject) = assertion.subject_name_id.clone() else {
             return SamlInspectionReport {
                 identity: None,
                 details,
@@ -1709,19 +2047,16 @@ impl SamlFederationClient for Saml2SpClient {
                 }),
                 warnings,
             };
-        }
+        };
+
+        let raw_claims = xmldsig::extract_saml_attributes_from_assertion(verified.assertion);
+        let ident = build_saml_federated_identity(subject, assertion.session_index, raw_claims);
 
         SamlInspectionReport {
-            identity: None,
+            identity: Some(ident),
             details,
-            error_stage: Some("saml_response_validation".into()),
-            error: Some(DryRunErrorDetail {
-                code: "signature_not_verified".into(),
-                description: "SAML response is inspection-only: its XML signature was not cryptographically verified.".into(),
-                error_uri: None,
-                http_status: None,
-                raw_response: None,
-            }),
+            error_stage: None,
+            error: None,
             warnings,
         }
     }
@@ -1785,10 +2120,28 @@ impl SamlFederationClient for Saml2SpClient {
 
     fn parse_saml_logout_request(
         &self,
-        saml_request_b64: &str,
+        _saml_request_b64: &str,
     ) -> Result<SamlLogoutData, DomainError> {
+        Err(DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description:
+                "SAML LogoutRequest cannot be parsed without cryptographic IdP certificate verification"
+                    .into(),
+        })
+    }
+
+    fn verify_and_parse_saml_logout_request(
+        &self,
+        saml_request_b64: &str,
+        idp: &SamlIdpConfig,
+        expected_destination: Option<&str>,
+    ) -> Result<SamlLogoutData, DomainError> {
+        let cleaned_b64: String = saml_request_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         let bytes = STANDARD
-            .decode(saml_request_b64.trim())
+            .decode(&cleaned_b64)
             .map_err(|_| DomainError::OAuth {
                 code: OAuthErrorCode::InvalidRequest,
                 description: "invalid base64 SAMLRequest".into(),
@@ -1797,23 +2150,333 @@ impl SamlFederationClient for Saml2SpClient {
             code: OAuthErrorCode::InvalidRequest,
             description: "SAMLRequest is not valid UTF-8".into(),
         })?;
-        if !xml.contains("LogoutRequest") {
+
+        let doc = xmldsig::parse_xml(&xml).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: format!("SAMLRequest XML validation failed: {e}"),
+        })?;
+
+        let logout_req = xmldsig::verify_saml_logout_request(&doc, &idp.idp_certificate_pem)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: format!("SAML LogoutRequest XML-DSig verification failed: {e}"),
+            })?;
+
+        let expected_idp_entity = idp.entity_id.trim();
+        if !expected_idp_entity.is_empty() {
+            let issuer = logout_req
+                .first_child_named(xmldsig::SAML_NS, "Issuer")
+                .and_then(xmldsig::XmlElement::trimmed_text)
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "SAML LogoutRequest missing Issuer".into(),
+                })?;
+            if issuer != expected_idp_entity {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: format!(
+                        "SAML LogoutRequest Issuer ('{issuer}') does not match configured IdP Entity ID ('{expected_idp_entity}')"
+                    ),
+                });
+            }
+        }
+
+        if let Some(expected_dest) = expected_destination.filter(|s| !s.is_empty())
+            && let Some(dest) = logout_req.attr("Destination")
+            && dest != expected_dest
+        {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::InvalidRequest,
-                description: "SAMLRequest is not a LogoutRequest".into(),
+                description: format!(
+                    "SAML LogoutRequest Destination ('{dest}') does not match expected SLO URL ('{expected_dest}')"
+                ),
             });
         }
-        let name_id = extract_xml_tag_text(&xml, "NameID").ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidRequest,
-            description: "SAML LogoutRequest missing NameID".into(),
-        })?;
-        let session_index = extract_xml_tag_text(&xml, "SessionIndex");
-        let request_id = extract_xml_attr(&xml, "ID").map(str::to_owned);
+
+        let name_id = logout_req
+            .first_child_named(xmldsig::SAML_NS, "NameID")
+            .and_then(xmldsig::XmlElement::trimmed_text)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "SAML LogoutRequest missing NameID".into(),
+            })?;
+        let session_index = logout_req
+            .first_child_named(xmldsig::SAMLP_NS, "SessionIndex")
+            .and_then(xmldsig::XmlElement::trimmed_text);
+        let request_id = logout_req
+            .attr("ID")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         Ok(SamlLogoutData {
             name_id,
             session_index,
             request_id,
         })
+    }
+}
+
+#[async_trait]
+impl SamlAssertionVerifier for Saml2SpClient {
+    async fn verify_saml_bearer_assertion(
+        &self,
+        xml: &str,
+        trusted_certificates: &[TrustedSamlCertificate],
+        expected_audiences: &[String],
+        replay_scope: &str,
+    ) -> Result<VerifiedSamlBearerAssertion, DomainError> {
+        if trusted_certificates.is_empty() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description:
+                    "no trusted X.509 certificates configured for SAML 2.0 bearer assertion verification"
+                        .into(),
+            });
+        }
+
+        let doc = xmldsig::parse_xml(xml).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!("SAML assertion XML validation failed: {e}"),
+        })?;
+
+        let mut verified_assertion: Option<(&xmldsig::XmlElement, String)> = None;
+        let mut last_err: Option<String> = None;
+
+        for cert in trusted_certificates {
+            match xmldsig::verify_saml_assertion(&doc, &cert.certificate_pem) {
+                Ok(assertion_el) => {
+                    let Some(issuer) = assertion_el
+                        .first_child_named(xmldsig::SAML_NS, "Issuer")
+                        .and_then(xmldsig::XmlElement::trimmed_text)
+                    else {
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::InvalidGrant,
+                            description: "SAML assertion missing required Issuer".into(),
+                        });
+                    };
+                    if let Some(ref expected_iss) = cert.expected_issuer
+                        && !expected_iss.is_empty()
+                        && &issuer != expected_iss
+                    {
+                        last_err = Some(format!(
+                            "SAML assertion Issuer ('{issuer}') does not match expected IdP Entity ID ('{expected_iss}')"
+                        ));
+                        continue;
+                    }
+                    verified_assertion = Some((assertion_el, issuer));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                }
+            }
+        }
+
+        let (assertion, issuer) = verified_assertion.ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidGrant,
+            description: format!(
+                "SAML assertion XML-DSig verification failed: {}",
+                last_err.unwrap_or_else(|| "no matching trusted certificate".into())
+            ),
+        })?;
+
+        let assertion_id = assertion
+            .attr("ID")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "SAML assertion missing ID attribute".into(),
+            })?
+            .to_owned();
+
+        let now = Utc::now();
+        let conditions = assertion
+            .first_child_named(xmldsig::SAML_NS, "Conditions")
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "SAML assertion missing required Conditions".into(),
+            })?;
+
+        if let Some(nbf_str) = conditions.attr("NotBefore") {
+            let nbf = DateTime::parse_from_rfc3339(nbf_str).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "invalid SAML NotBefore timestamp".into(),
+            })?;
+            if now + chrono::Duration::seconds(60) < nbf.with_timezone(&Utc) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "SAML assertion NotBefore is in the future".into(),
+                });
+            }
+        }
+
+        let not_on_or_after_str =
+            conditions
+                .attr("NotOnOrAfter")
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidGrant,
+                    description: "SAML assertion missing required NotOnOrAfter".into(),
+                })?;
+        let not_on_or_after = DateTime::parse_from_rfc3339(not_on_or_after_str)
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "invalid SAML NotOnOrAfter timestamp".into(),
+            })?
+            .with_timezone(&Utc);
+        if not_on_or_after <= now {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "SAML assertion has expired".into(),
+            });
+        }
+
+        let audiences = extract_audiences_from_conditions(conditions);
+        if expected_audiences.is_empty()
+            || !audiences
+                .iter()
+                .any(|a| expected_audiences.iter().any(|exp| exp == a))
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "SAML assertion Audience does not match authorization server".into(),
+            });
+        }
+
+        let subject = assertion
+            .first_child_named(xmldsig::SAML_NS, "Subject")
+            .and_then(|s| s.first_child_named(xmldsig::SAML_NS, "NameID"))
+            .and_then(xmldsig::XmlElement::trimmed_text)
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "SAML assertion missing NameID".into(),
+            })?;
+
+        let scoped_key = format!("{replay_scope}:{issuer}");
+        self.replay_cache
+            .check_and_record(&scoped_key, &assertion_id, not_on_or_after, now)
+            .map_err(|e| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: e.to_string(),
+            })?;
+
+        Ok(VerifiedSamlBearerAssertion {
+            assertion_id,
+            issuer,
+            subject,
+            not_on_or_after,
+        })
+    }
+}
+
+fn extract_subject_confirmation_data(
+    subject_el: &xmldsig::XmlElement,
+) -> Option<&xmldsig::XmlElement> {
+    subject_el
+        .child_elements_named(xmldsig::SAML_NS, "SubjectConfirmation")
+        .find_map(|sc| sc.first_child_named(xmldsig::SAML_NS, "SubjectConfirmationData"))
+}
+
+fn extract_audiences_from_conditions(conditions: &xmldsig::XmlElement) -> Vec<String> {
+    let mut audiences = Vec::new();
+    for ar in conditions.child_elements_named(xmldsig::SAML_NS, "AudienceRestriction") {
+        for aud in ar.child_elements_named(xmldsig::SAML_NS, "Audience") {
+            if let Some(txt) = aud.trimmed_text() {
+                audiences.push(txt);
+            }
+        }
+    }
+    audiences
+}
+
+fn decode_saml_assertion_details(
+    assert_el: &xmldsig::XmlElement,
+    signature_present: bool,
+    signature_verified: bool,
+    certificate_matches_config: Option<bool>,
+) -> DecodedSamlAssertion {
+    let assertion_id = assert_el.attr("ID").map(str::to_owned);
+    let issuer = assert_el
+        .first_child_named(xmldsig::SAML_NS, "Issuer")
+        .and_then(xmldsig::XmlElement::trimmed_text);
+
+    let (subject_name_id, name_id_format) = match assert_el
+        .first_child_named(xmldsig::SAML_NS, "Subject")
+        .and_then(|s| s.first_child_named(xmldsig::SAML_NS, "NameID"))
+    {
+        Some(name_el) => (
+            name_el.trimmed_text(),
+            name_el.attr("Format").map(str::to_owned),
+        ),
+        None => (None, None),
+    };
+
+    let authn_stmt = assert_el.first_child_named(xmldsig::SAML_NS, "AuthnStatement");
+    let session_index = authn_stmt
+        .and_then(|a| a.attr("SessionIndex"))
+        .map(str::to_owned);
+    let authn_instant = authn_stmt
+        .and_then(|a| a.attr("AuthnInstant"))
+        .map(str::to_owned);
+    let authn_context_class_ref = authn_stmt
+        .and_then(|a| a.first_child_named(xmldsig::SAML_NS, "AuthnContext"))
+        .and_then(|ac| ac.first_child_named(xmldsig::SAML_NS, "AuthnContextClassRef"))
+        .and_then(xmldsig::XmlElement::trimmed_text);
+
+    let conditions = assert_el.first_child_named(xmldsig::SAML_NS, "Conditions");
+    let not_before = conditions
+        .and_then(|c| c.attr("NotBefore"))
+        .map(str::to_owned);
+    let not_on_or_after = conditions
+        .and_then(|c| c.attr("NotOnOrAfter"))
+        .map(str::to_owned);
+    let audiences = conditions
+        .map(extract_audiences_from_conditions)
+        .unwrap_or_default();
+
+    let attributes = xmldsig::extract_saml_attributes_from_assertion(assert_el);
+
+    DecodedSamlAssertion {
+        assertion_id,
+        issuer,
+        subject_name_id,
+        name_id_format,
+        session_index,
+        authn_instant,
+        authn_context_class_ref,
+        not_before,
+        not_on_or_after,
+        audiences,
+        signature_present,
+        signature_verified,
+        certificate_matches_config,
+        attributes,
+    }
+}
+
+fn build_saml_federated_identity(
+    subject: String,
+    session_index: Option<String>,
+    raw_claims: serde_json::Map<String, serde_json::Value>,
+) -> FederatedIdentity {
+    let email = raw_claims
+        .get("email")
+        .and_then(first_json_string)
+        .and_then(|s| EmailAddress::parse(s).ok())
+        .or_else(|| EmailAddress::parse(&subject).ok());
+    let display_name = raw_claims
+        .get("displayName")
+        .or_else(|| raw_claims.get("name"))
+        .and_then(first_json_string)
+        .map(str::to_owned);
+    let email_verified = email.is_some();
+    FederatedIdentity {
+        subject,
+        email,
+        email_verified,
+        display_name,
+        session_index,
+        raw_id_token: None,
+        raw_claims,
     }
 }
 
@@ -1929,272 +2592,11 @@ fn first_json_string(val: &serde_json::Value) -> Option<&str> {
     }
 }
 
-fn normalize_x509_cert_der(pem_or_b64: &str) -> Option<Vec<u8>> {
-    let mut b64_only = String::new();
-    for line in pem_or_b64.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("-----BEGIN") || trimmed.starts_with("-----END") {
-            continue;
-        }
-        for ch in trimmed.chars() {
-            if !ch.is_ascii_whitespace() {
-                b64_only.push(ch);
-            }
-        }
-    }
-    if b64_only.is_empty() {
-        return None;
-    }
-    STANDARD.decode(&b64_only).ok()
-}
-
-fn unescape_xml(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-fn clean_inner_text(inner: &str) -> Option<String> {
-    let trimmed = inner.trim();
-    if let Some(cdata) = trimmed
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-    {
-        let cdata_trimmed = cdata.trim();
-        return (!cdata_trimmed.is_empty()).then(|| cdata_trimmed.to_owned());
-    }
-    let before_child = trimmed
-        .rsplit_once('<')
-        .map_or(trimmed, |(text, _)| text)
-        .trim();
-    if before_child.is_empty() {
-        None
-    } else {
-        Some(unescape_xml(before_child))
-    }
-}
-
-fn find_tag_gt_respecting_quotes(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-/// Finds an XML opening tag matching `<local_name` or `<prefix:local_name` on an exact
-/// tag-name boundary, returning `((open_start, open_end), is_self_closing, next_search_offset)`.
-fn find_xml_open_tag(xml: &str, local_name: &str) -> Option<((usize, usize), bool, usize)> {
-    let bytes = xml.as_bytes();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let rel_lt = xml[cursor..].find('<')?;
-        let lt_pos = cursor + rel_lt;
-        let after_lt = &xml[lt_pos + 1..];
-        let first_byte = after_lt.as_bytes().first().copied();
-        if matches!(first_byte, Some(b'/' | b'!' | b'?') | None) {
-            cursor = lt_pos + 1;
-            continue;
-        }
-        let name_len = after_lt
-            .as_bytes()
-            .iter()
-            .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
-            .unwrap_or(after_lt.len());
-        let raw_name = &after_lt[..name_len];
-        let actual_local = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
-        let Some(rel_gt) = find_tag_gt_respecting_quotes(after_lt) else {
-            break;
-        };
-        let open_end = lt_pos + 1 + rel_gt + 1;
-        if actual_local == local_name {
-            let before_gt = after_lt[..rel_gt].trim_end();
-            let self_closing = before_gt.ends_with('/');
-            return Some(((lt_pos, open_end), self_closing, open_end));
-        }
-        cursor = open_end;
-    }
-    None
-}
-
-fn find_xml_close_tag(xml: &str, local_name: &str) -> Option<(usize, usize)> {
-    let mut cursor = 0;
-    while cursor < xml.len() {
-        let rel = xml[cursor..].find("</")?;
-        let close_start = cursor + rel;
-        let after_slash = &xml[close_start + 2..];
-        let Some(rel_gt) = after_slash.find('>') else {
-            break;
-        };
-        let raw_name = after_slash[..rel_gt].trim();
-        let actual_local = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
-        let close_end = close_start + 2 + rel_gt + 1;
-        if actual_local == local_name {
-            return Some((close_start, close_end));
-        }
-        cursor = close_end;
-    }
-    None
-}
-
-/// Extracts `(open_tag, inner_xml, end_offset)` for the first matching XML element.
-fn extract_xml_element<'a>(xml: &'a str, local_name: &str) -> Option<(&'a str, &'a str, usize)> {
-    let ((open_start, open_end), self_closing, _) = find_xml_open_tag(xml, local_name)?;
-    let open_tag = &xml[open_start..open_end];
-    if self_closing {
-        return Some((open_tag, "", open_end));
-    }
-    let rest = &xml[open_end..];
-    let (rel_close_start, rel_close_end) = find_xml_close_tag(rest, local_name)?;
-    let inner = &rest[..rel_close_start];
-    Some((open_tag, inner, open_end + rel_close_end))
-}
-
-/// Extracts an exact attribute value from an XML opening tag `<Tag Attr="val" ...>`,
-/// skipping quoted attribute values so spaces inside quotes are never treated as attribute boundaries.
-fn extract_attr_from_open_tag<'a>(open_tag: &'a str, attr: &str) -> Option<&'a str> {
-    let bytes = open_tag.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'>' {
-        idx += 1;
-    }
-    while idx < bytes.len() {
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= bytes.len() || bytes[idx] == b'>' || bytes[idx] == b'/' {
-            break;
-        }
-        let name_start = idx;
-        while idx < bytes.len()
-            && !bytes[idx].is_ascii_whitespace()
-            && bytes[idx] != b'='
-            && bytes[idx] != b'>'
-            && bytes[idx] != b'/'
-        {
-            idx += 1;
-        }
-        let current_name = &open_tag[name_start..idx];
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx < bytes.len() && bytes[idx] == b'=' {
-            idx += 1;
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < bytes.len() && (bytes[idx] == b'"' || bytes[idx] == b'\'') {
-                let q = bytes[idx];
-                idx += 1;
-                let val_start = idx;
-                while idx < bytes.len() && bytes[idx] != q {
-                    idx += 1;
-                }
-                let val = &open_tag[val_start..idx];
-                if idx < bytes.len() {
-                    idx += 1;
-                }
-                if current_name == attr {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_xml_attr<'a>(xml: &'a str, attr: &str) -> Option<&'a str> {
-    let bytes = xml.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let rel = xml[idx..].find(attr)?;
-        let pos = idx + rel;
-        let valid_boundary = pos > 0 && bytes[pos - 1].is_ascii_whitespace();
-        let after_attr = &xml[pos + attr.len()..];
-        if valid_boundary && let Some(after_eq) = after_attr.trim_start().strip_prefix('=') {
-            let val_part = after_eq.trim_start();
-            if let Some(q) = val_part.as_bytes().first().copied()
-                && (q == b'"' || q == b'\'')
-            {
-                let content = &val_part[1..];
-                if let Some(end) = content.find(char::from(q)) {
-                    return Some(&content[..end]);
-                }
-            }
-        }
-        idx = pos + attr.len();
-    }
-    None
-}
-
-fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let (_, inner, _) = extract_xml_element(xml, tag)?;
-    clean_inner_text(inner)
-}
-
-fn extract_all_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut rest = xml;
-    while let Some((_, inner, next_offset)) = extract_xml_element(rest, tag) {
-        if let Some(val) = clean_inner_text(inner) {
-            values.push(val);
-        }
-        if next_offset == 0 || next_offset > rest.len() {
-            break;
-        }
-        rest = &rest[next_offset..];
-    }
-    values
-}
-
-fn extract_saml_attributes(xml: &str) -> serde_json::Map<String, serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    let scope_xml = extract_xml_element(xml, "AttributeStatement").map_or(xml, |(_, body, _)| body);
-    let mut rest = scope_xml;
-    while let Some((attr_open, attr_body, next_offset)) = extract_xml_element(rest, "Attribute") {
-        if let Some(raw_name) = extract_attr_from_open_tag(attr_open, "Name") {
-            let attr_name = unescape_xml(raw_name);
-            let values = extract_all_xml_tag_texts(attr_body, "AttributeValue");
-            match values.len() {
-                0 => {}
-                1 => {
-                    if let Some(single) = values.into_iter().next() {
-                        map.insert(attr_name, serde_json::Value::String(single));
-                    }
-                }
-                _ => {
-                    map.insert(
-                        attr_name,
-                        serde_json::Value::Array(
-                            values.into_iter().map(serde_json::Value::String).collect(),
-                        ),
-                    );
-                }
-            }
-        }
-        if next_offset == 0 || next_offset > rest.len() {
-            break;
-        }
-        rest = &rest[next_offset..];
-    }
-    map
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use chrono::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -2223,7 +2625,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let (first, concurrent) = tokio::join!(
             client.upstream_jwks("issuer", &uri, Some("first")),
             client.upstream_jwks("issuer", &uri, Some("first"))
@@ -2291,7 +2693,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         client
             .upstream_jwks("issuer", &uri, Some("known"))
             .await
@@ -2340,7 +2742,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         client
             .upstream_jwks("issuer", &uri, Some("known"))
             .await
@@ -2381,34 +2783,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saml2_sp_builds_authn_request_and_parses_attributes() {
+    async fn saml2_sp_builds_authn_request_and_parses_signed_attributes() {
+        let signer = xmldsig::test_support::default_rsa_signer();
         let sp = Saml2SpClient::new();
         let idp = SamlIdpConfig {
             entity_id: "https://idp.example.com".into(),
             sso_url: "https://idp.example.com/sso".into(),
             slo_url: None,
-            idp_certificate_pem: String::new(),
+            idp_certificate_pem: signer.cert_pem().to_owned(),
         };
 
-        let url = sp
-            .build_authn_request_url(
+        let req_info = sp
+            .build_authn_request_with_xml(
                 "http://localhost:8080/t/dev",
                 "http://localhost:8080/t/dev/federation/saml/okta/acs",
                 &idp,
                 "relay123",
             )
             .unwrap();
-        assert!(url.contains("SAMLRequest="));
-        assert!(url.contains("RelayState=relay123"));
+        assert!(req_info.redirect_url.contains("SAMLRequest="));
+        assert!(req_info.redirect_url.contains("RelayState=relay123"));
+        let req_id = req_info.request_id.unwrap();
 
         let exp = (Utc::now() + Duration::minutes(5)).to_rfc3339();
-        let resp_xml = format!(
-            r#"<samlp:Response><saml:Assertion><saml:Subject><saml:NameID>fed-alice@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}" /><saml:AttributeStatement><saml:Attribute Name="department"><saml:AttributeValue>engineering</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
+        let raw_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_signed_1" InResponseTo="{req_id}" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/okta/acs"><saml:Issuer>https://idp.example.com</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert_signed_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>https://idp.example.com</saml:Issuer><saml:Subject><saml:NameID>fed-alice@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{exp}"><saml:AudienceRestriction><saml:Audience>http://localhost:8080/t/dev</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="department"><saml:AttributeValue>engineering</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"#
         );
-        let b64 = STANDARD.encode(resp_xml.as_bytes());
-        let ident = sp.parse_saml_response(&b64, &idp).await.unwrap();
+        let signed_xml = signer
+            .sign_enveloped_default(&raw_xml, "_assert_signed_1")
+            .unwrap();
+        let b64 = STANDARD.encode(signed_xml.as_bytes());
+        let ctx = SamlResponseValidationContext {
+            expected_sp_entity_id: Some("http://localhost:8080/t/dev"),
+            expected_acs_url: Some("http://localhost:8080/t/dev/federation/saml/okta/acs"),
+            expected_in_response_to: Some(&req_id),
+        };
+        let ident = sp
+            .parse_saml_response_with_context(&b64, &idp, &ctx)
+            .await
+            .unwrap();
         assert_eq!(ident.subject, "fed-alice@example.com");
         assert_eq!(ident.raw_claims["department"], "engineering");
+
+        // Replaying the same assertion ID must fail closed.
+        assert!(
+            sp.parse_saml_response_with_context(&b64, &idp, &ctx)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2487,7 +2909,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rciam-rp-client".into(),
@@ -2522,8 +2944,17 @@ mod tests {
     }
 
     #[test]
-    fn saml2_sp_builds_and_parses_logout_request_and_response() {
+    fn saml2_sp_builds_and_verifies_signed_logout_request_and_response() {
+        let signer = xmldsig::test_support::default_rsa_signer();
         let sp = Saml2SpClient::new();
+        let idp = SamlIdpConfig {
+            entity_id: "https://idp.example.com".into(),
+            sso_url: "https://idp.example.com/sso".into(),
+            slo_url: Some("https://idp.example.com/slo".into()),
+            idp_certificate_pem: signer.cert_pem().to_owned(),
+        };
+
+        // Outbound LogoutRequest builder still produces valid base64 XML.
         let req_url = sp
             .build_logout_request_url(
                 "http://localhost:8080/t/dev",
@@ -2534,15 +2965,35 @@ mod tests {
             )
             .unwrap();
         let parsed_url = Url::parse(&req_url).unwrap();
-        let saml_req = parsed_url
+        let unsigned_req = parsed_url
             .query_pairs()
             .find(|(k, _)| k == "SAMLRequest")
             .unwrap()
             .1;
-        let data = sp.parse_saml_logout_request(&saml_req).unwrap();
+
+        // Unsigned LogoutRequest must fail closed on both unverified and verified methods.
+        assert!(sp.parse_saml_logout_request(&unsigned_req).is_err());
+        assert!(
+            sp.verify_and_parse_saml_logout_request(&unsigned_req, &idp, None)
+                .is_err()
+        );
+
+        // Signed inbound LogoutRequest from IdP succeeds.
+        let inbound_logout_xml = r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_idp_slo_req_1" Version="2.0" IssueInstant="2026-12-23T12:00:00Z" Destination="http://localhost:8080/t/dev/federation/saml/idp/slo"><saml:Issuer>https://idp.example.com</saml:Issuer><saml:NameID>alice@example.com</saml:NameID><samlp:SessionIndex>sess-42</samlp:SessionIndex></samlp:LogoutRequest>"#;
+        let signed_logout = signer
+            .sign_enveloped_default(inbound_logout_xml, "_idp_slo_req_1")
+            .unwrap();
+        let signed_b64 = STANDARD.encode(signed_logout.as_bytes());
+        let data = sp
+            .verify_and_parse_saml_logout_request(
+                &signed_b64,
+                &idp,
+                Some("http://localhost:8080/t/dev/federation/saml/idp/slo"),
+            )
+            .unwrap();
         assert_eq!(data.name_id, "alice@example.com");
         assert_eq!(data.session_index.as_deref(), Some("sess-42"));
-        assert!(data.request_id.is_some());
+        assert_eq!(data.request_id.as_deref(), Some("_idp_slo_req_1"));
 
         let resp_url = sp
             .build_logout_response_url(
@@ -2600,7 +3051,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let meta = client.discover_metadata(&issuer).await.unwrap();
         assert_eq!(meta.issuer.as_deref(), Some(issuer.as_str()));
         assert_eq!(
@@ -2654,7 +3105,7 @@ mod tests {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "bad-client".into(),
@@ -2777,7 +3228,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: base_url.clone(),
             client_id: "configured-client-id".into(),
@@ -2909,7 +3360,7 @@ mod tests {
             }
         });
 
-        let client = HttpOidcFederationClient::new();
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
         let cfg = OidcIdpConfig {
             issuer_url: issuer.clone(),
             client_id: "rciam-client".into(),
@@ -2994,18 +3445,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saml_dry_run_extracts_multi_valued_attributes_and_verifies_certificate_match() {
+    async fn saml_dry_run_extracts_multi_valued_attributes_and_verifies_xml_signature() {
+        let signer = xmldsig::test_support::default_rsa_signer();
+        let wrong_signer = xmldsig::test_support::TestSamlSigner::generate_p256();
         let sp = Saml2SpClient::new();
-        let cert_der_bytes = b"fake-x509-der-certificate-bytes-for-saml-idp-testing";
-        let cert_b64 = STANDARD.encode(cert_der_bytes);
-        let cert_pem =
-            format!("-----BEGIN CERTIFICATE-----\n{cert_b64}\n-----END CERTIFICATE-----\n");
 
         let idp = SamlIdpConfig {
             entity_id: "https://idp.example.com/metadata".into(),
             sso_url: "https://idp.example.com/sso".into(),
             slo_url: Some("https://idp.example.com/slo".into()),
-            idp_certificate_pem: cert_pem,
+            idp_certificate_pem: signer.cert_pem().to_owned(),
         };
 
         let req_info = sp
@@ -3024,15 +3473,12 @@ mod tests {
         let nbf = (Utc::now() - Duration::minutes(1)).to_rfc3339();
         let exp = (Utc::now() + Duration::minutes(5)).to_rfc3339();
         let authn_instant = Utc::now().to_rfc3339();
-        let xml = format!(
-            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_resp_ok" InResponseTo="_req_ok" IssueInstant="{authn_instant}" Destination="http://localhost:8080/t/dev/federation/saml/corp/acs">
+        let unsigned_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_ok" InResponseTo="_req_ok" IssueInstant="{authn_instant}" Destination="http://localhost:8080/t/dev/federation/saml/corp/acs">
   <saml:Issuer>https://idp.example.com/metadata</saml:Issuer>
   <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
   <saml:Assertion ID="_assert_ok" Version="2.0" IssueInstant="{authn_instant}">
     <saml:Issuer>https://idp.example.com/metadata</saml:Issuer>
-    <ds:Signature>
-      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>
-    </ds:Signature>
     <saml:Subject>
       <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">bob@example.com</saml:NameID>
     </saml:Subject>
@@ -3059,7 +3505,10 @@ mod tests {
   </saml:Assertion>
 </samlp:Response>"#
         );
-        let b64 = STANDARD.encode(xml.as_bytes());
+        let signed_xml = signer
+            .sign_enveloped_default(&unsigned_xml, "_assert_ok")
+            .unwrap();
+        let b64 = STANDARD.encode(signed_xml.as_bytes());
 
         let report = sp
             .inspect_saml_response(
@@ -3070,8 +3519,13 @@ mod tests {
             )
             .await;
 
-        assert_eq!(report.error.unwrap().code, "signature_not_verified");
-        assert!(report.identity.is_none());
+        assert!(
+            report.error.is_none(),
+            "unexpected error: {:?}",
+            report.error
+        );
+        let ident = report.identity.unwrap();
+        assert_eq!(ident.subject, "bob@example.com");
         let assertion = report.details.assertion.unwrap();
         assert_eq!(
             assertion.subject_name_id.as_deref(),
@@ -3091,15 +3545,13 @@ mod tests {
             Some("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress")
         );
         assert!(assertion.signature_present);
+        assert!(assertion.signature_verified);
         assert_eq!(assertion.certificate_matches_config, Some(true));
         assert_eq!(assertion.audiences, vec!["http://localhost:8080/t/dev"]);
 
         // Now verify certificate mismatch fails validation while still returning decoded assertion
-        let wrong_cert_b64 = STANDARD.encode(b"completely-different-idp-certificate");
         let wrong_idp = SamlIdpConfig {
-            idp_certificate_pem: format!(
-                "-----BEGIN CERTIFICATE-----\n{wrong_cert_b64}\n-----END CERTIFICATE-----"
-            ),
+            idp_certificate_pem: wrong_signer.cert_pem().to_owned(),
             ..idp
         };
         let mismatch_report = sp
@@ -3112,14 +3564,681 @@ mod tests {
             .await;
         assert!(mismatch_report.identity.is_none());
         assert_eq!(mismatch_report.error.unwrap().code, "certificate_mismatch");
-        assert_eq!(
-            mismatch_report
-                .details
-                .assertion
-                .unwrap()
-                .certificate_matches_config,
-            Some(false)
+        let mismatch_assert = mismatch_report.details.assertion.unwrap();
+        assert!(!mismatch_assert.signature_verified);
+        assert_eq!(mismatch_assert.certificate_matches_config, Some(false));
+    }
+
+    #[tokio::test]
+    async fn saml2_sp_rejects_security_violations_fail_closed() {
+        let signer = xmldsig::test_support::default_rsa_signer();
+        let wrong_signer = xmldsig::test_support::TestSamlSigner::generate_p256();
+        let sp = Saml2SpClient::new();
+        let idp = SamlIdpConfig {
+            entity_id: "https://idp.example.com".into(),
+            sso_url: "https://idp.example.com/sso".into(),
+            slo_url: None,
+            idp_certificate_pem: signer.cert_pem().to_owned(),
+        };
+        let sp_entity = "http://localhost:8080/t/dev";
+        let acs_url = "http://localhost:8080/t/dev/federation/saml/corp/acs";
+        let ctx = SamlResponseValidationContext {
+            expected_sp_entity_id: Some(sp_entity),
+            expected_acs_url: Some(acs_url),
+            expected_in_response_to: Some("_req_1"),
+        };
+
+        let make_xml = |id: &str,
+                        issuer: &str,
+                        dest: &str,
+                        irt: &str,
+                        aud: &str,
+                        cond_attrs: &str| {
+            format!(
+                r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_resp_{id}" InResponseTo="{irt}" IssueInstant="2026-12-23T12:00:00Z" Destination="{dest}"><saml:Issuer>{issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assert_{id}" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>{issuer}</saml:Issuer><saml:Subject><saml:NameID>alice@example.com</saml:NameID></saml:Subject><saml:Conditions {cond_attrs}><saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion></samlp:Response>"#
+            )
+        };
+        let valid_exp = (Utc::now() + Duration::minutes(5)).to_rfc3339();
+        let past_exp = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+
+        // 1. Unsigned assertion
+        let unsigned = make_xml(
+            "unsigned",
+            &idp.entity_id,
+            acs_url,
+            "_req_1",
+            sp_entity,
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
         );
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&unsigned), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 2. Tampered claim after signing
+        let signed_ok = signer
+            .sign_enveloped_default(&unsigned, "_assert_unsigned")
+            .unwrap();
+        let tampered = signed_ok.replace("alice@example.com", "admin@example.com");
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&tampered), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 3. Signed by wrong certificate
+        let wrong_signed = wrong_signer
+            .sign_enveloped_default(&unsigned, "_assert_unsigned")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&wrong_signed), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 4. Empty IdP cert fails closed
+        let no_cert_idp = SamlIdpConfig {
+            idp_certificate_pem: String::new(),
+            ..idp.clone()
+        };
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_ok), &no_cert_idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 5. Missing NotOnOrAfter
+        let missing_exp = make_xml("noexp", &idp.entity_id, acs_url, "_req_1", sp_entity, "");
+        let signed_missing_exp = signer
+            .sign_enveloped_default(&missing_exp, "_assert_noexp")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_missing_exp), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 6. Expired assertion
+        let expired = make_xml(
+            "expired",
+            &idp.entity_id,
+            acs_url,
+            "_req_1",
+            sp_entity,
+            &format!(r#"NotOnOrAfter="{past_exp}""#),
+        );
+        let signed_expired = signer
+            .sign_enveloped_default(&expired, "_assert_expired")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_expired), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 7. Wrong Audience
+        let wrong_aud = make_xml(
+            "wrongaud",
+            &idp.entity_id,
+            acs_url,
+            "_req_1",
+            "https://other-sp.example.com",
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let signed_wrong_aud = signer
+            .sign_enveloped_default(&wrong_aud, "_assert_wrongaud")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_wrong_aud), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 8. Wrong Issuer
+        let wrong_iss = make_xml(
+            "wrongiss",
+            "https://evil-idp.example.com",
+            acs_url,
+            "_req_1",
+            sp_entity,
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let signed_wrong_iss = signer
+            .sign_enveloped_default(&wrong_iss, "_assert_wrongiss")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_wrong_iss), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 9. Wrong Destination
+        let wrong_dest = make_xml(
+            "wrongdest",
+            &idp.entity_id,
+            "https://evil.example.com/acs",
+            "_req_1",
+            sp_entity,
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let signed_wrong_dest = signer
+            .sign_enveloped_default(&wrong_dest, "_assert_wrongdest")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_wrong_dest), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 10. Wrong InResponseTo
+        let wrong_irt = make_xml(
+            "wrongirt",
+            &idp.entity_id,
+            acs_url,
+            "_wrong_req",
+            sp_entity,
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let signed_wrong_irt = signer
+            .sign_enveloped_default(&wrong_irt, "_assert_wrongirt")
+            .unwrap();
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&signed_wrong_irt), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 11. DTD/XXE payload
+        let xxe = format!(r#"<!DOCTYPE foo [<!ENTITY x "y">]>{signed_ok}"#);
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&xxe), &idp, &ctx)
+                .await
+                .is_err()
+        );
+
+        // 12. XSW: unsigned evil assertion + signed dummy assertion
+        let evil_wrapped = signed_ok.replace(
+            r#"<saml:Assertion ID="_assert_unsigned""#,
+            &format!(
+                r#"<saml:Assertion ID="_evil_wrap" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>{}</saml:Issuer><saml:Subject><saml:NameID>root@example.com</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="{valid_exp}"><saml:AudienceRestriction><saml:Audience>{sp_entity}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion><saml:Assertion ID="_assert_unsigned""#,
+                idp.entity_id
+            ),
+        );
+        assert!(
+            sp.parse_saml_response_with_context(&STANDARD.encode(&evil_wrapped), &idp, &ctx)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn saml2_bearer_verifier_enforces_signature_audience_expiry_and_replay() {
+        let rsa_signer = xmldsig::test_support::default_rsa_signer();
+        let ec_signer = xmldsig::test_support::TestSamlSigner::generate_p256();
+        let sp = Saml2SpClient::new();
+        let audiences = vec![
+            "http://localhost:8080/t/dev/oauth/token".to_owned(),
+            "http://localhost:8080/t/dev".to_owned(),
+        ];
+        let trusted = vec![
+            TrustedSamlCertificate {
+                certificate_pem: rsa_signer.cert_pem().to_owned(),
+                expected_issuer: Some("https://idp.example.com".into()),
+            },
+            TrustedSamlCertificate {
+                certificate_pem: ec_signer.cert_b64().to_owned(),
+                expected_issuer: None,
+            },
+        ];
+
+        let valid_exp = (Utc::now() + Duration::minutes(5)).to_rfc3339();
+        let past_exp = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+
+        let make_assertion = |id: &str, issuer: &str, aud: &str, cond_attrs: &str| {
+            format!(
+                r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="2026-12-23T12:00:00Z"><saml:Issuer>{issuer}</saml:Issuer><saml:Subject><saml:NameID>bearer-user@example.com</saml:NameID></saml:Subject><saml:Conditions {cond_attrs}><saml:AudienceRestriction><saml:Audience>{aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>"#
+            )
+        };
+
+        // Valid RSA-2048 signed bearer assertion succeeds and records replay ID.
+        let a1 = make_assertion(
+            "_b_rsa_1",
+            "https://idp.example.com",
+            "http://localhost:8080/t/dev/oauth/token",
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let a1_signed = rsa_signer.sign_enveloped_default(&a1, "_b_rsa_1").unwrap();
+        let verified = sp
+            .verify_saml_bearer_assertion(&a1_signed, &trusted, &audiences, "saml2-bearer:t1")
+            .await
+            .unwrap();
+        assert_eq!(verified.subject, "bearer-user@example.com");
+        assert_eq!(verified.assertion_id, "_b_rsa_1");
+
+        // Replay of _b_rsa_1 fails closed.
+        assert!(
+            sp.verify_saml_bearer_assertion(&a1_signed, &trusted, &audiences, "saml2-bearer:t1")
+                .await
+                .is_err()
+        );
+
+        // Valid P-256 signed bearer assertion matched via raw base64 x5c cert succeeds.
+        let a2 = make_assertion(
+            "_b_ec_1",
+            "https://client-issuer.example.com",
+            "http://localhost:8080/t/dev",
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let a2_signed = ec_signer.sign_enveloped_default(&a2, "_b_ec_1").unwrap();
+        let verified_ec = sp
+            .verify_saml_bearer_assertion(&a2_signed, &trusted, &audiences, "saml2-bearer:t1")
+            .await
+            .unwrap();
+        assert_eq!(verified_ec.subject, "bearer-user@example.com");
+
+        // Unsigned, wrong audience, wrong issuer, missing NotOnOrAfter, expired, and empty certs all fail closed.
+        assert!(
+            sp.verify_saml_bearer_assertion(&a1, &trusted, &audiences, "saml2-bearer:t1")
+                .await
+                .is_err()
+        );
+        assert!(
+            sp.verify_saml_bearer_assertion(&a2_signed, &[], &audiences, "saml2-bearer:t1")
+                .await
+                .is_err()
+        );
+
+        let bad_aud = make_assertion(
+            "_b_aud",
+            "https://idp.example.com",
+            "https://other.example.com/oauth/token",
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let bad_aud_signed = rsa_signer
+            .sign_enveloped_default(&bad_aud, "_b_aud")
+            .unwrap();
+        assert!(
+            sp.verify_saml_bearer_assertion(
+                &bad_aud_signed,
+                &trusted,
+                &audiences,
+                "saml2-bearer:t1"
+            )
+            .await
+            .is_err()
+        );
+
+        let bad_iss = make_assertion(
+            "_b_iss",
+            "https://wrong-idp.example.com",
+            "http://localhost:8080/t/dev/oauth/token",
+            &format!(r#"NotOnOrAfter="{valid_exp}""#),
+        );
+        let bad_iss_signed = rsa_signer
+            .sign_enveloped_default(&bad_iss, "_b_iss")
+            .unwrap();
+        assert!(
+            sp.verify_saml_bearer_assertion(
+                &bad_iss_signed,
+                &trusted,
+                &audiences,
+                "saml2-bearer:t1"
+            )
+            .await
+            .is_err()
+        );
+
+        let no_exp = make_assertion(
+            "_b_noexp",
+            "https://idp.example.com",
+            "http://localhost:8080/t/dev/oauth/token",
+            "",
+        );
+        let no_exp_signed = rsa_signer
+            .sign_enveloped_default(&no_exp, "_b_noexp")
+            .unwrap();
+        assert!(
+            sp.verify_saml_bearer_assertion(
+                &no_exp_signed,
+                &trusted,
+                &audiences,
+                "saml2-bearer:t1"
+            )
+            .await
+            .is_err()
+        );
+
+        let expired = make_assertion(
+            "_b_exp",
+            "https://idp.example.com",
+            "http://localhost:8080/t/dev/oauth/token",
+            &format!(r#"NotOnOrAfter="{past_exp}""#),
+        );
+        let expired_signed = rsa_signer
+            .sign_enveloped_default(&expired, "_b_exp")
+            .unwrap();
+        assert!(
+            sp.verify_saml_bearer_assertion(
+                &expired_signed,
+                &trusted,
+                &audiences,
+                "saml2-bearer:t1"
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_exchange_code_with_nonce_enforces_nonce_and_multi_aud_azp() {
+        use crate::crypto::CryptoProvider;
+        use rciam_domain::models::key::SigningAlgorithm;
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{KeyId, TenantId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let tenant_id = TenantId::new();
+        let idp_key = crypto
+            .generate_signing_key(
+                tenant_id,
+                KeyId::parse("idp-nonce-1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks_body = serde_json::json!({ "keys": [idp_key.public_jwk] }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let now = Utc::now().timestamp();
+
+        let tok_bad_nonce = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": "rp-1",
+                    "nonce": "wrong-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+        let tok_multi_aud_bad_azp = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": ["rp-1", "other-aud"],
+                    "azp": "other-client",
+                    "nonce": "good-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+        let tok_good = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "u1",
+                    "aud": ["rp-1", "other-aud"],
+                    "azp": "rp-1",
+                    "nonce": "good-nonce",
+                    "iat": now,
+                    "exp": now + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let tokens = [tok_bad_nonce, tok_multi_aud_bad_azp, tok_good];
+        let server = tokio::spawn(async move {
+            let mut idx = 0usize;
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /token") {
+                    let b = serde_json::json!({ "id_token": tokens[idx] }).to_string();
+                    idx += 1;
+                    b
+                } else {
+                    jwks_body.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
+        let cfg = OidcIdpConfig {
+            issuer_url: issuer.clone(),
+            client_id: "rp-1".into(),
+            auth_method: OidcClientAuthMethod::ClientSecretPost,
+            client_secret: Some(secrecy::SecretString::from("sec".to_owned())),
+            private_key_pem: None,
+            private_key_kid: None,
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: false,
+            scopes: "openid".into(),
+        };
+
+        assert!(
+            client
+                .exchange_code_with_nonce(
+                    &cfg,
+                    "c1",
+                    "http://localhost/cb",
+                    None,
+                    Some("good-nonce"),
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .exchange_code_with_nonce(
+                    &cfg,
+                    "c2",
+                    "http://localhost/cb",
+                    None,
+                    Some("good-nonce"),
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        let ident = client
+            .exchange_code_with_nonce(
+                &cfg,
+                "c3",
+                "http://localhost/cb",
+                None,
+                Some("good-nonce"),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ident.subject, "u1");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_verify_logout_token_enforces_iat_window_no_nonce_and_jti() {
+        use crate::crypto::CryptoProvider;
+        use rciam_domain::models::key::SigningAlgorithm;
+        use rciam_domain::ports::crypto::TokenSigner;
+        use rciam_domain::values::ids::{KeyId, TenantId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let crypto = CryptoProvider::new();
+        let idp_key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("idp-bcl-1").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks_body = serde_json::json!({ "keys": [idp_key.public_jwk] }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                jwks_body.len(),
+                jwks_body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = HttpOidcFederationClient::new().with_allow_localhost(true);
+        let cfg = OidcIdpConfig {
+            issuer_url: issuer.clone(),
+            client_id: "rp-1".into(),
+            auth_method: OidcClientAuthMethod::ClientSecretPost,
+            client_secret: None,
+            private_key_pem: None,
+            private_key_kid: None,
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/jwks"),
+            end_session_endpoint: None,
+            frontchannel_logout_supported: false,
+            backchannel_logout_supported: true,
+            scopes: "openid".into(),
+        };
+        let now = Utc::now().timestamp();
+        let events = serde_json::json!({
+            "http://schemas.openid.net/event/backchannel-logout": {}
+        });
+
+        let stale_iat = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now - 600, "jti": "j1",
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(client.verify_logout_token(&cfg, &stale_iat).await.is_err());
+
+        let with_nonce = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now, "jti": "j2",
+                    "nonce": "bad", "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(client.verify_logout_token(&cfg, &with_nonce).await.is_err());
+
+        let missing_jti = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now,
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .verify_logout_token(&cfg, &missing_jti)
+                .await
+                .is_err()
+        );
+
+        let valid = crypto
+            .sign_jwt(
+                &idp_key,
+                &serde_json::json!({
+                    "iss": issuer, "aud": "rp-1", "iat": now, "jti": "jti-ok",
+                    "sid": "s1", "events": events
+                }),
+            )
+            .await
+            .unwrap();
+        let claims = client.verify_logout_token(&cfg, &valid).await.unwrap();
+        assert_eq!(claims.sid.as_deref(), Some("s1"));
+        assert_eq!(claims.jti.as_deref(), Some("jti-ok"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oidc_federation_client_blocks_non_public_ips_and_redirects_by_default() {
+        let strict_client = HttpOidcFederationClient::new();
+
+        for blocked in [
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/oidc",
+            "https://192.168.1.1/oidc",
+            "http://example.com",
+        ] {
+            let err = strict_client.discover_metadata(blocked).await.unwrap_err();
+            assert!(
+                matches!(err, DomainError::Validation(_)),
+                "expected Validation error for {blocked}, got {err:?}"
+            );
+        }
+
+        // Redirects (302) must also be rejected even when localhost is allowed in tests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let localhost_client = HttpOidcFederationClient::new().with_allow_localhost(true);
+        let err = localhost_client
+            .discover_metadata(&format!("http://{addr}"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("redirect") || err.to_string().contains("302"),
+            "expected redirect rejection error, got: {err}"
+        );
+        server.await.unwrap();
     }
 }
 pub mod state;
+pub mod xmldsig;

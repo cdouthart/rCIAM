@@ -2,7 +2,7 @@
 
 This document describes the OAuth 2.0 and OpenID Connect (OIDC) standards supported by **rCIAM**, along with endpoint details and runnable examples.
 
-All examples assume the local development server from `config/dev-bootstrap.yaml` running at `http://localhost:8080` with tenant `dev` (issuer `http://localhost:8080/t/dev`).
+All examples assume a local development server running at `http://localhost:8080` with a tenant `dev` (issuer `http://localhost:8080/t/dev`). Note that `config/admin-bootstrap.yaml` only bootstraps the control-plane tenant `admin` (and `config/bootstrap.example.yaml` defines `acme`); create a `dev` tenant first or substitute your tenant slug.
 
 ---
 
@@ -16,6 +16,7 @@ All examples assume the local development server from `config/dev-bootstrap.yaml
 | **OpenID Connect Core 1.0** | Authorization Code flow, `openid` scope, ID tokens, `nonce`, UserInfo | `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo` |
 | **OIDC Discovery 1.0** | Tenant-scoped provider metadata | `/.well-known/openid-configuration` |
 | **OAuth 2.0 Authorization Server Metadata** (RFC 8414) | Tenant-scoped authorization server metadata | `/.well-known/oauth-authorization-server` |
+| **OAuth 2.0 Protected Resource Metadata** (RFC 9728) | Tenant-scoped resource server & MCP discovery metadata | `/.well-known/oauth-protected-resource` |
 | **JSON Web Key Set (JWKS)** (RFC 7517) | Per-tenant classical (`RS256`, `ES256`, `EdDSA`) & post-quantum (`ML-DSA-44/65/87`, `ML-KEM-512/768/1024`) keys | `/.well-known/jwks.json` |
 | **OAuth 2.0 Token Revocation** (RFC 7009) | Revoke access or refresh tokens | `/oauth/revoke` |
 | **OAuth 2.0 Token Introspection** (RFC 7662) | Inspect active/inactive token metadata | `/oauth/introspect` |
@@ -96,6 +97,37 @@ Example response:
     "rciam:admin:global",
     "rciam:dcr"
   ],
+  "claims_supported": [
+    "sub",
+    "iss",
+    "aud",
+    "exp",
+    "iat",
+    "auth_time",
+    "nonce",
+    "sid",
+    "amr",
+    "acr",
+    "email",
+    "email_verified",
+    "name",
+    "given_name",
+    "family_name",
+    "middle_name",
+    "nickname",
+    "preferred_username",
+    "profile",
+    "picture",
+    "website",
+    "gender",
+    "birthdate",
+    "zoneinfo",
+    "locale",
+    "updated_at",
+    "address",
+    "phone_number",
+    "phone_number_verified"
+  ],
   "token_endpoint_auth_methods_supported": [
     "none",
     "client_secret_basic",
@@ -104,7 +136,15 @@ Example response:
   ],
   "code_challenge_methods_supported": ["S256"],
   "client_id_metadata_document_supported": true,
-  "dpop_signing_alg_values_supported": ["ES256", "ES384", "EdDSA", "RS256"],
+  "dpop_signing_alg_values_supported": [
+    "ES256",
+    "ES384",
+    "EdDSA",
+    "RS256",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
+  ],
   "prompt_values_supported": ["login", "consent"],
   "acr_values_supported": [
     "urn:rciam:loa:1",
@@ -115,6 +155,10 @@ Example response:
 ```
 
 *(Note: `registration_endpoint` is included when Dynamic Client Registration is enabled for the tenant, `pushed_authorization_request_endpoint` is included when PAR is enabled, `dpop_signing_alg_values_supported` is included when DPoP is enabled, and `prompt_values_supported` includes `"create"` when self-registration is enabled.)*
+
+### Protected Resource Metadata (RFC 9728)
+
+`GET /.well-known/oauth-protected-resource` (and `/t/{tenant_slug}/.well-known/oauth-protected-resource`) returns RFC 9728 metadata so OAuth 2.1 resource servers and MCP clients can discover the authorization server issuer, supported scopes, bearer methods, and DPoP signing algorithms.
 
 ### JWKS (RFC 7517)
 
@@ -429,7 +473,7 @@ Example document hosted at `https://app.example.com/oauth-client.json`:
 ### 6.1 DPoP — Demonstrating Proof-of-Possession (RFC 9449)
 
 When enabled for a tenant (`dpop.enabled: true` by default), clients can bind tokens to an asymmetric key pair:
-- **Token request:** Send a `DPoP: <PROOF_JWT>` header to `POST /oauth/token` (supported algorithms: `ES256`, `ES384`, `EdDSA`, `RS256`).
+- **Token request:** Send a `DPoP: <PROOF_JWT>` header to `POST /oauth/token` (supported algorithms: `ES256`, `ES384`, `EdDSA`, `RS256`, and post-quantum `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`).
 - **Authorization code binding:** Optionally pass `dpop_jkt=<JWK_THUMBPRINT>` to `GET /oauth/authorize`.
 - **Nonce challenge:** If `dpop.require_nonce` is enabled and the proof lacks a valid `nonce`, `/oauth/token` returns `400 Bad Request` with `error: "use_dpop_nonce"` and a `DPoP-Nonce` response header.
 - **Protected resource usage:** Present the token using `Authorization: DPoP <ACCESS_TOKEN>` alongside a fresh `DPoP: <PROOF_JWT>` header (e.g., on `GET /oauth/userinfo`).

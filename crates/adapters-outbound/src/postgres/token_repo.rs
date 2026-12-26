@@ -222,19 +222,25 @@ impl TokenRepository for PostgresTokenRepository {
         row.map(RefreshTokenRecord::try_from).transpose()
     }
 
-    async fn mark_refresh_token_used(
+    async fn consume_refresh_token(
         &self,
+        tenant_id: TenantId,
         id: Uuid,
         used_at: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        sqlx::query("UPDATE refresh_tokens SET used_at = $2 WHERE id = $1")
-            .bind(id)
-            .bind(used_at)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE refresh_tokens SET used_at = $3 \
+             WHERE tenant_id = $1 AND id = $2 AND used_at IS NULL AND revoked_at IS NULL \
+             AND expires_at > $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(id)
+        .bind(used_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn revoke_refresh_token_family(
@@ -293,11 +299,31 @@ impl TokenRepository for PostgresTokenRepository {
         Ok(())
     }
 
+    async fn revoke_refresh_token_families_by_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) \
+             WHERE tenant_id = $1 AND revoked_at IS NULL AND family_id IN ( \
+                 SELECT DISTINCT family_id FROM refresh_tokens WHERE tenant_id = $1 AND user_id = $2 \
+             )",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
     async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO device_codes \
-             (id, device_code_hash, user_code, tenant_id, client_id, scope, resources, status, user_id, session_id, expires_at, last_polled_at, interval_secs, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             (id, device_code_hash, user_code, tenant_id, client_id, scope, resources, status, user_id, session_id, expires_at, last_polled_at, consumed_at, interval_secs, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(record.id)
         .bind(&record.device_code_hash)
@@ -311,6 +337,7 @@ impl TokenRepository for PostgresTokenRepository {
         .bind(record.session_id.map(|s| s.as_uuid()))
         .bind(record.expires_at)
         .bind(record.last_polled_at)
+        .bind(record.consumed_at)
         .bind(i64::try_from(record.interval_secs).unwrap_or(5))
         .bind(record.created_at)
         .execute(&self.pool)
@@ -327,7 +354,7 @@ impl TokenRepository for PostgresTokenRepository {
     ) -> Result<Option<DeviceCodeRecord>, DomainError> {
         let row: Option<DeviceCodeRow> = sqlx::query_as(
             "SELECT id, device_code_hash, user_code, tenant_id, client_id, scope, resources, status, user_id, session_id, \
-             expires_at, last_polled_at, interval_secs, created_at \
+             expires_at, last_polled_at, consumed_at, interval_secs, created_at \
              FROM device_codes WHERE tenant_id = $1 AND device_code_hash = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -346,11 +373,34 @@ impl TokenRepository for PostgresTokenRepository {
     ) -> Result<Option<DeviceCodeRecord>, DomainError> {
         let row: Option<DeviceCodeRow> = sqlx::query_as(
             "SELECT id, device_code_hash, user_code, tenant_id, client_id, scope, resources, status, user_id, session_id, \
-             expires_at, last_polled_at, interval_secs, created_at \
+             expires_at, last_polled_at, consumed_at, interval_secs, created_at \
              FROM device_codes WHERE tenant_id = $1 AND user_code = $2",
         )
         .bind(tenant_id.as_uuid())
         .bind(user_code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        row.map(DeviceCodeRecord::try_from).transpose()
+    }
+
+    async fn consume_approved_device_code(
+        &self,
+        tenant_id: TenantId,
+        device_code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+        let row: Option<DeviceCodeRow> = sqlx::query_as(
+            "UPDATE device_codes SET consumed_at = $3 \
+             WHERE tenant_id = $1 AND device_code_hash = $2 AND status = 'approved' \
+             AND consumed_at IS NULL AND expires_at > $3 \
+             RETURNING id, device_code_hash, user_code, tenant_id, client_id, scope, resources, status, user_id, session_id, \
+             expires_at, last_polled_at, consumed_at, interval_secs, created_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(device_code_hash)
+        .bind(now)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
@@ -415,6 +465,30 @@ impl TokenRepository for PostgresTokenRepository {
              WHERE dpop_jti_replay.expires_at <= NOW()",
         )
         .bind(tenant_id.as_uuid())
+        .bind(jti)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn consume_assertion_jti(
+        &self,
+        tenant_id: TenantId,
+        scope_key: &str,
+        jti: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "INSERT INTO assertion_jti_replay (tenant_id, scope_key, jti, expires_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, scope_key, jti) DO UPDATE SET expires_at = EXCLUDED.expires_at \
+             WHERE assertion_jti_replay.expires_at <= NOW()",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(scope_key)
         .bind(jti)
         .bind(expires_at)
         .execute(&self.pool)
@@ -551,6 +625,7 @@ struct DeviceCodeRow {
     session_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
     last_polled_at: Option<DateTime<Utc>>,
+    consumed_at: Option<DateTime<Utc>>,
     interval_secs: i64,
     created_at: DateTime<Utc>,
 }
@@ -575,6 +650,7 @@ impl TryFrom<DeviceCodeRow> for DeviceCodeRecord {
             session_id: row.session_id.map(SessionId::from_uuid),
             expires_at: row.expires_at,
             last_polled_at: row.last_polled_at,
+            consumed_at: row.consumed_at,
             interval_secs: u64::try_from(row.interval_secs).unwrap_or(5),
             created_at: row.created_at,
         })

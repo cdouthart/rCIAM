@@ -58,6 +58,16 @@ pub enum DomainError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    #[error("{0}")]
+    NotFound(String),
+
+    #[error("unauthorized ({code}): {description}")]
+    Unauthorized {
+        code: String,
+        description: String,
+        www_authenticate: String,
+    },
+
     #[error("tenant not found")]
     TenantNotFound,
 

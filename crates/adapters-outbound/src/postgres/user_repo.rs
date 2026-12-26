@@ -96,6 +96,17 @@ impl PostgresUserRepository {
     }
 }
 
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[async_trait]
 impl UserRepository for PostgresUserRepository {
     async fn find_by_id(
@@ -148,6 +159,86 @@ impl UserRepository for PostgresUserRepository {
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         rows.into_iter().map(User::try_from).collect()
+    }
+
+    async fn list_for_tenant_paginated(
+        &self,
+        tenant_id: TenantId,
+        limit: usize,
+        offset: usize,
+        search: Option<&str>,
+    ) -> Result<(Vec<User>, u64), DomainError> {
+        let pattern = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", escape_like(s)));
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let (total, rows): (i64, Vec<UserRow>) = match pattern {
+            Some(pat) => {
+                let count: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*)::bigint FROM users \
+                     WHERE tenant_id = $1 \
+                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\')",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(&pat)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+                let rows: Vec<UserRow> = sqlx::query_as(
+                    "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
+                     attributes, tags, enabled, created_at, updated_at \
+                     FROM users \
+                     WHERE tenant_id = $1 \
+                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\') \
+                     ORDER BY email ASC \
+                     LIMIT $3 OFFSET $4",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(&pat)
+                .bind(limit_i64)
+                .bind(offset_i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+                (count.0, rows)
+            }
+            None => {
+                let count: (i64,) =
+                    sqlx::query_as("SELECT COUNT(*)::bigint FROM users WHERE tenant_id = $1")
+                        .bind(tenant_id.as_uuid())
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+                let rows: Vec<UserRow> = sqlx::query_as(
+                    "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
+                     attributes, tags, enabled, created_at, updated_at \
+                     FROM users \
+                     WHERE tenant_id = $1 \
+                     ORDER BY email ASC \
+                     LIMIT $2 OFFSET $3",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(limit_i64)
+                .bind(offset_i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+                (count.0, rows)
+            }
+        };
+
+        let users = rows
+            .into_iter()
+            .map(User::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((users, u64::try_from(total).unwrap_or(0)))
     }
 
     async fn upsert(&self, user: &User) -> Result<(), DomainError> {
@@ -275,7 +366,7 @@ impl UserRepository for PostgresUserRepository {
         let rows: Vec<UserGroupRow> = sqlx::query_as(
             "SELECT ug.user_id, g.id, g.tenant_id, g.name, g.description, g.created_at \
              FROM groups g \
-             INNER JOIN user_groups ug ON ug.group_id = g.id \
+             INNER JOIN user_groups ug ON ug.group_id = g.id AND ug.tenant_id = g.tenant_id \
              WHERE ug.tenant_id = $1 AND ug.user_id = ANY($2) \
              ORDER BY g.name ASC",
         )
@@ -371,6 +462,100 @@ impl UserRepository for PostgresUserRepository {
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
+        Ok(())
+    }
+
+    async fn update_group(&self, group: &Group) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE groups SET name = $3, description = $4 \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(group.tenant_id.as_uuid())
+        .bind(group.id.as_uuid())
+        .bind(&group.name)
+        .bind(&group.description)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(db_err) = &e
+                && db_err.code().as_deref() == Some("23505")
+            {
+                return DomainError::Conflict(format!("group '{}' already exists", group.name));
+            }
+            DomainError::Internal(format!("database error: {e}"))
+        })?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_group_members(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+    ) -> Result<Vec<User>, DomainError> {
+        let rows: Vec<UserRow> = sqlx::query_as(
+            "SELECT u.id, u.tenant_id, u.email, u.email_verified, u.display_name, u.password_hash, \
+             u.attributes, u.tags, u.enabled, u.created_at, u.updated_at \
+             FROM users u \
+             INNER JOIN user_groups ug ON ug.user_id = u.id AND ug.tenant_id = u.tenant_id \
+             WHERE ug.tenant_id = $1 AND ug.group_id = $2 \
+             ORDER BY u.email ASC",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(group_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        rows.into_iter().map(User::try_from).collect()
+    }
+
+    async fn patch_group_members(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+        add_user_ids: &[UserId],
+        remove_user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        if add_user_ids.is_empty() && remove_user_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        if !remove_user_ids.is_empty() {
+            let remove_uuids: Vec<Uuid> = remove_user_ids.iter().map(|id| id.as_uuid()).collect();
+            sqlx::query(
+                "DELETE FROM user_groups \
+                 WHERE tenant_id = $1 AND group_id = $2 AND user_id = ANY($3)",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(group_id.as_uuid())
+            .bind(&remove_uuids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        for uid in add_user_ids {
+            sqlx::query(
+                "INSERT INTO user_groups (tenant_id, user_id, group_id) VALUES ($1, $2, $3) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(uid.as_uuid())
+            .bind(group_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
         Ok(())
     }
 

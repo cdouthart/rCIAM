@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Pre-build workspace dependencies in an isolated cached layer
 FROM chef AS deps
 COPY Cargo.toml Cargo.lock ./
+COPY crates/jwt/Cargo.toml crates/jwt/Cargo.toml
 COPY crates/domain/Cargo.toml crates/domain/Cargo.toml
 COPY crates/application/Cargo.toml crates/application/Cargo.toml
 COPY crates/adapters-inbound/Cargo.toml crates/adapters-inbound/Cargo.toml
@@ -21,6 +22,7 @@ COPY apps/bff/Cargo.toml apps/bff/Cargo.toml
 COPY apps/mcp/Cargo.toml apps/mcp/Cargo.toml
 
 RUN mkdir -p \
+      crates/jwt/src \
       crates/domain/src \
       crates/application/src \
       crates/adapters-inbound/src \
@@ -28,6 +30,7 @@ RUN mkdir -p \
       apps/server/src \
       apps/bff/src \
       apps/mcp/src \
+    && printf 'pub fn _stub() {}\n' > crates/jwt/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/domain/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/application/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/adapters-inbound/src/lib.rs \

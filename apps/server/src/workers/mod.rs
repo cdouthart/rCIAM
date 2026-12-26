@@ -7,8 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use rciam_adapters_outbound::{
-    StructuredAuditLogConsumer, claim_next_job, cleanup_expired_records, mark_job_done,
-    with_secret_rotation_lock,
+    StructuredAuditLogConsumer, cleanup_expired_records, with_secret_rotation_lock,
 };
 use rciam_application::ClientSecretRotationService;
 use rciam_application::audit::AuditDispatcher;
@@ -23,7 +22,7 @@ pub struct AuditWorkerConfig {
 }
 
 /// Spawns cluster-safe background workers:
-/// 1. `FOR UPDATE SKIP LOCKED` job worker + periodic expired-record GC
+/// 1. Periodic expired-record GC
 /// 2. Advisory-locked `client_secret` rotation & 7-day warning notification worker
 /// 3. Audit event dispatcher and optional built-in structured log consumer
 pub fn spawn_workers(
@@ -54,27 +53,17 @@ pub fn spawn_workers(
                     "database pool snapshot"
                 );
                 let cleanup_started = std::time::Instant::now();
-                match tokio::time::timeout(Duration::from_secs(20), cleanup_expired_records(&pool)).await {
+                match tokio::time::timeout(Duration::from_secs(20), cleanup_expired_records(&pool))
+                    .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => tracing::warn!(error = %e, "expired record cleanup failed"),
                     Err(_) => tracing::warn!("expired record cleanup timed out"),
                 }
-                tracing::debug!(elapsed_seconds = cleanup_started.elapsed().as_secs_f64(), "cleanup cycle finished");
-                for _ in 0..100 {
-                    match claim_next_job(&pool).await {
-                        Ok(Some(job)) => {
-                            tracing::info!(job_id = %job.id, job_type = %job.job_type, "executed background job");
-                            if let Err(e) = mark_job_done(&pool, job.id).await {
-                                tracing::warn!(job_id = %job.id, error = %e, "failed to mark job done");
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "failed to claim background job");
-                            break;
-                        }
-                    }
-                }
+                tracing::debug!(
+                    elapsed_seconds = cleanup_started.elapsed().as_secs_f64(),
+                    "cleanup cycle finished"
+                );
             }
         })
         .await;

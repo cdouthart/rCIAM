@@ -367,7 +367,7 @@ describe("05 - Non-Human Identity (NHI) Protocol Flows", () => {
     const jwtGrantAssertion = signJwt({
       header: { alg: FT_M2M_JWT_KEY.alg, typ: "JWT", kid: FT_M2M_JWT_KEY.kid },
       payload: {
-        iss: "https://workload.internal",
+        iss: CLIENTS.m2mJwt.id,
         sub: "workload-jwt-01",
         aud: TOKEN_ENDPOINT,
         iat: now,

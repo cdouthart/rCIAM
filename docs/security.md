@@ -38,10 +38,10 @@ rCIAM separates administrative access into two tiers:
 1. **Tenant-scoped Admin (`rciam:admin`)**
    - Allowed on all tenant-specific endpoints (clients, users, groups, sessions, keys, IdPs, auth flows, token contracts, hooks, tenant settings, effective scopes).
    - **Enforces tenant binding:** the token's `tenant_id` and `tenant_slug` claims must match the `{tenant_slug}` in the request URI.
-   - Rejected (`403 Forbidden`) on global endpoints (`/admin/tenants`, `/admin/scopes/global`, `/admin/global-contracts`).
+   - Rejected (`403 Forbidden`) on global endpoints (`/admin/tenants`, `/admin/scopes/global`, `/admin/global-contracts`, `/admin/settings`, `/admin/config/import`, `/admin/config/export`).
 
 2. **Global Admin (`rciam:admin:global`)**
-   - **Required** on global endpoints that manage tenants, global scopes, and global token contracts (`/admin/tenants`, `/admin/scopes/global`, `/admin/scopes/global/{name}`, `/admin/global-contracts`).
+   - **Required** on global endpoints that manage tenants, global scopes, global token contracts, global settings, and config import/export (`/admin/tenants`, `/admin/scopes/global`, `/admin/scopes/global/{name}`, `/admin/global-contracts`, `/admin/settings`, `/admin/config/import`, `/admin/config/export`).
    - **Also allowed** on all tenant-specific endpoints across any tenant without enforcing `tenant_slug` / `tenant_id` matching.
    - When a `rciam:admin:global` token issued by tenant `A` is used on tenant `B`'s endpoint, `AdminService::authorize_with_dpop` looks up tenant `A` by the token's `iss` claim and verifies the JWT signature against tenant `A`'s JWKS (and any `DPoP` proof binding if `Authorization: DPoP` is used) before evaluating the policy.
 
@@ -173,9 +173,12 @@ pub async fn upsert_client(
     // Both `ctx.tenant` and `ctx.principal` (sub, scopes, roles, permissions)
     // are available for authorization, ownership checks, or auditing.
     self.clients.upsert(client).await?;
-    self.invalidator.notify("clients", ctx.tenant.id).await
+    self.invalidator.notify(CacheTopic::Clients, Some(ctx.tenant.id)).await
 }
 ```
+
+Typed cache invalidation topics (`CacheTopic` in `crates/domain/src/ports/repositories.rs`):
+`Tenant`, `Clients`, `Jwks`, `TokenContracts`, `AuthFlows`, `GlobalScopes`, `Idps`, and `Resources`.
 
 - **Compile-time safety:** You cannot accidentally forget to supply the caller context in a test or new endpoint.
 - **Hexagonal Architecture:** `rciam-application` and `rciam-domain` have zero dependency on Axum or HTTP.
@@ -187,6 +190,9 @@ pub async fn upsert_client(
 ## 6. Transport, Cryptographic & Audit Security
 
 - **Classical & Post-Quantum Cryptography:** Per-tenant keys support classical signing (`EdDSA`, `ES256`, `RS256`), NIST FIPS 204 post-quantum signing (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), and NIST FIPS 203 post-quantum JWE key encapsulation (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` with `A256GCM`), implemented with RustCrypto crates (`unsafe_code = "forbid"` at the workspace level). Passwords are hashed with Argon2.
+- **Shared JWT Crate (`crates/jwt`):** Pure-RustCrypto JWS/JWK/JWE verification and signing primitives are isolated in `rciam-jwt` so downstream binaries like `rciam-bff` verify tokens without pulling in server/domain dependencies.
+- **Envelope Encryption at Rest (`SecretCipher`):** Sensitive persisted secrets (signing key private PEMs, client webhook secrets, MFA TOTP secrets, IdP client secrets/private keys, and external API credentials) are encrypted at rest with AES-256-GCM envelopes (`enc:v1:<key_id>:<base64url(nonce || ciphertext || tag)>`) using `RCIAM_SECURITY__MASTER_KEY` (with optional `RCIAM_SECURITY__MASTER_KEY_ID`, default `k1`).
+- **Outbound SSRF Protection (`SsrfHttpClient`):** All outbound HTTP fetches (CIMD metadata, remote JWKS, OIDC federation discovery/token/userinfo, REST lifecycle webhooks, and QuickJS script HTTP calls) go through `SsrfHttpClient`, which performs DNS resolution checks and IP pinning to block loopback, link-local, and private network destinations according to policy.
 - **Request Correlation & PII-Free Audit Trail:** `correlation_middleware` (`crates/adapters-inbound/src/correlation.rs`) propagates `x-request-id`, W3C `traceparent`, `flow_id`, `session_id`, and `client_id` via `tokio::task_local!`, while `AsyncAuditPublisher` streams strongly typed, HMAC-pseudonymized audit events to Valkey Streams and structured logs (see [audit-events.md](audit-events.md)).
 
 ---

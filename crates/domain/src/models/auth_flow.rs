@@ -251,6 +251,8 @@ pub struct AuthFlowSession {
     pub access_token_claims: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub id_token_claims: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    pub failed_attempts: u32,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }

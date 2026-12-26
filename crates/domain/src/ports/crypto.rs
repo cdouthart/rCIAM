@@ -54,6 +54,19 @@ pub trait TokenSigner: Send + Sync {
         expected_audiences: &[String],
     ) -> Result<(), DomainError>;
 
+    /// Verifies a `private_key_jwt` client assertion and returns its decoded claims.
+    async fn verify_private_key_jwt_claims(
+        &self,
+        jwks: &serde_json::Value,
+        assertion: &str,
+        expected_client_id: &ClientId,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        self.verify_private_key_jwt(jwks, assertion, expected_client_id, expected_audiences)
+            .await?;
+        Ok(serde_json::json!({}))
+    }
+
     /// Verifies a bearer JWT issued by this tenant against its public JWKS.
     async fn verify_bearer_jwt(
         &self,
@@ -62,6 +75,40 @@ pub trait TokenSigner: Send + Sync {
         expected_issuer: &str,
     ) -> Result<serde_json::Value, DomainError>;
 
+    /// Verifies a bearer JWT issued by this tenant against its public JWKS and a set of
+    /// acceptable audiences (e.g., tenant issuer plus registered RFC 8707 resource URIs).
+    async fn verify_bearer_jwt_with_audiences(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+        expected_audiences: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        if expected_audiences.is_empty()
+            || expected_audiences.iter().all(|aud| aud == expected_issuer)
+        {
+            return self.verify_bearer_jwt(jwks, token, expected_issuer).await;
+        }
+        let claims = self
+            .verify_exchange_subject_token(jwks, token, expected_issuer)
+            .await?;
+        let aud_matches = match claims.get("aud") {
+            Some(serde_json::Value::String(s)) => expected_audiences.iter().any(|e| e == s),
+            Some(serde_json::Value::Array(arr)) => arr.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|s| expected_audiences.iter().any(|e| e == s))
+            }),
+            _ => false,
+        };
+        if !aud_matches {
+            return Err(DomainError::OAuth {
+                code: crate::error::OAuthErrorCode::AccessDenied,
+                description: "invalid bearer token audience".into(),
+            });
+        }
+        Ok(claims)
+    }
+
     /// Verifies a JWT assertion (RFC 7523 / RFC 8693) against a JWK set and expected audience.
     async fn verify_jwt_assertion(
         &self,
@@ -69,6 +116,37 @@ pub trait TokenSigner: Send + Sync {
         assertion: &str,
         expected_audience: &str,
     ) -> Result<serde_json::Value, DomainError>;
+
+    /// Verifies a JWT assertion (RFC 7523) against a JWK set, expected audience,
+    /// and allowed issuers.
+    async fn verify_jwt_assertion_with_issuers(
+        &self,
+        jwks: &[serde_json::Value],
+        assertion: &str,
+        expected_audience: &str,
+        expected_issuers: &[String],
+    ) -> Result<serde_json::Value, DomainError> {
+        let claims = self
+            .verify_jwt_assertion(jwks, assertion, expected_audience)
+            .await?;
+        if !expected_issuers.is_empty() {
+            let iss =
+                claims
+                    .get("iss")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: crate::error::OAuthErrorCode::InvalidGrant,
+                        description: "assertion missing iss claim".into(),
+                    })?;
+            if !expected_issuers.iter().any(|e| e == iss) {
+                return Err(DomainError::OAuth {
+                    code: crate::error::OAuthErrorCode::InvalidGrant,
+                    description: "invalid assertion iss claim".into(),
+                });
+            }
+        }
+        Ok(claims)
+    }
 
     /// Verifies a tenant-issued subject/actor token for RFC 8693 Token Exchange
     /// (validating signature, expiry, subject, and `iss`, while allowing resource audiences).
@@ -118,4 +196,14 @@ pub trait SecretHasher: Send + Sync {
         secret: &SecretString,
         hash: &SecretString,
     ) -> Result<bool, DomainError>;
+}
+
+/// Outbound port for SSRF-safe, cached resolution of an OAuth client's `jwks_uri`.
+#[async_trait]
+pub trait ClientJwksFetcher: Send + Sync {
+    async fn fetch_jwks(
+        &self,
+        jwks_uri: &str,
+        force_refresh: bool,
+    ) -> Result<serde_json::Value, DomainError>;
 }

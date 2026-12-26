@@ -862,6 +862,12 @@ impl RciamMcpServer {
                 let tenant = self.resolve_tenant(args)?;
                 let client_id = Self::require_client_id(args, "client_id")?;
                 let payload = Self::require_object(args, "payload")?;
+                if payload.get("webhook_secret").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "safety policy violation: setting plaintext 'webhook_secret' is excluded from rciam-mcp; omit 'webhook_secret' to keep the existing secret, pass null to clear it, or configure secrets via the Admin Console / core REST API"
+                            .to_owned(),
+                    );
+                }
                 let url = self.client.build_tenant_url(
                     &tenant,
                     &["admin", "clients", &client_id, "secret-rotation"],
@@ -947,6 +953,17 @@ impl RciamMcpServer {
                 if payload_obj.contains_key("hooks") || payload_obj.contains_key("external_apis") {
                     return Err(
                         "safety policy violation: 'hooks' and 'external_apis' mutations are excluded from rciam-mcp; manage lifecycle hooks and external APIs via the Admin Console or core REST API"
+                            .to_owned(),
+                    );
+                }
+                if payload_obj
+                    .get("self_registration")
+                    .and_then(|sr| sr.get("captcha"))
+                    .and_then(|c| c.get("secret_key"))
+                    .is_some_and(|v| !v.is_null())
+                {
+                    return Err(
+                        "safety policy violation: setting plaintext 'self_registration.captcha.secret_key' is excluded from rciam-mcp; omit 'secret_key' to keep the existing secret, pass null to clear it, or configure it via the Admin Console / core REST API"
                             .to_owned(),
                     );
                 }

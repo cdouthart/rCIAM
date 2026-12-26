@@ -381,9 +381,10 @@ pub struct UpdateClientSecretRotationPayload {
     /// HTTPS webhook URL invoked on secret rotation (`null` clears URL and secret; omit keeps current).
     #[serde(default)]
     pub webhook_url: Option<String>,
-    /// Optional HMAC-SHA256 signing secret for webhook deliveries (`null` clears; omit keeps current).
+    /// Clears the existing HMAC-SHA256 signing secret when set to `null`; omitted keeps current.
+    /// Setting a plaintext secret string is rejected by `rciam-mcp` safety policy.
     #[serde(default)]
-    pub webhook_secret: Option<String>,
+    pub webhook_secret: Option<()>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -765,8 +766,10 @@ pub struct CaptchaPolicySchema {
     pub provider: CaptchaProviderSchema,
     #[serde(default)]
     pub site_key: Option<String>,
+    /// Clears the existing CAPTCHA secret key when set to `null`; omitted keeps current.
+    /// Setting a plaintext secret key string is rejected by `rciam-mcp` safety policy.
     #[serde(default)]
-    pub secret_key: Option<String>,
+    pub secret_key: Option<()>,
     #[serde(default)]
     pub secret_key_configured: bool,
 }

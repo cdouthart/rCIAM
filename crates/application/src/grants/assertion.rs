@@ -158,7 +158,13 @@ impl GrantHandler for JwtBearerGrantHandler {
         if let Some(tokens) = &self.tokens {
             let expires_at = DateTime::from_timestamp(exp_ts.saturating_add(60), 0)
                 .unwrap_or_else(|| Utc::now() + Duration::seconds(360));
-            let scope_key = format!("jwt_bearer:{}", ctx.client.id.as_str());
+            let iss = claims
+                .get("iss")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ctx.client.id.as_str());
+            let scope_key = format!("jwt_bearer:{iss}");
             let fresh = tokens
                 .consume_assertion_jti(ctx.tenant.id, &scope_key, &jti, expires_at)
                 .await?;

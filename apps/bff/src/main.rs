@@ -220,7 +220,7 @@ impl BffConfig {
     }
 
     fn is_secure(&self) -> bool {
-        self.public_url.starts_with("https://")
+        url::Url::parse(self.public_url.trim()).is_ok_and(|u| u.scheme() == "https")
     }
 
     fn expected_origin(&self) -> Option<String> {
@@ -778,8 +778,12 @@ async fn bff_logout(State(st): State<BffState>, jar: CookieJar) -> (CookieJar, S
         .get(BFF_SID_COOKIE)
         .and_then(|c| Uuid::parse_str(c.value()).ok())
     {
+        let lock = st.refresh_lock_for(sid).await;
+        let _guard = lock.lock().await;
+        let removed = st.sessions.remove(sid).await;
+        drop(_guard);
         st.remove_refresh_lock(sid).await;
-        st.sessions.remove(sid).await
+        removed
     } else {
         None
     };

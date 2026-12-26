@@ -1,5 +1,5 @@
 # cargo-deny configuration for rCIAM
-# Enforces RustSec advisory checks, Apache-2.0 compatible licensing, crate bans, and registry provenance.
+# Enforces RustSec advisory checks, MIT / permissive licensing, crate bans, and registry provenance.
 
 [graph]
 all-features = true

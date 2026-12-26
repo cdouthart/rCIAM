@@ -1858,7 +1858,7 @@ pub async fn delete_global_scope(
     let deleted = admin.delete_global_scope(&auth.context(), name).await?;
     if !deleted {
         return Err(
-            DomainError::Validation(format!("global custom scope '{name}' not found")).into(),
+            DomainError::NotFound(format!("global custom scope '{name}' not found")).into(),
         );
     }
     Ok(StatusCode::NO_CONTENT)

@@ -2,7 +2,7 @@
 
 This document describes the OAuth 2.0 and OpenID Connect (OIDC) standards supported by **rCIAM**, along with endpoint details and runnable examples.
 
-All examples assume the local development server bootstrapped from `config/admin-bootstrap.yaml` (see `config/bootstrap.example.yaml` for additional tenants/IdPs) running at `http://localhost:8080` with tenant `dev` (issuer `http://localhost:8080/t/dev`).
+All examples assume a local development server running at `http://localhost:8080` with a tenant `dev` (issuer `http://localhost:8080/t/dev`). Note that `config/admin-bootstrap.yaml` only bootstraps the control-plane tenant `admin` (and `config/bootstrap.example.yaml` defines `acme`); create a `dev` tenant first or substitute your tenant slug.
 
 ---
 

@@ -1,4 +1,4 @@
-import { api, apiWithMeta, showError } from "/js/api.js";
+import { api, apiWithMeta, isAbortError, showError } from "/js/api.js";
 import {
   esc,
   formatTags,
@@ -14,6 +14,8 @@ import { OIDC_PROFILE_ATTRIBUTE_KEYS, state } from "/js/state.js";
 let userSearchTimer = null;
 let gdSearchTimer = null;
 let caSearchTimer = null;
+let caSearchSeq = 0;
+let caSearchAbortController = null;
 
 function findUserLocally(userId) {
   if (!userId) return null;
@@ -694,13 +696,29 @@ export function renderClientAssignmentsUsers() {
 
 export async function searchClientAssignmentUsers(query = "") {
   state.caUserSearch = String(query ?? "");
+  const seq = ++caSearchSeq;
+  if (caSearchAbortController) {
+    caSearchAbortController.abort();
+  }
+  const controller = new AbortController();
+  caSearchAbortController = controller;
   const params = new URLSearchParams({ limit: "50", offset: "0" });
   if (state.caUserSearch.trim()) {
     params.set("search", state.caUserSearch.trim());
   }
-  const users = await api(`/users?${params.toString()}`);
-  state.caCandidateUsers = Array.isArray(users) ? users : [];
-  renderClientAssignmentsUsers();
+  try {
+    const users = await api(`/users?${params.toString()}`, { signal: controller.signal });
+    if (seq !== caSearchSeq) return;
+    state.caCandidateUsers = Array.isArray(users) ? users : [];
+    renderClientAssignmentsUsers();
+  } catch (err) {
+    if (isAbortError(err) || seq !== caSearchSeq) return;
+    throw err;
+  } finally {
+    if (caSearchAbortController === controller) {
+      caSearchAbortController = null;
+    }
+  }
 }
 
 export function onClientAssignmentsSearchInput(value) {

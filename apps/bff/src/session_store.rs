@@ -337,7 +337,28 @@ impl BffSessionStore for ValkeyBffSessionStore {
         if let Some(new_scopes) = scopes {
             sess.scopes = new_scopes;
         }
-        self.insert(sid, sess).await;
+        let now = now_epoch_secs();
+        let ttl = sess.expires_at_epoch_secs.saturating_sub(now);
+        if ttl == 0 {
+            return;
+        }
+        let payload = match serde_json::to_string(&sess) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, sid = %sid, "failed to serialize BFF session");
+                return;
+            }
+        };
+        // Use XX so a concurrent logout/removal between GET and SET cannot resurrect the session.
+        let mut cmd = redis::cmd("SET");
+        cmd.arg(Self::key(sid))
+            .arg(payload)
+            .arg("XX")
+            .arg("EX")
+            .arg(ttl);
+        if let Err(e) = self.execute::<Option<String>>(&cmd).await {
+            tracing::warn!(error = %e, sid = %sid, "failed to update BFF session in Valkey");
+        }
     }
 }
 

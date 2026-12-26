@@ -164,6 +164,8 @@ impl GrantHandler for RefreshTokenGrantHandler {
             _ => record.scope.clone(),
         };
 
+        let effective_resources = downscope_resources(&ctx.resources, &record.resources)?;
+
         // Atomically rotate: only one concurrent caller can flip `used_at`. A loser has
         // presented an already-used token and is treated as replay (RFC 9700 §4.14).
         if !self
@@ -231,8 +233,6 @@ impl GrantHandler for RefreshTokenGrantHandler {
             .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
         let access_exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&effective_scope);
-
-        let effective_resources = downscope_resources(&ctx.resources, &record.resources)?;
 
         let mut access_claims = serde_json::json!({
             "iss": ctx.tenant.issuer.as_str(),

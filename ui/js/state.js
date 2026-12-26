@@ -209,6 +209,32 @@ export function resetTenantContextState() {
   state.usersOffset = 0;
   state.usersSearch = "";
   state.usersTotal = 0;
+  state.settings = null;
+  state.hooks = {
+    pre_auth: "",
+    post_auth: "",
+    pre_token_issue: "",
+    pre_auth_rest: null,
+    post_auth_rest: null,
+    pre_token_issue_rest: null,
+  };
+  state.editingUserId = null;
+  state.editingUserGroupsId = null;
+  state.editingUserTagsId = null;
+  state.editingAuthFlowSlug = null;
+  state.editingContractSlug = null;
+  state.editingContractGlobal = false;
+  state.editingApiName = null;
+  state.editingClientSecretRotationId = null;
+  state.activeClientSecretRotationStatus = null;
+  state.lastRotatedClientSecret = null;
+  if (state.idpDryRunPollTimer) {
+    clearTimeout(state.idpDryRunPollTimer);
+    state.idpDryRunPollTimer = null;
+  }
+  state.activeIdpDryRun = null;
+  state.idpDryRunPollInFlight = false;
+  state.idpDryRunImmediateRepoll = false;
   const searchEl = document.getElementById("userSearch");
   if (searchEl) searchEl.value = "";
   const gdSearchEl = document.getElementById("gdUserSearch");

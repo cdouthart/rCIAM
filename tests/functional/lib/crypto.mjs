@@ -348,6 +348,85 @@ function escapeXml(value) {
     .replace(/'/g, "&apos;");
 }
 
+export const FT_SAML_IDP_KEY = Object.freeze({
+  certificatePem:
+    "-----BEGIN CERTIFICATE-----\n" +
+    "MIIC7DCCAdSgAwIBAgIUfDa5q3S9r5s07hVYBpr8p2YNV6AwDQYJKoZIhvcNAQEL\n" +
+    "BQAwFjEUMBIGA1UEAwwLZnQtc2FtbC1pZHAwHhcNMjYxMjI2MTMzNjMyWhcNMzYx\n" +
+    "MjIzMTMzNjMyWjAWMRQwEgYDVQQDDAtmdC1zYW1sLWlkcDCCASIwDQYJKoZIhvcN\n" +
+    "AQEBBQADggEPADCCAQoCggEBALzA1meENws/HUH4DLiEBK8z3VD7ZrmIYYo6aDBW\n" +
+    "xE/LvZQ1LAi00B7Cco1u3LBYcCiKQDRxqut/aP4C+VeS4C5yb5zHKtgYgTJzCRLl\n" +
+    "Q9i8ma1u/KySzYxseYR4EDlhbylAtATUGoMXubzi5lgsSe5qLfMyIR4/EGemTYbM\n" +
+    "rSxgr3axJqt1CdEuQYpexb7B6SdZ/JmjIxQmRu2tQLHMI9R/thjB8PMgWnPw24Gg\n" +
+    "YDW2TgHkUKda8jhJihnN9HSPxzq8CB4xISqKWIxF5fDsY0+16mUzgxf8nv7nlNty\n" +
+    "iwYAqm20HrbfigaTkqDC6O9oX2Z16e80KcGpNPV1Y+oss3UCAwEAAaMyMDAwHQYD\n" +
+    "VR0OBBYEFNlONVLEODfSt9dZK28B8Han6iqUMA8GA1UdEwEB/wQFMAMBAf8wDQYJ\n" +
+    "KoZIhvcNAQELBQADggEBAJ967dBNo5rXxtbA4sE25VrrxuzqXT/5yUJOcqoNKKIT\n" +
+    "fMVmDG9l3spHNBFD56Kv4gRSSZ8iXVtuveUGD7rjeQUjibpFozDMbJvw6QMIQKi/\n" +
+    "H5lwP5VZ6BUHcGhA8d5LP79vGNz2JpKHIo+TBrRCzdIa8o+Hlt/eoAE3F0CKHL+O\n" +
+    "GkoQe8rW105X35WXjRDS+pfIp5dZRwW/6RDC6wBO6XF20v3g7mtadAgs5/ETjlqG\n" +
+    "nlw1g/UJCZqnw0lBfL0SQgSqVPNx5gLPwjjDo0ce+m66j1D7aPJrJyhLlA16pCrd\n" +
+    "b2Lrz4GevxqhdnfkYRvkc+azPvvUY7pyAaUEP3hN6jM=\n" +
+    "-----END CERTIFICATE-----\n",
+  privateKeyPem:
+    "-----BEGIN PRIVATE KEY-----\n" +
+    "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC8wNZnhDcLPx1B\n" +
+    "+Ay4hASvM91Q+2a5iGGKOmgwVsRPy72UNSwItNAewnKNbtywWHAoikA0carrf2j+\n" +
+    "AvlXkuAucm+cxyrYGIEycwkS5UPYvJmtbvysks2MbHmEeBA5YW8pQLQE1BqDF7m8\n" +
+    "4uZYLEnuai3zMiEePxBnpk2GzK0sYK92sSardQnRLkGKXsW+weknWfyZoyMUJkbt\n" +
+    "rUCxzCPUf7YYwfDzIFpz8NuBoGA1tk4B5FCnWvI4SYoZzfR0j8c6vAgeMSEqiliM\n" +
+    "ReXw7GNPteplM4MX/J7+55TbcosGAKpttB6234oGk5KgwujvaF9mdenvNCnBqTT1\n" +
+    "dWPqLLN1AgMBAAECggEAOp5kt5c/BPYf3vnq8W7GiabAx8Kbn2j0adpDuydnJiTv\n" +
+    "BlURDM8ihzr6GmRgkz+T7XMqB195plNWRvSjfQf3KVWOxhCwhJXvobxKCB09WdUQ\n" +
+    "oOUEAZBB16dkgbhLyZYx0Izwm0NHzIiUvU12HdH7T9iX1pwt3tfU/2uNThzIdywx\n" +
+    "tAXsP54EHpKGlHSNdLsjqLLwexA4w9R4GeRtVocGsgcIorDNVbkT0oB87FL3gq0b\n" +
+    "2yeaNcbDbR7vl/ErJAJckZntm4s7es476sJwsZW6flDSI3ZW76IfeFWqz2OO8GR+\n" +
+    "1BAFEyqS1w7TZuNRvodVBfVieracxHf+PNiMjh1szQKBgQD+WhFV0MUJs6d137Xe\n" +
+    "g/98tAAcq5rlbg7LvCipLvhW40zut5e9NoIxrUwnnvCkpUTzDOMkGFBNaA1YGXPx\n" +
+    "gc2Nch5L/X4TeLzcW4F/297sgduCWmEzsVea8f9fBvXnJ4zcfbK0Gp39uj2mARMp\n" +
+    "jHlAX831rVujPM20yIYuM8ECRwKBgQC9+fORvl8AX0BE0XLbUIl9nyCnt/z/jPID\n" +
+    "IcN908zHe49LU4Mg01DfiiBwjs4fieT6Z69ctxPi1kSdFFQWE8HNqeT5WftNHMHK\n" +
+    "g4ailQQOBCk25X8geQhrHxFmwfrhoKa0b1WjEhdWEQWiFxST1K0Kwlo3cpjTDhlW\n" +
+    "e0Kid1eeYwKBgATW8+N9IHKpz3Lnuc8tFcxqpGHnRgA9ktx/jQqDEUid9JXKOoHo\n" +
+    "KpwFXyCV3qBTYLd7NEs4hzah1zco7NLYlG+vjzIE9cQrFPTgbNtg9KHtap7VV2oj\n" +
+    "YrZZCnHlcQJf90cuwRq6Mu1kAM5K0PGGcbwu1n1pOggmHQfmlN8GLxL7AoGBALPf\n" +
+    "ygMg4QqVJWEDf2CwbL4IwP6Mcnv0k+DrQxIMTEREdXS46dtWuaguPHDWhcvO4INH\n" +
+    "UP7USXvprKWd7c/JfSKhzi9aR1rH86Uvy3Z86Y3r2qojua6hapsim3NUD5s6ZR1K\n" +
+    "nSb9piLTkyXZ/J3MLNuXEZyWYKTVIKCFrJ3vqYJJAoGBAMP82CnJ/vNXKpNAv99a\n" +
+    "OmxGC+auKPi/bYzcMk/Oz/GXm/0jtcBR9+lqp0VyN97q+q/yqH+BvHjA4pPLPPCN\n" +
+    "KhKvEwj6hehFM6EdpTLwA7wNUWZzak/x1GsNKA0Ki1b/ieDlOTfueWV1wqPx5jmi\n" +
+    "hrPRtT5tHPWIr3/RE8Bw+lY1\n" +
+    "-----END PRIVATE KEY-----\n",
+});
+
+function buildSamlSignatureXml(assertionId, digestBase64) {
+  const signedInfo =
+    `<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">` +
+    `<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>` +
+    `<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>` +
+    `<ds:Reference URI="#${escapeXml(assertionId)}">` +
+    `<ds:Transforms>` +
+    `<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>` +
+    `<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform>` +
+    `</ds:Transforms>` +
+    `<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>` +
+    `<ds:DigestValue>${digestBase64}</ds:DigestValue>` +
+    `</ds:Reference>` +
+    `</ds:SignedInfo>`;
+  const sigBase64 = crypto
+    .sign("sha256", Buffer.from(signedInfo, "utf8"), FT_SAML_IDP_KEY.privateKeyPem)
+    .toString("base64");
+  const certBody = FT_SAML_IDP_KEY.certificatePem
+    .replace(/-----BEGIN CERTIFICATE-----|-----END CERTIFICATE-----|\s+/g, "");
+  return (
+    `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">` +
+    signedInfo.replace(` xmlns:ds="http://www.w3.org/2000/09/xmldsig#"`, "") +
+    `<ds:SignatureValue>${sigBase64}</ds:SignatureValue>` +
+    `<ds:KeyInfo><ds:X509Data><ds:X509Certificate>${certBody}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>` +
+    `</ds:Signature>`
+  );
+}
+
 export function buildSamlAssertionXml({
   nameId,
   issuer = "http://127.0.0.1:18082/saml/metadata",
@@ -379,13 +458,14 @@ export function buildSamlAssertionXml({
     ? `<saml:AttributeStatement>${attrXml}</saml:AttributeStatement>`
     : "";
 
-  return (
-    `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${assertionId}" Version="2.0" IssueInstant="${issueInstant}">` +
-    `<saml:Issuer>${escapeXml(issuer)}</saml:Issuer>` +
+  // Canonical attribute order (ID, IssueInstant, Version) so the string matches Exc-C14N byte-for-byte.
+  const openTag = `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${assertionId}" IssueInstant="${issueInstant}" Version="2.0">`;
+  const issuerXml = `<saml:Issuer>${escapeXml(issuer)}</saml:Issuer>`;
+  const bodyXml =
     `<saml:Subject>` +
     `<saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">${escapeXml(nameId)}</saml:NameID>` +
     `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">` +
-    `<saml:SubjectConfirmationData NotOnOrAfter="${escapeXml(expInstant)}" Recipient="${escapeXml(recipient)}" />` +
+    `<saml:SubjectConfirmationData NotOnOrAfter="${escapeXml(expInstant)}" Recipient="${escapeXml(recipient)}"></saml:SubjectConfirmationData>` +
     `</saml:SubjectConfirmation>` +
     `</saml:Subject>` +
     `<saml:Conditions NotBefore="${issueInstant}" NotOnOrAfter="${escapeXml(expInstant)}">` +
@@ -394,9 +474,17 @@ export function buildSamlAssertionXml({
     `<saml:AuthnStatement AuthnInstant="${issueInstant}" SessionIndex="${escapeXml(sessionIndex)}">` +
     `<saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext>` +
     `</saml:AuthnStatement>` +
-    attrStatement +
-    `</saml:Assertion>`
-  );
+    attrStatement;
+  const closeTag = `</saml:Assertion>`;
+
+  const unsignedCanonical = openTag + issuerXml + bodyXml + closeTag;
+  const digestBase64 = crypto
+    .createHash("sha256")
+    .update(unsignedCanonical, "utf8")
+    .digest("base64");
+  const sigXml = buildSamlSignatureXml(assertionId, digestBase64);
+
+  return openTag + issuerXml + sigXml + bodyXml + closeTag;
 }
 
 export function buildSamlResponseXml({

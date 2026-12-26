@@ -14,6 +14,7 @@ import {
 import {
   clearTenantAttributesError,
   esc,
+  formatIsoTimestampText,
   formatSecretRotationPolicy,
   formatTags,
   getCheckedGrants,
@@ -418,7 +419,7 @@ function renderDashboard() {
   }
   document.getElementById("kpiTenants").textContent = state.tenants.length;
   document.getElementById("kpiClients").textContent = state.clients.length;
-  document.getElementById("kpiUsers").textContent = state.users.length;
+  document.getElementById("kpiUsers").textContent = state.usersTotal ?? state.users.length;
   document.getElementById("kpiKeys").textContent = state.keys.length;
   document.getElementById("kpiIdps").textContent = state.idps.length;
   const t = esc(state.tenant);
@@ -830,9 +831,9 @@ function renderSessions() {
       </td>
       <td><code title="${esc(s.id)}">${esc(s.id.slice(0, 8))}…</code></td>
       <td>${(s.amr || []).map((a) => `<span class="badge">${esc(a)}</span>`).join(" ") || "—"}</td>
-      <td>${formatSessionTs(s.last_activity_at)}</td>
-      <td>${formatSessionTs(s.expires_at)}</td>
-      <td>${s.idle_expires_at ? formatSessionTs(s.idle_expires_at) : `<span style="color:var(--muted);">None</span>`}</td>
+      <td>${esc(formatSessionTs(s.last_activity_at))}</td>
+      <td>${esc(formatSessionTs(s.expires_at))}</td>
+      <td>${s.idle_expires_at ? esc(formatSessionTs(s.idle_expires_at)) : `<span style="color:var(--muted);">None</span>`}</td>
       <td style="white-space:nowrap;">
         <button class="btn btn-secondary btn-sm" data-action="extend-session" data-session-id="${esc(s.id)}">Extend</button>
         <button class="btn btn-danger btn-sm" data-action="revoke-session" data-session-id="${esc(s.id)}">Revoke</button>
@@ -2041,9 +2042,9 @@ function renderIdpDryRunSession(session) {
     metaParts.push(`SP Entity ID: <code>${esc(session.request_details.sp_entity_id)}</code>`);
   }
   if (session.completed_at) {
-    metaParts.push(`Completed: ${formatSessionTs(session.completed_at)}`);
+    metaParts.push(`Completed: ${esc(formatSessionTs(session.completed_at))}`);
   } else if (session.expires_at) {
-    metaParts.push(`Expires: ${formatSessionTs(session.expires_at)}`);
+    metaParts.push(`Expires: ${esc(formatSessionTs(session.expires_at))}`);
   }
   document.getElementById("idpDryRunMetaLine").innerHTML = metaParts.join(" &nbsp;·&nbsp; ");
 

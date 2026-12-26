@@ -926,8 +926,9 @@ pub fn compute_dpop_nonce(
     tenant_id: rciam_domain::values::ids::TenantId,
     bucket: i64,
 ) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(secret).unwrap_or_else(|_| HmacSha256::new(&[0u8; 64].into()));
+    let mut key_block = [0u8; 64];
+    key_block[..secret.len()].copy_from_slice(secret);
+    let mut mac = HmacSha256::new(&key_block.into());
     mac.update(b"dpop-nonce:");
     mac.update(tenant_id.as_uuid().as_bytes());
     mac.update(b":");

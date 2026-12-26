@@ -428,6 +428,16 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
 
     const updatedText = await page.locator("#groupsTable tr", { hasText: "ft-ui-group-renamed" }).textContent();
     assert.ok(updatedText.includes("Updated via Admin UI functional test"));
+
+    // Restore original name so downstream suites see ft-ui-group in token claims.
+    await page.locator("#groupsTable tr", { hasText: "ft-ui-group-renamed" }).locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#groupModal.open");
+    await page.fill("#gName", "ft-ui-group");
+    await page.click("#groupSubmitBtn");
+    await page.waitForSelector("#groupModal.open", { state: "hidden" });
+    await page.waitForFunction(() =>
+      document.getElementById("groupsTable")?.textContent?.includes("ft-ui-group"),
+    );
   });
 
   it("persists authentication flow description and Visual Builder stage/MFA settings", async () => {

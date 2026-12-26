@@ -58,7 +58,7 @@ This file tracks milestone progress so any agent or developer can pick up seamle
   - Migrations: `0002_federation_dry_run.sql`, `0003_federation_state_fences.sql`, `0004_transient_federated_sessions.sql`
 - [x] **Milestone 7: Clustering Cache Invalidation & BFF-Secured Management UI**
   - `CacheInvalidator` port + `PostgresCacheInvalidator` (`pg_notify` with typed `CacheTopic`) + `PgListener` cluster listener
-  - `background_jobs` table (`0001_initial_schema.sql`) + `FOR UPDATE SKIP LOCKED` job worker & expired-record GC (`apps/server/src/workers/mod.rs`)
+  - `background_jobs` table (`0001_initial_schema.sql`) + periodic expired-record GC (`apps/server/src/workers/mod.rs`); `FOR UPDATE SKIP LOCKED` job-claiming helpers remain in `crates/adapters-outbound/src/postgres/clustering.rs` for future background jobs
   - `AdminService` + Bearer/DPoP-protected `/admin/{clients,users,keys,keys/rotate,idps,hooks}` REST APIs
   - OIDC Backend-for-Frontend (`apps/bff`, `rciam-bff`) bundling the modular ES-module Management SPA (`ui/`)
 - [x] **Milestone 8: Global & Tenant Token Contracts (Native Path + CEL)**

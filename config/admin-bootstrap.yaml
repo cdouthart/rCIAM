@@ -28,6 +28,14 @@ tenants:
           - refresh_token
         allowed_scopes: "openid profile email offline_access rciam:admin rciam:admin:global"
         consent_required: false
+      - id: rciam-cli
+        name: "rCIAM CLI (Device Flow)"
+        kind: public
+        auth_method: none
+        allowed_grants:
+          - "urn:ietf:params:oauth:grant-type:device_code"
+          - refresh_token
+        allowed_scopes: "openid profile email offline_access rciam:admin rciam:admin:global"
     groups:
       - name: "global-admins"
         description: "Global administrators with cross-tenant rciam:admin:global access"

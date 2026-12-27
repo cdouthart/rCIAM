@@ -17,9 +17,11 @@ COPY crates/domain/Cargo.toml crates/domain/Cargo.toml
 COPY crates/application/Cargo.toml crates/application/Cargo.toml
 COPY crates/adapters-inbound/Cargo.toml crates/adapters-inbound/Cargo.toml
 COPY crates/adapters-outbound/Cargo.toml crates/adapters-outbound/Cargo.toml
+COPY crates/client/Cargo.toml crates/client/Cargo.toml
 COPY apps/server/Cargo.toml apps/server/Cargo.toml
 COPY apps/bff/Cargo.toml apps/bff/Cargo.toml
 COPY apps/mcp/Cargo.toml apps/mcp/Cargo.toml
+COPY apps/cli/Cargo.toml apps/cli/Cargo.toml
 
 RUN mkdir -p \
       crates/jwt/src \
@@ -27,23 +29,29 @@ RUN mkdir -p \
       crates/application/src \
       crates/adapters-inbound/src \
       crates/adapters-outbound/src \
+      crates/client/src \
       apps/server/src \
       apps/bff/src \
       apps/mcp/src \
+      apps/cli/src \
     && printf 'pub fn _stub() {}\n' > crates/jwt/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/domain/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/application/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/adapters-inbound/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/adapters-outbound/src/lib.rs \
+    && printf 'pub fn _stub() {}\n' > crates/client/src/lib.rs \
     && printf 'fn main() {}\n' > apps/server/src/main.rs \
     && printf 'fn main() {}\n' > apps/bff/src/main.rs \
     && printf 'fn main() {}\n' > apps/mcp/src/main.rs \
+    && printf 'fn main() {}\n' > apps/cli/src/main.rs \
     && cargo build --release --locked --bin rciam-server \
     && rm -rf crates apps \
       target/release/.fingerprint/rciam-* \
       target/release/build/rciam-* \
       target/release/deps/librciam_* \
       target/release/deps/rciam_* \
+      target/release/deps/rciam-* \
+      target/release/rciam \
       target/release/rciam-*
 
 FROM deps AS builder

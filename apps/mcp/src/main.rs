@@ -1,4 +1,3 @@
-mod client;
 mod config;
 mod schemas;
 mod server;
@@ -20,9 +19,9 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
-use crate::client::RciamClient;
 use crate::config::{McpConfig, TransportMode};
 use crate::server::RciamMcpServer;
+use rciam_client::RciamClient;
 
 #[derive(Clone)]
 struct HttpAuthState {

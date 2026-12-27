@@ -24,6 +24,7 @@ rCIAM is an open-source, multi-tenant Customer Identity and Access Management pl
 - **Management**
   - Bearer-protected REST management API
   - Separate management SPA and OIDC-secured Backend-for-Frontend
+  - Agent-friendly CLI (`rciam`) and standalone Model Context Protocol server (`rciam-mcp`)
 - **Token customization**
   - Native claim mapping, CEL expressions, inheritance, JavaScript hooks, and REST lifecycle hooks
 - **Operations**
@@ -145,7 +146,7 @@ curl -X POST http://127.0.0.1:8080/t/admin/oauth/token \
 
 Official builds produce Linux binaries and multi-arch Linux container images:
 
-- **Native release archives (Linux only):** `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (`.tar.gz` containing `rciam-server`, `rciam-bff`, and `rciam-mcp`, plus default config and migrations)
+- **Native release archives (Linux only):** `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (`.tar.gz` containing `rciam-server`, `rciam-bff`, `rciam-mcp`, and `rciam`, plus default config and migrations)
 - **Container images (`linux/amd64`, `linux/arm64`):** `rciam-server`, `rciam-bff` (bundles `ui/`), and `rciam-mcp`
 - **macOS, Windows, and other non-Linux platforms:** Run rCIAM using the container images with Docker or Podman. All container `Makefile` targets honor `DOCKER=podman` (for example, `make compose-up DOCKER=podman` or `make docker-build DOCKER=podman`).
 
@@ -181,9 +182,11 @@ Workspace members:
 | `crates/application` | Application use cases and protocol orchestration |
 | `crates/adapters-inbound` | HTTP routes, middleware, handlers, and API contracts |
 | `crates/adapters-outbound` | PostgreSQL, cryptography, federation, scripting, and audit transports |
+| `crates/client` | Shared HTTP API client and path/URL validators used by `rciam-mcp` and `rciam` |
 | `apps/server` | Server executable, configuration, wiring, migrations, and workers |
 | `apps/bff` | OIDC Backend-for-Frontend that serves the bundled management SPA (`ui/`) |
 | `apps/mcp` | Standalone Model Context Protocol (MCP) server over the core REST API |
+| `apps/cli` | Agent-friendly CLI (`rciam`) over the core REST API |
 | `ui` | Browser-based management console assets (modular ES modules bundled into `rciam-bff`) |
 | `tests/functional` | Docker-based functional test suites |
 | `tests/conformance` | OpenID Foundation conformance test setup |
@@ -227,6 +230,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Agentic authorization flows](docs/agentic-flows.md)
 - [Audit event design](docs/audit-events.md)
 - [MCP server guide](docs/mcp.md)
+- [CLI user guide](docs/cli.md)
 - [GitHub Discussions](https://github.com/cdouthart/rCIAM/discussions)
 - [GitHub Issues](https://github.com/cdouthart/rCIAM/issues)
 

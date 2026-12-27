@@ -5,7 +5,7 @@
 
 # --- Project metadata & tools ------------------------------------------------
 APP_NAME      ?= rciam
-BINS          ?= rciam-server rciam-bff rciam-mcp
+BINS          ?= rciam-server rciam-bff rciam-mcp rciam
 BIN_FLAGS     := $(foreach b,$(BINS),--bin $(b))
 CARGO         ?= cargo
 RUSTUP        ?= rustup
@@ -93,7 +93,7 @@ help: ## Show this help message
 
 ##@ Development & Run
 
-build: ## Build debug binaries (rciam-server, rciam-bff, rciam-mcp)
+build: ## Build debug binaries (rciam-server, rciam-bff, rciam-mcp, rciam)
 	$(CARGO) build $(CARGO_FLAGS) $(BIN_FLAGS)
 
 build-release: ## Build release binaries for the host platform

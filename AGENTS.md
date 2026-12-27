@@ -13,6 +13,7 @@ rCIAM is an enterprise-grade identity and access management platform that serves
 - **Session management** with comprehensive user/group management
 - **Admin UI & Backend-for-Frontend** (`ui/`, `apps/bff`) for browser-based administration over the core REST API
 - **MCP Server** (`apps/mcp`) exposing Model Context Protocol tools and resources over the core REST API
+- **CLI** (`apps/cli`, binary `rciam`) providing a `gh`-style, agent-friendly command-line interface over the core REST API
 - **Horizontally scalable** architecture for clustering
 
 **Key Design Principles:**
@@ -40,11 +41,13 @@ rCIAM/
 │   ├── domain/                # Pure domain models, value objects, errors, and port traits
 │   ├── application/           # Use cases, grant handlers, auth flows, admin/federation/token services
 │   ├── adapters-inbound/      # Axum HTTP handlers, wire DTOs, extractors, router, utoipa OpenAPI 3.1 (core API)
-│   └── adapters-outbound/     # PostgreSQL/SQLx repositories, crypto/JWKS, federation, MFA, scripting, audit, webhooks
+│   ├── adapters-outbound/     # PostgreSQL/SQLx repositories, crypto/JWKS, federation, MFA, scripting, audit, webhooks
+│   └── client/                # Shared HTTP API client & path validators for downstream Rust consumers
 ├── apps/                      # Runnable binaries
 │   ├── server/                # rciam-server: binary entrypoint, DI wiring, config, background workers
 │   ├── bff/                   # rciam-bff: OIDC Backend-for-Frontend for the Admin UI
-│   └── mcp/                   # rciam-mcp: standalone Model Context Protocol server
+│   ├── mcp/                   # rciam-mcp: standalone Model Context Protocol server
+│   └── cli/                   # rciam: agent-friendly CLI over the core REST API
 ├── ui/                        # Admin Console SPA (index.html, app.js, styles.css)
 ├── migrations/                # SQL schema migrations
 ├── config/                    # Layered config and bootstrap manifests
@@ -103,11 +106,12 @@ pub struct GetTenantUseCase<R: TenantRepository> {
 - **Mandatory Downstream Sync Policy**: Whenever a change is made to the core application API (adding, modifying, deprecating, or removing routes, parameters, request/response fields, validation, pagination, or status/error semantics), the same change **must** update all affected downstream consumers:
   1. **Core API & OpenAPI (`crates/adapters-inbound/`)**: Update handlers, DTOs, routes, and `utoipa` annotations (`#[utoipa::path]`, `ToSchema`, `ApiDoc`); verify OpenAPI output via `cargo run --bin rciam-server -- --print-openapi`.
   2. **Admin UI Application (`ui/` and `apps/bff/`)**: Update `ui/index.html`, `ui/app.js`, and `ui/styles.css` (plus `apps/bff/src/main.rs` if proxy routes, OAuth scopes, headers, or session behavior change) so forms, views, requests, response rendering, and validation match the core API. Update relevant UI tests (`tests/functional/suites/02-admin-ui.test.mjs`) and `docs/user-guide/` when console workflows change.
-  3. **MCP Server (`apps/mcp/` and `docs/mcp.md`)**: Update `apps/mcp/src/client.rs`, `apps/mcp/src/server.rs` (tools, resources, JSON input schemas, path/input validators, tool descriptions, and tests), and `docs/mcp.md` to match the core API:
+  3. **MCP Server (`apps/mcp/`, `crates/client/`, and `docs/mcp.md`)**: Update `crates/client/src/lib.rs`, `apps/mcp/src/server.rs` (tools, resources, JSON input schemas, path/input validators, tool descriptions, and tests), and `docs/mcp.md` to match the core API:
      - Add/update read-only & diagnostic tools (always enabled) for read/discovery APIs.
      - Add/update curated write tools (gated behind `--allow-writes` / `MCP_ALLOW_WRITES=true`) for safe management APIs.
      - High-risk operations intentionally excluded from `rciam-mcp` (e.g., manual client secret rotation returning plaintext secrets, signing key rotation/deactivation, JS hook deployment, raw config import/export, bulk destructive deletes) must be explicitly evaluated and documented in `docs/mcp.md` rather than silently omitted.
-  4. **Definition of Done**: A core application API change is incomplete until both the Admin UI application and MCP server have been reviewed and updated (or an explicit reason is documented when an endpoint is strictly non-admin/protocol-only or intentionally excluded by `rciam-mcp` safety policy).
+  4. **CLI (`apps/cli/` and `docs/cli.md`)**: Update resource subcommands in `apps/cli/src/` when routes, path parameters, or query parameters change (while `rciam api` and `rciam schema` automatically track the live OpenAPI 3.1 spec).
+  5. **Definition of Done**: A core application API change is incomplete until the Admin UI application, MCP server, and CLI have been reviewed and updated (or an explicit reason is documented when an endpoint is strictly non-admin/protocol-only or intentionally excluded by `rciam-mcp` safety policy).
 - Define OpenAPI/JSON Schema specifications alongside implementation using `utoipa`
 - Document error responses explicitly
 - Maintain backward compatibility; version breaking changes
@@ -374,9 +378,10 @@ podman compose up --build
 cargo run --bin rciam-server
 cargo run --bin rciam-bff
 cargo run --bin rciam-mcp
+cargo run --bin rciam -- --help
 
 # Common Makefile shortcuts (override DOCKER=podman for container/compose targets)
-make build     # Build rciam-server, rciam-bff, and rciam-mcp
+make build     # Build rciam-server, rciam-bff, rciam-mcp, and rciam
 make openapi   # Generate openapi.json from rciam-server
 make ci        # Run fmt-check, clippy, test, and test-doc
 ```
@@ -421,11 +426,11 @@ When acting as an agent on this project:
 3. **Consider hexagonal boundaries** — keep layers loosely coupled
 4. **Check for existing patterns** — follow established conventions
 5. **Review domain logic** — ensure correctness against OIDC/OAuth specs
-6. **Identify downstream API impact** — before changing any core API endpoint or DTO, identify what must change in the Admin UI (`ui/`, `apps/bff`) and MCP server (`apps/mcp`, `docs/mcp.md`)
+6. **Identify downstream API impact** — before changing any core API endpoint or DTO, identify what must change in the Admin UI (`ui/`, `apps/bff`), MCP server (`apps/mcp`, `docs/mcp.md`), and CLI (`apps/cli`, `docs/cli.md`)
 
 ### During Implementation
 1. **Write tests first** (or alongside code) for critical features
-2. **Core API first, then consumers** — implement and finalize changes in `crates/adapters-inbound` (the source of truth) first, then update the Admin UI (`ui/`, `apps/bff`) and MCP server (`apps/mcp`, `docs/mcp.md`) to match the finalized contract and OpenAPI schema
+2. **Core API first, then consumers** — implement and finalize changes in `crates/adapters-inbound` (the source of truth) first, then update the Admin UI (`ui/`, `apps/bff`), MCP server (`apps/mcp`, `docs/mcp.md`), and CLI (`apps/cli`, `docs/cli.md`) to match the finalized contract and OpenAPI schema
 3. **Use strong typing** — leverage the type system to encode invariants
 4. **Handle errors explicitly** — no silent failures or generic exceptions
 5. **Document non-obvious decisions** — especially security-related choices
@@ -439,9 +444,9 @@ When acting as an agent on this project:
    ```
    (or run `make ci`)
 
-2. **Verify API consumer parity** — confirm `crates/adapters-inbound` (including OpenAPI via `cargo run --bin rciam-server -- --print-openapi`), `ui/` + `apps/bff`, `apps/mcp`, and `docs/mcp.md` are all in sync with zero unaddressed drift
+2. **Verify API consumer parity** — confirm `crates/adapters-inbound` (including OpenAPI via `cargo run --bin rciam-server -- --print-openapi`), `ui/` + `apps/bff`, `apps/mcp` (`docs/mcp.md`), and `apps/cli` (`docs/cli.md`) are all in sync with zero unaddressed drift
 3. **Review the diff** — ensure no unintended changes
-4. **Update documentation** — keep README, `docs/mcp.md`, `docs/user-guide/`, and related docs in sync
+4. **Update documentation** — keep README, `docs/mcp.md`, `docs/cli.md`, `docs/user-guide/`, and related docs in sync
 5. **Consider edge cases** — what could go wrong? Add guards.
 6. **Performance review** — are there obvious bottlenecks?
 
@@ -453,14 +458,14 @@ When acting as an agent on this project:
 3. Implement persistence/external adapters in `crates/adapters-outbound`
 4. Add HTTP handlers, wire DTOs, routes, and `utoipa` OpenAPI annotations in `crates/adapters-inbound` (source of truth)
 5. Update the Admin UI application (`ui/` and `apps/bff` if proxy routes/scopes change)
-6. Update the MCP server (`apps/mcp` tools/resources/schemas/validators and `docs/mcp.md`, or explicitly document any safety exclusion)
-7. Add unit, integration, and functional tests (`tests/functional/suites/02-admin-ui.test.mjs` for UI workflows) and update user documentation
+6. Update the MCP server (`apps/mcp` tools/resources/schemas/validators and `docs/mcp.md`, or explicitly document any safety exclusion) and CLI (`apps/cli` subcommands and `docs/cli.md`)
+7. Add unit, integration, and functional tests (`tests/functional/suites/02-admin-ui.test.mjs` for UI workflows, `apps/cli/tests/cli_integration.rs` for CLI workflows) and update user documentation
 
 #### Modifying the Core Application API
 1. Update handlers, DTOs, routes, and `utoipa` OpenAPI annotations in `crates/adapters-inbound` first (source of truth) and verify with `cargo run --bin rciam-server -- --print-openapi`
 2. Update the Admin UI (`ui/index.html`, `ui/app.js`, `ui/styles.css`) and `apps/bff/src/main.rs` (if proxy routes, scopes, headers, or session behavior changed) to match the updated API contract
-3. Update the MCP server (`apps/mcp/src/client.rs`, `apps/mcp/src/server.rs`, and `docs/mcp.md`) — read-only tools for read/discovery APIs, curated `--allow-writes` tools for safe management APIs, and explicit documentation in `docs/mcp.md` for any intentionally excluded high-risk operation
-4. Update affected tests (API, MCP, and `tests/functional/suites/02-admin-ui.test.mjs`) and user guide docs (`docs/user-guide/`)
+3. Update the MCP server (`crates/client/src/lib.rs`, `apps/mcp/src/server.rs`, and `docs/mcp.md`) and CLI (`apps/cli/src/` and `docs/cli.md`) — read-only tools for read/discovery APIs, curated `--allow-writes` tools for safe management APIs, and explicit documentation in `docs/mcp.md` for any intentionally excluded high-risk operation
+4. Update affected tests (API, MCP, CLI, and `tests/functional/suites/02-admin-ui.test.mjs`) and user guide docs (`docs/user-guide/`)
 
 #### Fixing a Bug
 1. Write a failing test that reproduces the bug
@@ -522,8 +527,9 @@ Refer to:
 3. `docs/oauth.md` for OAuth 2.0 and OIDC implementation details
 4. `docs/security.md` for architecture and security notes
 5. `docs/mcp.md` for MCP server tools, configuration, and safety exclusions
-6. `docs/user-guide/README.md` for Admin Console workflows
-7. GitHub Issues and Pull Request discussions for feature requests, bugs, and design questions
+6. `docs/cli.md` for `rciam` CLI commands, configuration profiles, and scripting recipes
+7. `docs/user-guide/README.md` for Admin Console workflows
+8. GitHub Issues and Pull Request discussions for feature requests, bugs, and design questions
 
 ---
 

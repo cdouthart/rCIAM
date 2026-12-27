@@ -6,9 +6,11 @@ members = [
     "crates/application",
     "crates/adapters-inbound",
     "crates/adapters-outbound",
+    "crates/client",
     "apps/server",
     "apps/bff",
     "apps/mcp",
+    "apps/cli",
 ]
 
 [workspace.package]
@@ -96,4 +98,7 @@ rmcp = { version = "3.16", default-features = false, features = [
     "transport-streamable-http-server",
 ] }
 schemars = "1.2"
+
+# CLI
+clap = { version = "4.5", features = ["derive", "env"] }
 

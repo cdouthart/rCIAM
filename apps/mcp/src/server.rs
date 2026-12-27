@@ -14,13 +14,13 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
-use crate::client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
 use crate::schemas::{
     ExtendSessionToolInput, SetClientAssignmentsToolInput, TestContractToolInput,
     UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateTenantSettingsToolInput,
     UpsertClientToolInput, UpsertContractToolInput, UpsertGlobalContractToolInput,
     UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
 };
+use rciam_client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
 
 /// Top-level `TenantSettings` policy keys permitted through `update_tenant_settings`.
 /// `hooks` and `external_apis` are intentionally excluded by `rciam-mcp` safety policy.

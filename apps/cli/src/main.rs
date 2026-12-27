@@ -19,7 +19,10 @@ use crate::cli::{
     SessionCommand, TenantCommand, UserCommand,
 };
 use crate::config::{ResolvedConfig, require_tenant, resolve_config};
-use crate::io::{CliError, exit_code, print_json, read_input_bytes, read_json_input, require_yes};
+use crate::io::{
+    CliError, exit_code, print_json, read_input_bytes, read_json_input, require_yes,
+    write_stdout_line,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -130,8 +133,7 @@ async fn run_api(
     }
 
     if api.raw {
-        println!("{}", resp.body);
-        return Ok(());
+        return write_stdout_line(&resp.body);
     }
 
     if resp.body.trim().is_empty() {
@@ -142,8 +144,31 @@ async fn run_api(
         return print_json(&parsed, compact);
     }
 
-    println!("{}", resp.body);
-    Ok(())
+    write_stdout_line(&resp.body)
+}
+
+/// Unwraps a `TenantSummaryDto` (`{ id, slug, display_name, issuer, enabled, settings }`)
+/// down to its inner `settings` object so `rciam tenant settings | rciam tenant update-settings -f -`
+/// works directly.
+fn extract_tenant_settings_object(
+    value: Value,
+) -> Result<serde_json::Map<String, Value>, CliError> {
+    let Value::Object(mut map) = value else {
+        return Err(CliError::usage(
+            "expected a JSON object for tenant settings payload",
+        ));
+    };
+    let is_summary_wrapper = map.get("settings").is_some_and(Value::is_object)
+        && map.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "id" | "slug" | "display_name" | "issuer" | "enabled" | "settings"
+            )
+        });
+    if is_summary_wrapper && let Some(Value::Object(inner)) = map.remove("settings") {
+        return Ok(inner);
+    }
+    Ok(map)
 }
 
 fn tenant_url(
@@ -168,22 +193,46 @@ async fn run(args: Cli) -> Result<(), CliError> {
     match args.command {
         Command::Auth { command } => match command {
             AuthCommand::Status => auth::cmd_status(&cfg, compact),
-            AuthCommand::Logout => auth::cmd_logout(&cfg, compact),
+            AuthCommand::Logout => auth::cmd_logout(&cfg, dry_run, compact),
             AuthCommand::Login {
                 token_stdin,
                 client_id,
                 scope,
-            } => auth::cmd_login(&cfg, &client, token_stdin, client_id, scope, compact).await,
+            } => {
+                auth::cmd_login(
+                    &cfg,
+                    &client,
+                    token_stdin,
+                    client_id,
+                    scope,
+                    dry_run,
+                    compact,
+                )
+                .await
+            }
         },
         Command::Api(api) => run_api(&client, api, dry_run, compact).await,
         Command::Schema {
             filter,
             summary,
             schemas,
-        } => schema::cmd_schema(&client, filter.as_deref(), summary, schemas, compact).await,
+        } => {
+            schema::cmd_schema(
+                &client,
+                filter.as_deref(),
+                summary,
+                schemas,
+                dry_run,
+                compact,
+            )
+            .await
+        }
         Command::Discovery { command } => {
             let segs: &[&str] = match command {
                 DiscoveryCommand::Openid => &[".well-known", "openid-configuration"],
+                DiscoveryCommand::OauthAuthorizationServer => {
+                    &[".well-known", "oauth-authorization-server"]
+                }
                 DiscoveryCommand::ProtectedResource => &[".well-known", "oauth-protected-resource"],
                 DiscoveryCommand::Jwks => &[".well-known", "jwks.json"],
             };
@@ -195,18 +244,58 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "tenants"])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
             }
+            TenantCommand::Upsert { input } => {
+                let url = tenant_url(&cfg, &client, &["admin", "tenants"])?;
+                let body = read_json_input(&input)?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
             TenantCommand::Settings => {
                 let url = tenant_url(&cfg, &client, &["admin", "tenant", "settings"])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
             }
-            TenantCommand::UpdateSettings { input } => {
+            TenantCommand::UpdateSettings { input, replace } => {
                 let url = tenant_url(&cfg, &client, &["admin", "tenant", "settings"])?;
-                let body = read_json_input(&input)?;
-                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+                let patch_map = extract_tenant_settings_object(read_json_input(&input)?)?;
+                if replace {
+                    let body = Value::Object(patch_map);
+                    return exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact)
+                        .await;
+                }
+                if dry_run {
+                    return print_json(
+                        &json!({
+                            "dry_run": true,
+                            "mode": "merge",
+                            "method": "PUT",
+                            "url": url,
+                            "body": Value::Object(patch_map),
+                        }),
+                        compact,
+                    );
+                }
+                let current = client
+                    .request_json_typed(
+                        Method::GET,
+                        &url,
+                        &ForwardedAuth::default(),
+                        Option::<&Value>::None,
+                    )
+                    .await?;
+                let mut merged = extract_tenant_settings_object(current)?;
+                for (k, v) in patch_map {
+                    merged.insert(k, v);
+                }
+                let body = Value::Object(merged);
+                exec_json(&client, Method::PUT, &url, Some(&body), false, compact).await
             }
             TenantCommand::GlobalSettings => {
                 let url = tenant_url(&cfg, &client, &["admin", "settings"])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            TenantCommand::UpdateGlobalSettings { input } => {
+                let url = tenant_url(&cfg, &client, &["admin", "settings"])?;
+                let body = read_json_input(&input)?;
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
             }
         },
         Command::Client { command } => match command {
@@ -333,12 +422,21 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "sessions", &sid])?;
                 exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
             }
-            SessionCommand::Extend { session_id, input } => {
+            SessionCommand::Extend {
+                session_id,
+                seconds,
+                input,
+            } => {
                 let sid = validate_uuid("session_id", &session_id).map_err(CliError::usage)?;
                 let url = tenant_url(&cfg, &client, &["admin", "sessions", &sid, "extend"])?;
-                let body = match input {
-                    Some(path) => read_json_input(&path)?,
-                    None => json!({}),
+                let body = match (seconds, input) {
+                    (Some(secs), None) => json!({ "extend_by_secs": secs }),
+                    (None, Some(path)) => read_json_input(&path)?,
+                    _ => {
+                        return Err(CliError::usage(
+                            "pass --seconds <SECS> or --input <FILE|-> to 'rciam session extend'",
+                        ));
+                    }
                 };
                 exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
             }
@@ -358,10 +456,30 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "global-contracts"])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
             }
-            ContractCommand::Test { slug, input } => {
+            ContractCommand::Test {
+                slug,
+                input,
+                global,
+            } => {
                 let s = validate_slug("contract_slug", &slug).map_err(CliError::usage)?;
                 let url = tenant_url(&cfg, &client, &["admin", "contracts", s, "test"])?;
-                let body = read_json_input(&input)?;
+                let raw = read_json_input(&input)?;
+                let Value::Object(mut map) = raw else {
+                    return Err(CliError::usage(
+                        "expected a JSON object (TestTokenContractRequest or AuthContext)",
+                    ));
+                };
+                let body = if map.contains_key("context") {
+                    if global {
+                        map.insert("global".to_owned(), Value::Bool(true));
+                    }
+                    Value::Object(map)
+                } else {
+                    json!({
+                        "global": global,
+                        "context": Value::Object(map),
+                    })
+                };
                 exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
             }
             ContractCommand::Upsert { slug, input } => {
@@ -382,6 +500,14 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 }
                 let s = validate_slug("contract_slug", &slug).map_err(CliError::usage)?;
                 let url = tenant_url(&cfg, &client, &["admin", "contracts", s])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            ContractCommand::DeleteGlobal { slug, yes } => {
+                if !dry_run {
+                    require_yes(yes, "delete global token contract")?;
+                }
+                let s = validate_slug("contract_slug", &slug).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "global-contracts", s])?;
                 exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
             }
         },
@@ -405,6 +531,11 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "idps", "oidc", "discover"])?;
                 let body = json!({ "issuer_url": issuer_url });
                 exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            IdpCommand::StartDryRun { slug } => {
+                let s = validate_slug("idp_slug", &slug).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "idps", s, "dry-run"])?;
+                exec_json(&client, Method::POST, &url, None, dry_run, compact).await
             }
             IdpCommand::DryRun { slug, dry_run_id } => {
                 let s = validate_slug("idp_slug", &slug).map_err(CliError::usage)?;

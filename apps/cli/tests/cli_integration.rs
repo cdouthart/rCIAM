@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -79,10 +79,18 @@ async fn start_mock_server() -> (String, Arc<MockState>) {
             "/t/{tenant}/.well-known/openid-configuration",
             get(mock_discovery),
         )
+        .route(
+            "/t/{tenant}/.well-known/oauth-authorization-server",
+            get(mock_discovery),
+        )
         .route("/t/{tenant}/.well-known/jwks.json", get(mock_jwks))
         .route("/t/{tenant}/oauth/device/code", post(mock_device_auth))
         .route("/t/{tenant}/oauth/token", post(mock_token))
         .route("/t/{tenant}/admin/tenants", get(mock_tenants))
+        .route(
+            "/t/{tenant}/admin/tenant/settings",
+            get(mock_get_tenant_settings).put(mock_put_tenant_settings),
+        )
         .route("/t/{tenant}/admin/clients", get(mock_clients))
         .route("/t/{tenant}/admin/users", get(mock_users))
         .route(
@@ -90,13 +98,26 @@ async fn start_mock_server() -> (String, Arc<MockState>) {
             post(mock_contract_test),
         )
         .route(
+            "/t/{tenant}/admin/global-contracts/{slug}",
+            delete(mock_delete_global_contract),
+        )
+        .route(
             "/t/{tenant}/admin/sessions/{session_id}",
             delete(mock_delete_session),
+        )
+        .route(
+            "/t/{tenant}/admin/sessions/{session_id}/extend",
+            post(mock_extend_session),
         )
         .route(
             "/t/{tenant}/admin/idps/oidc/discover",
             post(mock_idp_discover),
         )
+        .route(
+            "/t/{tenant}/admin/idps/{slug}/dry-run",
+            post(mock_idp_start_dry_run),
+        )
+        .route("/t/{tenant}/admin/settings", put(mock_put_global_settings))
         .route("/status/{code}", get(mock_status))
         .route("/echo", post(mock_echo))
         .route("/plain", get(mock_plain))
@@ -114,6 +135,8 @@ async fn mock_openapi() -> Json<Value> {
         "openapi": "3.1.0",
         "paths": {
             "/t/{tenant_slug}/admin/clients": {
+                "parameters": [{ "name": "tenant_slug", "in": "path" }],
+                "summary": "Client administration",
                 "get": { "summary": "List clients" },
                 "post": { "summary": "Upsert client" }
             },
@@ -224,6 +247,63 @@ async fn mock_idp_discover(Json(body): Json<Value>) -> Json<Value> {
         "issuer": body.get("issuer_url"),
         "discovered": true
     }))
+}
+
+async fn mock_idp_start_dry_run(Path((_tenant, slug)): Path<(String, String)>) -> Json<Value> {
+    Json(json!({
+        "idp_slug": slug,
+        "status": "pending"
+    }))
+}
+
+async fn mock_get_tenant_settings(Path(tenant): Path<String>) -> Json<Value> {
+    Json(json!({
+        "id": "00000000-0000-0000-0000-000000000001",
+        "slug": tenant,
+        "display_name": "Acme",
+        "issuer": format!("http://127.0.0.1:8080/t/{tenant}"),
+        "enabled": true,
+        "settings": {
+            "access_token_ttl_secs": 900,
+            "id_token_ttl_secs": 900,
+            "refresh_token_ttl_secs": 86400,
+            "require_pkce_for_public_clients": true,
+            "allowed_grants": ["authorization_code"],
+            "branding": { "primary_color": "#c2410c" }
+        }
+    }))
+}
+
+async fn mock_put_tenant_settings(Json(body): Json<Value>) -> Json<Value> {
+    Json(body)
+}
+
+async fn mock_put_global_settings(Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({
+        "effective_server_base_url": body.get("server_base_url"),
+        "source": "database"
+    }))
+}
+
+async fn mock_extend_session(
+    Path((_tenant, session_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let Some(secs) = body.get("extend_by_secs").and_then(Value::as_u64) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "missing extend_by_secs" })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "id": session_id, "extended_by": secs })),
+    )
+}
+
+async fn mock_delete_global_contract(Path((_tenant, slug)): Path<(String, String)>) -> StatusCode {
+    assert!(!slug.is_empty());
+    StatusCode::NO_CONTENT
 }
 
 async fn mock_status(Path(code): Path<u16>) -> impl IntoResponse {
@@ -369,6 +449,14 @@ async fn auth_device_flow_login_polls_until_token_received() {
 async fn schema_summary_filter_and_component_schemas() {
     let (base_url, _state) = start_mock_server().await;
 
+    // --summary skips non-method OpenAPI PathItem fields ("parameters", "summary")
+    let mut all_summary_cmd = rciam_bin();
+    all_summary_cmd.args(["--url", &base_url, "schema", "--summary"]);
+    let all_summary_out = run_cmd(all_summary_cmd).await;
+    assert_eq!(all_summary_out.status.code(), Some(0));
+    let all_summary_json: Value = serde_json::from_slice(&all_summary_out.stdout).unwrap();
+    assert_eq!(all_summary_json["count"], 3);
+
     let mut summary_cmd = rciam_bin();
     summary_cmd.args(["--url", &base_url, "schema", "contracts", "--summary"]);
     let summary_out = run_cmd(summary_cmd).await;
@@ -379,6 +467,15 @@ async fn schema_summary_filter_and_component_schemas() {
         summary_json["endpoints"][0]["path"],
         "/t/{tenant_slug}/admin/contracts/{slug}/test"
     );
+
+    // --dry-run does not issue a network request
+    let mut dry_schema_cmd = rciam_bin();
+    dry_schema_cmd.args(["--url", "http://127.0.0.1:1", "--dry-run", "schema"]);
+    let dry_schema_out = run_cmd(dry_schema_cmd).await;
+    assert_eq!(dry_schema_out.status.code(), Some(0));
+    let dry_schema_json: Value = serde_json::from_slice(&dry_schema_out.stdout).unwrap();
+    assert_eq!(dry_schema_json["dry_run"], true);
+    assert_eq!(dry_schema_json["method"], "GET");
 
     let mut schemas_cmd = rciam_bin();
     schemas_cmd.args(["--url", &base_url, "schema", "AuthContext", "--schemas"]);
@@ -486,13 +583,103 @@ async fn resource_commands_route_and_serialize_correctly() {
 
     let mut test_cmd = rciam_bin();
     test_cmd.args([
-        "--url", &base_url, "--tenant", "acme", "contract", "test", "default", "--input", "-",
+        "--url", &base_url, "--tenant", "acme", "contract", "test", "default", "--global",
+        "--input", "-",
     ]);
-    let test_out = run_with_stdin(test_cmd, br#"{"sub":"u1"}"#.to_vec()).await;
+    let sample_ctx = br#"{"stage":"pre_token_issue","tenant_id":"t1","tenant_slug":"acme","request":{"client_id":"web-app"}}"#;
+    let test_out = run_with_stdin(test_cmd, sample_ctx.to_vec()).await;
     assert_eq!(test_out.status.code(), Some(0));
     let test_json: Value = serde_json::from_slice(&test_out.stdout).unwrap();
     assert_eq!(test_json["contract"], "default");
-    assert_eq!(test_json["input"]["sub"], "u1");
+    assert_eq!(test_json["input"]["global"], true);
+    assert_eq!(
+        test_json["input"]["context"]["request"]["client_id"],
+        "web-app"
+    );
+
+    // Session extend via --seconds (and missing flags rejected with exit code 2)
+    let sid = "00000000-0000-0000-0000-000000000099";
+    let mut missing_extend_cmd = rciam_bin();
+    missing_extend_cmd.args([
+        "--url", &base_url, "--tenant", "acme", "session", "extend", sid,
+    ]);
+    assert_eq!(run_cmd(missing_extend_cmd).await.status.code(), Some(2));
+
+    let mut extend_cmd = rciam_bin();
+    extend_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "acme",
+        "session",
+        "extend",
+        sid,
+        "--seconds",
+        "3600",
+    ]);
+    let extend_out = run_cmd(extend_cmd).await;
+    assert_eq!(extend_out.status.code(), Some(0));
+    let extend_json: Value = serde_json::from_slice(&extend_out.stdout).unwrap();
+    assert_eq!(extend_json["extended_by"], 3600);
+
+    // Tenant update-settings merges partial updates onto current settings by default
+    let mut merge_cmd = rciam_bin();
+    merge_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "acme",
+        "tenant",
+        "update-settings",
+        "--input",
+        "-",
+    ]);
+    let merge_out = run_with_stdin(merge_cmd, br#"{"access_token_ttl_secs":1800}"#.to_vec()).await;
+    assert_eq!(merge_out.status.code(), Some(0));
+    let merge_json: Value = serde_json::from_slice(&merge_out.stdout).unwrap();
+    assert_eq!(merge_json["access_token_ttl_secs"], 1800);
+    assert_eq!(merge_json["id_token_ttl_secs"], 900);
+    assert_eq!(merge_json["branding"]["primary_color"], "#c2410c");
+
+    // Symmetric discovery, global settings, global contract delete, and IdP start-dry-run
+    let mut oas_cmd = rciam_bin();
+    oas_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "acme",
+        "discovery",
+        "oauth-authorization-server",
+    ]);
+    assert_eq!(run_cmd(oas_cmd).await.status.code(), Some(0));
+
+    let mut start_dry_cmd = rciam_bin();
+    start_dry_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "acme",
+        "idp",
+        "start-dry-run",
+        "okta-prod",
+    ]);
+    let start_dry_out = run_cmd(start_dry_cmd).await;
+    assert_eq!(start_dry_out.status.code(), Some(0));
+    let start_dry_json: Value = serde_json::from_slice(&start_dry_out.stdout).unwrap();
+    assert_eq!(start_dry_json["idp_slug"], "okta-prod");
+
+    let mut del_global_cmd = rciam_bin();
+    del_global_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "acme",
+        "contract",
+        "delete-global",
+        "base-claims",
+        "--yes",
+    ]);
+    assert_eq!(run_cmd(del_global_cmd).await.status.code(), Some(0));
 
     let mut jwks_cmd = rciam_bin();
     jwks_cmd.args(["--url", &base_url, "--tenant", "acme", "key", "jwks"]);
@@ -609,4 +796,9 @@ async fn exit_codes_destructive_guards_and_validation() {
     ]);
     let bad_uuid = run_cmd(bad_uuid_cmd).await;
     assert_eq!(bad_uuid.status.code(), Some(2));
+
+    // --dry-run on auth login is rejected with usage exit code 2
+    let mut dry_login_cmd = rciam_bin();
+    dry_login_cmd.args(["--dry-run", "auth", "login", "--token-stdin"]);
+    assert_eq!(run_cmd(dry_login_cmd).await.status.code(), Some(2));
 }

@@ -4,6 +4,10 @@ use serde_json::{Map, Value, json};
 
 use crate::io::{CliError, print_json};
 
+const OPENAPI_HTTP_METHODS: &[&str] = &[
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
 /// Fetches `/openapi.json` from the live `rciam-server` and outputs either a compact endpoint
 /// summary (ideal for agentic discovery) or filtered raw OpenAPI JSON.
 pub async fn cmd_schema(
@@ -11,9 +15,21 @@ pub async fn cmd_schema(
     filter: Option<&str>,
     summary: bool,
     schemas: bool,
+    dry_run: bool,
     compact: bool,
 ) -> Result<(), CliError> {
     let url = client.build_url("/openapi.json").map_err(CliError::usage)?;
+    if dry_run {
+        return print_json(
+            &json!({
+                "dry_run": true,
+                "method": "GET",
+                "url": url,
+                "body": Value::Null,
+            }),
+            compact,
+        );
+    }
     let doc = client
         .request_json_typed(
             Method::GET,
@@ -52,6 +68,10 @@ pub async fn cmd_schema(
                     continue;
                 };
                 for (method, op) in methods {
+                    let method_lc = method.to_ascii_lowercase();
+                    if !OPENAPI_HTTP_METHODS.contains(&method_lc.as_str()) {
+                        continue;
+                    }
                     let summary_text = op
                         .get("summary")
                         .and_then(Value::as_str)

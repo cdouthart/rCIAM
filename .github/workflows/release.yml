@@ -116,7 +116,7 @@ jobs:
           shared-key: release-bin-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --locked --target "${{ matrix.target }}" --bin rciam-server --bin rciam-bff --bin rciam-mcp
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin rciam-server --bin rciam-bff --bin rciam-mcp --bin rciam
 
       - name: Package release archive
         env:
@@ -131,7 +131,8 @@ jobs:
           cp "target/${TARGET}/release/rciam-server" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-bff" "${stage_dir}/"
           cp "target/${TARGET}/release/rciam-mcp" "${stage_dir}/"
-          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp"
+          cp "target/${TARGET}/release/rciam" "${stage_dir}/"
+          strip "${stage_dir}/rciam-server" "${stage_dir}/rciam-bff" "${stage_dir}/rciam-mcp" "${stage_dir}/rciam"
           cp LICENSE README.md "${stage_dir}/"
           cp config/default.toml config/bootstrap.example.yaml "${stage_dir}/config/"
           cp -r migrations "${stage_dir}/migrations"

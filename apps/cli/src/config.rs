@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+pub use rciam_client::validate_base_url;
 use rciam_client::validate_slug;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_PROFILE: &str = "default";
@@ -91,21 +93,6 @@ impl std::fmt::Debug for ResolvedConfig {
     }
 }
 
-/// Validates that a base URL is an `http://` or `https://` URL with a host.
-pub fn validate_base_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid rCIAM URL '{raw}': {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "invalid rCIAM URL '{raw}': scheme must be http or https"
-        ));
-    }
-    if parsed.host_str().is_none() {
-        return Err(format!("invalid rCIAM URL '{raw}': host is required"));
-    }
-    Ok(trimmed.to_owned())
-}
-
 /// Returns the default CLI config file path (`$XDG_CONFIG_HOME/rciam/config.json` or `~/.config/rciam/config.json`).
 pub fn default_config_path() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("RCIAM_CONFIG")
@@ -140,25 +127,100 @@ pub fn load_config_file(path: &Path) -> anyhow::Result<ConfigFile> {
         .with_context(|| format!("failed to parse CLI config file '{}'", path.display()))
 }
 
-/// Persists the config file with restrictive (`0600`) permissions on Unix systems.
+/// Atomically persists the config file with restrictive (`0600`) permissions on Unix systems.
 pub fn save_config_file(path: &Path, config: &ConfigFile) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config directory '{}'", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(config).context("failed to serialize CLI config")?;
-    fs::write(path, format!("{json}\n"))
-        .with_context(|| format!("failed to write CLI config file '{}'", path.display()))?;
-
-    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)
-            .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
+        bail!(
+            "refusing to write CLI config file through symlink '{}'",
+            path.display()
+        );
     }
 
-    Ok(())
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent
+        && !dir.exists()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| {
+                    format!("failed to create config directory '{}'", dir.display())
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir).with_context(|| {
+                format!("failed to create config directory '{}'", dir.display())
+            })?;
+        }
+    }
+
+    let json = serde_json::to_string_pretty(config).context("failed to serialize CLI config")?;
+    let payload = format!("{json}\n");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!(".{file_name}.tmp.{}.{nanos}", std::process::id());
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).with_context(|| {
+            format!(
+                "failed to create temporary CLI config file '{}'",
+                tmp_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to set 0600 permissions on '{}'", tmp_path.display())
+                })?;
+        }
+
+        file.write_all(payload.as_bytes())
+            .with_context(|| format!("failed to write CLI config file '{}'", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush CLI config file '{}'", tmp_path.display()))?;
+        drop(file);
+
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to atomically replace CLI config file '{}'",
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 /// Resolves effective runtime settings using precedence:
@@ -279,12 +341,8 @@ pub fn save_profile_credentials(
         entry.tenant = Some(t.to_owned());
     }
     entry.access_token = Some(access_token);
-    if refresh_token.is_some() {
-        entry.refresh_token = refresh_token;
-    }
-    if client_id.is_some() {
-        entry.client_id = client_id;
-    }
+    entry.refresh_token = refresh_token;
+    entry.client_id = client_id;
     save_config_file(path, &cfg)
 }
 
@@ -346,5 +404,58 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-access"));
         assert!(!dbg.contains("super-secret-refresh"));
+    }
+
+    #[test]
+    fn save_profile_credentials_replaces_stale_refresh_token_and_sets_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "rciam-cli-cfg-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.json");
+
+        save_profile_credentials(
+            &path,
+            "default",
+            "http://127.0.0.1:8080",
+            Some("admin"),
+            "tok-1".to_owned(),
+            Some("refresh-1".to_owned()),
+            Some("rciam-cli".to_owned()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Re-login via --token-stdin (no refresh_token or client_id) must clear stale values.
+        save_profile_credentials(
+            &path,
+            "default",
+            "http://127.0.0.1:8080",
+            Some("admin"),
+            "tok-2".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let loaded = load_config_file(&path).unwrap();
+        let prof = loaded.profiles.get("default").unwrap();
+        assert_eq!(prof.access_token.as_deref(), Some("tok-2"));
+        assert!(prof.refresh_token.is_none());
+        assert!(prof.client_id.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ pub struct Cli {
     #[arg(long, short = 't', global = true)]
     pub tenant: Option<String>,
 
-    /// Bearer access token (env: RCIAM_TOKEN)
+    /// Bearer access token (env: RCIAM_TOKEN; prefer RCIAM_TOKEN or `auth login --token-stdin` on shared hosts to keep tokens out of process arguments)
     #[arg(long, global = true)]
     pub token: Option<String>,
 
@@ -183,6 +183,8 @@ pub struct ApiArgs {
 pub enum DiscoveryCommand {
     /// Fetch `/t/{tenant}/.well-known/openid-configuration`
     Openid,
+    /// Fetch `/t/{tenant}/.well-known/oauth-authorization-server` (RFC 8414)
+    OauthAuthorizationServer,
     /// Fetch `/t/{tenant}/.well-known/oauth-protected-resource`
     ProtectedResource,
     /// Fetch `/t/{tenant}/.well-known/jwks.json`
@@ -193,16 +195,31 @@ pub enum DiscoveryCommand {
 pub enum TenantCommand {
     /// List all tenants (requires `rciam:admin:global`)
     List,
-    /// Fetch tenant settings (`GET /t/{tenant}/admin/tenant/settings`)
-    Settings,
-    /// Update tenant settings from JSON file or stdin (`PUT /t/{tenant}/admin/tenant/settings`)
-    UpdateSettings {
+    /// Create or update a tenant from JSON (`POST /t/{tenant}/admin/tenants`, requires `rciam:admin:global`)
+    Upsert {
         /// JSON payload file path, or `-` for stdin
         #[arg(long, short = 'f')]
         input: String,
     },
+    /// Fetch tenant settings (`GET /t/{tenant}/admin/tenant/settings`)
+    Settings,
+    /// Update tenant settings (`PUT /t/{tenant}/admin/tenant/settings`); merges top-level keys by default
+    UpdateSettings {
+        /// JSON payload file path (`TenantSettings` partial/full object or `TenantSummaryDto`), or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+        /// Replace the entire `TenantSettings` object instead of fetching and merging top-level keys
+        #[arg(long)]
+        replace: bool,
+    },
     /// Fetch global settings (requires `rciam:admin:global`)
     GlobalSettings,
+    /// Update global settings (`PUT /t/{tenant}/admin/settings`, requires `rciam:admin:global`)
+    UpdateGlobalSettings {
+        /// JSON payload file path (`{"server_base_url": "..."}`), or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -311,8 +328,11 @@ pub enum SessionCommand {
     /// Extend a session's expiry (`POST /t/{tenant}/admin/sessions/{id}/extend`)
     Extend {
         session_id: String,
-        /// Optional JSON payload file path, or `-` for stdin
-        #[arg(long, short = 'f')]
+        /// Number of seconds to extend the active session by (`extend_by_secs`)
+        #[arg(long, conflicts_with = "input")]
+        seconds: Option<u64>,
+        /// JSON payload file path (`{"extend_by_secs": <u64>}`), or `-` for stdin
+        #[arg(long, short = 'f', conflicts_with = "seconds")]
         input: Option<String>,
     },
 }
@@ -329,12 +349,15 @@ pub enum ContractCommand {
     List,
     /// List global token contracts
     ListGlobal,
-    /// Dry-run evaluate a token contract against an AuthContext JSON payload
+    /// Dry-run evaluate a token contract (`POST /t/{tenant}/admin/contracts/{slug}/test`)
     Test {
         slug: String,
-        /// JSON payload file path, or `-` for stdin
+        /// JSON payload file path (`TestTokenContractRequest` or `AuthContext`), or `-` for stdin
         #[arg(long, short = 'f')]
         input: String,
+        /// Evaluate a global token contract (`"global": true`) instead of a tenant contract
+        #[arg(long)]
+        global: bool,
     },
     /// Create or update a tenant token contract
     Upsert {
@@ -357,6 +380,13 @@ pub enum ContractCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Delete a global token contract (requires `--yes` and `rciam:admin:global`)
+    DeleteGlobal {
+        slug: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -373,6 +403,8 @@ pub enum IdpCommand {
     List,
     /// Discover metadata for an external OIDC issuer URL
     Discover { issuer_url: String },
+    /// Initiate a new IdP dry-run diagnostic session (`POST /t/{tenant}/admin/idps/{slug}/dry-run`)
+    StartDryRun { slug: String },
     /// Inspect an IdP dry-run diagnostic session
     DryRun { slug: String, dry_run_id: String },
 }

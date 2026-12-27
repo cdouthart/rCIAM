@@ -97,6 +97,32 @@ pub fn validate_client_id<'a>(label: &str, value: &'a str) -> Result<&'a str, St
     Ok(trimmed)
 }
 
+/// Validates that an rCIAM base URL uses `http://` or `https://`, includes a host,
+/// and does not embed credentials, a query string, or a fragment.
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid rCIAM URL '{raw}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "invalid rCIAM URL '{raw}': scheme must be http or https"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("invalid rCIAM URL '{raw}': host is required"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "invalid rCIAM URL '{raw}': userinfo credentials are not allowed in URL"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "invalid rCIAM URL '{raw}': query string and fragment are not allowed in base URL"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Validates a UUID path parameter and returns its canonical hyphenated representation.
 pub fn validate_uuid(label: &str, value: &str) -> Result<String, String> {
     let trimmed = value.trim();
@@ -127,10 +153,15 @@ impl fmt::Debug for RciamClient {
 
 impl RciamClient {
     pub fn new(base_url: String, fallback_bearer: Option<SecretString>) -> anyhow::Result<Self> {
-        let http = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let normalized_base = validate_base_url(&base_url).map_err(anyhow::Error::msg)?;
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
         Ok(Self {
             http,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: normalized_base,
             fallback_bearer,
         })
     }
@@ -147,18 +178,42 @@ impl RciamClient {
     }
 
     /// Resolves a relative API path (e.g. `/openapi.json` or `/t/admin/admin/clients?limit=10`)
-    /// against the configured base URL. Rejects absolute URLs targeting a different origin.
+    /// against the configured base URL. Rejects full/protocol-relative URLs, path traversal (`..`),
+    /// and paths resolving outside the configured base URL origin or path prefix.
     pub fn build_url(&self, path: &str) -> Result<String, String> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return Err("invalid path: must not be empty".to_owned());
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if trimmed.starts_with("//") || trimmed.contains('\\') {
+            return Err(
+                "expected a relative API path (e.g. /t/admin/admin/clients), not an external URL"
+                    .to_owned(),
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
             return Err(
                 "expected a relative API path (e.g. /t/admin/admin/clients), not a full URL"
                     .to_owned(),
             );
         }
+        if !trimmed.starts_with('/') {
+            let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+            if trimmed[..first_delim].contains(':') {
+                return Err(
+                    "expected a relative API path (e.g. /t/admin/admin/clients), not a URI with scheme"
+                        .to_owned(),
+                );
+            }
+        }
+        let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if path_part.split('/').any(|seg| seg == ".." || seg == ".") {
+            return Err(format!(
+                "invalid API path '{trimmed}': dot path segments ('.' or '..') are not allowed"
+            ));
+        }
+
         let base =
             Url::parse(&self.base_url).map_err(|e| format!("invalid rCIAM base URL: {e}"))?;
         let joined = if trimmed.starts_with('/') {
@@ -171,6 +226,15 @@ impl RciamClient {
         if parsed.origin() != base.origin() {
             return Err(format!(
                 "API path '{trimmed}' resolves outside configured base URL origin"
+            ));
+        }
+        let base_path = base.path().trim_end_matches('/');
+        if !base_path.is_empty()
+            && parsed.path() != base_path
+            && !parsed.path().starts_with(&format!("{base_path}/"))
+        {
+            return Err(format!(
+                "API path '{trimmed}' resolves outside configured base URL path prefix"
             ));
         }
         Ok(parsed.into())
@@ -427,7 +491,16 @@ mod tests {
             "http://127.0.0.1:8080/t/admin/admin/clients?limit=5"
         );
         assert!(client.build_url("https://evil.example/steal").is_err());
+        assert!(client.build_url("HTTP://evil.example/steal").is_err());
+        assert!(client.build_url("//evil.example/steal").is_err());
+        assert!(client.build_url("ftp://evil.example/steal").is_err());
+        assert!(client.build_url("/t/admin/../../secret").is_err());
+        assert!(client.build_url("/t/admin\\secret").is_err());
         assert!(client.build_url("").is_err());
+
+        assert!(validate_base_url("https://auth.example.com?foo=bar").is_err());
+        assert!(validate_base_url("https://auth.example.com#frag").is_err());
+        assert!(validate_base_url("https://user:pass@auth.example.com").is_err());
     }
 
     #[test]

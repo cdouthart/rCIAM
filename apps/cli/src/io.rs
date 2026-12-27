@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use rciam_client::ClientError;
 use serde_json::Value;
@@ -102,11 +102,23 @@ pub fn format_json(value: &Value, compact: bool) -> Result<String, CliError> {
     result.map_err(|e| CliError::api(format!("failed to serialize output JSON: {e}")))
 }
 
+/// Writes a single line to stdout, exiting cleanly without panicking on `BrokenPipe`.
+pub fn write_stdout_line(text: &str) -> Result<(), CliError> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(e) = writeln!(handle, "{text}") {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(CliError::api(format!("failed to write to stdout: {e}")));
+    }
+    Ok(())
+}
+
 /// Prints a JSON value to stdout in pretty or compact form.
 pub fn print_json(value: &Value, compact: bool) -> Result<(), CliError> {
     let text = format_json(value, compact)?;
-    println!("{text}");
-    Ok(())
+    write_stdout_line(&text)
 }
 
 /// Requires explicit `--yes` confirmation for destructive mutations.

@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-rciam-client = { path = "../../crates/client" }
+rciam-client = { path = "../../crates/client", version = "0.1.0" }
 reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

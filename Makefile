@@ -93,7 +93,7 @@ help: ## Show this help message
 
 ##@ Development & Run
 
-build: ## Build debug binaries (rciam-server, rciam-bff, rciam-mcp)
+build: ## Build debug binaries (rciam-server, rciam-bff, rciam-mcp, rciam)
 	$(CARGO) build $(CARGO_FLAGS) $(BIN_FLAGS)
 
 build-release: ## Build release binaries for the host platform

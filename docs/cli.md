@@ -159,7 +159,7 @@ All global flags can be placed before or after the subcommand.
 | --- | --- | --- | --- |
 | `--url <URL>` | | `http://127.0.0.1:8080` | Base URL of `rciam-server` (`env: RCIAM_URL`) |
 | `--tenant <SLUG>` | `-t` | profile / unset | Default tenant slug (`env: RCIAM_TENANT`) |
-| `--token <TOKEN>` | | profile / unset | Bearer access token (`env: RCIAM_TOKEN`) |
+| `--token <TOKEN>` | | profile / unset | Bearer access token (`env: RCIAM_TOKEN`; prefer `RCIAM_TOKEN` or `auth login --token-stdin` on multi-user hosts to keep tokens out of process arguments) |
 | `--profile <NAME>` | `-P` | `default` | Named profile in the config file (`env: RCIAM_PROFILE`) |
 | `--compact` | | `false` | Emit compact single-line JSON output |
 | `--dry-run` | | `false` | Print `{ dry_run, method, url, body }` JSON without sending the HTTP request |
@@ -230,7 +230,7 @@ rciam auth login \
   --scope "openid profile email rciam:admin"
 ```
 
-`rciam` fetches `/t/{tenant}/.well-known/openid-configuration`, requests a device code, prints the verification URL and user code to `stderr`, polls the token endpoint (handling `authorization_pending` and `slow_down`), and stores the resulting `access_token` (and `refresh_token`, if returned) in the active profile.
+The local development bootstrap ([`config/admin-bootstrap.yaml`](../config/admin-bootstrap.yaml)) pre-registers a public `rciam-cli` client enabled for the Device Authorization grant (`urn:ietf:params:oauth:grant-type:device_code`). `rciam` fetches `/t/{tenant}/.well-known/openid-configuration`, validates that the discovery endpoints match the configured origin, requests a device code, prints the verification URL and user code to `stderr`, polls the token endpoint (handling `authorization_pending` and `slow_down`), and atomically stores the resulting `access_token` (and `refresh_token`, if returned) in the active profile.
 
 ### Inspect active status
 
@@ -334,10 +334,13 @@ All resource commands below use the active `--tenant` (from flag, `RCIAM_TENANT`
 ### Discovery (`rciam discovery`)
 
 ```bash
-# OIDC Discovery / OAuth 2.0 Authorization Server metadata
+# OIDC Discovery metadata (/.well-known/openid-configuration)
 rciam discovery openid
 
-# RFC 9728 Protected Resource Metadata
+# RFC 8414 OAuth 2.0 Authorization Server Metadata (/.well-known/oauth-authorization-server)
+rciam discovery oauth-authorization-server
+
+# RFC 9728 Protected Resource Metadata (/.well-known/oauth-protected-resource)
 rciam discovery protected-resource
 
 # Public JSON Web Key Set (JWKS)
@@ -350,17 +353,27 @@ rciam discovery jwks
 # List all tenants (requires rciam:admin:global)
 rciam tenant list
 
-# Fetch tenant metadata and policy settings
+# Create or update a tenant from JSON (requires rciam:admin:global)
+rciam tenant upsert --input tenant.json
+
+# Fetch tenant metadata and policy settings (returns TenantSummaryDto)
 rciam tenant settings
 
-# Update tenant settings from JSON file or stdin
-rciam tenant update-settings --input tenant-settings.json
+# Update tenant settings (fetches current settings and merges top-level keys by default;
+# also unwraps TenantSummaryDto.settings when piped from `rciam tenant settings`)
+echo '{"access_token_ttl_secs": 1800}' | rciam tenant update-settings --input -
+
+# Replace the entire TenantSettings object instead of merging
+rciam tenant update-settings --input full-tenant-settings.json --replace
 
 # Preview a settings update without sending it
 rciam tenant update-settings --input tenant-settings.json --dry-run
 
 # Fetch global platform settings (requires rciam:admin:global)
 rciam tenant global-settings
+
+# Update global platform settings (requires rciam:admin:global)
+echo '{"server_base_url": "https://auth.example.com"}' | rciam tenant update-global-settings --input -
 ```
 
 ### Clients (`rciam client`)
@@ -434,8 +447,8 @@ rciam group update 00000000-0000-0000-0000-000000000001 --input group-update.jso
 # List active sessions
 rciam session list
 
-# Extend a session (optional JSON payload)
-rciam session extend 00000000-0000-0000-0000-000000000001
+# Extend a session by a duration in seconds (or via --input extend.json)
+rciam session extend 00000000-0000-0000-0000-000000000001 --seconds 3600
 rciam session extend 00000000-0000-0000-0000-000000000001 --input extend.json
 
 # Revoke a single session by UUID (requires --yes)
@@ -458,11 +471,22 @@ rciam contract list
 # List global token contracts (requires rciam:admin:global)
 rciam contract list-global
 
-# Dry-run evaluate a contract against an AuthContext payload
+# Dry-run evaluate a contract against an AuthContext (or full TestTokenContractRequest)
+# Pass --global to test a global token contract instead of a tenant contract.
 rciam contract test default --input - <<'EOF'
 {
-  "sub": "user-123",
-  "email": "alice@example.com",
+  "stage": "pre_token_issue",
+  "tenant_id": "00000000-0000-0000-0000-000000000001",
+  "tenant_slug": "admin",
+  "request": {
+    "client_id": "my-web-app",
+    "scopes": ["openid", "profile", "email"]
+  },
+  "user": {
+    "id": "00000000-0000-0000-0000-000000000042",
+    "email": "alice@example.com",
+    "email_verified": true
+  },
   "groups": ["engineering"]
 }
 EOF
@@ -475,6 +499,9 @@ rciam contract upsert-global base-claims --input global-contract.json
 
 # Delete a tenant token contract (requires --yes)
 rciam contract delete old-contract --yes
+
+# Delete a global token contract (requires --yes and rciam:admin:global)
+rciam contract delete-global old-global-contract --yes
 ```
 
 ### Authentication Flows (`rciam auth-flow`)
@@ -495,6 +522,9 @@ rciam idp list
 
 # Discover metadata from an external OIDC issuer URL
 rciam idp discover https://accounts.example.com
+
+# Initiate a new IdP dry-run diagnostic session
+rciam idp start-dry-run okta-prod
 
 # Inspect an IdP dry-run diagnostic session
 rciam idp dry-run okta-prod 00000000-0000-0000-0000-000000000001
@@ -533,10 +563,15 @@ rciam api GET /t/admin/admin/clients --compact | jq 'length'
 ### Pipe payloads between commands
 
 ```bash
-# Export a contract, inspect or modify it with jq, and dry-run the update
+# Export a contract, transform to an UpsertTokenContractRequest payload with jq, and dry-run the update
 rciam contract list --compact \
-  | jq '.[] | select(.slug == "default")' \
+  | jq '.[] | select(.slug == "default") | {display_name, extends, claims}' \
   | rciam contract upsert default --input - --dry-run
+
+# Inspect current tenant settings, tweak one field, and dry-run the merged update
+rciam tenant settings --compact \
+  | jq '.settings | {access_token_ttl_secs: (.access_token_ttl_secs + 300)}' \
+  | rciam tenant update-settings --input - --dry-run
 ```
 
 ### Find and revoke stale sessions safely
@@ -551,9 +586,10 @@ done
 
 ## Safety & `rciam` vs `rciam-mcp`
 
-- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, and `contract delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
-- **No secret leakage in status/debug**: `rciam auth status` never prints raw access/refresh tokens, and `Debug` implementations redact bearer tokens.
-- **Path & origin validation**: `rciam-client` validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin absolute URLs.
+- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, and `contract delete-global` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
+- **No secret leakage in status/debug & atomic `0600` credentials**: `rciam auth status` never prints raw access/refresh tokens, `Debug` implementations redact bearer tokens, and `config.json` is written atomically via a `0600` temporary file inside a `0700` directory. On shared hosts, prefer `RCIAM_TOKEN` or `rciam auth login --token-stdin` over `--token <TOKEN>`.
+- **Path, redirect & origin validation**: `rciam-client` disables automatic HTTP redirect following, validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin URLs and `..` path traversal.
+- **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands.
 - **When to use `rciam` vs `rciam-mcp`**:
   - Use **`rciam` (CLI)** for shell-capable coding agents, CI/CD pipelines, scripting with `jq`, lower context overhead (on-demand `--help` / `rciam schema`), and full API access via `rciam api`.
   - Use **`rciam-mcp`** ([docs/mcp.md](mcp.md)) for protocol-native IDE/desktop MCP clients that benefit from strict tool allowlists, `--allow-writes` gating, and RFC 9728 OAuth discovery.

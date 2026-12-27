@@ -80,6 +80,8 @@ pub struct DeviceCodeRecord {
     pub session_id: Option<SessionId>,
     pub expires_at: DateTime<Utc>,
     pub last_polled_at: Option<DateTime<Utc>>,
+    /// Set when an approved device code has been redeemed for tokens (single use).
+    pub consumed_at: Option<DateTime<Utc>>,
     pub interval_secs: u64,
     pub created_at: DateTime<Utc>,
 }

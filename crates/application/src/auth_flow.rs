@@ -19,7 +19,7 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::{AuthorizationCode, PushedAuthorizationRequest};
 use rciam_domain::models::user::populate_oidc_profile_claims;
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{ClientJwksFetcher, SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
     TokenRepository, UserRepository,
@@ -110,9 +110,11 @@ pub struct AuthService {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
+    jwks_fetcher: Option<Arc<dyn ClientJwksFetcher>>,
     hooks: HookPipeline,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
+    dpop_nonce_secret: [u8; 32],
 }
 
 impl AuthService {
@@ -140,10 +142,18 @@ impl AuthService {
             keys,
             signer,
             hasher,
+            jwks_fetcher: None,
             hooks,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
+            dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
+    }
+
+    #[must_use]
+    pub fn with_dpop_nonce_secret(mut self, secret: [u8; 32]) -> Self {
+        self.dpop_nonce_secret = secret;
+        self
     }
 
     #[must_use]
@@ -167,6 +177,12 @@ impl AuthService {
     #[must_use]
     pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
         self.resources = Some(resources);
+        self
+    }
+
+    #[must_use]
+    pub fn with_jwks_fetcher(mut self, fetcher: Arc<dyn ClientJwksFetcher>) -> Self {
+        self.jwks_fetcher = Some(fetcher);
         self
     }
 
@@ -375,7 +391,7 @@ impl AuthService {
             tenant.issuer.endpoint("/oauth/token"),
             tenant.issuer.as_str().to_owned(),
         ];
-        crate::client_auth::authenticate_client_with_audit(
+        crate::client_auth::authenticate_client_with_options(
             &client,
             input.client_secret.as_ref(),
             input.client_assertion_type.as_deref(),
@@ -385,6 +401,8 @@ impl AuthService {
             self.signer.as_ref(),
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
             self.audit.as_ref(),
+            Some(self.tokens.as_ref()),
+            self.jwks_fetcher.as_deref(),
         )
         .await?;
 
@@ -664,6 +682,14 @@ impl AuthService {
         } else {
             (None, Vec::new(), None)
         };
+        if let Some(ref u) = user
+            && !u.enabled
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
         if let Some(ref u) = user
             && !u.email_verified
         {
@@ -1033,6 +1059,8 @@ impl AuthService {
 
         crate::grants::verify_dpop_resource_binding(
             self.signer.as_ref(),
+            Some(self.tokens.as_ref()),
+            Some(&self.dpop_nonce_secret),
             tenant,
             &claims,
             auth_scheme,
@@ -1098,6 +1126,12 @@ impl AuthService {
                     code: OAuthErrorCode::AccessDenied,
                     description: "user not found".into(),
                 })?;
+            if !u.enabled {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "user account is disabled".into(),
+                });
+            }
             let groups = self
                 .users
                 .list_groups_for_user(tenant.id, u.id)
@@ -1356,6 +1390,9 @@ mod tests {
         async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn revoke_all_for_user(&self, _: TenantId, _: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
     }
 
     struct StubClients(Vec<Client>);
@@ -1419,12 +1456,13 @@ mod tests {
         ) -> Result<Option<RefreshTokenRecord>, DomainError> {
             Ok(None)
         }
-        async fn mark_refresh_token_used(
+        async fn consume_refresh_token(
             &self,
+            _: TenantId,
             _: Uuid,
             _: chrono::DateTime<Utc>,
-        ) -> Result<(), DomainError> {
-            Ok(())
+        ) -> Result<bool, DomainError> {
+            Ok(true)
         }
         async fn revoke_refresh_token_family(
             &self,
@@ -1447,6 +1485,13 @@ mod tests {
         ) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
             Ok(())
         }
@@ -1461,6 +1506,14 @@ mod tests {
             &self,
             _: TenantId,
             _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
         ) -> Result<Option<DeviceCodeRecord>, DomainError> {
             Ok(None)
         }

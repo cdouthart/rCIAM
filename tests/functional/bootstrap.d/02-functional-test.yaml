@@ -232,4 +232,22 @@ tenants:
         saml:
           entity_id: "http://127.0.0.1:18082/saml/metadata"
           sso_url: "http://127.0.0.1:18082/sso"
-          idp_certificate_pem: ""
+          idp_certificate_pem: |
+            -----BEGIN CERTIFICATE-----
+            MIIC7DCCAdSgAwIBAgIUfDa5q3S9r5s07hVYBpr8p2YNV6AwDQYJKoZIhvcNAQEL
+            BQAwFjEUMBIGA1UEAwwLZnQtc2FtbC1pZHAwHhcNMjYxMjI2MTMzNjMyWhcNMzYx
+            MjIzMTMzNjMyWjAWMRQwEgYDVQQDDAtmdC1zYW1sLWlkcDCCASIwDQYJKoZIhvcN
+            AQEBBQADggEPADCCAQoCggEBALzA1meENws/HUH4DLiEBK8z3VD7ZrmIYYo6aDBW
+            xE/LvZQ1LAi00B7Cco1u3LBYcCiKQDRxqut/aP4C+VeS4C5yb5zHKtgYgTJzCRLl
+            Q9i8ma1u/KySzYxseYR4EDlhbylAtATUGoMXubzi5lgsSe5qLfMyIR4/EGemTYbM
+            rSxgr3axJqt1CdEuQYpexb7B6SdZ/JmjIxQmRu2tQLHMI9R/thjB8PMgWnPw24Gg
+            YDW2TgHkUKda8jhJihnN9HSPxzq8CB4xISqKWIxF5fDsY0+16mUzgxf8nv7nlNty
+            iwYAqm20HrbfigaTkqDC6O9oX2Z16e80KcGpNPV1Y+oss3UCAwEAAaMyMDAwHQYD
+            VR0OBBYEFNlONVLEODfSt9dZK28B8Han6iqUMA8GA1UdEwEB/wQFMAMBAf8wDQYJ
+            KoZIhvcNAQELBQADggEBAJ967dBNo5rXxtbA4sE25VrrxuzqXT/5yUJOcqoNKKIT
+            fMVmDG9l3spHNBFD56Kv4gRSSZ8iXVtuveUGD7rjeQUjibpFozDMbJvw6QMIQKi/
+            H5lwP5VZ6BUHcGhA8d5LP79vGNz2JpKHIo+TBrRCzdIa8o+Hlt/eoAE3F0CKHL+O
+            GkoQe8rW105X35WXjRDS+pfIp5dZRwW/6RDC6wBO6XF20v3g7mtadAgs5/ETjlqG
+            nlw1g/UJCZqnw0lBfL0SQgSqVPNx5gLPwjjDo0ce+m66j1D7aPJrJyhLlA16pCrd
+            b2Lrz4GevxqhdnfkYRvkc+azPvvUY7pyAaUEP3hN6jM=
+            -----END CERTIFICATE-----

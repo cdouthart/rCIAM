@@ -126,10 +126,10 @@ flowchart TD
 
     C --> C1["Map IdP claims via attribute_mapping"]
     C1 --> C2["Run post_auth hook (has upstream_claims)"]
-    C2 --> C3["JIT provision / update local user.attributes"]
+    C2 --> C3["Persist transient federated session\n(mapped attributes + raw upstream_claims)"]
 
     B --> E["Local User + Groups"]
-    C3 --> E
+    C3 --> E["Session Principal + Mapped Attributes\n(+ upstream_claims for federated sessions)"]
 
     E --> F["Token Endpoint / Grant Handler"]
     D --> F
@@ -153,8 +153,8 @@ flowchart TD
 1. rCIAM validates the upstream OIDC token or SAML assertion and extracts `raw_claims`.
 2. The IdP's `attribute_mapping` rules copy or transform upstream claims into the user's `attributes` map.
 3. The `post_auth` lifecycle hook executes with `ctx.upstream_claims` populated so you can inspect raw IdP claims, enforce access rules, or deny sign-in.
-4. rCIAM JIT-provisions or updates the local `User` record with the mapped `attributes`.
-5. At token issuance, the token contract reads those federated attributes from `user.attributes.<key>` (along with local `groups`, `tenant`, `client`, and `request`).
+4. rCIAM stores a **transient federated session** (`federated_session`) containing the mapped `user.attributes` and raw `upstream_claims` without creating a permanent local `User` record.
+5. At token issuance (`authorization_code`, `refresh_token`, and `device_code`), `resolve_principal` loads the transient federated session and passes both the mapped `user.attributes` and raw `upstream_claims` into live token-contract evaluation and lifecycle hooks.
 
 ### External REST Services
 
@@ -165,7 +165,7 @@ External data (e.g., entitlements, subscription tiers, risk scores) is fetched v
 3. In the Authorization Code flow, `pre_token_issue` runs before `apply_token_contract`, and hook-emitted claims are merged after contract claims—so external REST data enriches or overrides contract outputs while keeping core protocol claims protected.
 
 > [!NOTE]
-> **Current Runtime Handoff:** `AuthContext` defines both `upstream_claims` and `rest_response` fields, and both are supported in CEL expressions and **dry-run contract testing**. During live token issuance in the current implementation, `apply_token_contract` populates `AuthContext` from `tenant`, `client`, `request`, the local `user` (including IdP-mapped `user.attributes`), and `groups` (`upstream_claims` and `rest_response` are `None` at contract evaluation time). Use IdP `attribute_mapping` + `post_auth` to persist federated data for contracts, and `pre_token_issue` webhooks/JS hooks to emit external REST-derived claims into the token.
+> **Runtime Handoff:** For transient federated sessions, grant handlers (`authorization_code`, `refresh_token`, `device_code`) populate both mapped `user.attributes` and raw `ctx.upstream_claims` during live token-contract evaluation and hook execution. For local users, `ctx.upstream_claims` is `None`. `ctx.rest_response` is populated during `pre_token_issue` REST webhook / JS hook execution and in dry-run contract testing (`apply_token_contract` itself does not issue outbound REST calls).
 
 ---
 

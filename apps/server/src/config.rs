@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub email: EmailConfig,
     #[serde(default)]
     pub federation_state: FederationStateConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +31,23 @@ pub struct ServerConfig {
     /// Env override: `RCIAM_SERVER__BASE_URL`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
     pub base_url: Option<String>,
+    /// Optional tenant slug acting as the control-plane tenant permitted to issue
+    /// `rciam:admin:global` tokens. Defaults to `"admin"` in `config/default.toml`;
+    /// empty/whitespace disables control-plane pinning (`None`).
+    /// Env override: `RCIAM_SERVER__GLOBAL_ADMIN_TENANT`.
+    #[serde(
+        default = "default_global_admin_tenant",
+        deserialize_with = "deserialize_optional_non_empty_string"
+    )]
+    pub global_admin_tenant: Option<String>,
+    /// Reverse-proxy IP/CIDR allowlist trusted to supply `X-Forwarded-For` / `X-Real-Ip` headers.
+    /// Env override: `RCIAM_SERVER__TRUSTED_PROXIES`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+}
+
+fn default_global_admin_tenant() -> Option<String> {
+    Some("admin".to_owned())
 }
 
 fn deserialize_optional_non_empty_string<'de, D>(
@@ -48,10 +67,19 @@ where
     }))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &"[REDACTED]")
+            .field("max_connections", &self.max_connections)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -62,12 +90,25 @@ pub enum FederationStateBackend {
     Valkey,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct FederationStateConfig {
     pub backend: FederationStateBackend,
     pub valkey_url: Option<String>,
     pub valkey_cluster: bool,
+}
+
+impl std::fmt::Debug for FederationStateConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederationStateConfig")
+            .field("backend", &self.backend)
+            .field(
+                "valkey_url",
+                &self.valkey_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("valkey_cluster", &self.valkey_cluster)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,7 +126,7 @@ pub enum AuditTransportKind {
     ValkeyStreams,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct AuditConfig {
     pub enabled: bool,
@@ -94,6 +135,19 @@ pub struct AuditConfig {
     pub pii_hmac_secret: String,
     pub built_in_consumer_enabled: bool,
     pub valkey: ValkeyAuditConfig,
+}
+
+impl std::fmt::Debug for AuditConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditConfig")
+            .field("enabled", &self.enabled)
+            .field("transport", &self.transport)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("pii_hmac_secret", &"[REDACTED]")
+            .field("built_in_consumer_enabled", &self.built_in_consumer_enabled)
+            .field("valkey", &self.valkey)
+            .finish()
+    }
 }
 
 impl Default for AuditConfig {
@@ -109,13 +163,24 @@ impl Default for AuditConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct ValkeyAuditConfig {
     pub url: String,
     pub stream_key: String,
     pub consumer_group: String,
     pub max_len: usize,
+}
+
+impl std::fmt::Debug for ValkeyAuditConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValkeyAuditConfig")
+            .field("url", &"[REDACTED]")
+            .field("stream_key", &self.stream_key)
+            .field("consumer_group", &self.consumer_group)
+            .field("max_len", &self.max_len)
+            .finish()
+    }
 }
 
 impl Default for ValkeyAuditConfig {
@@ -152,6 +217,8 @@ pub struct EmailConfig {
     pub transport: EmailTransportKind,
     pub from_address: String,
     pub from_name: String,
+    #[serde(default)]
+    pub log_sensitive_payloads: bool,
     pub smtp: SmtpConfig,
 }
 
@@ -161,12 +228,13 @@ impl Default for EmailConfig {
             transport: EmailTransportKind::Logging,
             from_address: "noreply@rciam.local".to_owned(),
             from_name: "rCIAM".to_owned(),
+            log_sensitive_payloads: false,
             smtp: SmtpConfig::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct SmtpConfig {
     pub host: String,
@@ -174,6 +242,18 @@ pub struct SmtpConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub tls: SmtpTlsModeConfig,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl Default for SmtpConfig {
@@ -186,6 +266,112 @@ impl Default for SmtpConfig {
             tls: SmtpTlsModeConfig::None,
         }
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Optional secret used to derive HMAC-SHA256 DPoP nonces across replicas.
+    /// Env override: `RCIAM_SECURITY__DPOP_NONCE_SECRET`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub dpop_nonce_secret: Option<String>,
+    /// Optional master encryption key (base64 or hex) used for encrypting secrets at rest.
+    /// Falls back to legacy `RCIAM_CRYPTO__MASTER_KEY` via [`Self::effective_master_key`].
+    /// Env override: `RCIAM_SECURITY__MASTER_KEY`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub master_key: Option<String>,
+    /// Identifier for the active master key. Defaults to `"k1"`.
+    /// Env override: `RCIAM_SECURITY__MASTER_KEY_ID`.
+    #[serde(default = "default_master_key_id")]
+    pub master_key_id: String,
+    /// Optional map of retired `key_id -> raw_key` entries kept decrypt-only for
+    /// zero-downtime master-key rotation.
+    #[serde(default)]
+    pub retired_master_keys: std::collections::BTreeMap<String, String>,
+    /// Optional secret used to sign self-registration form and built-in CAPTCHA tokens across replicas.
+    /// Env override: `RCIAM_SECURITY__REGISTRATION_HMAC_SECRET`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub registration_hmac_secret: Option<String>,
+    /// Opt-in flag allowing loopback outbound HTTP (`localhost`, `127.0.0.1`, `::1`) for local
+    /// development and functional test harnesses while still blocking RFC1918/metadata IPs.
+    /// Env override: `RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP`.
+    #[serde(default)]
+    pub allow_localhost_outbound_http: bool,
+}
+
+fn default_master_key_id() -> String {
+    "k1".to_owned()
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            dpop_nonce_secret: None,
+            master_key: None,
+            master_key_id: default_master_key_id(),
+            retired_master_keys: std::collections::BTreeMap::new(),
+            registration_hmac_secret: None,
+            allow_localhost_outbound_http: false,
+        }
+    }
+}
+
+impl SecurityConfig {
+    /// Returns `security.master_key` (`RCIAM_SECURITY__MASTER_KEY`), falling back to
+    /// `RCIAM_CRYPTO__MASTER_KEY` when unset or blank.
+    #[must_use]
+    pub fn effective_master_key(&self) -> Option<String> {
+        self.master_key.clone().or_else(|| {
+            std::env::var("RCIAM_CRYPTO__MASTER_KEY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    }
+}
+
+impl std::fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityConfig")
+            .field(
+                "dpop_nonce_secret",
+                &self.dpop_nonce_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "master_key",
+                &self.master_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("master_key_id", &self.master_key_id)
+            .field(
+                "retired_master_keys",
+                &self
+                    .retired_master_keys
+                    .keys()
+                    .map(|k| (k.as_str(), "[REDACTED]"))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+            .field(
+                "registration_hmac_secret",
+                &self.registration_hmac_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "allow_localhost_outbound_http",
+                &self.allow_localhost_outbound_http,
+            )
+            .finish()
+    }
+}
+
+/// Validates every IP or CIDR entry in `server.trusted_proxies` at startup.
+pub fn validate_trusted_proxies(trusted_proxies: &[String]) -> anyhow::Result<()> {
+    for cidr in trusted_proxies {
+        rciam_domain::models::tenant::validate_cidr(cidr).map_err(|msg| {
+            anyhow::anyhow!(
+                "invalid server.trusted_proxies entry '{cidr}' (RCIAM_SERVER__TRUSTED_PROXIES): {msg}"
+            )
+        })?;
+    }
+    Ok(())
 }
 
 const fn default_true() -> bool {
@@ -622,6 +808,139 @@ max_connections = 10
         assert_eq!(
             cfg.server.base_url.as_deref(),
             Some("http://localhost:8081")
+        );
+    }
+
+    #[test]
+    fn server_global_admin_tenant_defaults_and_treats_empty_as_none() {
+        let toml_default = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_default))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.global_admin_tenant.as_deref(), Some("admin"));
+
+        let toml_empty = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+global_admin_tenant = "   "
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_empty))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.global_admin_tenant, None);
+
+        let toml_custom = r#"
+[server]
+bind_addr = "0.0.0.0:8080"
+global_admin_tenant = "control-plane"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_custom))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            cfg.server.global_admin_tenant.as_deref(),
+            Some("control-plane")
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let cfg = AppConfig {
+            server: ServerConfig {
+                bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                base_url: None,
+                global_admin_tenant: Some("admin".into()),
+                trusted_proxies: vec!["10.0.0.0/8".into()],
+            },
+            database: DatabaseConfig {
+                url: "postgres://user:supersecret_db_pw@db:5432/rciam".into(),
+                max_connections: 10,
+            },
+            bootstrap: None,
+            audit: AuditConfig {
+                pii_hmac_secret: "supersecret_hmac".into(),
+                valkey: ValkeyAuditConfig {
+                    url: "redis://:supersecret_valkey@redis:6379".into(),
+                    ..ValkeyAuditConfig::default()
+                },
+                ..AuditConfig::default()
+            },
+            email: EmailConfig {
+                smtp: SmtpConfig {
+                    password: Some("supersecret_smtp".into()),
+                    ..SmtpConfig::default()
+                },
+                ..EmailConfig::default()
+            },
+            federation_state: FederationStateConfig {
+                backend: FederationStateBackend::Valkey,
+                valkey_url: Some("redis://:supersecret_fed@redis:6379".into()),
+                valkey_cluster: false,
+            },
+            security: SecurityConfig {
+                dpop_nonce_secret: Some("supersecret_dpop".into()),
+                master_key: Some("supersecret_master_key".into()),
+                master_key_id: "k1".into(),
+                retired_master_keys: std::collections::BTreeMap::new(),
+                registration_hmac_secret: Some("supersecret_reg_hmac".into()),
+                allow_localhost_outbound_http: false,
+            },
+        };
+        let dbg = format!("{cfg:?}");
+        for secret in [
+            "supersecret_db_pw",
+            "supersecret_hmac",
+            "supersecret_valkey",
+            "supersecret_smtp",
+            "supersecret_fed",
+            "supersecret_dpop",
+            "supersecret_master_key",
+            "supersecret_reg_hmac",
+        ] {
+            assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn security_config_defaults_and_effective_master_key() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+
+[security]
+master_key = "primary-key-value"
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.security.master_key_id, "k1");
+        assert_eq!(
+            cfg.security.effective_master_key().as_deref(),
+            Some("primary-key-value")
         );
     }
 }

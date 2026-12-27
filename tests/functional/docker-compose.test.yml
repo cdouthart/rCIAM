@@ -2,5 +2,6 @@ services:
   rciam:
     environment:
       RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/test-bootstrap.d"
+      RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP: "true"
     volumes:
       - ./tests/functional/bootstrap.d:/app/test-bootstrap.d:ro,Z

@@ -110,6 +110,12 @@ pub enum BinaryOp {
     Mod,
 }
 
+const MAX_PARSE_DEPTH: usize = 32;
+const MAX_EVAL_DEPTH: usize = 32;
+const MAX_EVAL_STEPS: usize = 10_000;
+const MAX_STRING_BYTES: usize = 65_536;
+const MAX_COLLECTION_LEN: usize = 1_024;
+
 /// Compiles and statically type-checks a CEL expression against `AuthContext`.
 pub fn compile_cel(source: &str, expected: ClaimType) -> Result<CompiledCel, DomainError> {
     let tokens = tokenize(source).map_err(DomainError::Validation)?;
@@ -137,7 +143,8 @@ pub fn compile_cel(source: &str, expected: ClaimType) -> Result<CompiledCel, Dom
 /// Evaluates a pre-compiled CEL expression against `AuthContext`.
 pub fn eval_cel(compiled: &CompiledCel, ctx: &AuthContext) -> Result<Value, DomainError> {
     let locals = HashMap::new();
-    eval_expr(&compiled.expr, ctx, &locals)
+    let mut budget = EvalBudget::default();
+    eval_expr(&compiled.expr, ctx, &locals, &mut budget)
 }
 
 /// Native fast-path dot-separated lookup into `AuthContext` (no CEL VM overhead).
@@ -444,11 +451,32 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     const fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth = self.depth.saturating_sub(1);
+            return Err(format!(
+                "CEL expression exceeds maximum parser nesting depth of {MAX_PARSE_DEPTH}"
+            ));
+        }
+        let res = f(self);
+        self.depth = self.depth.saturating_sub(1);
+        res
     }
 
     fn is_eof(&self) -> bool {
@@ -476,7 +504,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_ternary()
+        self.with_depth(Self::parse_ternary)
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
@@ -590,16 +618,18 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Bang) => {
                 self.next();
+                let inner = self.with_depth(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(inner),
                 })
             }
             Some(Token::Minus) => {
                 self.next();
+                let inner = self.with_depth(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(inner),
                 })
             }
             _ => self.parse_postfix(),
@@ -1025,10 +1055,75 @@ fn type_check_call(
 // Evaluator
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct EvalBudget {
+    steps: usize,
+    depth: usize,
+}
+
+impl EvalBudget {
+    fn step(&mut self) -> Result<(), DomainError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_EVAL_STEPS {
+            return Err(DomainError::Validation(format!(
+                "CEL evaluation exceeded step budget of {MAX_EVAL_STEPS}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self) -> Result<(), DomainError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_EVAL_DEPTH {
+            self.depth = self.depth.saturating_sub(1);
+            return Err(DomainError::Validation(format!(
+                "CEL evaluation exceeded maximum depth of {MAX_EVAL_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+fn check_string_cap(len: usize) -> Result<(), DomainError> {
+    if len > MAX_STRING_BYTES {
+        return Err(DomainError::Validation(format!(
+            "CEL string length {len} exceeds maximum of {MAX_STRING_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_collection_cap(len: usize) -> Result<(), DomainError> {
+    if len > MAX_COLLECTION_LEN {
+        return Err(DomainError::Validation(format!(
+            "CEL collection length {len} exceeds maximum of {MAX_COLLECTION_LEN} items"
+        )));
+    }
+    Ok(())
+}
+
 fn eval_expr(
     expr: &Expr,
     ctx: &AuthContext,
     locals: &HashMap<String, Value>,
+    budget: &mut EvalBudget,
+) -> Result<Value, DomainError> {
+    budget.step()?;
+    budget.enter()?;
+    let res = eval_expr_inner(expr, ctx, locals, budget);
+    budget.leave();
+    res
+}
+
+fn eval_expr_inner(
+    expr: &Expr,
+    ctx: &AuthContext,
+    locals: &HashMap<String, Value>,
+    budget: &mut EvalBudget,
 ) -> Result<Value, DomainError> {
     match expr {
         Expr::Null => Ok(Value::Null),
@@ -1037,7 +1132,10 @@ fn eval_expr(
         Expr::Double(d) => Ok(serde_json::Number::from_f64(*d)
             .map(Value::Number)
             .unwrap_or(Value::Null)),
-        Expr::String(s) => Ok(Value::String(s.clone())),
+        Expr::String(s) => {
+            check_string_cap(s.len())?;
+            Ok(Value::String(s.clone()))
+        }
         Expr::Ident(name) => {
             if let Some(val) = locals.get(name) {
                 return Ok(val.clone());
@@ -1045,31 +1143,34 @@ fn eval_expr(
             Ok(resolve_root(ctx, name).unwrap_or(Value::Null))
         }
         Expr::List(items) => {
+            check_collection_cap(items.len())?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(eval_expr(item, ctx, locals)?);
+                out.push(eval_expr(item, ctx, locals, budget)?);
             }
             Ok(Value::Array(out))
         }
         Expr::Map(entries) => {
+            check_collection_cap(entries.len())?;
             let mut out = serde_json::Map::new();
             for (k, v) in entries {
-                let kv = eval_expr(k, ctx, locals)?;
+                let kv = eval_expr(k, ctx, locals, budget)?;
                 let key_str = match kv {
                     Value::String(s) => s,
                     other => other.to_string(),
                 };
-                out.insert(key_str, eval_expr(v, ctx, locals)?);
+                check_string_cap(key_str.len())?;
+                out.insert(key_str, eval_expr(v, ctx, locals, budget)?);
             }
             Ok(Value::Object(out))
         }
         Expr::Member { target, field } => {
-            let tgt = eval_expr(target, ctx, locals)?;
+            let tgt = eval_expr(target, ctx, locals, budget)?;
             Ok(step_member(tgt, field).unwrap_or(Value::Null))
         }
         Expr::Index { target, index } => {
-            let tgt = eval_expr(target, ctx, locals)?;
-            let idx = eval_expr(index, ctx, locals)?;
+            let tgt = eval_expr(target, ctx, locals, budget)?;
+            let idx = eval_expr(index, ctx, locals, budget)?;
             match (tgt, idx) {
                 (Value::Array(arr), Value::Number(n)) => {
                     let i = n.as_u64().and_then(|u| usize::try_from(u).ok());
@@ -1082,7 +1183,7 @@ fn eval_expr(
             }
         }
         Expr::Has { target, field } => {
-            let tgt = eval_expr(target, ctx, locals)?;
+            let tgt = eval_expr(target, ctx, locals, budget)?;
             let present = match tgt {
                 Value::Object(map) => map.get(field).is_some_and(|v| !v.is_null()),
                 _ => false,
@@ -1090,13 +1191,16 @@ fn eval_expr(
             Ok(Value::Bool(present))
         }
         Expr::Unary { op, expr } => {
-            let val = eval_expr(expr, ctx, locals)?;
+            let val = eval_expr(expr, ctx, locals, budget)?;
             match op {
                 UnaryOp::Not => Ok(Value::Bool(!as_bool(&val))),
                 UnaryOp::Neg => match val {
                     Value::Number(n) => {
                         if let Some(i) = n.as_i64() {
-                            Ok(Value::Number((-i).into()))
+                            let neg = i.checked_neg().ok_or_else(|| {
+                                DomainError::Validation("CEL integer negation overflow".into())
+                            })?;
+                            Ok(Value::Number(neg.into()))
                         } else if let Some(f) = n.as_f64() {
                             Ok(serde_json::Number::from_f64(-f)
                                 .map(Value::Number)
@@ -1111,20 +1215,24 @@ fn eval_expr(
         }
         Expr::Binary { op, left, right } => match op {
             BinaryOp::And => {
-                if !as_bool(&eval_expr(left, ctx, locals)?) {
+                if !as_bool(&eval_expr(left, ctx, locals, budget)?) {
                     return Ok(Value::Bool(false));
                 }
-                Ok(Value::Bool(as_bool(&eval_expr(right, ctx, locals)?)))
+                Ok(Value::Bool(as_bool(&eval_expr(
+                    right, ctx, locals, budget,
+                )?)))
             }
             BinaryOp::Or => {
-                if as_bool(&eval_expr(left, ctx, locals)?) {
+                if as_bool(&eval_expr(left, ctx, locals, budget)?) {
                     return Ok(Value::Bool(true));
                 }
-                Ok(Value::Bool(as_bool(&eval_expr(right, ctx, locals)?)))
+                Ok(Value::Bool(as_bool(&eval_expr(
+                    right, ctx, locals, budget,
+                )?)))
             }
             _ => {
-                let lv = eval_expr(left, ctx, locals)?;
-                let rv = eval_expr(right, ctx, locals)?;
+                let lv = eval_expr(left, ctx, locals, budget)?;
+                let rv = eval_expr(right, ctx, locals, budget)?;
                 eval_binary(*op, lv, rv)
             }
         },
@@ -1133,13 +1241,15 @@ fn eval_expr(
             then_expr,
             else_expr,
         } => {
-            if as_bool(&eval_expr(cond, ctx, locals)?) {
-                eval_expr(then_expr, ctx, locals)
+            if as_bool(&eval_expr(cond, ctx, locals, budget)?) {
+                eval_expr(then_expr, ctx, locals, budget)
             } else {
-                eval_expr(else_expr, ctx, locals)
+                eval_expr(else_expr, ctx, locals, budget)
             }
         }
-        Expr::Call { target, name, args } => eval_call(target.as_deref(), name, args, ctx, locals),
+        Expr::Call { target, name, args } => {
+            eval_call(target.as_deref(), name, args, ctx, locals, budget)
+        }
     }
 }
 
@@ -1180,8 +1290,12 @@ fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> Result<Value, DomainError>
             Ok(Value::Bool(res))
         }
         BinaryOp::Add => match (lv, rv) {
-            (Value::String(a), Value::String(b)) => Ok(Value::String(format!("{a}{b}"))),
+            (Value::String(a), Value::String(b)) => {
+                check_string_cap(a.len().saturating_add(b.len()))?;
+                Ok(Value::String(format!("{a}{b}")))
+            }
             (Value::Array(mut a), Value::Array(b)) => {
+                check_collection_cap(a.len().saturating_add(b.len()))?;
                 a.extend(b);
                 Ok(Value::Array(a))
             }
@@ -1216,7 +1330,10 @@ fn compare_values(a: &Value, b: &Value) -> Result<std::cmp::Ordering, DomainErro
 
 fn add_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Result<Value, DomainError> {
     if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        return Ok(Value::Number((x.saturating_add(y)).into()));
+        let sum = x
+            .checked_add(y)
+            .ok_or_else(|| DomainError::Validation("CEL integer addition overflow".into()))?;
+        return Ok(Value::Number(sum.into()));
     }
     let xf = a.as_f64().unwrap_or(0.0);
     let yf = b.as_f64().unwrap_or(0.0);
@@ -1232,19 +1349,26 @@ fn arith_numbers(
 ) -> Result<Value, DomainError> {
     if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
         let res = match op {
-            BinaryOp::Sub => x.saturating_sub(y),
-            BinaryOp::Mul => x.saturating_mul(y),
+            BinaryOp::Sub => x.checked_sub(y).ok_or_else(|| {
+                DomainError::Validation("CEL integer subtraction overflow".into())
+            })?,
+            BinaryOp::Mul => x.checked_mul(y).ok_or_else(|| {
+                DomainError::Validation("CEL integer multiplication overflow".into())
+            })?,
             BinaryOp::Div => {
                 if y == 0 {
-                    return Err(DomainError::Internal("CEL division by zero".into()));
+                    return Err(DomainError::Validation("CEL division by zero".into()));
                 }
-                x / y
+                x.checked_div(y).ok_or_else(|| {
+                    DomainError::Validation("CEL integer division overflow".into())
+                })?
             }
             BinaryOp::Mod => {
                 if y == 0 {
-                    return Err(DomainError::Internal("CEL modulo by zero".into()));
+                    return Err(DomainError::Validation("CEL modulo by zero".into()));
                 }
-                x % y
+                x.checked_rem(y)
+                    .ok_or_else(|| DomainError::Validation("CEL integer modulo overflow".into()))?
             }
             _ => 0,
         };
@@ -1257,7 +1381,7 @@ fn arith_numbers(
         BinaryOp::Mul => xf * yf,
         BinaryOp::Div => {
             if yf == 0.0 {
-                return Err(DomainError::Internal("CEL division by zero".into()));
+                return Err(DomainError::Validation("CEL division by zero".into()));
             }
             xf / yf
         }
@@ -1274,30 +1398,34 @@ fn eval_call(
     args: &[Expr],
     ctx: &AuthContext,
     locals: &HashMap<String, Value>,
+    budget: &mut EvalBudget,
 ) -> Result<Value, DomainError> {
     match (target, name) {
         (None, "size") => {
-            let v = eval_expr(&args[0], ctx, locals)?;
-            Ok(Value::Number((value_len(&v) as i64).into()))
+            let v = eval_expr(&args[0], ctx, locals, budget)?;
+            let len = i64::try_from(value_len(&v)).unwrap_or(i64::MAX);
+            Ok(Value::Number(len.into()))
         }
         (None, "string") => {
-            let v = eval_expr(&args[0], ctx, locals)?;
+            let v = eval_expr(&args[0], ctx, locals, budget)?;
             let s = match v {
                 Value::String(s) => s,
                 Value::Null => "null".into(),
                 other => other.to_string(),
             };
+            check_string_cap(s.len())?;
             Ok(Value::String(s))
         }
         (Some(tgt), "size") => {
-            let v = eval_expr(tgt, ctx, locals)?;
-            Ok(Value::Number((value_len(&v) as i64).into()))
+            let v = eval_expr(tgt, ctx, locals, budget)?;
+            let len = i64::try_from(value_len(&v)).unwrap_or(i64::MAX);
+            Ok(Value::Number(len.into()))
         }
         (Some(tgt), "startsWith" | "endsWith" | "contains") => {
-            let Value::String(s) = eval_expr(tgt, ctx, locals)? else {
+            let Value::String(s) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(Value::Bool(false));
             };
-            let Value::String(pat) = eval_expr(&args[0], ctx, locals)? else {
+            let Value::String(pat) = eval_expr(&args[0], ctx, locals, budget)? else {
                 return Ok(Value::Bool(false));
             };
             let matched = match name {
@@ -1308,7 +1436,7 @@ fn eval_call(
             Ok(Value::Bool(matched))
         }
         (Some(tgt), "toLowerCase" | "toUpperCase" | "trim") => {
-            let Value::String(s) = eval_expr(tgt, ctx, locals)? else {
+            let Value::String(s) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(Value::Null);
             };
             let out = match name {
@@ -1316,20 +1444,21 @@ fn eval_call(
                 "toUpperCase" => s.to_uppercase(),
                 _ => s.trim().to_owned(),
             };
+            check_string_cap(out.len())?;
             Ok(Value::String(out))
         }
         (Some(tgt), "substring") => {
-            let Value::String(s) = eval_expr(tgt, ctx, locals)? else {
+            let Value::String(s) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(Value::Null);
             };
-            let start = eval_expr(&args[0], ctx, locals)?
+            let start = eval_expr(&args[0], ctx, locals, budget)?
                 .as_u64()
                 .and_then(|u| usize::try_from(u).ok())
                 .unwrap_or(0);
             let chars: Vec<char> = s.chars().collect();
             let start = start.min(chars.len());
             let end = if args.len() == 2 {
-                eval_expr(&args[1], ctx, locals)?
+                eval_expr(&args[1], ctx, locals, budget)?
                     .as_u64()
                     .and_then(|u| usize::try_from(u).ok())
                     .unwrap_or(chars.len())
@@ -1337,51 +1466,69 @@ fn eval_call(
             } else {
                 chars.len()
             };
-            Ok(Value::String(chars[start..end].iter().collect()))
+            let out: String = chars[start..end].iter().collect();
+            check_string_cap(out.len())?;
+            Ok(Value::String(out))
         }
         (Some(tgt), "replace") => {
-            let Value::String(s) = eval_expr(tgt, ctx, locals)? else {
+            let Value::String(s) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(Value::Null);
             };
-            let Value::String(old) = eval_expr(&args[0], ctx, locals)? else {
+            let Value::String(old) = eval_expr(&args[0], ctx, locals, budget)? else {
                 return Ok(Value::String(s));
             };
-            let Value::String(new) = eval_expr(&args[1], ctx, locals)? else {
+            let Value::String(new) = eval_expr(&args[1], ctx, locals, budget)? else {
                 return Ok(Value::String(s));
             };
-            Ok(Value::String(s.replace(&old, &new)))
+            let projected_len = if old.is_empty() {
+                let insertions = s.chars().count().saturating_add(1);
+                s.len().saturating_add(insertions.saturating_mul(new.len()))
+            } else {
+                let matches = s.matches(&old).count();
+                s.len()
+                    .saturating_sub(matches.saturating_mul(old.len()))
+                    .saturating_add(matches.saturating_mul(new.len()))
+            };
+            check_string_cap(projected_len)?;
+            let out = s.replace(&old, &new);
+            check_string_cap(out.len())?;
+            Ok(Value::String(out))
         }
         (Some(tgt), "split") => {
-            let Value::String(s) = eval_expr(tgt, ctx, locals)? else {
+            let Value::String(s) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(Value::Array(Vec::new()));
             };
-            let Value::String(sep) = eval_expr(&args[0], ctx, locals)? else {
+            let Value::String(sep) = eval_expr(&args[0], ctx, locals, budget)? else {
                 return Ok(Value::Array(vec![Value::String(s)]));
             };
-            Ok(Value::Array(
-                s.split(&sep)
-                    .map(|part| Value::String(part.to_owned()))
-                    .collect(),
-            ))
+            let mut out = Vec::new();
+            for part in s.split(&sep) {
+                check_collection_cap(out.len().saturating_add(1))?;
+                check_string_cap(part.len())?;
+                out.push(Value::String(part.to_owned()));
+            }
+            Ok(Value::Array(out))
         }
         (Some(tgt), "filter" | "map" | "all" | "exists") => {
             let Expr::Ident(var_name) = &args[0] else {
                 return Err(DomainError::Internal("CEL macro missing variable".into()));
             };
-            let Value::Array(items) = eval_expr(tgt, ctx, locals)? else {
+            let Value::Array(items) = eval_expr(tgt, ctx, locals, budget)? else {
                 return Ok(match name {
                     "all" => Value::Bool(true),
                     "exists" => Value::Bool(false),
                     _ => Value::Array(Vec::new()),
                 });
             };
+            check_collection_cap(items.len())?;
             let mut next_locals = locals.clone();
             match name {
                 "filter" => {
                     let mut out = Vec::new();
                     for item in items {
+                        budget.step()?;
                         next_locals.insert(var_name.clone(), item.clone());
-                        if as_bool(&eval_expr(&args[1], ctx, &next_locals)?) {
+                        if as_bool(&eval_expr(&args[1], ctx, &next_locals, budget)?) {
                             out.push(item);
                         }
                     }
@@ -1390,15 +1537,17 @@ fn eval_call(
                 "map" => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
+                        budget.step()?;
                         next_locals.insert(var_name.clone(), item);
-                        out.push(eval_expr(&args[1], ctx, &next_locals)?);
+                        out.push(eval_expr(&args[1], ctx, &next_locals, budget)?);
                     }
                     Ok(Value::Array(out))
                 }
                 "all" => {
                     for item in items {
+                        budget.step()?;
                         next_locals.insert(var_name.clone(), item);
-                        if !as_bool(&eval_expr(&args[1], ctx, &next_locals)?) {
+                        if !as_bool(&eval_expr(&args[1], ctx, &next_locals, budget)?) {
                             return Ok(Value::Bool(false));
                         }
                     }
@@ -1406,8 +1555,9 @@ fn eval_call(
                 }
                 "exists" => {
                     for item in items {
+                        budget.step()?;
                         next_locals.insert(var_name.clone(), item);
-                        if as_bool(&eval_expr(&args[1], ctx, &next_locals)?) {
+                        if as_bool(&eval_expr(&args[1], ctx, &next_locals, budget)?) {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -1535,5 +1685,65 @@ mod tests {
             eval_cel(&compiled, &ctx).unwrap(),
             serde_json::json!("engineering")
         );
+    }
+
+    #[test]
+    fn cel_checked_arithmetic_rejects_i64_min_div_mod_neg_without_panic() {
+        let mut ctx = sample_ctx();
+        if let Some(u) = ctx.user.as_mut() {
+            u.attributes
+                .insert("min_int".into(), serde_json::json!(i64::MIN));
+        }
+
+        // Literal construction of i64::MIN via (-9223372036854775807 - 1) and via ctx attribute.
+        for expr in [
+            "(-9223372036854775807 - 1) / -1",
+            "(-9223372036854775807 - 1) % -1",
+            "-(-9223372036854775807 - 1)",
+            "user.attributes.min_int / -1",
+            "user.attributes.min_int % -1",
+            "-user.attributes.min_int",
+            "9223372036854775807 + 1",
+            "(-9223372036854775807 - 1) - 1",
+            "9223372036854775807 * 2",
+        ] {
+            let compiled = compile_cel(expr, ClaimType::Json).unwrap();
+            let err = eval_cel(&compiled, &ctx).unwrap_err();
+            assert!(
+                matches!(err, DomainError::Validation(_)),
+                "expected Validation error for '{expr}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cel_rejects_deep_nesting_and_enforces_budgets() {
+        let mut ctx = sample_ctx();
+
+        // >32 nested parens must fail cleanly at parse time.
+        let deep_parens = format!("{}true{}", "(".repeat(33), ")".repeat(33));
+        let err = compile_cel(&deep_parens, ClaimType::Bool).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // >32 nested lists must fail cleanly at parse time.
+        let deep_lists = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+        let err = compile_cel(&deep_lists, ClaimType::Json).unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // String output amplification cap (> 65_536 bytes).
+        if let Some(u) = ctx.user.as_mut() {
+            u.attributes
+                .insert("big".into(), serde_json::json!("a".repeat(1_000)));
+        }
+        let expand_expr = format!("user.attributes.big.replace('a', '{}')", "b".repeat(100));
+        let compiled = compile_cel(&expand_expr, ClaimType::String).unwrap();
+        assert!(eval_cel(&compiled, &ctx).is_err());
+
+        // Step budget enforcement via large nested filter/all expression.
+        ctx.groups = (0..600).map(|i| format!("g-{i}")).collect();
+        let step_heavy =
+            compile_cel("groups.all(x, groups.exists(y, x == y))", ClaimType::Bool).unwrap();
+        let budget_err = eval_cel(&step_heavy, &ctx).unwrap_err();
+        assert!(budget_err.to_string().contains("step budget"));
     }
 }

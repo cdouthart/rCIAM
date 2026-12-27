@@ -12,6 +12,10 @@ use rciam_domain::models::mfa::{
 use rciam_domain::ports::repositories::{MfaRepository, PasskeyRepository};
 use rciam_domain::values::ids::{TenantId, UserId};
 
+use crate::secret_cipher::SecretCipher;
+
+const AAD_TOTP_SECRET: &[u8] = b"user_totp.secret_base32";
+
 #[derive(Debug, FromRow)]
 struct TotpRow {
     id: Uuid,
@@ -19,20 +23,21 @@ struct TotpRow {
     user_id: Uuid,
     secret_base32: String,
     verified: bool,
+    last_used_step: Option<i64>,
     created_at: DateTime<Utc>,
 }
 
-impl From<TotpRow> for TotpEnrollment {
-    fn from(r: TotpRow) -> Self {
-        Self {
-            id: r.id,
-            tenant_id: TenantId::from_uuid(r.tenant_id),
-            user_id: UserId::from_uuid(r.user_id),
-            secret_base32: SecretString::from(r.secret_base32),
-            verified: r.verified,
-            created_at: r.created_at,
-        }
-    }
+fn decode_totp_row(r: TotpRow, cipher: &SecretCipher) -> Result<TotpEnrollment, DomainError> {
+    let secret_base32 = cipher.decrypt(AAD_TOTP_SECRET, &r.secret_base32)?;
+    Ok(TotpEnrollment {
+        id: r.id,
+        tenant_id: TenantId::from_uuid(r.tenant_id),
+        user_id: UserId::from_uuid(r.user_id),
+        secret_base32: SecretString::from(secret_base32),
+        verified: r.verified,
+        last_used_step: r.last_used_step,
+        created_at: r.created_at,
+    })
 }
 
 #[derive(Debug, FromRow)]
@@ -140,12 +145,22 @@ impl From<CeremonyRow> for WebAuthnCeremonyState {
 #[derive(Clone)]
 pub struct PostgresMfaRepository {
     pool: PgPool,
+    cipher: SecretCipher,
 }
 
 impl PostgresMfaRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            cipher: SecretCipher::noop(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 }
 
@@ -156,18 +171,24 @@ fn db_err(e: sqlx::Error) -> DomainError {
 #[async_trait]
 impl MfaRepository for PostgresMfaRepository {
     async fn save_totp(&self, enrollment: &TotpEnrollment) -> Result<(), DomainError> {
+        let secret_base32 = self
+            .cipher
+            .encrypt(AAD_TOTP_SECRET, enrollment.secret_base32.expose_secret())?;
+
         sqlx::query(
-            "INSERT INTO user_totp (id, tenant_id, user_id, secret_base32, verified, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+            "INSERT INTO user_totp (id, tenant_id, user_id, secret_base32, verified, last_used_step, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (tenant_id, user_id) DO UPDATE SET \
                id = EXCLUDED.id, secret_base32 = EXCLUDED.secret_base32, \
-               verified = EXCLUDED.verified, created_at = EXCLUDED.created_at",
+               verified = EXCLUDED.verified, last_used_step = EXCLUDED.last_used_step, \
+               created_at = EXCLUDED.created_at",
         )
         .bind(enrollment.id)
         .bind(enrollment.tenant_id.as_uuid())
         .bind(enrollment.user_id.as_uuid())
-        .bind(enrollment.secret_base32.expose_secret())
+        .bind(secret_base32)
         .bind(enrollment.verified)
+        .bind(enrollment.last_used_step)
         .bind(enrollment.created_at)
         .execute(&self.pool)
         .await
@@ -181,7 +202,7 @@ impl MfaRepository for PostgresMfaRepository {
         user_id: UserId,
     ) -> Result<Option<TotpEnrollment>, DomainError> {
         let row: Option<TotpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, secret_base32, verified, created_at \
+            "SELECT id, tenant_id, user_id, secret_base32, verified, last_used_step, created_at \
              FROM user_totp WHERE tenant_id = $1 AND user_id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -189,7 +210,7 @@ impl MfaRepository for PostgresMfaRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(row.map(TotpEnrollment::from))
+        row.map(|r| decode_totp_row(r, &self.cipher)).transpose()
     }
 
     async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
@@ -199,6 +220,41 @@ impl MfaRepository for PostgresMfaRepository {
             .await
             .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn get_totp_last_used_step(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<i64>, DomainError> {
+        let row: Option<(Option<i64>,)> = sqlx::query_as(
+            "SELECT last_used_step FROM user_totp WHERE tenant_id = $1 AND user_id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|(step,)| step))
+    }
+
+    async fn record_totp_step(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        step: i64,
+    ) -> Result<bool, DomainError> {
+        let res = sqlx::query(
+            "UPDATE user_totp SET last_used_step = $3, verified = TRUE \
+             WHERE tenant_id = $1 AND user_id = $2 AND (last_used_step IS NULL OR last_used_step < $3)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(step)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn save_email_otp(&self, challenge: &EmailOtpChallenge) -> Result<(), DomainError> {
@@ -329,6 +385,27 @@ impl PasskeyRepository for PostgresMfaRepository {
         .await
         .map_err(db_err)?;
         Ok(row.map(|(u,)| UserId::from_uuid(u)))
+    }
+
+    async fn update_passkey_credential(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        credential_id: &str,
+        passkey_json: serde_json::Value,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE user_passkeys SET passkey_json = $4 \
+             WHERE tenant_id = $1 AND user_id = $2 AND credential_id = $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(credential_id)
+        .bind(passkey_json)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn save_ceremony(&self, state: &WebAuthnCeremonyState) -> Result<(), DomainError> {

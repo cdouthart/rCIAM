@@ -291,4 +291,22 @@ impl SessionRepository for PostgresSessionRepository {
 
         Ok(())
     }
+
+    async fn revoke_all_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = NOW() \
+             WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
 }

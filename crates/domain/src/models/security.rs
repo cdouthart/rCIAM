@@ -3,6 +3,40 @@ use std::collections::BTreeSet;
 use crate::error::{DomainError, OAuthErrorCode};
 use crate::models::tenant::Tenant;
 
+/// Administrative scope granting cross-tenant global management access.
+pub const GLOBAL_ADMIN_SCOPE: &str = "rciam:admin:global";
+
+/// OAuth 2.0 / OIDC / rCIAM security-critical JWT claims that may never be
+/// overridden by JS/REST hooks or token contracts.
+pub const RESERVED_JWT_CLAIMS: &[&str] = &[
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "azp",
+    "cnf",
+    "act",
+    "scope",
+    "scp",
+    "client_id",
+    "tenant_id",
+    "tenant_slug",
+    "sid",
+    "nonce",
+    "amr",
+    "acr",
+    "auth_time",
+];
+
+/// Returns `true` if `claim` is a reserved OAuth/OIDC/rCIAM JWT claim.
+#[must_use]
+pub fn is_reserved_jwt_claim(claim: &str) -> bool {
+    RESERVED_JWT_CLAIMS.contains(&claim)
+}
+
 /// Controls whether an access token must be bound to the endpoint's resolved tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TenantIsolation {

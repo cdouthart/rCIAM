@@ -23,6 +23,24 @@ pub trait TotpProvider: Send + Sync {
         secret_base32: &SecretString,
         code: &str,
     ) -> Result<bool, DomainError>;
+
+    /// Verifies a TOTP code and returns the matched 30-second RFC 6238 step when valid
+    /// and strictly newer than `last_used_step` (preventing same-step replay).
+    async fn verify_code_at_step(
+        &self,
+        secret_base32: &SecretString,
+        code: &str,
+        last_used_step: Option<i64>,
+    ) -> Result<Option<i64>, DomainError> {
+        if !self.verify_code(secret_base32, code).await? {
+            return Ok(None);
+        }
+        let step = Utc::now().timestamp() / 30;
+        if last_used_step.is_some_and(|prev| step <= prev) {
+            return Ok(None);
+        }
+        Ok(Some(step))
+    }
 }
 
 /// Outbound port for sending transactional emails (e.g., Email OTP, email verification).
@@ -121,4 +139,19 @@ pub trait PasskeyProvider: Send + Sync {
         response: serde_json::Value,
         state: serde_json::Value,
     ) -> Result<(), DomainError>;
+
+    /// Completes WebAuthn passkey authentication and returns `Some((credential_id, updated_passkey_json))`
+    /// when the matched credential's `signCount` or backup flags should be persisted.
+    async fn finish_authentication_with_update(
+        &self,
+        rp_id: &str,
+        rp_origin: &str,
+        response: serde_json::Value,
+        state: serde_json::Value,
+        _passkeys: Vec<serde_json::Value>,
+    ) -> Result<Option<(String, serde_json::Value)>, DomainError> {
+        self.finish_authentication(rp_id, rp_origin, response, state)
+            .await?;
+        Ok(None)
+    }
 }

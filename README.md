@@ -17,7 +17,7 @@ rCIAM is an open-source, multi-tenant Customer Identity and Access Management pl
 - **Identity**
   - Tenant-scoped users, groups, sessions, registration, password reset, TOTP, email OTP, and WebAuthn passkeys
   - Configurable server-side authentication flows
-  - OIDC and SAML 2.0 federation with just-in-time provisioning and attribute mapping
+  - OIDC and SAML 2.0 federation with transient federated sessions, attribute mapping, and live `upstream_claims` propagation
 - **Multi-tenancy**
   - Separate issuer URLs, clients, users, keys, sessions, and OAuth configuration per tenant
   - Path-based routing and host-based tenant resolution
@@ -146,7 +146,7 @@ curl -X POST http://127.0.0.1:8080/t/admin/oauth/token \
 Official builds produce Linux binaries and multi-arch Linux container images:
 
 - **Native release archives (Linux only):** `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (`.tar.gz` containing `rciam-server`, `rciam-bff`, and `rciam-mcp`, plus default config and migrations)
-- **Container images (`linux/amd64`, `linux/arm64`):** `rciam-server`, `rciam-bff`, `rciam-mcp`, and `rciam-ui`
+- **Container images (`linux/amd64`, `linux/arm64`):** `rciam-server`, `rciam-bff` (bundles `ui/`), and `rciam-mcp`
 - **macOS, Windows, and other non-Linux platforms:** Run rCIAM using the container images with Docker or Podman. All container `Makefile` targets honor `DOCKER=podman` (for example, `make compose-up DOCKER=podman` or `make docker-build DOCKER=podman`).
 
 ## Architecture
@@ -176,13 +176,15 @@ Workspace members:
 
 | Path | Responsibility |
 | --- | --- |
+| `crates/jwt` | Shared pure-RustCrypto JWS/JWK/JWE primitives (classical + PQC) decoupled from server/domain crates |
 | `crates/domain` | Domain entities, value types, errors, and port traits |
 | `crates/application` | Application use cases and protocol orchestration |
 | `crates/adapters-inbound` | HTTP routes, middleware, handlers, and API contracts |
 | `crates/adapters-outbound` | PostgreSQL, cryptography, federation, scripting, and audit transports |
 | `apps/server` | Server executable, configuration, wiring, migrations, and workers |
-| `apps/bff` | OIDC Backend-for-Frontend for the management SPA |
-| `ui` | Browser-based management console assets |
+| `apps/bff` | OIDC Backend-for-Frontend that serves the bundled management SPA (`ui/`) |
+| `apps/mcp` | Standalone Model Context Protocol (MCP) server over the core REST API |
+| `ui` | Browser-based management console assets (modular ES modules bundled into `rciam-bff`) |
 | `tests/functional` | Docker-based functional test suites |
 | `tests/conformance` | OpenID Foundation conformance test setup |
 
@@ -210,7 +212,7 @@ tests/functional/run.sh
 tests/conformance/run.sh
 ```
 
-The standalone UI image runs as a non-root user and listens on container port `8080`; map your desired host port to `8080`.
+The management console image (`rciam-bff`) bundles `ui/`, runs as a non-root user, and listens on container port `3000`; map your desired host port to `3000`.
 
 The RustSec workflow temporarily excludes the unmaintained `chrono` and `unsafe-libyaml` advisories pending dependency migration. It also excludes advisories for RSA 0.9 and SQLite in unused SQLx backends; a dependency-graph check fails if either becomes active. Local `cargo audit` reports these advisories without exceptions.
 
@@ -224,6 +226,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Architecture and security notes](docs/security.md)
 - [Agentic authorization flows](docs/agentic-flows.md)
 - [Audit event design](docs/audit-events.md)
+- [MCP server guide](docs/mcp.md)
 - [GitHub Discussions](https://github.com/cdouthart/rCIAM/discussions)
 - [GitHub Issues](https://github.com/cdouthart/rCIAM/issues)
 

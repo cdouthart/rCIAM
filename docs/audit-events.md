@@ -126,7 +126,7 @@ Every `AuditEvent` serialized to the transport (under the Valkey Stream field `p
 - **MFA:** `Mfa.Enrolled`, `Mfa.ChallengeSent`, `Mfa.ChallengeSuccess`, `Mfa.ChallengeFailure`
 - **Session:** `Session.Created`, `Session.Extended`, `Session.Revoked`
 - **Token & OAuth:** `AuthorizationCode.Issued`, `Par.Created`, `DeviceCode.Issued`, `DeviceCode.Authorized`, `AccessToken.Issued`, `AccessToken.Refresh`, `IdToken.Issued`, `Token.Revoked`, `Token.Introspected`, `Token.ReplayDetected`
-- **Client:** `ClientAuth.Success`, `ClientAuth.Failure`, `Client.Created`, `Client.Updated`
+- **Client:** `ClientAuth.Success`, `ClientAuth.Failure`, `Client.Created`, `Client.Updated`, `Client.SecretRotationWarningSent`, `Client.SecretRotated`
 - **Federation:** `Federation.Initiated`, `Federation.Success`, `Federation.Failure`, `Federation.LogoutReceived`
 - **Admin & Security:** `Tenant.Created`, `Tenant.Updated`, `Key.Generated`, `Key.Rotated`, `Key.Deactivated`, `Idp.Created`, `Idp.Updated`, `AuthFlowConfig.Created`, `AuthFlowConfig.Updated`, `AuthFlowConfig.Deleted`, `TokenContract.Upserted`, `TokenContract.Deleted`, `Hooks.Updated`, `GlobalScope.Upserted`, `GlobalScope.Deleted`, `GlobalSettings.Updated`, `Config.Imported`, `Hook.Rejected`, `RateLimit.Exceeded`
 
@@ -159,8 +159,8 @@ pub trait AuditTransportConsumer: Send + Sync {
 
 ## Example Consumers
 
-See [`examples/audit-consumers/`](../../examples/audit-consumers/) for ready-to-adapt external SIEM consumer examples:
+See [`examples/audit-consumers/`](../examples/audit-consumers/) for ready-to-adapt external SIEM consumer examples:
 
-- **Rust (`ValkeyStreamsTransport` + `AuditEventHandler`):** [`examples/audit-consumers/rust_siem_consumer.rs`](../../examples/audit-consumers/rust_siem_consumer.rs)
-- **Python (`redis-py` / `valkey-py` consumer group -> SIEM webhook):** [`examples/audit-consumers/python_siem_consumer.py`](../../examples/audit-consumers/python_siem_consumer.py)
+- **Rust (`ValkeyStreamsTransport` + `AuditEventHandler`):** [`examples/audit-consumers/rust_siem_consumer.rs`](../examples/audit-consumers/rust_siem_consumer.rs)
+- **Python (`redis-py` / `valkey-py` consumer group -> SIEM webhook):** [`examples/audit-consumers/python_siem_consumer.py`](../examples/audit-consumers/python_siem_consumer.py)
 

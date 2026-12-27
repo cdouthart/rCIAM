@@ -24,7 +24,6 @@ IMAGE_TAG          ?= local
 SERVER_IMAGE       ?= rciam-server:$(IMAGE_TAG)
 BFF_IMAGE          ?= rciam-bff:$(IMAGE_TAG)
 MCP_IMAGE          ?= rciam-mcp:$(IMAGE_TAG)
-UI_IMAGE           ?= rciam-ui:$(IMAGE_TAG)
 DOCKER_PLATFORMS   ?= linux/amd64,linux/arm64
 
 # Live integration test defaults (override as needed)
@@ -74,7 +73,7 @@ endif
 	install-targets build-target build-all \
 	build-linux-amd64 build-linux-arm64 \
 	dist dist-target checksums \
-	docker-build docker-build-server docker-build-bff docker-build-mcp docker-build-ui docker-build-multiarch \
+	docker-build docker-build-server docker-build-bff docker-build-mcp docker-build-multiarch \
 	compose-up compose-down compose-down-v compose-logs \
 	clean
 
@@ -246,17 +245,13 @@ docker-build-bff: ## Build rciam-bff container image
 docker-build-mcp: ## Build rciam-mcp container image
 	$(DOCKER) build -f docker/mcp.Dockerfile -t $(MCP_IMAGE) .
 
-docker-build-ui: ## Build rciam-ui container image
-	$(DOCKER) build -f docker/ui.Dockerfile -t $(UI_IMAGE) .
-
-docker-build: docker-build-server docker-build-bff docker-build-mcp docker-build-ui ## Build all local container images
+docker-build: docker-build-server docker-build-bff docker-build-mcp ## Build all local container images
 
 docker-build-multiarch: ## Export multi-arch OCI archives to DIST_DIR (requires an OCI-capable buildx builder)
 	@mkdir -p "$(DIST_DIR)"
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f Dockerfile -t $(SERVER_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-server.oci.tar" .
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/bff.Dockerfile -t $(BFF_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-bff.oci.tar" .
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/mcp.Dockerfile -t $(MCP_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-mcp.oci.tar" .
-	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/ui.Dockerfile -t $(UI_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-ui.oci.tar" .
 
 compose-up: ## Start the full local stack with Docker/Podman Compose
 	$(DOCKER) compose up --build

@@ -284,6 +284,7 @@
   };
 
   Object.assign(root, api);
+  root.rciamDuration = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }

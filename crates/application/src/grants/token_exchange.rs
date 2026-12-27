@@ -7,6 +7,8 @@ use uuid::Uuid;
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::ClientAuthMethod;
 use rciam_domain::ports::crypto::TokenSigner;
+use rciam_domain::ports::repositories::SessionRepository;
+use rciam_domain::values::ids::SessionId;
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
 use crate::contracts::TokenContractService;
@@ -26,6 +28,7 @@ pub struct TokenExchangeGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
+    sessions: Option<Arc<dyn SessionRepository>>,
 }
 
 impl TokenExchangeGrantHandler {
@@ -35,12 +38,19 @@ impl TokenExchangeGrantHandler {
             keys,
             signer,
             contracts: None,
+            sessions: None,
         }
     }
 
     #[must_use]
     pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
         self.contracts = Some(contracts);
+        self
+    }
+
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
+        self.sessions = Some(sessions);
         self
     }
 }
@@ -115,6 +125,30 @@ impl GrantHandler for TokenExchangeGrantHandler {
                 code: OAuthErrorCode::InvalidGrant,
                 description: "subject_token missing sub claim".into(),
             })?;
+
+        if let Some(sid_val) = subject_claims.get("sid") {
+            let sid_str = sid_val.as_str().ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "subject_token sid claim must be a string".into(),
+            })?;
+            let sid_uuid = Uuid::parse_str(sid_str).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "subject_token sid claim is not a valid UUID".into(),
+            })?;
+            if let Some(sessions) = &self.sessions {
+                let sid = SessionId::from_uuid(sid_uuid);
+                let active = sessions
+                    .find_active(ctx.tenant.id, sid)
+                    .await?
+                    .filter(|s| s.is_active_at(Utc::now(), &ctx.tenant.settings.session_policy));
+                if active.is_none() {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidGrant,
+                        description: "subject_token session is expired or revoked".into(),
+                    });
+                }
+            }
+        }
 
         let obo = &ctx.client.obo_policy;
         if !obo.allowed_subject_clients.is_empty() {
@@ -221,7 +255,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
         )?;
 
         let effective_scopes = match ctx.requested_scopes {
-            Some(req) => {
+            Some(req) if req.iter().next().is_some() => {
                 for s in req.iter() {
                     if policy.blocked_scopes.iter().any(|b| b == s.as_str()) {
                         return Err(DomainError::OAuth {
@@ -246,13 +280,12 @@ impl GrantHandler for TokenExchangeGrantHandler {
                 }
                 req
             }
-            None => ScopeSet::from_scopes(
+            _ => ScopeSet::from_scopes(
                 subject_scopes
                     .iter()
                     .filter(|s| {
                         !policy.blocked_scopes.iter().any(|b| b == s.as_str())
-                            && (!policy.require_scope_downscoping
-                                || ctx.client.allowed_scopes.contains(s))
+                            && ctx.client.allowed_scopes.contains(s)
                     })
                     .cloned(),
             ),
@@ -261,12 +294,10 @@ impl GrantHandler for TokenExchangeGrantHandler {
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now = Utc::now().timestamp();
-        let configured_ttl = ctx
-            .tenant
-            .settings
-            .access_token_ttl_secs
-            .min(policy.max_ttl_secs)
-            .max(1);
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
+        let configured_ttl = access_ttl.min(policy.max_ttl_secs).max(1);
         let mut exp = now.saturating_add(i64::try_from(configured_ttl).unwrap_or(300));
         if let Some(subj_exp) = subject_claims
             .get("exp")
@@ -315,6 +346,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::TokenExchange,
             &scope_list,
             None,
@@ -354,4 +386,684 @@ fn count_act_depth(act: &serde_json::Value) -> usize {
         cur = node.get("act");
     }
     depth
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use chrono::{DateTime, Duration};
+    use rciam_domain::models::client::{Client, ClientKind, ClientOboPolicy};
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, KeyStatus, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::resource::ClientResourcePolicy;
+    use rciam_domain::models::session::Session;
+    use rciam_domain::models::tenant::{Tenant, TenantSettings};
+    use rciam_domain::models::token::DpopProofClaims;
+    use rciam_domain::ports::repositories::KeyRepository;
+    use rciam_domain::values::ids::{ClientId, KeyId, TenantId, UserId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+    use super::*;
+
+    struct TestKeys(SigningKey);
+    #[async_trait]
+    impl KeyRepository for TestKeys {
+        async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+            Ok(Some(self.0.clone()))
+        }
+        async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: KeyStatus,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_valid_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn list_active_encryption_keys(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<EncryptionKey>, DomainError> {
+            Ok(vec![])
+        }
+        async fn get_active_encryption_key(
+            &self,
+            _: TenantId,
+        ) -> Result<Option<EncryptionKey>, DomainError> {
+            Ok(None)
+        }
+        async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn deactivate_encryption_key(
+            &self,
+            _: TenantId,
+            _: &KeyId,
+            _: DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
+    }
+
+    struct TestSigner {
+        subject_claims: serde_json::Value,
+        signed_scope: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl TokenSigner for TestSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            claims: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            *self.signed_scope.lock().unwrap() = claims
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            Ok("exchanged-jwt".into())
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            Ok(self.subject_claims.clone())
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            unreachable!()
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            input.to_owned()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            String::new()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            false
+        }
+    }
+
+    struct StubSessions {
+        active: Option<Session>,
+    }
+
+    #[async_trait]
+    impl SessionRepository for StubSessions {
+        async fn create(&self, _: &Session) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            _: TenantId,
+            sid: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.active.clone().filter(|s| s.id == sid))
+        }
+        async fn find_by_id(
+            &self,
+            _: TenantId,
+            sid: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self.active.clone().filter(|s| s.id == sid))
+        }
+        async fn list_active_for_tenant(&self, _: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn find_active_by_upstream(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(vec![])
+        }
+        async fn touch_activity(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _: TenantId,
+            _: SessionId,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(None)
+        }
+        async fn revoke(&self, _: TenantId, _: SessionId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn token_exchange_filters_client_allowed_scopes_and_checks_subject_sid() {
+        let now = Utc::now();
+        let tenant_id = TenantId::new();
+        let mut settings = TenantSettings::default();
+        settings.token_exchange.enabled = true;
+        settings.token_exchange.require_scope_downscoping = false;
+        let tenant = Tenant {
+            id: tenant_id,
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut grants = BTreeSet::new();
+        grants.insert(GrantType::TokenExchange);
+        let client = Client {
+            id: ClientId::parse("obo-client").unwrap(),
+            tenant_id,
+            name: "OBO".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: grants,
+            allowed_scopes: ScopeSet::parse_space_delimited("openid profile").unwrap(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let key = SigningKey {
+            id: KeyId::parse("k1").unwrap(),
+            tenant_id,
+            algorithm: SigningAlgorithm::EdDSA,
+            status: KeyStatus::Active,
+            public_jwk: serde_json::json!({}),
+            private_pkcs8_pem: secrecy::SecretString::from("pem"),
+            created_at: now,
+            retires_at: None,
+        };
+
+        let active_sid = SessionId::new();
+        let revoked_sid = SessionId::new();
+        let active_session = Session {
+            id: active_sid,
+            tenant_id,
+            user_id: Some(UserId::new()),
+            amr: vec!["pwd".into()],
+            acr: None,
+            upstream_idp_slug: None,
+            upstream_sid: None,
+            upstream_subject: None,
+            upstream_id_token: None,
+            federated_identity: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now + Duration::hours(1),
+            revoked_at: None,
+        };
+
+        // 1. Even with require_scope_downscoping=false & requested_scopes=None, scopes outside client.allowed_scopes are filtered out
+        let signer = Arc::new(TestSigner {
+            subject_claims: serde_json::json!({
+                "sub": "u1",
+                "scope": "openid email extra:admin",
+                "sid": active_sid.as_uuid().to_string(),
+                "exp": (now + Duration::minutes(5)).timestamp(),
+            }),
+            signed_scope: Mutex::new(None),
+        });
+        let keys = KeyManagerService::new(Arc::new(TestKeys(key.clone())), signer.clone());
+        let handler = TokenExchangeGrantHandler::new(keys, signer.clone()).with_sessions(Arc::new(
+            StubSessions {
+                active: Some(active_session),
+            },
+        ));
+        let ctx = TokenRequestContext {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            requested_scopes: None,
+            code: None,
+            redirect_uri: None,
+            code_verifier: None,
+            refresh_token: None,
+            device_code: None,
+            subject_token: Some("subj-tok".into()),
+            subject_token_type: Some(ACCESS_TOKEN_TYPE.into()),
+            actor_token: None,
+            actor_token_type: None,
+            audience: None,
+            resources: vec![],
+            resource_ttl_secs: None,
+            resource_token_contract: None,
+            assertion: None,
+            dpop_jkt: None,
+        };
+        let resp = handler.handle(ctx.clone()).await.unwrap();
+        assert_eq!(resp.scope.as_deref(), Some("openid"));
+
+        // 2. Revoked / missing session `sid` in subject_token is rejected
+        let revoked_signer = Arc::new(TestSigner {
+            subject_claims: serde_json::json!({
+                "sub": "u1",
+                "scope": "openid",
+                "sid": revoked_sid.as_uuid().to_string(),
+                "exp": (now + Duration::minutes(5)).timestamp(),
+            }),
+            signed_scope: Mutex::new(None),
+        });
+        let keys2 = KeyManagerService::new(Arc::new(TestKeys(key)), revoked_signer.clone());
+        let handler2 = TokenExchangeGrantHandler::new(keys2, revoked_signer)
+            .with_sessions(Arc::new(StubSessions { active: None }));
+        let err = handler2.handle(ctx).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_exchange_honors_resource_ttl_capped_by_obo_max_ttl_and_resource_contract() {
+        use rciam_domain::models::token_contract::{
+            ClaimSource, ClaimType, ContractClaimRule, ContractRef, TokenContract, TokenTarget,
+        };
+        use rciam_domain::ports::repositories::TokenContractRepository;
+
+        struct StubContractRepo(Vec<TokenContract>);
+        #[async_trait]
+        impl TokenContractRepository for StubContractRepo {
+            async fn find_by_slug(
+                &self,
+                tid: Option<TenantId>,
+                slug: &str,
+            ) -> Result<Option<TokenContract>, DomainError> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|c| c.tenant_id == tid && c.slug == slug)
+                    .cloned())
+            }
+            async fn list_global(&self) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(vec![])
+            }
+            async fn list_for_tenant(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(self.0.clone())
+            }
+            async fn upsert(&self, c: &TokenContract) -> Result<TokenContract, DomainError> {
+                Ok(c.clone())
+            }
+            async fn delete(&self, _: Option<TenantId>, _: &str) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        struct CapturingExchangeSigner {
+            subject_claims: serde_json::Value,
+            last_claims: Mutex<Option<serde_json::Value>>,
+        }
+        #[async_trait]
+        impl TokenSigner for CapturingExchangeSigner {
+            async fn generate_signing_key(
+                &self,
+                _: TenantId,
+                _: KeyId,
+                _: SigningAlgorithm,
+            ) -> Result<SigningKey, DomainError> {
+                unreachable!()
+            }
+            async fn generate_encryption_key(
+                &self,
+                _: TenantId,
+                _: KeyId,
+                _: EncryptionAlgorithm,
+            ) -> Result<EncryptionKey, DomainError> {
+                unreachable!()
+            }
+            async fn sign_jwt(
+                &self,
+                _: &SigningKey,
+                claims: &serde_json::Value,
+            ) -> Result<String, DomainError> {
+                *self.last_claims.lock().unwrap() = Some(claims.clone());
+                Ok("exchanged-jwt".into())
+            }
+            async fn encrypt_jwe(
+                &self,
+                _: &serde_json::Value,
+                _: &[u8],
+                _: Option<&str>,
+            ) -> Result<String, DomainError> {
+                unreachable!()
+            }
+            async fn decrypt_jwe(
+                &self,
+                _: &[EncryptionKey],
+                _: &str,
+            ) -> Result<Vec<u8>, DomainError> {
+                unreachable!()
+            }
+            async fn verify_private_key_jwt(
+                &self,
+                _: &serde_json::Value,
+                _: &str,
+                _: &ClientId,
+                _: &[String],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn verify_bearer_jwt(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_jwt_assertion(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_exchange_subject_token(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                Ok(self.subject_claims.clone())
+            }
+            async fn verify_software_statement(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_dpop_proof(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: &[String],
+                _: u64,
+            ) -> Result<DpopProofClaims, DomainError> {
+                unreachable!()
+            }
+            fn sha256_hex(&self, input: &str) -> String {
+                input.to_owned()
+            }
+            fn sha256_base64url(&self, _: &str) -> String {
+                String::new()
+            }
+            fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+                false
+            }
+        }
+
+        let now = Utc::now();
+        let tenant_id = TenantId::new();
+        let mut settings = TenantSettings {
+            access_token_ttl_secs: 900,
+            ..Default::default()
+        };
+        settings.token_exchange.enabled = true;
+        settings.token_exchange.max_ttl_secs = 300;
+        let tenant = Tenant {
+            id: tenant_id,
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        };
+        let client = Client {
+            id: ClientId::parse("obo-client").unwrap(),
+            tenant_id,
+            name: "OBO".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::from([GrantType::TokenExchange]),
+            allowed_scopes: ScopeSet::parse_space_delimited("openid").unwrap(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: Some(ContractRef::tenant("client-c")),
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let key = SigningKey {
+            id: KeyId::parse("k1").unwrap(),
+            tenant_id,
+            algorithm: SigningAlgorithm::EdDSA,
+            status: KeyStatus::Active,
+            public_jwk: serde_json::json!({}),
+            private_pkcs8_pem: secrecy::SecretString::from("pem"),
+            created_at: now,
+            retires_at: None,
+        };
+        let contracts = TokenContractService::new(Arc::new(StubContractRepo(vec![
+            TokenContract {
+                id: Uuid::new_v4(),
+                tenant_id: Some(tenant_id),
+                slug: "client-c".into(),
+                display_name: "Client".into(),
+                extends: None,
+                claims: vec![ContractClaimRule {
+                    name: "tier".into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: true,
+                    required_scope: None,
+                    source: ClaimSource::Static(serde_json::json!("client-tier")),
+                }],
+                version: 1,
+                created_at: now,
+                updated_at: now,
+            },
+            TokenContract {
+                id: Uuid::new_v4(),
+                tenant_id: Some(tenant_id),
+                slug: "res-c".into(),
+                display_name: "Res".into(),
+                extends: None,
+                claims: vec![ContractClaimRule {
+                    name: "tier".into(),
+                    target: TokenTarget::AccessToken,
+                    claim_type: ClaimType::String,
+                    required: true,
+                    required_scope: None,
+                    source: ClaimSource::Static(serde_json::json!("resource-tier")),
+                }],
+                version: 1,
+                created_at: now,
+                updated_at: now,
+            },
+        ])));
+
+        let signer = Arc::new(CapturingExchangeSigner {
+            subject_claims: serde_json::json!({
+                "sub": "u1",
+                "scope": "openid",
+                "exp": (now + Duration::hours(1)).timestamp(),
+            }),
+            last_claims: Mutex::new(None),
+        });
+        let keys = KeyManagerService::new(Arc::new(TestKeys(key)), signer.clone());
+        let handler =
+            TokenExchangeGrantHandler::new(keys, signer.clone()).with_token_contracts(contracts);
+
+        // 1. Shorter resource_ttl_secs (120 < 300 max_ttl_secs) narrows TTL and resource contract wins
+        let mut ctx = TokenRequestContext {
+            tenant,
+            client,
+            requested_scopes: None,
+            code: None,
+            redirect_uri: None,
+            code_verifier: None,
+            refresh_token: None,
+            device_code: None,
+            subject_token: Some("subj-tok".into()),
+            subject_token_type: Some(ACCESS_TOKEN_TYPE.into()),
+            actor_token: None,
+            actor_token_type: None,
+            audience: None,
+            resources: vec!["https://api.example.com".into()],
+            resource_ttl_secs: Some(120),
+            resource_token_contract: Some(ContractRef::tenant("res-c")),
+            assertion: None,
+            dpop_jkt: None,
+        };
+        let resp_short = handler.handle(ctx.clone()).await.unwrap();
+        assert_eq!(resp_short.expires_in, 120);
+        let claims = signer.last_claims.lock().unwrap().clone().unwrap();
+        assert_eq!(claims["tier"], "resource-tier");
+
+        // 2. Larger resource_ttl_secs (600 > 300 max_ttl_secs) is still capped by OBO max_ttl_secs (300)
+        ctx.resource_ttl_secs = Some(600);
+        let resp_capped = handler.handle(ctx).await.unwrap();
+        assert_eq!(resp_capped.expires_in, 300);
+    }
 }

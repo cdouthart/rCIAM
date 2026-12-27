@@ -8,6 +8,7 @@ use rciam_domain::models::auth_context::{
     AuthContext, ExternalApiAuth, HookStage, RequestMetadata, ResolvedExternalApi,
     RestHookEndpoint, TenantHookContext, UserContext,
 };
+use rciam_domain::models::security::is_reserved_jwt_claim;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
@@ -67,6 +68,20 @@ impl HookPipeline {
         self.keys = Some(keys);
         self.signer = Some(signer);
         self
+    }
+
+    /// Clears all cached external-API `client_credentials` tokens across all tenants.
+    pub fn invalidate_all_client_credentials(&self) {
+        if let Ok(mut guard) = self.client_credentials_cache.write() {
+            guard.clear();
+        }
+    }
+
+    /// Clears cached external-API `client_credentials` tokens for a single tenant.
+    pub fn invalidate_tenant_client_credentials(&self, tenant_id: TenantId) {
+        if let Ok(mut guard) = self.client_credentials_cache.write() {
+            guard.retain(|(tid, _), _| *tid != tenant_id);
+        }
     }
 
     #[must_use]
@@ -287,29 +302,128 @@ impl HookPipeline {
         Ok(resolved)
     }
 
-    /// Merges custom claims produced by JS hooks into a JWT JSON object,
-    /// preserving core security claims (`iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `tenant_id`, `tenant_slug`).
+    /// Merges custom claims produced by JS/REST hooks or token contracts into a JWT JSON object,
+    /// preserving all reserved OAuth 2.0 / OIDC / rCIAM security claims (`RESERVED_JWT_CLAIMS`).
     pub fn merge_custom_claims(
         target: &mut serde_json::Value,
         custom: &serde_json::Map<String, serde_json::Value>,
     ) {
-        const RESERVED: &[&str] = &[
-            "iss",
-            "sub",
-            "aud",
-            "exp",
-            "iat",
-            "jti",
-            "tenant_id",
-            "tenant_slug",
-        ];
         let Some(obj) = target.as_object_mut() else {
             return;
         };
         for (k, v) in custom {
-            if !RESERVED.contains(&k.as_str()) {
+            if !is_reserved_jwt_claim(k.as_str()) {
                 obj.insert(k.clone(), v.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use rciam_domain::models::security::RESERVED_JWT_CLAIMS;
+
+    use super::*;
+
+    #[test]
+    fn merge_custom_claims_blocks_all_reserved_jwt_claims() {
+        let mut target = serde_json::json!({
+            "iss": "https://auth.example.com/t/acme",
+            "sub": "user-1",
+            "aud": "api",
+            "exp": 9999999999_i64,
+            "iat": 1700000000_i64,
+            "nbf": 1700000000_i64,
+            "jti": "orig-jti",
+            "azp": "orig-client",
+            "cnf": {"jkt": "orig-thumbprint"},
+            "act": {"sub": "orig-actor"},
+            "scope": "openid profile",
+            "scp": ["openid", "profile"],
+            "client_id": "orig-client",
+            "tenant_id": "orig-tenant-id",
+            "tenant_slug": "acme",
+            "sid": "orig-sid",
+            "nonce": "orig-nonce",
+            "amr": ["pwd"],
+            "acr": "urn:rciam:loa:1",
+            "auth_time": 1700000000_i64
+        });
+        let original = target.clone();
+
+        let mut custom = serde_json::Map::new();
+        for &reserved in RESERVED_JWT_CLAIMS {
+            custom.insert(
+                reserved.to_owned(),
+                serde_json::Value::String("rciam:admin:global".into()),
+            );
+        }
+        custom.insert(
+            "custom_org".into(),
+            serde_json::Value::String("engineering".into()),
+        );
+
+        HookPipeline::merge_custom_claims(&mut target, &custom);
+
+        for &reserved in RESERVED_JWT_CLAIMS {
+            assert_eq!(
+                target.get(reserved),
+                original.get(reserved),
+                "reserved claim '{reserved}' must not be overwritten by hooks"
+            );
+        }
+        assert_eq!(
+            target.get("custom_org"),
+            Some(&serde_json::Value::String("engineering".into()))
+        );
+    }
+
+    #[test]
+    fn invalidate_client_credentials_clears_expected_entries() {
+        struct NoopEngine;
+        #[async_trait::async_trait]
+        impl ScriptEngine for NoopEngine {
+            async fn run_hook(
+                &self,
+                _stage: HookStage,
+                _script: &str,
+                ctx: AuthContext,
+                _apis: &[ResolvedExternalApi],
+            ) -> Result<AuthContext, DomainError> {
+                Ok(ctx)
+            }
+        }
+
+        let pipeline = HookPipeline::new(Arc::new(NoopEngine));
+        let tenant_a = TenantId::new();
+        let tenant_b = TenantId::new();
+        let future_exp = Utc::now().timestamp() + 300;
+        {
+            let mut guard = pipeline.client_credentials_cache.write().unwrap();
+            guard.insert(
+                (tenant_a, "billing".to_owned()),
+                ("tok-a-1".to_owned(), future_exp),
+            );
+            guard.insert(
+                (tenant_a, "crm".to_owned()),
+                ("tok-a-2".to_owned(), future_exp),
+            );
+            guard.insert(
+                (tenant_b, "billing".to_owned()),
+                ("tok-b-1".to_owned(), future_exp),
+            );
+        }
+
+        pipeline.invalidate_tenant_client_credentials(tenant_a);
+        {
+            let guard = pipeline.client_credentials_cache.read().unwrap();
+            assert!(!guard.contains_key(&(tenant_a, "billing".to_owned())));
+            assert!(!guard.contains_key(&(tenant_a, "crm".to_owned())));
+            assert!(guard.contains_key(&(tenant_b, "billing".to_owned())));
+        }
+
+        pipeline.invalidate_all_client_credentials();
+        assert!(pipeline.client_credentials_cache.read().unwrap().is_empty());
     }
 }

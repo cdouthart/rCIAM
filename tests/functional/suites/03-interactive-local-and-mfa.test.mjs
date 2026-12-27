@@ -304,6 +304,7 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
 
   it("enrolls TOTP inline during local-mfa-required flow and verifies TOTP on subsequent login", async () => {
     let enrolledTotpSecret;
+    let enrollStep;
 
     // Step 1: Inline TOTP enrollment via acr_values=urn:rciam:loa:2
     const enrollSession = await newIsolatedContext(browser);
@@ -331,7 +332,8 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
       enrolledTotpSecret = (await page.textContent("#totp-secret")).trim();
       assert.ok(enrolledTotpSecret.length >= 16);
 
-      const totpCode = generateTotp(enrolledTotpSecret);
+      enrollStep = Math.floor(Date.now() / 1000 / 30);
+      const totpCode = generateTotp(enrolledTotpSecret, { timestampMs: enrollStep * 30_000 });
       await page.fill("#code", totpCode);
       await Promise.all([
         page.waitForURL(/^http:\/\/127\.0\.0\.1:18081\/callback/),
@@ -381,7 +383,12 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
       await page.waitForSelector("#method");
       assert.equal(await page.inputValue("#method"), "totp");
 
-      const totpCode = generateTotp(enrolledTotpSecret);
+      // Use the next TOTP step if still in the same 30s window so replay protection passes.
+      const loginStep = Math.floor(Date.now() / 1000 / 30);
+      const totpCode = generateTotp(enrolledTotpSecret, {
+        timestampMs: loginStep * 30_000,
+        offsetSteps: loginStep === enrollStep ? 1 : 0,
+      });
       await page.fill("#code", totpCode);
       await Promise.all([
         page.waitForURL(/^http:\/\/127\.0\.0\.1:18081\/callback/),

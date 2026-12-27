@@ -12,5 +12,8 @@ pub mod security;
 pub mod templates;
 
 pub use correlation::correlation_middleware;
-pub use router::{ApiDoc, build_router, openapi_json_pretty};
+pub use rate_limit::{TrustedClientIp, TrustedProxies, extract_trusted_client_ip};
+pub use router::{
+    ApiDoc, RouterOptions, build_router, build_router_with_options, openapi_json_pretty,
+};
 pub use templates::TemplateEngine;

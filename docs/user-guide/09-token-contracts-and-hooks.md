@@ -7,7 +7,7 @@ Navigate to **Customization → Token Contracts** to define declarative claim-ma
 ![Token Contracts](assets/09-token-contracts.png)
 
 - **Tenant Token Contracts**: Scoped to the active tenant; can extend a global contract (e.g., `global:default-access-token`) by up to one level.
-- **Global Token Contracts (Global-only)**: Platform-wide contracts available to all tenants as `global:<slug>`.
+- **Global Token Contracts**: Platform-wide contracts available to all tenants as `global:<slug>`. Tenant-scoped admins can inspect these read-only; creating or editing global contracts requires **Global Admin** (`rciam:admin:global`).
 
 ### Creating or Editing a Token Contract
 Click **+ New Tenant Contract** (or **+ New Global Contract** / **Edit**) to open the **Token Contract Editor**:

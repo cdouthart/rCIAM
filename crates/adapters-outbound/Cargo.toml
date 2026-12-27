@@ -8,8 +8,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 rciam-domain = { path = "../domain", version = "0.1.0" }
+rciam-jwt = { path = "../jwt", version = "0.1.0" }
 aes-gcm.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
@@ -29,8 +33,9 @@ reqwest.workspace = true
 rquickjs.workspace = true
 rsa.workspace = true
 secrecy.workspace = true
-serde.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 signature.workspace = true
 sqlx.workspace = true
@@ -41,6 +46,7 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 webauthn-rs.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

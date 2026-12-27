@@ -150,6 +150,36 @@ pub trait UserRepository: Send + Sync {
         email: &EmailAddress,
     ) -> Result<Option<User>, DomainError>;
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
+    /// Lists tenant users with pagination and optional case-insensitive search on email or display name.
+    async fn list_for_tenant_paginated(
+        &self,
+        tenant_id: TenantId,
+        limit: usize,
+        offset: usize,
+        search: Option<&str>,
+    ) -> Result<(Vec<User>, u64), DomainError> {
+        let users = self.list_for_tenant(tenant_id).await?;
+        let needle = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let mut filtered: Vec<User> = match needle {
+            Some(q) => users
+                .into_iter()
+                .filter(|u| {
+                    u.email.as_str().to_lowercase().contains(&q)
+                        || u.display_name
+                            .as_deref()
+                            .is_some_and(|dn| dn.to_lowercase().contains(&q))
+                })
+                .collect(),
+            None => users,
+        };
+        filtered.sort_by(|a, b| a.email.as_str().cmp(b.email.as_str()));
+        let total = filtered.len() as u64;
+        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
+    }
     async fn upsert(&self, user: &User) -> Result<(), DomainError>;
     async fn update_user(&self, user: &User) -> Result<(), DomainError>;
     async fn update_password(
@@ -179,6 +209,35 @@ pub trait UserRepository: Send + Sync {
         tenant_id: TenantId,
     ) -> Result<HashMap<GroupId, usize>, DomainError>;
     async fn upsert_group(&self, group: &Group) -> Result<(), DomainError>;
+    /// Updates an existing group's name and description by `(tenant_id, id)`.
+    /// Returns `Ok(false)` if no matching group exists in the tenant.
+    async fn update_group(&self, _group: &Group) -> Result<bool, DomainError> {
+        Err(DomainError::Internal(
+            "update_group not implemented for UserRepository".into(),
+        ))
+    }
+    /// Lists all users currently assigned to `group_id` within `tenant_id`.
+    async fn list_group_members(
+        &self,
+        _tenant_id: TenantId,
+        _group_id: GroupId,
+    ) -> Result<Vec<User>, DomainError> {
+        Err(DomainError::Internal(
+            "list_group_members not implemented for UserRepository".into(),
+        ))
+    }
+    /// Incrementally adds and/or removes members for `group_id` without replacing existing members.
+    async fn patch_group_members(
+        &self,
+        _tenant_id: TenantId,
+        _group_id: GroupId,
+        _add_user_ids: &[UserId],
+        _remove_user_ids: &[UserId],
+    ) -> Result<(), DomainError> {
+        Err(DomainError::Internal(
+            "patch_group_members not implemented for UserRepository".into(),
+        ))
+    }
     async fn set_user_groups(
         &self,
         tenant_id: TenantId,
@@ -268,6 +327,14 @@ pub trait SessionRepository: Send + Sync {
         activity_at: DateTime<Utc>,
     ) -> Result<Option<Session>, DomainError>;
     async fn revoke(&self, tenant_id: TenantId, session_id: SessionId) -> Result<(), DomainError>;
+    /// Revokes every active session belonging to a local user (e.g. when the user is disabled).
+    async fn revoke_all_for_user(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 }
 
 /// Outbound persistence port for authorization codes and rotating refresh token families.
@@ -295,11 +362,17 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         token_hash: &str,
     ) -> Result<Option<RefreshTokenRecord>, DomainError>;
-    async fn mark_refresh_token_used(
+    /// Atomically marks a refresh token as used (rotated).
+    ///
+    /// Returns `true` only for the single caller that transitioned the token from unused to
+    /// used while it was neither revoked nor expired at `used_at`. Concurrent or repeated
+    /// callers receive `false`, which callers must treat as token replay.
+    async fn consume_refresh_token(
         &self,
+        tenant_id: TenantId,
         id: Uuid,
         used_at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
     async fn revoke_refresh_token_family(
         &self,
         tenant_id: TenantId,
@@ -315,6 +388,12 @@ pub trait TokenRepository: Send + Sync {
         tenant_id: TenantId,
         session_id: SessionId,
     ) -> Result<(), DomainError>;
+    /// Revokes every refresh token family issued to a local user (e.g. when the user is disabled).
+    async fn revoke_refresh_token_families_by_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError>;
 
     async fn save_device_code(&self, record: &DeviceCodeRecord) -> Result<(), DomainError>;
     async fn find_device_code_by_hash(
@@ -326,6 +405,14 @@ pub trait TokenRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         user_code: &str,
+    ) -> Result<Option<DeviceCodeRecord>, DomainError>;
+    /// Atomically consumes an approved, unexpired, not-yet-consumed device code so it can be
+    /// redeemed for tokens exactly once. Returns the record when this caller won the race.
+    async fn consume_approved_device_code(
+        &self,
+        tenant_id: TenantId,
+        device_code_hash: &str,
+        now: DateTime<Utc>,
     ) -> Result<Option<DeviceCodeRecord>, DomainError>;
     async fn update_device_code_poll(
         &self,
@@ -347,6 +434,18 @@ pub trait TokenRepository: Send + Sync {
         jti: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
+
+    /// Atomically records an assertion or logout `jti` for replay prevention under
+    /// `(tenant_id, scope_key, jti)`. Returns `false` if an unexpired entry already exists.
+    async fn consume_assertion_jti(
+        &self,
+        _tenant_id: TenantId,
+        _scope_key: &str,
+        _jti: &str,
+        _expires_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        Ok(true)
+    }
 
     async fn save_par(&self, par: &PushedAuthorizationRequest) -> Result<(), DomainError>;
     async fn find_active_par(
@@ -391,6 +490,26 @@ pub trait MfaRepository: Send + Sync {
     ) -> Result<Option<TotpEnrollment>, DomainError>;
     async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError>;
 
+    /// Returns the last accepted RFC 6238 TOTP time-step for `(tenant_id, user_id)`, if any.
+    async fn get_totp_last_used_step(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<Option<i64>, DomainError> {
+        Ok(None)
+    }
+
+    /// Atomically records `step` as the highest accepted TOTP step for `(tenant_id, user_id)`.
+    /// Returns `Ok(true)` if recorded (strictly newer than previous), `Ok(false)` on same-step replay.
+    async fn record_totp_step(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _step: i64,
+    ) -> Result<bool, DomainError> {
+        Ok(true)
+    }
+
     async fn save_email_otp(&self, challenge: &EmailOtpChallenge) -> Result<(), DomainError>;
     async fn consume_email_otp(
         &self,
@@ -421,6 +540,17 @@ pub trait PasskeyRepository: Send + Sync {
         tenant_id: TenantId,
         credential_id: &str,
     ) -> Result<Option<UserId>, DomainError>;
+
+    /// Updates the serialized WebAuthn `Passkey` JSON (e.g. incremented `signCount`) after authentication.
+    async fn update_passkey_credential(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _credential_id: &str,
+        _passkey_json: serde_json::Value,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 
     async fn save_ceremony(&self, state: &WebAuthnCeremonyState) -> Result<(), DomainError>;
     async fn consume_ceremony(
@@ -488,6 +618,29 @@ pub trait FederationStateRepository: Send + Sync {
         tenant_id: TenantId,
         state: &str,
     ) -> Result<Option<FederationAuthState>, DomainError>;
+}
+
+/// Outbound port for cluster-safe registration challenge replay prevention and rate limiting.
+#[async_trait]
+pub trait RegistrationChallengeStore: Send + Sync {
+    /// Atomically marks a challenge nonce as consumed for `ttl_secs`.
+    /// Returns `Ok(true)` on first use and `Ok(false)` on replay.
+    async fn consume_challenge_nonce(
+        &self,
+        tenant_id: TenantId,
+        nonce: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, DomainError>;
+
+    /// Increments the rate-limit counter for `(tenant_id, key)` within a fixed window.
+    /// Returns `Ok(true)` if within `max_attempts`, `Ok(false)` if rate-limited.
+    async fn check_rate_limit(
+        &self,
+        tenant_id: TenantId,
+        key: &str,
+        max_attempts: u32,
+        window_secs: u64,
+    ) -> Result<bool, DomainError>;
 }
 
 /// Cache invalidation topics shared by publishers and listeners.
@@ -612,6 +765,20 @@ pub trait AuthFlowSessionRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Option<AuthFlowSession>, DomainError>;
     async fn update(&self, session: &AuthFlowSession) -> Result<(), DomainError>;
+    /// Atomically increments `failed_attempts` for the session and returns the new value,
+    /// or `None` if the session no longer exists.
+    async fn increment_failed_attempts(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<u32>, DomainError> {
+        let Some(mut session) = self.find_by_id(tenant_id, id).await? else {
+            return Ok(None);
+        };
+        session.failed_attempts = session.failed_attempts.saturating_add(1);
+        self.update(&session).await?;
+        Ok(Some(session.failed_attempts))
+    }
     async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
     async fn cleanup_expired(&self, before: DateTime<Utc>) -> Result<u64, DomainError>;
 }

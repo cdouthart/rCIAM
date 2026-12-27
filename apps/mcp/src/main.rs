@@ -1,7 +1,9 @@
 mod client;
 mod config;
+mod schemas;
 mod server;
 
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -16,6 +18,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde::Serialize;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+use url::Url;
 
 use crate::client::RciamClient;
 use crate::config::{McpConfig, TransportMode};
@@ -35,12 +38,61 @@ struct ProtectedResourceMetadata {
     scopes_supported: Vec<String>,
 }
 
+fn push_unique_host(hosts: &mut Vec<String>, candidate: impl Into<String>) {
+    let raw = candidate.into();
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && !hosts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        hosts.push(trimmed.to_owned());
+    }
+}
+
+fn build_streamable_http_config(cfg: &McpConfig) -> anyhow::Result<StreamableHttpServerConfig> {
+    let parsed = Url::parse(&cfg.public_url)
+        .with_context(|| format!("invalid public_url '{}'", cfg.public_url))?;
+    let mut allowed_hosts = Vec::new();
+    if let Some(host_str) = parsed.host_str() {
+        push_unique_host(&mut allowed_hosts, host_str);
+        if let Some(port) = parsed.port() {
+            push_unique_host(&mut allowed_hosts, format!("{host_str}:{port}"));
+        }
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if is_loopback {
+        for loopback_host in ["localhost", "127.0.0.1", "[::1]"] {
+            push_unique_host(&mut allowed_hosts, loopback_host);
+        }
+    }
+    for extra in &cfg.allowed_hosts {
+        push_unique_host(&mut allowed_hosts, extra.as_str());
+    }
+
+    let mut server_cfg = StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts);
+    if !cfg.allowed_origins.is_empty() {
+        server_cfg.allowed_origins = cfg.allowed_origins.clone();
+    } else {
+        server_cfg = server_cfg.enforce_origin_validation();
+    }
+    Ok(server_cfg)
+}
+
 fn build_http_router(
     cfg: &McpConfig,
     client: RciamClient,
     default_tenant: Option<String>,
     allow_writes: bool,
 ) -> anyhow::Result<Router> {
+    let streamable_cfg = build_streamable_http_config(cfg)?;
     let mcp_service = StreamableHttpService::new(
         move || {
             Ok(RciamMcpServer::new(
@@ -50,12 +102,17 @@ fn build_http_router(
             ))
         },
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        streamable_cfg,
     );
 
+    let auth_server_base = cfg
+        .rciam_public_url
+        .as_deref()
+        .unwrap_or(&cfg.rciam_url)
+        .trim_end_matches('/');
     let issuer = match &cfg.default_tenant {
-        Some(slug) => format!("{}/t/{slug}", cfg.rciam_url),
-        None => cfg.rciam_url.clone(),
+        Some(slug) => format!("{auth_server_base}/t/{slug}"),
+        None => auth_server_base.to_owned(),
     };
     let public_base = cfg.public_url.trim_end_matches('/');
     let resource_metadata_url = format!("{public_base}/.well-known/oauth-protected-resource/mcp");
@@ -122,6 +179,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         transport = ?cfg.transport,
         rciam_url = %cfg.rciam_url,
+        rciam_public_url = ?cfg.rciam_public_url,
+        public_url = %cfg.public_url,
         default_tenant = ?default_tenant,
         allow_writes,
         "starting rciam-mcp"
@@ -158,12 +217,23 @@ async fn require_auth_header(
         .map(str::trim);
 
     let (ok, desc) = match auth_header {
-        Some(h) if h.starts_with("Bearer ") && h.len() > "Bearer ".len() => (true, ""),
-        Some(h) if h.starts_with("DPoP ") => (
-            false,
-            "DPoP proofs cannot be forwarded verbatim; use a Bearer access token (or RFC 8693 Token Exchange)",
-        ),
-        _ => (false, "Missing Bearer Authorization header"),
+        Some(h) => match h.split_once(char::is_whitespace) {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("bearer") && !rest.trim().is_empty() =>
+            {
+                (true, "")
+            }
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("dpop") => (
+                false,
+                "DPoP proofs cannot be forwarded verbatim; use a Bearer access token (or RFC 8693 Token Exchange)",
+            ),
+            None if h.eq_ignore_ascii_case("dpop") => (
+                false,
+                "DPoP proofs cannot be forwarded verbatim; use a Bearer access token (or RFC 8693 Token Exchange)",
+            ),
+            _ => (false, "Missing Bearer Authorization header"),
+        },
+        None => (false, "Missing Bearer Authorization header"),
     };
 
     if !ok {
@@ -191,6 +261,7 @@ async fn require_auth_header(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use axum::http::header::{ACCEPT, CONTENT_TYPE, HOST, ORIGIN};
     use tower::ServiceExt;
 
     fn test_cfg() -> McpConfig {
@@ -198,11 +269,31 @@ mod tests {
             transport: TransportMode::Http,
             bind_addr: "127.0.0.1:8090".parse().unwrap(),
             rciam_url: "http://127.0.0.1:8080".into(),
+            rciam_public_url: None,
             public_url: "https://mcp.example.com".into(),
             default_tenant: Some("admin".into()),
             bearer_token: None,
             allow_writes: false,
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
         }
+    }
+
+    fn mcp_initialize_body() -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "test-client",
+                    "version": "1.0.0"
+                }
+            }
+        })
+        .to_string()
     }
 
     #[tokio::test]
@@ -232,12 +323,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_endpoint_rejects_missing_and_dpop_auth_with_rfc9728_challenge() {
+    async fn rciam_public_url_advertised_in_protected_resource_metadata() {
+        let mut cfg = test_cfg();
+        cfg.rciam_url = "http://rciam:8080".into();
+        cfg.rciam_public_url = Some("https://id.example.com".into());
+        let client = RciamClient::new(cfg.rciam_url.clone(), None).unwrap();
+        let app = build_http_router(&cfg, client, cfg.default_tenant.clone(), false).unwrap();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/oauth-protected-resource")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["authorization_servers"],
+            serde_json::json!(["https://id.example.com/t/admin"])
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoint_rejects_missing_and_dpop_auth_case_insensitively_with_rfc9728_challenge()
+    {
         let cfg = test_cfg();
         let client = RciamClient::new(cfg.rciam_url.clone(), None).unwrap();
         let app = build_http_router(&cfg, client, cfg.default_tenant.clone(), false).unwrap();
 
-        for auth in [None, Some("DPoP some-token")] {
+        for (auth, expected_desc_substr) in [
+            (None, "Missing Bearer"),
+            (Some("Bearer   "), "Missing Bearer"),
+            (Some("DPoP some-token"), "DPoP proofs cannot be forwarded"),
+            (Some("dpop some-token"), "DPoP proofs cannot be forwarded"),
+            (Some("DPOP\tsome-token"), "DPoP proofs cannot be forwarded"),
+        ] {
             let mut builder = Request::builder().method("POST").uri("/mcp");
             if let Some(val) = auth {
                 builder = builder.header(AUTHORIZATION, val);
@@ -247,7 +371,7 @@ mod tests {
                 .oneshot(builder.body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "auth={auth:?}");
             let www_auth = res
                 .headers()
                 .get(WWW_AUTHENTICATE)
@@ -258,6 +382,124 @@ mod tests {
                 www_auth
                     .contains("https://mcp.example.com/.well-known/oauth-protected-resource/mcp")
             );
+            let body = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                json["error_description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected_desc_substr),
+                "unexpected error_description for {auth:?}: {json}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn case_insensitive_bearer_remote_host_and_origin_validation() {
+        let mut cfg = test_cfg();
+        cfg.public_url = "https://mcp.example.com:8443".into();
+        cfg.allowed_hosts = vec!["internal-mcp:8090".into()];
+        let streamable = build_streamable_http_config(&cfg).unwrap();
+        assert_eq!(
+            streamable.allowed_hosts,
+            vec![
+                "mcp.example.com",
+                "mcp.example.com:8443",
+                "internal-mcp:8090"
+            ]
+        );
+
+        let client = RciamClient::new(cfg.rciam_url.clone(), None).unwrap();
+        let app = build_http_router(&cfg, client, cfg.default_tenant.clone(), false).unwrap();
+
+        // 1. Lowercase `bearer` + remote Host from `public_url` (no Origin) -> 200 OK
+        let res_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "mcp.example.com:8443")
+                    .header(AUTHORIZATION, "bearer valid-access-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(mcp_initialize_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+
+        // 2. Uppercase `BEARER` + extra Host from `MCP_ALLOWED_HOSTS` -> 200 OK
+        let res_extra_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "internal-mcp:8090")
+                    .header(AUTHORIZATION, "BEARER valid-access-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(mcp_initialize_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_extra_host.status(), StatusCode::OK);
+
+        // 3. Disallowed Host -> 403 Forbidden
+        let res_bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "evil.example.com")
+                    .header(AUTHORIZATION, "Bearer valid-access-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(mcp_initialize_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bad_host.status(), StatusCode::FORBIDDEN);
+
+        // 4. Untrusted browser Origin when `allowed_origins` is empty -> 403 Forbidden
+        let res_bad_origin = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(HOST, "mcp.example.com:8443")
+                    .header(ORIGIN, "https://evil.example.com")
+                    .header(AUTHORIZATION, "Bearer valid-access-token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(ACCEPT, "application/json, text/event-stream")
+                    .body(Body::from(mcp_initialize_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bad_origin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn loopback_public_url_includes_loopback_host_defaults_deduplicated() {
+        let mut cfg = test_cfg();
+        cfg.public_url = "http://localhost:8090".into();
+        cfg.allowed_hosts = vec!["localhost".into(), "mcp:8090".into()];
+        let streamable = build_streamable_http_config(&cfg).unwrap();
+        assert_eq!(
+            streamable.allowed_hosts,
+            vec![
+                "localhost",
+                "localhost:8090",
+                "127.0.0.1",
+                "[::1]",
+                "mcp:8090"
+            ]
+        );
     }
 }

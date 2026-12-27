@@ -21,7 +21,7 @@ The **Dashboard** is the default landing view (`data-view="dashboard"`).
 At the top of the dashboard, KPI cards summarize the active tenant's state. Global mode also shows the total tenant count; Tenant mode hides that platform-wide metric and labels the dashboard with the active tenant.
 - **Tenants**: Total configured tenants.
 - **Clients**: Registered OAuth 2.0 / OIDC applications in the active tenant.
-- **Users**: Local and federated user accounts in the active tenant.
+- **Users**: Local user accounts in the active tenant. *(Federated logins create transient server-side sessions without creating local `users` rows.)*
 - **Valid Keys**: Active and grace-period signing keys in the tenant's JWKS.
 - **External IdPs**: Configured external OIDC and SAML 2.0 identity providers.
 

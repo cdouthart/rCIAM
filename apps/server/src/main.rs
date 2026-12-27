@@ -10,10 +10,11 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
-use rciam_adapters_inbound::{build_router, openapi_json_pretty};
+use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
+use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
-    InMemoryAuditTransport, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode,
-    ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
+    InMemoryAuditTransport, LoggingEmailSender, SecretCipher, SmtpEmailConfig, SmtpEmailSender,
+    SmtpTlsMode, ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
@@ -22,12 +23,12 @@ use rciam_domain::ports::audit::{
     AuditPublisher, AuditTransportConsumer, AuditTransportPublisher, PiiHasher,
 };
 use rciam_domain::ports::mfa::EmailSender;
-use rciam_domain::values::web::IssuerUrl;
+use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 use secrecy::SecretString;
 
 use crate::config::{
     AppConfig, AuditTransportKind, EmailTransportKind, FederationStateBackend, SmtpTlsModeConfig,
-    load_bootstrap_manifests_from_spec,
+    load_bootstrap_manifests_from_spec, validate_trusted_proxies,
 };
 use crate::state::AppState;
 use crate::workers::AuditWorkerConfig;
@@ -47,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::load()?;
+    validate_trusted_proxies(&cfg.server.trusted_proxies)?;
     let config_base_url = cfg
         .server
         .base_url
@@ -54,9 +56,21 @@ async fn main() -> anyhow::Result<()> {
         .map(IssuerUrl::parse_base_url)
         .transpose()
         .context("invalid server.base_url (RCIAM_SERVER__BASE_URL)")?;
+    let global_admin_tenant = cfg
+        .server
+        .global_admin_tenant
+        .as_deref()
+        .map(TenantSlug::parse)
+        .transpose()
+        .context("invalid server.global_admin_tenant (RCIAM_SERVER__GLOBAL_ADMIN_TENANT)")?;
     tracing::info!(
         bind_addr = %cfg.server.bind_addr,
         base_url = ?config_base_url.as_ref().map(IssuerUrl::as_str),
+        global_admin_tenant = ?global_admin_tenant.as_ref().map(TenantSlug::as_str),
+        trusted_proxies = ?cfg.server.trusted_proxies,
+        dpop_nonce_secret_configured = cfg.security.dpop_nonce_secret.is_some(),
+        master_key_configured = cfg.security.effective_master_key().is_some(),
+        registration_hmac_secret_configured = cfg.security.registration_hmac_secret.is_some(),
         "starting rCIAM server"
     );
 
@@ -86,25 +100,68 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let state = AppState::new_with_options(
+    let registration_challenge_store = match &cfg.federation_state.valkey_url {
+        Some(url) if !cfg.federation_state.valkey_cluster => Some(Arc::new(
+            ValkeyRegistrationChallengeStore::connect(url)
+                .await
+                .context("failed to initialize registration challenge store")?,
+        )
+            as Arc<dyn rciam_domain::ports::repositories::RegistrationChallengeStore>),
+        Some(_) => {
+            tracing::warn!(
+                "Valkey cluster mode enabled; using in-memory registration challenge store"
+            );
+            None
+        }
+        None => None,
+    };
+    let secret_cipher = match cfg.security.effective_master_key() {
+        Some(raw_key) => {
+            let mut cipher = SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
+                .context(
+                    "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
+                )?;
+            for (retired_id, retired_key) in &cfg.security.retired_master_keys {
+                cipher = cipher
+                    .with_retired_key(retired_id, retired_key)
+                    .with_context(|| {
+                        format!("invalid security.retired_master_keys entry '{retired_id}'")
+                    })?;
+            }
+            cipher
+        }
+        None => {
+            tracing::warn!(
+                "security.master_key (RCIAM_SECURITY__MASTER_KEY) is unset; secrets at rest in PostgreSQL are stored without envelope encryption"
+            );
+            SecretCipher::noop()
+        }
+    };
+    let router_options = RouterOptions {
+        audit_publisher: Some(audit_publisher.clone()),
+        pii_hasher: Some(pii_hasher.clone()),
+        trusted_proxies: cfg.server.trusted_proxies.clone(),
+        ..RouterOptions::default()
+    };
+    let state = AppState::new_with_security_options(
         pool.clone(),
         audit_publisher,
         pii_hasher,
         email_sender,
         federation_state.map(|store| (store, write_valkey_state)),
         config_base_url,
+        global_admin_tenant,
+        cfg.security.dpop_nonce_secret.as_deref(),
+        cfg.security.registration_hmac_secret.as_deref(),
+        registration_challenge_store,
+        secret_cipher,
+        cfg.security.allow_localhost_outbound_http,
     );
     state
         .admin_service
         .reload_global_settings()
         .await
         .context("failed to load persisted global settings")?;
-    let worker_handles = workers::spawn_workers(
-        pool,
-        audit_workers,
-        Some(state.secret_rotation_service.clone()),
-        shutdown.clone(),
-    );
 
     if let Some(bootstrap) = &cfg.bootstrap
         && bootstrap.enabled
@@ -112,17 +169,28 @@ async fn main() -> anyhow::Result<()> {
         seed_bootstrap(&state, &bootstrap.dir).await?;
     }
 
-    let app = build_router(state).layer(TraceLayer::new_for_http());
+    let app =
+        build_router_with_options(state.clone(), router_options).layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(cfg.server.bind_addr).await?;
+    let mut worker_handles = workers::spawn_workers(
+        pool.clone(),
+        audit_workers,
+        Some(state.secret_rotation_service.clone()),
+        shutdown.clone(),
+    );
+    worker_handles.push(state.spawn_cache_invalidation_listener(pool, shutdown.clone()));
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
     let server_shutdown = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            server_shutdown.cancel();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown_signal().await;
+        server_shutdown.cancel();
+    })
+    .await?;
 
     shutdown.cancel();
     for handle in worker_handles {
@@ -136,8 +204,13 @@ async fn main() -> anyhow::Result<()> {
 fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
     match cfg.email.transport {
         EmailTransportKind::Logging => {
-            tracing::info!("email transport: logging");
-            Ok(Arc::new(LoggingEmailSender::new()))
+            tracing::info!(
+                log_sensitive_payloads = cfg.email.log_sensitive_payloads,
+                "email transport: logging"
+            );
+            Ok(Arc::new(
+                LoggingEmailSender::new().with_sensitive_logging(cfg.email.log_sensitive_payloads),
+            ))
         }
         EmailTransportKind::Smtp => {
             let tls = match cfg.email.smtp.tls {

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
+use rciam_domain::models::audit::ActorRef;
 use rciam_domain::models::auth_context::{ExternalApiConfig, TenantHookScripts};
 use rciam_domain::models::client::{
     Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
@@ -15,6 +16,7 @@ use rciam_domain::models::federation::{
     OidcIdpConfig, SamlIdpConfig,
 };
 use rciam_domain::models::resource::{ClientResourcePolicy, TenantResourcePolicy};
+use rciam_domain::models::security::RequestContext;
 use rciam_domain::models::tenant::{
     CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, PasswordPolicy, ScopeDefinition,
     SelfRegistrationPolicy, Tenant, TenantSettings, TokenExchangePolicy,
@@ -187,6 +189,7 @@ impl BootstrapTenantSettings {
 
 impl From<TenantSettings> for BootstrapTenantSettings {
     fn from(s: TenantSettings) -> Self {
+        let s = s.redacted_for_api();
         Self {
             access_token_ttl_secs: Some(s.access_token_ttl_secs),
             id_token_ttl_secs: Some(s.id_token_ttl_secs),
@@ -209,7 +212,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
             session_policy: Some(s.session_policy),
-            client_secret_rotation: Some(s.client_secret_rotation.redacted()),
+            client_secret_rotation: Some(s.client_secret_rotation),
             default_token_contract: s.default_token_contract,
             attributes: Some(s.attributes),
         }
@@ -350,12 +353,37 @@ pub struct BootstrapImportSummary {
 }
 
 impl AdminService {
-    /// Imports a declarative [`BootstrapManifest`] into the platform, creating or updating
-    /// global scopes, tenants, groups, clients/applications, users, and identity providers.
+    /// Imports a declarative [`BootstrapManifest`] into the platform as the system bootstrap actor.
     pub async fn import_manifest(
         &self,
         manifest: BootstrapManifest,
         overwrite_override: Option<bool>,
+    ) -> Result<BootstrapImportSummary, DomainError> {
+        self.import_manifest_with_actor(manifest, overwrite_override, ActorRef::system("bootstrap"))
+            .await
+    }
+
+    /// Imports a declarative [`BootstrapManifest`] into the platform, recording the calling admin
+    /// principal from `ctx` on all emitted audit events.
+    pub async fn import_manifest_as(
+        &self,
+        ctx: &RequestContext,
+        manifest: BootstrapManifest,
+        overwrite_override: Option<bool>,
+    ) -> Result<BootstrapImportSummary, DomainError> {
+        self.import_manifest_with_actor(
+            manifest,
+            overwrite_override,
+            ActorRef::admin(&ctx.principal.subject),
+        )
+        .await
+    }
+
+    async fn import_manifest_with_actor(
+        &self,
+        manifest: BootstrapManifest,
+        overwrite_override: Option<bool>,
+        actor: ActorRef,
     ) -> Result<BootstrapImportSummary, DomainError> {
         let overwrite = overwrite_override.unwrap_or(manifest.overwrite);
         let now = Utc::now();
@@ -370,7 +398,8 @@ impl AdminService {
                 .collect();
             for gs in manifest.global_scopes {
                 if overwrite || !existing_global.contains(&gs.name) {
-                    self.upsert_global_scope(gs.name, gs.description).await?;
+                    self.upsert_global_scope_with_actor(gs.name, gs.description, actor.clone())
+                        .await?;
                     summary.global_scopes += 1;
                 }
             }
@@ -395,7 +424,8 @@ impl AdminService {
                     created_at: existing.map_or(now, |ex| ex.created_at),
                     updated_at: now,
                 };
-                self.upsert_contract(model).await?;
+                self.upsert_contract_with_actor(model, actor.clone())
+                    .await?;
                 summary.global_token_contracts += 1;
             }
         }
@@ -420,6 +450,7 @@ impl AdminService {
                                 Some(settings),
                                 None,
                                 false,
+                                actor.clone(),
                             )
                             .await?;
                         summary.tenants += 1;
@@ -442,6 +473,7 @@ impl AdminService {
                             Some(settings),
                             None,
                             false,
+                            actor.clone(),
                         )
                         .await?;
                     summary.tenants += 1;
@@ -477,7 +509,8 @@ impl AdminService {
                         created_at: existing.map_or(now, |ex| ex.created_at),
                         updated_at: now,
                     };
-                    self.upsert_contract(model).await?;
+                    self.upsert_contract_with_actor(model, actor.clone())
+                        .await?;
                     summary.token_contracts += 1;
                 }
             }
@@ -491,7 +524,9 @@ impl AdminService {
 
             for g in entry.groups {
                 if overwrite || !group_ids_by_name.contains_key(&g.name) {
-                    let created = self.upsert_group(tenant.id, g.name, g.description).await?;
+                    let created = self
+                        .upsert_group_with_actor(tenant.id, g.name, g.description, actor.clone())
+                        .await?;
                     group_ids_by_name.insert(created.name, created.id);
                     summary.groups += 1;
                 }
@@ -631,14 +666,25 @@ impl AdminService {
                         if let Some(gid) = group_ids_by_name.get(g_name) {
                             target_group_ids.push(*gid);
                         } else {
-                            let created =
-                                self.upsert_group(tenant.id, g_name.clone(), None).await?;
+                            let created = self
+                                .upsert_group_with_actor(
+                                    tenant.id,
+                                    g_name.clone(),
+                                    None,
+                                    actor.clone(),
+                                )
+                                .await?;
                             group_ids_by_name.insert(created.name, created.id);
                             target_group_ids.push(created.id);
                         }
                     }
-                    self.set_user_groups(tenant.id, user.id, &target_group_ids)
-                        .await?;
+                    self.set_user_groups_with_actor(
+                        tenant.id,
+                        user.id,
+                        &target_group_ids,
+                        actor.clone(),
+                    )
+                    .await?;
                 }
                 summary.users += 1;
             }
@@ -727,7 +773,7 @@ impl AdminService {
                     enabled: idp.enabled,
                     created_at: now,
                 };
-                self.upsert_idp(&model).await?;
+                self.upsert_idp_with_actor(&model, actor.clone()).await?;
                 summary.identity_providers += 1;
             }
         }
@@ -1593,7 +1639,7 @@ mod tests {
                     display_name: "Global Base".into(),
                     extends: None,
                     claims: vec![ContractClaimRule {
-                        name: "tenant_slug".into(),
+                        name: "org_slug".into(),
                         target: TokenTarget::AccessToken,
                         claim_type: ClaimType::String,
                         required: false,
@@ -1780,7 +1826,25 @@ mod tests {
         // upsert_tenant returns rewritten issuer while preserving raw issuer in storage.
         let slug = TenantSlug::parse("acme").unwrap();
         let raw_issuer = IssuerUrl::parse("http://localhost:8080/t/acme").unwrap();
+        let seed_ctx = rciam_domain::models::security::RequestContext::new(
+            Tenant {
+                id: TenantId::new(),
+                slug: TenantSlug::parse("admin").unwrap(),
+                display_name: "Admin".into(),
+                issuer: IssuerUrl::parse("https://cfg.example.com/t/admin").unwrap(),
+                enabled: true,
+                settings: TenantSettings::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "ops-admin",
+                "iss": "https://cfg.example.com/t/admin",
+                "scope": "rciam:admin:global"
+            })),
+        );
         let created = block_on(admin.upsert_tenant(
+            &seed_ctx,
             slug.clone(),
             "Acme".into(),
             raw_issuer.clone(),
@@ -1796,7 +1860,17 @@ mod tests {
         // update_tenant_settings and update_hooks preserve raw stored issuer.
         let mut s = created.settings.clone();
         s.access_token_ttl_secs = 600;
-        block_on(admin.update_tenant_settings(created.clone(), s)).unwrap();
+        let ctx = rciam_domain::models::security::RequestContext::new(
+            created.clone(),
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "ops-admin",
+                "iss": created.issuer.as_str(),
+                "tenant_id": created.id.as_uuid().to_string(),
+                "tenant_slug": created.slug.as_str(),
+                "scope": "rciam:admin"
+            })),
+        );
+        block_on(admin.update_tenant_settings(&ctx, s)).unwrap();
         assert_eq!(
             block_on(raw_tenants.find_by_slug(&slug))
                 .unwrap()
@@ -1805,7 +1879,7 @@ mod tests {
                 .as_str(),
             "http://localhost:8080/t/acme"
         );
-        block_on(admin.update_hooks(created, TenantHookScripts::default())).unwrap();
+        block_on(admin.update_hooks(&ctx, TenantHookScripts::default())).unwrap();
         assert_eq!(
             block_on(raw_tenants.find_by_slug(&slug))
                 .unwrap()
@@ -1825,6 +1899,176 @@ mod tests {
         assert_eq!(
             base_url_repo.db_base_url().unwrap().as_str(),
             "https://reloaded.example.com"
+        );
+    }
+
+    #[test]
+    fn export_manifest_redacts_external_apis_and_captcha_secrets_and_update_preserves_them() {
+        use rciam_domain::models::auth_context::{ExternalApiAuth, ExternalApiConfig};
+        use rciam_domain::models::tenant::{CaptchaPolicy, CaptchaProvider};
+
+        let tenants = Arc::new(MemTenants::default());
+        let keys_repo = Arc::new(MemKeys::default());
+        let signer: Arc<dyn TokenSigner> = Arc::new(StubSigner);
+        let km = KeyManagerService::new(keys_repo.clone(), signer.clone());
+        let admin = AdminService::new(
+            tenants.clone(),
+            Arc::new(MemClients::default()),
+            Arc::new(MemUsers),
+            keys_repo,
+            Arc::new(StubFed),
+            km,
+            signer,
+            Arc::new(StubHasher),
+            Arc::new(NoopInvalidator),
+        );
+
+        let initial_settings = TenantSettings {
+            external_apis: vec![
+                ExternalApiConfig {
+                    name: "crm-basic".into(),
+                    base_url: "https://crm.example.com".into(),
+                    timeout_ms: Some(2_000),
+                    auth: ExternalApiAuth::Basic {
+                        username: "svc".into(),
+                        password: "stored-basic-password".into(),
+                        password_configured: false,
+                    },
+                },
+                ExternalApiConfig {
+                    name: "risk-apikey".into(),
+                    base_url: "https://risk.example.com".into(),
+                    timeout_ms: Some(2_000),
+                    auth: ExternalApiAuth::ApiKey {
+                        header_name: "X-Risk-Key".into(),
+                        prefix: Some("Bearer".into()),
+                        api_key: "stored-api-key-secret".into(),
+                        api_key_configured: false,
+                    },
+                },
+            ],
+            self_registration: SelfRegistrationPolicy {
+                captcha: CaptchaPolicy {
+                    enabled: true,
+                    provider: CaptchaProvider::Turnstile,
+                    site_key: Some("site-123".into()),
+                    secret_key: Some("stored-captcha-secret".into()),
+                    secret_key_configured: false,
+                },
+                ..SelfRegistrationPolicy::default()
+            },
+            ..TenantSettings::default()
+        };
+
+        let slug = TenantSlug::parse("sec").unwrap();
+        let issuer = IssuerUrl::parse("https://auth.example.com/t/sec").unwrap();
+        let seed_ctx = RequestContext::new(
+            Tenant {
+                id: TenantId::new(),
+                slug: slug.clone(),
+                display_name: "Sec".into(),
+                issuer: issuer.clone(),
+                enabled: true,
+                settings: TenantSettings::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "global-ops",
+                "iss": issuer.as_str(),
+                "scope": "rciam:admin:global"
+            })),
+        );
+        let tenant = block_on(admin.upsert_tenant(
+            &seed_ctx,
+            slug.clone(),
+            "Sec Tenant".into(),
+            issuer,
+            true,
+            Some(initial_settings),
+            None,
+        ))
+        .unwrap();
+
+        // 1. Export manifest strips all plaintext secrets and reports `*_configured: true`.
+        let exported = block_on(admin.export_manifest(Some(&slug))).unwrap();
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        assert!(!exported_json.contains("stored-basic-password"));
+        assert!(!exported_json.contains("stored-api-key-secret"));
+        assert!(!exported_json.contains("stored-captcha-secret"));
+        let exported_settings = exported.tenants[0].settings.as_ref().unwrap();
+        let exported_apis = exported_settings.external_apis.as_ref().unwrap();
+        assert_eq!(
+            exported_apis[0].auth,
+            ExternalApiAuth::Basic {
+                username: "svc".into(),
+                password: String::new(),
+                password_configured: true,
+            }
+        );
+        assert_eq!(
+            exported_apis[1].auth,
+            ExternalApiAuth::ApiKey {
+                header_name: "X-Risk-Key".into(),
+                prefix: Some("Bearer".into()),
+                api_key: String::new(),
+                api_key_configured: true,
+            }
+        );
+        let exported_captcha = &exported_settings
+            .self_registration
+            .as_ref()
+            .unwrap()
+            .captcha;
+        assert_eq!(exported_captcha.secret_key, None);
+        assert!(exported_captcha.secret_key_configured);
+
+        // 2. Updating settings with redacted (empty/omitted) secrets preserves stored values.
+        let mut incoming = tenant.settings.redacted_for_api();
+        incoming.access_token_ttl_secs = 1_200;
+        let tenant_ctx = RequestContext::new(
+            tenant,
+            rciam_domain::models::security::PrincipalClaims::from_jwt_claims(serde_json::json!({
+                "sub": "tenant-ops",
+                "iss": "https://auth.example.com/t/sec",
+                "scope": "rciam:admin:global"
+            })),
+        );
+        let updated = block_on(admin.update_tenant_settings(&tenant_ctx, incoming)).unwrap();
+        assert_eq!(updated.access_token_ttl_secs, 1_200);
+        let stored = block_on(tenants.find_by_slug(&slug)).unwrap().unwrap();
+        assert_eq!(
+            stored.settings.external_apis[0].auth,
+            ExternalApiAuth::Basic {
+                username: "svc".into(),
+                password: "stored-basic-password".into(),
+                password_configured: false,
+            }
+        );
+        assert_eq!(
+            stored.settings.external_apis[1].auth,
+            ExternalApiAuth::ApiKey {
+                header_name: "X-Risk-Key".into(),
+                prefix: Some("Bearer".into()),
+                api_key: "stored-api-key-secret".into(),
+                api_key_configured: false,
+            }
+        );
+        assert_eq!(
+            stored
+                .settings
+                .self_registration
+                .captcha
+                .secret_key
+                .as_deref(),
+            Some("stored-captcha-secret")
+        );
+        assert!(
+            !stored
+                .settings
+                .self_registration
+                .captcha
+                .secret_key_configured
         );
     }
 }

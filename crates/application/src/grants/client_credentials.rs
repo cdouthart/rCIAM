@@ -72,8 +72,10 @@ impl GrantHandler for ClientCredentialsGrantHandler {
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now = Utc::now().timestamp();
-        let ttl = ctx.tenant.settings.access_token_ttl_secs;
-        let exp = now.saturating_add(i64::try_from(ttl).unwrap_or(900));
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
+        let exp = now.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&granted_scopes);
 
         let mut claims = serde_json::json!({
@@ -96,6 +98,7 @@ impl GrantHandler for ClientCredentialsGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::ClientCredentials,
             &scope_list,
             None,
@@ -111,7 +114,7 @@ impl GrantHandler for ClientCredentialsGrantHandler {
         Ok(TokenResponse {
             access_token,
             token_type,
-            expires_in: ttl,
+            expires_in: access_ttl,
             scope: (!scope_str.is_empty()).then_some(scope_str),
             refresh_token: None,
             id_token: None,

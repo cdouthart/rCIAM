@@ -192,7 +192,9 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now = Utc::now();
         let now_ts = now.timestamp();
-        let access_ttl = ctx.tenant.settings.access_token_ttl_secs;
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
         let access_exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&auth_code.scope);
 
@@ -258,6 +260,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::AuthorizationCode,
             &scope_list,
             Some(&user),

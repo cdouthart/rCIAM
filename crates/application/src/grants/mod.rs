@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
+use hmac::{Hmac, KeyInit, Mac};
 use secrecy::SecretString;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::audit::{
@@ -22,7 +24,7 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token_contract::ContractRef;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{ClientJwksFetcher, SecretHasher, TokenSigner};
 use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ResourceRepository, SessionRepository, TokenRepository,
     UserRepository,
@@ -179,10 +181,13 @@ pub struct TokenService {
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     registry: GrantRegistry,
+    resources: Option<Arc<dyn ResourceRepository>>,
     resource_policy: ResourcePolicyService,
     sessions: Option<Arc<dyn SessionRepository>>,
     keys: Option<KeyManagerService>,
+    jwks_fetcher: Option<Arc<dyn ClientJwksFetcher>>,
     audit: Arc<dyn AuditPublisher>,
+    dpop_nonce_secret: [u8; 32],
 }
 
 impl TokenService {
@@ -202,11 +207,20 @@ impl TokenService {
             signer,
             hasher,
             registry,
+            resources: None,
             resource_policy: ResourcePolicyService::without_repo(),
             sessions: None,
             keys: None,
+            jwks_fetcher: None,
             audit: Arc::new(NoopAuditPublisher),
+            dpop_nonce_secret: generate_dpop_nonce_secret(),
         }
+    }
+
+    #[must_use]
+    pub fn with_dpop_nonce_secret(mut self, secret: [u8; 32]) -> Self {
+        self.dpop_nonce_secret = secret;
+        self
     }
 
     #[must_use]
@@ -217,6 +231,7 @@ impl TokenService {
 
     #[must_use]
     pub fn with_resources(mut self, repo: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = Some(repo.clone());
         self.resource_policy = ResourcePolicyService::new(repo);
         self
     }
@@ -230,6 +245,12 @@ impl TokenService {
     #[must_use]
     pub fn with_keys(mut self, keys: KeyManagerService) -> Self {
         self.keys = Some(keys);
+        self
+    }
+
+    #[must_use]
+    pub fn with_jwks_fetcher(mut self, fetcher: Arc<dyn ClientJwksFetcher>) -> Self {
+        self.jwks_fetcher = Some(fetcher);
         self
     }
 
@@ -350,7 +371,7 @@ impl TokenService {
         Ok(resp)
     }
 
-    /// Computes a deterministic time-bucketed `DPoP-Nonce` for `tenant`.
+    /// Computes a keyed HMAC-SHA256 time-bucketed `DPoP-Nonce` for `tenant`.
     #[must_use]
     pub fn dpop_nonce_for_tenant(&self, tenant: &Tenant) -> String {
         let bucket = Utc::now().timestamp() / 300;
@@ -358,8 +379,7 @@ impl TokenService {
     }
 
     fn dpop_nonce_for_bucket(&self, tenant: &Tenant, bucket: i64) -> String {
-        let raw = format!("dpop-nonce:{}:{bucket}", tenant.id.as_uuid());
-        self.signer.sha256_hex(&raw)
+        compute_dpop_nonce(&self.dpop_nonce_secret, tenant.id, bucket)
     }
 
     async fn verify_dpop_for_token_request(
@@ -405,13 +425,10 @@ impl TokenService {
             .await?;
 
         if policy.require_nonce {
-            let bucket = Utc::now().timestamp() / 300;
-            let expected_cur = self.dpop_nonce_for_bucket(tenant, bucket);
-            let expected_prev = self.dpop_nonce_for_bucket(tenant, bucket - 1);
             let nonce_ok = claims
                 .nonce
                 .as_deref()
-                .is_some_and(|n| n == expected_cur || n == expected_prev);
+                .is_some_and(|n| is_valid_dpop_nonce(&self.dpop_nonce_secret, tenant.id, n));
             if !nonce_ok {
                 return Err(DomainError::OAuth {
                     code: OAuthErrorCode::UseDpopNonce,
@@ -493,7 +510,7 @@ impl TokenService {
             tenant.issuer.as_str().to_owned(),
         ];
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
-        crate::client_auth::authenticate_client_with_audit(
+        crate::client_auth::authenticate_client_with_options(
             &client,
             client_secret,
             client_assertion_type,
@@ -503,6 +520,8 @@ impl TokenService {
             self.signer.as_ref(),
             tenant_ref.clone(),
             self.audit.as_ref(),
+            Some(self.tokens.as_ref()),
+            self.jwks_fetcher.as_deref(),
         )
         .await?;
 
@@ -583,9 +602,25 @@ impl TokenService {
                 maybe_decrypt_jwe_token(self.signer.as_ref(), keys, tenant.id, raw_token)
                     .await
                     .unwrap_or_else(|_| raw_token.to_owned());
+            let mut allowed_audiences = vec![tenant.issuer.as_str().to_owned()];
+            if let Some(resources) = &self.resources {
+                for res in resources.list_for_tenant(tenant.id).await? {
+                    if res.enabled {
+                        let uri = res.identifier.as_str();
+                        if !allowed_audiences.iter().any(|existing| existing == uri) {
+                            allowed_audiences.push(uri.to_owned());
+                        }
+                    }
+                }
+            }
             if let Ok(claims) = self
                 .signer
-                .verify_bearer_jwt(&jwks.keys, &effective, tenant.issuer.as_str())
+                .verify_bearer_jwt_with_audiences(
+                    &jwks.keys,
+                    &effective,
+                    tenant.issuer.as_str(),
+                    &allowed_audiences,
+                )
                 .await
             {
                 let sid_str = claims
@@ -648,7 +683,7 @@ impl TokenService {
             tenant.issuer.endpoint("/oauth/token"),
             tenant.issuer.as_str().to_owned(),
         ];
-        crate::client_auth::authenticate_client_with_audit(
+        crate::client_auth::authenticate_client_with_options(
             client,
             input.client_secret.as_ref(),
             input.client_assertion_type.as_deref(),
@@ -658,6 +693,8 @@ impl TokenService {
             self.signer.as_ref(),
             TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
             self.audit.as_ref(),
+            Some(self.tokens.as_ref()),
+            self.jwks_fetcher.as_deref(),
         )
         .await
     }
@@ -673,7 +710,10 @@ pub fn downscope_resources(
         return Ok(granted.to_vec());
     }
     if granted.is_empty() {
-        return Ok(requested.to_vec());
+        return Err(DomainError::OAuth {
+            code: OAuthErrorCode::InvalidTarget,
+            description: "no resources were granted during authorization".into(),
+        });
     }
     for r in requested {
         if !granted.iter().any(|g| g == r) {
@@ -733,6 +773,12 @@ pub async fn resolve_principal(
                 code: OAuthErrorCode::InvalidGrant,
                 description: "user not found".into(),
             })?;
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
         let groups = users
             .list_groups_for_user(tenant.id, user.id)
             .await?
@@ -776,11 +822,14 @@ pub async fn resolve_principal(
 }
 
 /// Evaluates the effective `TokenContract` (if configured) and merges claims into `access_claims` / `id_claims`.
+///
+/// Precedence: `resource_token_contract > client.token_contract > tenant.settings.default_token_contract`.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_token_contract(
     contracts: Option<&TokenContractService>,
     tenant: &Tenant,
     client: &Client,
+    resource_token_contract: Option<&ContractRef>,
     grant_type: GrantType,
     scopes: &[String],
     user: Option<&User>,
@@ -792,6 +841,7 @@ pub async fn apply_token_contract(
         contracts,
         tenant,
         client,
+        resource_token_contract,
         grant_type,
         scopes,
         user,
@@ -809,6 +859,7 @@ pub async fn apply_token_contract_with_upstream(
     contracts: Option<&TokenContractService>,
     tenant: &Tenant,
     client: &Client,
+    resource_token_contract: Option<&ContractRef>,
     grant_type: GrantType,
     scopes: &[String],
     user: Option<&User>,
@@ -820,9 +871,17 @@ pub async fn apply_token_contract_with_upstream(
     let Some(service) = contracts else {
         return Ok(());
     };
+    let effective_client: std::borrow::Cow<'_, Client> = match resource_token_contract {
+        Some(contract_ref) => {
+            let mut overridden = client.clone();
+            overridden.token_contract = Some(contract_ref.clone());
+            std::borrow::Cow::Owned(overridden)
+        }
+        None => std::borrow::Cow::Borrowed(client),
+    };
     let auth_ctx = TokenContractService::build_auth_context(
         tenant,
-        client,
+        &effective_client,
         Some(grant_type.as_str()),
         scopes.to_vec(),
         user,
@@ -830,7 +889,7 @@ pub async fn apply_token_contract_with_upstream(
         upstream_claims,
     );
     let evaluated = service
-        .resolve_and_evaluate(tenant, client, &auth_ctx)
+        .resolve_and_evaluate(tenant, &effective_client, &auth_ctx)
         .await?;
     HookPipeline::merge_custom_claims(access_claims, &evaluated.access_token_claims);
     if let Some(id_target) = id_claims {
@@ -839,11 +898,83 @@ pub async fn apply_token_contract_with_upstream(
     Ok(())
 }
 
-/// Validates RFC 9449 sender-constrained access token binding (`cnf.jkt`, `DPoP` scheme, and `ath`)
-/// on resource endpoints such as `/oauth/userinfo` and `/admin/*`.
+type HmacSha256 = Hmac<Sha256>;
+
+/// Generates a random 32-byte HMAC secret for `DPoP-Nonce` minting and validation.
+#[must_use]
+pub fn generate_dpop_nonce_secret() -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    if getrandom::fill(&mut secret).is_err() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        secret[..16].copy_from_slice(a.as_bytes());
+        secret[16..].copy_from_slice(b.as_bytes());
+    }
+    secret
+}
+
+/// Derives a 32-byte HMAC secret from a configured string via SHA-256.
+#[must_use]
+pub fn derive_dpop_nonce_secret(raw: &str) -> [u8; 32] {
+    Sha256::digest(raw.trim().as_bytes()).into()
+}
+
+/// Computes an HMAC-SHA256 `DPoP-Nonce` for `(tenant_id, bucket)`.
+#[must_use]
+pub fn compute_dpop_nonce(
+    secret: &[u8; 32],
+    tenant_id: rciam_domain::values::ids::TenantId,
+    bucket: i64,
+) -> String {
+    let mut key_block = [0u8; 64];
+    key_block[..secret.len()].copy_from_slice(secret);
+    let mut mac = HmacSha256::new(&key_block.into());
+    mac.update(b"dpop-nonce:");
+    mac.update(tenant_id.as_uuid().as_bytes());
+    mac.update(b":");
+    mac.update(&bucket.to_be_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates a `DPoP-Nonce` against the current and previous 5-minute HMAC buckets.
+#[must_use]
+pub fn is_valid_dpop_nonce(
+    secret: &[u8; 32],
+    tenant_id: rciam_domain::values::ids::TenantId,
+    nonce: &str,
+) -> bool {
+    let bucket = Utc::now().timestamp() / 300;
+    let cur = compute_dpop_nonce(secret, tenant_id, bucket);
+    let prev = compute_dpop_nonce(secret, tenant_id, bucket - 1);
+    constant_time_eq(nonce.as_bytes(), cur.as_bytes())
+        || constant_time_eq(nonce.as_bytes(), prev.as_bytes())
+}
+
+/// Validates RFC 9449 sender-constrained access token binding (`cnf.jkt`, `DPoP` scheme, `ath`,
+/// optional `DPoP-Nonce` policy, and `jti` replay protection) on resource endpoints such as
+/// `/oauth/userinfo`, `/admin/*`, and `/oauth/register`.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_dpop_resource_binding(
     signer: &dyn TokenSigner,
+    token_repo: Option<&dyn TokenRepository>,
+    dpop_nonce_secret: Option<&[u8; 32]>,
     tenant: &Tenant,
     claims: &serde_json::Value,
     auth_scheme: &str,
@@ -897,6 +1028,40 @@ pub async fn verify_dpop_resource_binding(
             code: OAuthErrorCode::InvalidDpopProof,
             description: "DPoP proof key thumbprint does not match token cnf.jkt".into(),
         });
+    }
+
+    if policy.require_nonce {
+        let nonce_ok = dpop_nonce_secret.is_some_and(|secret| {
+            verified
+                .nonce
+                .as_deref()
+                .is_some_and(|n| is_valid_dpop_nonce(secret, tenant.id, n))
+        });
+        if !nonce_ok {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::UseDpopNonce,
+                description: "DPoP nonce is missing or expired".into(),
+            });
+        }
+    }
+
+    if let Some(repo) = token_repo {
+        let ttl = i64::try_from(policy.proof_max_age_secs)
+            .unwrap_or(60)
+            .saturating_add(60);
+        let fresh = repo
+            .consume_dpop_jti(
+                tenant.id,
+                &verified.jti,
+                Utc::now() + Duration::seconds(ttl),
+            )
+            .await?;
+        if !fresh {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                description: "DPoP proof jti replay detected".into(),
+            });
+        }
     }
 
     Ok(())
@@ -980,4 +1145,997 @@ pub async fn maybe_decrypt_jwe_token(
         code: OAuthErrorCode::AccessDenied,
         description: "decrypted token is not valid UTF-8".into(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use uuid::Uuid;
+
+    use rciam_domain::models::key::{
+        EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey,
+    };
+    use rciam_domain::models::tenant::{Tenant, TenantSettings};
+    use rciam_domain::models::token::{
+        AuthorizationCode, DeviceCodeRecord, DpopProofClaims, PushedAuthorizationRequest,
+        RefreshTokenRecord,
+    };
+    use rciam_domain::values::ids::{ClientId, KeyId, SessionId, TenantId, UserId};
+    use rciam_domain::values::oauth::{CodeVerifier, PkceChallenge};
+    use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+    use super::*;
+
+    struct ReplayTokenRepo {
+        seen_jtis: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl TokenRepository for ReplayTokenRepo {
+        async fn save_auth_code(&self, _: &AuthorizationCode) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_auth_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<AuthorizationCode>, DomainError> {
+            Ok(None)
+        }
+        async fn save_refresh_token(&self, _: &RefreshTokenRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<RefreshTokenRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_refresh_token(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn revoke_refresh_token_family(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_session(
+            &self,
+            _: TenantId,
+            _: SessionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn revoke_refresh_token_families_by_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_device_code(&self, _: &DeviceCodeRecord) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_device_code_by_hash(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn find_device_code_by_user_code(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_approved_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<DeviceCodeRecord>, DomainError> {
+            Ok(None)
+        }
+        async fn update_device_code_poll(
+            &self,
+            _: Uuid,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn authorize_device_code(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: Option<UserId>,
+            _: Option<SessionId>,
+            _: bool,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn consume_dpop_jti(
+            &self,
+            _: TenantId,
+            jti: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.seen_jtis.lock().unwrap();
+            if guard.iter().any(|existing| existing == jti) {
+                return Ok(false);
+            }
+            guard.push(jti.to_owned());
+            Ok(true)
+        }
+        async fn save_par(&self, _: &PushedAuthorizationRequest) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+        async fn consume_par(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubDpopSigner {
+        jkt: String,
+        jti: String,
+        nonce: Option<String>,
+    }
+
+    #[async_trait]
+    impl TokenSigner for StubDpopSigner {
+        async fn generate_signing_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: SigningAlgorithm,
+        ) -> Result<SigningKey, DomainError> {
+            unreachable!()
+        }
+        async fn generate_encryption_key(
+            &self,
+            _: TenantId,
+            _: KeyId,
+            _: EncryptionAlgorithm,
+        ) -> Result<EncryptionKey, DomainError> {
+            unreachable!()
+        }
+        async fn sign_jwt(
+            &self,
+            _: &SigningKey,
+            _: &serde_json::Value,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn encrypt_jwe(
+            &self,
+            _: &serde_json::Value,
+            _: &[u8],
+            _: Option<&str>,
+        ) -> Result<String, DomainError> {
+            unreachable!()
+        }
+        async fn decrypt_jwe(&self, _: &[EncryptionKey], _: &str) -> Result<Vec<u8>, DomainError> {
+            unreachable!()
+        }
+        async fn verify_private_key_jwt(
+            &self,
+            _: &serde_json::Value,
+            _: &str,
+            _: &ClientId,
+            _: &[String],
+        ) -> Result<(), DomainError> {
+            unreachable!()
+        }
+        async fn verify_bearer_jwt(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_jwt_assertion(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_exchange_subject_token(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_software_statement(
+            &self,
+            _: &[serde_json::Value],
+            _: &str,
+        ) -> Result<serde_json::Value, DomainError> {
+            unreachable!()
+        }
+        async fn verify_dpop_proof(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &[String],
+            _: u64,
+        ) -> Result<DpopProofClaims, DomainError> {
+            Ok(DpopProofClaims {
+                jkt: self.jkt.clone(),
+                jti: self.jti.clone(),
+                htm: "GET".into(),
+                htu: "http://localhost:8080/t/dev/oauth/userinfo".into(),
+                iat: Utc::now().timestamp(),
+                ath: Some("ath-1".into()),
+                nonce: self.nonce.clone(),
+            })
+        }
+        fn sha256_hex(&self, input: &str) -> String {
+            input.to_owned()
+        }
+        fn sha256_base64url(&self, _: &str) -> String {
+            "ath-1".into()
+        }
+        fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn hmac_dpop_nonce_depends_on_secret_and_validates_current_bucket() {
+        let tid = TenantId::new();
+        let s1 = derive_dpop_nonce_secret("secret-one");
+        let s2 = derive_dpop_nonce_secret("secret-two");
+        let bucket = Utc::now().timestamp() / 300;
+        let n1 = compute_dpop_nonce(&s1, tid, bucket);
+        let n2 = compute_dpop_nonce(&s2, tid, bucket);
+        assert_ne!(n1, n2);
+        assert!(is_valid_dpop_nonce(&s1, tid, &n1));
+        assert!(!is_valid_dpop_nonce(&s2, tid, &n1));
+    }
+
+    #[tokio::test]
+    async fn verify_dpop_resource_binding_enforces_hmac_nonce_and_jti_replay() {
+        let now = Utc::now();
+        let mut settings = TenantSettings::default();
+        settings.dpop.require_nonce = true;
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: TenantSlug::parse("dev").unwrap(),
+            display_name: "Dev".into(),
+            issuer: IssuerUrl::parse("http://localhost:8080/t/dev").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        };
+        let secret = derive_dpop_nonce_secret("resource-dpop-secret");
+        let valid_nonce = compute_dpop_nonce(&secret, tenant.id, Utc::now().timestamp() / 300);
+        let claims = serde_json::json!({ "cnf": { "jkt": "jkt-1" } });
+        let repo = ReplayTokenRepo {
+            seen_jtis: Mutex::new(Vec::new()),
+        };
+
+        // Missing nonce when require_nonce=true -> UseDpopNonce
+        let no_nonce_signer = StubDpopSigner {
+            jkt: "jkt-1".into(),
+            jti: "jti-r1".into(),
+            nonce: None,
+        };
+        let err = verify_dpop_resource_binding(
+            &no_nonce_signer,
+            Some(&repo),
+            Some(&secret),
+            &tenant,
+            &claims,
+            "DPoP",
+            "tok",
+            Some("proof"),
+            "GET",
+            "http://localhost:8080/t/dev/oauth/userinfo",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::UseDpopNonce,
+                ..
+            }
+        ));
+
+        // Valid HMAC nonce succeeds once, then replay with same jti fails
+        let ok_signer = StubDpopSigner {
+            jkt: "jkt-1".into(),
+            jti: "jti-r2".into(),
+            nonce: Some(valid_nonce),
+        };
+        verify_dpop_resource_binding(
+            &ok_signer,
+            Some(&repo),
+            Some(&secret),
+            &tenant,
+            &claims,
+            "DPoP",
+            "tok",
+            Some("proof"),
+            "GET",
+            "http://localhost:8080/t/dev/oauth/userinfo",
+        )
+        .await
+        .unwrap();
+
+        let replay_err = verify_dpop_resource_binding(
+            &ok_signer,
+            Some(&repo),
+            Some(&secret),
+            &tenant,
+            &claims,
+            "DPoP",
+            "tok",
+            Some("proof"),
+            "GET",
+            "http://localhost:8080/t/dev/oauth/userinfo",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            replay_err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidDpopProof,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn downscope_resources_rejects_requested_when_granted_is_empty() {
+        let err = downscope_resources(&["https://api.example.com".to_owned()], &[]).unwrap_err();
+        assert!(matches!(
+            err,
+            DomainError::OAuth {
+                code: OAuthErrorCode::InvalidTarget,
+                ..
+            }
+        ));
+
+        let inherited = downscope_resources(&[], &["https://api.example.com".to_owned()]).unwrap();
+        assert_eq!(inherited, vec!["https://api.example.com".to_owned()]);
+
+        let narrowed = downscope_resources(
+            &["https://api.example.com".to_owned()],
+            &[
+                "https://api.example.com".to_owned(),
+                "https://billing.example.com".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(narrowed, vec!["https://api.example.com".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn introspect_token_accepts_rfc8707_resource_audience_and_rejects_unregistered() {
+        use rciam_domain::models::client::{ClientAuthMethod, ClientOboPolicy};
+        use rciam_domain::models::key::KeyStatus;
+        use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
+        use rciam_domain::ports::repositories::KeyRepository;
+        use rciam_domain::values::oauth::ResourceIndicator;
+        use std::collections::BTreeSet;
+
+        struct StubClients(Client);
+        #[async_trait]
+        impl ClientRepository for StubClients {
+            async fn find(
+                &self,
+                tid: TenantId,
+                cid: &ClientId,
+            ) -> Result<Option<Client>, DomainError> {
+                Ok((self.0.tenant_id == tid && &self.0.id == cid).then(|| self.0.clone()))
+            }
+            async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<Client>, DomainError> {
+                Ok(vec![self.0.clone()])
+            }
+            async fn upsert(&self, _: &Client) -> Result<(), DomainError> {
+                Ok(())
+            }
+        }
+
+        struct StubCimd;
+        #[async_trait]
+        impl CimdResolver for StubCimd {
+            async fn resolve(&self, _: &Tenant, _: &ClientId) -> Result<Client, DomainError> {
+                Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidClient,
+                    description: "none".into(),
+                })
+            }
+        }
+
+        struct StubHasher;
+        #[async_trait]
+        impl SecretHasher for StubHasher {
+            async fn hash_secret(&self, s: &SecretString) -> Result<SecretString, DomainError> {
+                Ok(s.clone())
+            }
+            async fn verify_secret(
+                &self,
+                _: &SecretString,
+                _: &SecretString,
+            ) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        struct StubKeys(SigningKey);
+        #[async_trait]
+        impl KeyRepository for StubKeys {
+            async fn list_valid(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+                Ok(vec![self.0.clone()])
+            }
+            async fn list_active(&self, _: TenantId) -> Result<Vec<SigningKey>, DomainError> {
+                Ok(vec![self.0.clone()])
+            }
+            async fn get_active(&self, _: TenantId) -> Result<Option<SigningKey>, DomainError> {
+                Ok(Some(self.0.clone()))
+            }
+            async fn save(&self, _: &SigningKey) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn deactivate(
+                &self,
+                _: TenantId,
+                _: &KeyId,
+                _: chrono::DateTime<Utc>,
+            ) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+            async fn update_status(
+                &self,
+                _: TenantId,
+                _: &KeyId,
+                _: KeyStatus,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn list_valid_encryption_keys(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<EncryptionKey>, DomainError> {
+                Ok(vec![])
+            }
+            async fn list_active_encryption_keys(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<EncryptionKey>, DomainError> {
+                Ok(vec![])
+            }
+            async fn get_active_encryption_key(
+                &self,
+                _: TenantId,
+            ) -> Result<Option<EncryptionKey>, DomainError> {
+                Ok(None)
+            }
+            async fn save_encryption_key(&self, _: &EncryptionKey) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn deactivate_encryption_key(
+                &self,
+                _: TenantId,
+                _: &KeyId,
+                _: chrono::DateTime<Utc>,
+            ) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        struct StubResources(Vec<Resource>);
+        #[async_trait]
+        impl ResourceRepository for StubResources {
+            async fn find_by_id(
+                &self,
+                _: TenantId,
+                id: Uuid,
+            ) -> Result<Option<Resource>, DomainError> {
+                Ok(self.0.iter().find(|r| r.id == id).cloned())
+            }
+            async fn find_by_identifier(
+                &self,
+                _: TenantId,
+                identifier: &str,
+            ) -> Result<Option<Resource>, DomainError> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|r| r.identifier.as_str() == identifier)
+                    .cloned())
+            }
+            async fn list_for_tenant(&self, _: TenantId) -> Result<Vec<Resource>, DomainError> {
+                Ok(self.0.clone())
+            }
+            async fn upsert(&self, r: &Resource) -> Result<Resource, DomainError> {
+                Ok(r.clone())
+            }
+            async fn delete(&self, _: TenantId, _: Uuid) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        struct AudCheckingSigner;
+        #[async_trait]
+        impl TokenSigner for AudCheckingSigner {
+            async fn generate_signing_key(
+                &self,
+                _: TenantId,
+                _: KeyId,
+                _: SigningAlgorithm,
+            ) -> Result<SigningKey, DomainError> {
+                unreachable!()
+            }
+            async fn generate_encryption_key(
+                &self,
+                _: TenantId,
+                _: KeyId,
+                _: EncryptionAlgorithm,
+            ) -> Result<EncryptionKey, DomainError> {
+                unreachable!()
+            }
+            async fn sign_jwt(
+                &self,
+                _: &SigningKey,
+                _: &serde_json::Value,
+            ) -> Result<String, DomainError> {
+                unreachable!()
+            }
+            async fn encrypt_jwe(
+                &self,
+                _: &serde_json::Value,
+                _: &[u8],
+                _: Option<&str>,
+            ) -> Result<String, DomainError> {
+                unreachable!()
+            }
+            async fn decrypt_jwe(
+                &self,
+                _: &[EncryptionKey],
+                _: &str,
+            ) -> Result<Vec<u8>, DomainError> {
+                unreachable!()
+            }
+            async fn verify_private_key_jwt(
+                &self,
+                _: &serde_json::Value,
+                _: &str,
+                _: &ClientId,
+                _: &[String],
+            ) -> Result<(), DomainError> {
+                unreachable!()
+            }
+            async fn verify_bearer_jwt(
+                &self,
+                _: &[serde_json::Value],
+                token: &str,
+                expected_issuer: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                if token == expected_issuer {
+                    Ok(serde_json::json!({
+                        "iss": expected_issuer,
+                        "sub": "user-1",
+                        "aud": token,
+                        "client_id": "rs-client",
+                        "scope": "orders:read",
+                        "exp": Utc::now().timestamp() + 300,
+                        "iat": Utc::now().timestamp(),
+                    }))
+                } else {
+                    Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "aud mismatch".into(),
+                    })
+                }
+            }
+            async fn verify_exchange_subject_token(
+                &self,
+                _: &[serde_json::Value],
+                token: &str,
+                expected_issuer: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                // Uses default trait impl of verify_bearer_jwt_with_audiences!
+                Ok(serde_json::json!({
+                    "iss": expected_issuer,
+                    "sub": "user-1",
+                    "aud": token,
+                    "client_id": "rs-client",
+                    "scope": "orders:read",
+                    "exp": Utc::now().timestamp() + 300,
+                    "iat": Utc::now().timestamp(),
+                }))
+            }
+            async fn verify_jwt_assertion(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_software_statement(
+                &self,
+                _: &[serde_json::Value],
+                _: &str,
+            ) -> Result<serde_json::Value, DomainError> {
+                unreachable!()
+            }
+            async fn verify_dpop_proof(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: &[String],
+                _: u64,
+            ) -> Result<DpopProofClaims, DomainError> {
+                unreachable!()
+            }
+            fn sha256_hex(&self, input: &str) -> String {
+                input.to_owned()
+            }
+            fn sha256_base64url(&self, _: &str) -> String {
+                String::new()
+            }
+            fn verify_pkce_s256(&self, _: &CodeVerifier, _: &PkceChallenge) -> bool {
+                false
+            }
+        }
+
+        let now = Utc::now();
+        let tenant_id = TenantId::new();
+        let tenant = Tenant {
+            id: tenant_id,
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings: TenantSettings::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let client = Client {
+            id: ClientId::parse("rs-client").unwrap(),
+            tenant_id,
+            name: "Resource Server".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: Some(SecretString::from("hash")),
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::new(),
+            allowed_scopes: ScopeSet::default(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: None,
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let key = SigningKey {
+            id: KeyId::parse("k1").unwrap(),
+            tenant_id,
+            algorithm: SigningAlgorithm::EdDSA,
+            status: KeyStatus::Active,
+            public_jwk: serde_json::json!({ "kty": "OKP", "kid": "k1" }),
+            private_pkcs8_pem: SecretString::from("pem"),
+            created_at: now,
+            retires_at: None,
+        };
+        let enabled_res = Resource {
+            id: Uuid::new_v4(),
+            tenant_id,
+            identifier: ResourceIndicator::parse("https://api.acme.com").unwrap(),
+            name: "Acme API".into(),
+            description: String::new(),
+            enabled: true,
+            allowed_scopes: ScopeSet::default(),
+            token_ttl_secs: None,
+            token_contract: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let disabled_res = Resource {
+            id: Uuid::new_v4(),
+            tenant_id,
+            identifier: ResourceIndicator::parse("https://disabled.acme.com").unwrap(),
+            name: "Disabled API".into(),
+            description: String::new(),
+            enabled: false,
+            allowed_scopes: ScopeSet::default(),
+            token_ttl_secs: None,
+            token_contract: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let signer: Arc<dyn TokenSigner> = Arc::new(AudCheckingSigner);
+        let keys = KeyManagerService::new(Arc::new(StubKeys(key)), signer.clone());
+        let svc = TokenService::new(
+            Arc::new(StubClients(client.clone())),
+            Arc::new(StubCimd),
+            Arc::new(ReplayTokenRepo {
+                seen_jtis: Mutex::new(Vec::new()),
+            }),
+            signer,
+            Arc::new(StubHasher),
+            GrantRegistry::new(),
+        )
+        .with_keys(keys)
+        .with_resources(Arc::new(StubResources(vec![enabled_res, disabled_res])));
+
+        let sec = SecretString::from("secret");
+
+        // 1. Enabled RFC 8707 resource audience -> active: true
+        let active_resp = svc
+            .introspect_token(
+                &tenant,
+                &client.id,
+                Some(&sec),
+                None,
+                None,
+                "https://api.acme.com",
+                Some("access_token"),
+            )
+            .await
+            .unwrap();
+        assert!(active_resp.active);
+        assert_eq!(active_resp.sub.as_deref(), Some("user-1"));
+
+        // 2. Unregistered audience -> active: false
+        let unreg_resp = svc
+            .introspect_token(
+                &tenant,
+                &client.id,
+                Some(&sec),
+                None,
+                None,
+                "https://unregistered.acme.com",
+                Some("access_token"),
+            )
+            .await
+            .unwrap();
+        assert!(!unreg_resp.active);
+
+        // 3. Disabled registered resource audience -> active: false
+        let disabled_resp = svc
+            .introspect_token(
+                &tenant,
+                &client.id,
+                Some(&sec),
+                None,
+                None,
+                "https://disabled.acme.com",
+                Some("access_token"),
+            )
+            .await
+            .unwrap();
+        assert!(!disabled_resp.active);
+    }
+
+    #[tokio::test]
+    async fn apply_token_contract_precedence_resource_over_client_over_tenant() {
+        use rciam_domain::models::client::{ClientAuthMethod, ClientOboPolicy};
+        use rciam_domain::models::resource::ClientResourcePolicy;
+        use rciam_domain::models::token_contract::{
+            ClaimSource, ClaimType, ContractClaimRule, TokenContract, TokenTarget,
+        };
+        use rciam_domain::ports::repositories::TokenContractRepository;
+        use std::collections::BTreeSet;
+
+        struct StubContractRepo(Vec<TokenContract>);
+        #[async_trait]
+        impl TokenContractRepository for StubContractRepo {
+            async fn find_by_slug(
+                &self,
+                tenant_id: Option<TenantId>,
+                slug: &str,
+            ) -> Result<Option<TokenContract>, DomainError> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|c| c.tenant_id == tenant_id && c.slug == slug)
+                    .cloned())
+            }
+            async fn list_global(&self) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(vec![])
+            }
+            async fn list_for_tenant(
+                &self,
+                _: TenantId,
+            ) -> Result<Vec<TokenContract>, DomainError> {
+                Ok(self.0.clone())
+            }
+            async fn upsert(&self, c: &TokenContract) -> Result<TokenContract, DomainError> {
+                Ok(c.clone())
+            }
+            async fn delete(&self, _: Option<TenantId>, _: &str) -> Result<bool, DomainError> {
+                Ok(true)
+            }
+        }
+
+        let now = Utc::now();
+        let tenant_id = TenantId::new();
+        let make_contract = |slug: &str, marker: &str| TokenContract {
+            id: Uuid::new_v4(),
+            tenant_id: Some(tenant_id),
+            slug: slug.into(),
+            display_name: slug.into(),
+            extends: None,
+            claims: vec![ContractClaimRule {
+                name: "contract_source".into(),
+                target: TokenTarget::AccessToken,
+                claim_type: ClaimType::String,
+                required: true,
+                required_scope: None,
+                source: ClaimSource::Static(serde_json::Value::String(marker.into())),
+            }],
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let svc = TokenContractService::new(Arc::new(StubContractRepo(vec![
+            make_contract("tenant-c", "tenant"),
+            make_contract("client-c", "client"),
+            make_contract("resource-c", "resource"),
+        ])));
+
+        let settings = TenantSettings {
+            default_token_contract: Some(ContractRef::tenant("tenant-c")),
+            ..Default::default()
+        };
+        let tenant = Tenant {
+            id: tenant_id,
+            slug: TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: IssuerUrl::parse("https://auth.acme.com/t/acme").unwrap(),
+            enabled: true,
+            settings,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut client = Client {
+            id: ClientId::parse("c1").unwrap(),
+            tenant_id,
+            name: "C1".into(),
+            kind: ClientKind::Confidential,
+            auth_method: ClientAuthMethod::ClientSecretBasic,
+            secret_hash: None,
+            jwks: None,
+            jwks_uri: None,
+            redirect_uris: vec![],
+            allowed_grants: BTreeSet::new(),
+            allowed_scopes: ScopeSet::default(),
+            resource_policy: ClientResourcePolicy::default(),
+            consent_required: false,
+            dpop_bound_access_tokens: false,
+            enabled: true,
+            obo_policy: ClientOboPolicy::default(),
+            token_contract: Some(ContractRef::tenant("client-c")),
+            auth_flow_slug: None,
+            software_id: None,
+            admin_email: None,
+            secret_rotation_policy: None,
+            secret_rotation_webhook_url: None,
+            secret_rotation_webhook_secret: None,
+            previous_secret_hash: None,
+            previous_secret_expires_at: None,
+            client_secret_rotated_at: None,
+            client_secret_expires_at: None,
+            client_secret_rotation_notified_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. resource_token_contract wins over client & tenant
+        let res_ref = ContractRef::tenant("resource-c");
+        let mut claims1 = serde_json::json!({});
+        apply_token_contract(
+            Some(&svc),
+            &tenant,
+            &client,
+            Some(&res_ref),
+            GrantType::ClientCredentials,
+            &[],
+            None,
+            &[],
+            &mut claims1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims1["contract_source"], "resource");
+
+        // 2. When resource_token_contract is None, client.token_contract wins over tenant
+        let mut claims2 = serde_json::json!({});
+        apply_token_contract(
+            Some(&svc),
+            &tenant,
+            &client,
+            None,
+            GrantType::ClientCredentials,
+            &[],
+            None,
+            &[],
+            &mut claims2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims2["contract_source"], "client");
+
+        // 3. When both resource and client contracts are None, tenant default is used
+        client.token_contract = None;
+        let mut claims3 = serde_json::json!({});
+        apply_token_contract(
+            Some(&svc),
+            &tenant,
+            &client,
+            None,
+            GrantType::ClientCredentials,
+            &[],
+            None,
+            &[],
+            &mut claims3,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims3["contract_source"], "tenant");
+    }
 }

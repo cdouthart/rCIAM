@@ -1,7 +1,9 @@
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Method};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -82,11 +84,23 @@ pub fn validate_uuid(label: &str, value: &str) -> Result<String, String> {
 pub struct RciamClient {
     http: Client,
     base_url: String,
-    fallback_bearer: Option<String>,
+    fallback_bearer: Option<SecretString>,
+}
+
+impl fmt::Debug for RciamClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RciamClient")
+            .field("base_url", &self.base_url)
+            .field(
+                "fallback_bearer",
+                &self.fallback_bearer.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl RciamClient {
-    pub fn new(base_url: String, fallback_bearer: Option<String>) -> anyhow::Result<Self> {
+    pub fn new(base_url: String, fallback_bearer: Option<SecretString>) -> anyhow::Result<Self> {
         let http = Client::builder().timeout(Duration::from_secs(30)).build()?;
         Ok(Self {
             http,
@@ -192,10 +206,15 @@ impl RciamClient {
                 .map_err(|_| "invalid Authorization header value".to_owned())?;
             headers.insert(AUTHORIZATION, hv);
         } else if let Some(token) = &self.fallback_bearer {
-            let formatted = if token.contains(' ') {
-                token.clone()
+            let exposed = token.expose_secret().trim();
+            let formatted = if let Some((scheme, rest)) = exposed.split_once(char::is_whitespace)
+                && scheme.eq_ignore_ascii_case("bearer")
+            {
+                format!("Bearer {}", rest.trim())
+            } else if exposed.contains(' ') {
+                exposed.to_owned()
             } else {
-                format!("Bearer {token}")
+                format!("Bearer {exposed}")
             };
             let hv = HeaderValue::from_str(&formatted)
                 .map_err(|_| "invalid configured bearer token".to_owned())?;
@@ -329,5 +348,18 @@ mod tests {
             .build_tenant_url_with_query("dev", &["admin", "users"], &[])
             .unwrap();
         assert_eq!(no_query, "http://127.0.0.1:8080/t/dev/admin/users");
+    }
+
+    #[test]
+    fn client_debug_redacts_fallback_bearer() {
+        let raw_secret = "ultra-secret-stdio-token";
+        let client = RciamClient::new(
+            "http://127.0.0.1:8080".to_owned(),
+            Some(SecretString::from(raw_secret.to_owned())),
+        )
+        .unwrap();
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(raw_secret));
     }
 }

@@ -1,489 +1,167 @@
-const ALL_GRANTS = [
-  "authorization_code",
-  "client_credentials",
-  "refresh_token",
-  "urn:ietf:params:oauth:grant-type:device_code",
-  "urn:ietf:params:oauth:grant-type:token-exchange",
-  "urn:ietf:params:oauth:grant-type:jwt-bearer",
-  "urn:ietf:params:oauth:grant-type:saml2-bearer",
-];
+import {
+  ApiError,
+  api,
+  apiWithMeta,
+  bffLogout,
+  dismissErrorBanner,
+  isAbortError,
+  parseApiError,
+  reauthenticateBff,
+  showError,
+  showErrorBanner,
+  startBffLogin,
+} from "/js/api.js";
+import {
+  clearTenantAttributesError,
+  esc,
+  formatIsoTimestampText,
+  formatSecretRotationPolicy,
+  formatTags,
+  getCheckedGrants,
+  parseTags,
+  renderGrantCheckboxes,
+  renderTagBadges,
+  showTenantAttributesError,
+  supportsClientSecretRotation,
+  toast,
+  updateInheritPolicyOptionLabel,
+  withButtonLoading,
+} from "/js/dom.js";
+import {
+  closeMobileNavigation,
+  closeModal,
+  confirmDestructiveAction,
+  openModal,
+  registerModalCloseHook,
+  runConfirmedAction,
+  toggleMobileNavigation,
+} from "/js/modal.js";
+import { registerRefreshAll, refreshAll as invokeRefreshAll, switchView } from "/js/nav.js";
+import {
+  detectConsoleContext,
+  resetTenantContextState,
+  state,
+} from "/js/state.js";
+import {
+  clearDurationInputError,
+  formatDuration,
+  formatDurationMs,
+  formatDurationSecs,
+  formatSessionTs,
+  isSafeHttpUrl,
+  isValidBrandingUrl,
+  normalizeDurationInput,
+  parseOptionalBool,
+  readDurationField,
+  syncWebhookSecretClearState,
+  validateWebhookSecretRequiresUrl,
+} from "/js/validation.js";
+import {
+  addAuthFlowStage,
+  addAuthFlowStep,
+  addPromptField,
+  cloneAuthFlow,
+  deleteAuthFlow,
+  editAuthFlow,
+  moveAuthFlowStage,
+  moveAuthFlowStep,
+  openAuthFlowModal,
+  removeAuthFlowStage,
+  removeAuthFlowStep,
+  removePromptField,
+  renderAuthFlows,
+  renderFlowBuilderStages,
+  saveTenantDefaultAuthFlow,
+  submitAuthFlow,
+  toggleAuthFlowRawJson,
+  toggleStepAllowedMfaMethod,
+  updatePromptField,
+  updateScriptField,
+  updateStageConditionField,
+  updateStageConditionType,
+  updateStageName,
+  updateStageRequirement,
+  updateStepConditionField,
+  updateStepConditionType,
+  updateStepIdpSlugs,
+  updateStepKind,
+  updateStepMfaEnforcement,
+  updateStepRequirement,
+} from "/js/views/auth-flows.js";
+import {
+  addCustomScope,
+  addGlobalScope,
+  clearAllBrandColors,
+  confirmTenantPolicyReview,
+  deleteExternalApi,
+  onBrandingThemeOptionChange,
+  openApiModal,
+  openTokenPolicyReview,
+  removeGlobalScope,
+  removeScope,
+  renderBranding,
+  renderExternalApis,
+  renderPolicy,
+  renderScopes,
+  resetBrandColor,
+  resetBrandingToDefaults,
+  saveBrandingPolicy,
+  saveCimdPolicy,
+  saveDcrPolicy,
+  saveRegistrationPolicy,
+  saveResourcePolicy,
+  saveTenantSettingsPolicy,
+  setBrandingPreviewSimMode,
+  submitExternalApi,
+  syncColorFromHex,
+  syncColorFromPicker,
+  syncDpopAlgCheckboxesFromInput,
+  toggleApiAuthFields,
+  toggleDpopAlgCheckbox,
+  togglePreviewPassword,
+  triggerPreviewSignIn,
+  updateBrandingPreview,
+} from "/js/views/policy.js";
+import {
+  addCurrentUserToSelectedGroup,
+  addSelectedUsersToCurrentGroup,
+  applyBatchUserTags,
+  clearClientAssignments,
+  loadGroupMembers,
+  loadUsers,
+  onClientAssignmentsSearchInput,
+  onGroupDetailSearchInput,
+  onUserSearchInput,
+  openBatchUserTagsModal,
+  openClientAssignmentsModal,
+  openCurrentUserEdit,
+  openCurrentUserGroups,
+  openCurrentUserTags,
+  openGroupDetail,
+  openGroupModal,
+  openUserDetail,
+  openUserGroupsModal,
+  openUserModal,
+  openUserTagsModal,
+  removeClientAssignedUser,
+  removeCurrentUserFromGroup,
+  removeUserFromCurrentGroup,
+  renderGroupDetail,
+  renderGroupDetailAvailableUsers,
+  renderGroups,
+  renderUserDetail,
+  renderUsers,
+  submitClientAssignments,
+  submitGroup,
+  submitUser,
+  submitUserGroups,
+  submitUserTags,
+  toggleClientAssignedUser,
+  toggleSelectedUser,
+  usersNextPage,
+  usersPrevPage,
+} from "/js/views/users-groups.js";
 
-const SECRET_ROTATION_POLICY_LABELS = {
-  manual: "Manual only",
-  "30_days": "Every 30 days",
-  "60_days": "Every 60 days",
-  "90_days": "Every 90 days",
-  "180_days": "Every 180 days",
-  "365_days": "Every 365 days",
-};
-
-function formatSecretRotationPolicy(policy) {
-  return SECRET_ROTATION_POLICY_LABELS[policy] || policy || "Manual only";
-}
-
-function supportsClientSecretRotation(client) {
-  return (
-    client?.kind === "confidential" &&
-    (client.auth_method === "client_secret_basic" || client.auth_method === "client_secret_post")
-  );
-}
-
-function formatIsoTimestampText(iso, fallback = "—") {
-  if (!iso) return fallback;
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
-}
-
-function updateInheritPolicyOptionLabel(selectId) {
-  const select = document.getElementById(selectId);
-  if (!select) return;
-  const inheritOption = select.querySelector('option[value=""]');
-  if (!inheritOption) return;
-  const tenantPolicy = state.settings?.client_secret_rotation?.policy || "manual";
-  inheritOption.textContent = `Inherit tenant default (${formatSecretRotationPolicy(tenantPolicy)})`;
-}
-
-function clearDurationInputError(el) {
-  if (!el) return;
-  el.removeAttribute("aria-invalid");
-  if (typeof el.setCustomValidity === "function") el.setCustomValidity("");
-}
-
-function syncWebhookSecretClearState(secretInputId, clearCheckboxId, source) {
-  const secretEl = document.getElementById(secretInputId);
-  const clearEl = document.getElementById(clearCheckboxId);
-  if (!secretEl || !clearEl) return;
-  if (source === "secret" && secretEl.value) {
-    clearEl.checked = false;
-  } else if (source === "clear" && clearEl.checked) {
-    secretEl.value = "";
-  }
-}
-
-function validateWebhookSecretRequiresUrl(urlInputId, secretInputId, label) {
-  const urlEl = document.getElementById(urlInputId);
-  const secretEl = document.getElementById(secretInputId);
-  const urlVal = (urlEl?.value || "").trim();
-  const secretVal = secretEl?.value || "";
-  if (secretVal && !urlVal) {
-    const msg = `${label} is required when setting a webhook signing secret.`;
-    if (urlEl) {
-      urlEl.setAttribute("aria-invalid", "true");
-      if (typeof urlEl.setCustomValidity === "function") urlEl.setCustomValidity(msg);
-      urlEl.focus();
-    }
-    toast(msg, true);
-    return false;
-  }
-  clearDurationInputError(urlEl);
-  return true;
-}
-
-function normalizeDurationInput(el) {
-  if (!el) return;
-  const raw = (el.value || "").trim();
-  if (!raw) {
-    clearDurationInputError(el);
-    return;
-  }
-  const unit = el.dataset.durationUnit || "s";
-  const opts = { allowEmpty: true };
-  if (el.dataset.durationMin !== undefined && el.dataset.durationMin !== "") {
-    const min = Number(el.dataset.durationMin);
-    if (Number.isFinite(min)) opts.min = min;
-  }
-  if (el.dataset.durationMax !== undefined && el.dataset.durationMax !== "") {
-    const max = Number(el.dataset.durationMax);
-    if (Number.isFinite(max)) opts.max = max;
-  }
-  const res = unit === "ms"
-    ? parseDurationMs(raw, opts)
-    : parseDurationSecs(raw, opts);
-  if (res.ok && res.value !== null) {
-    el.value = unit === "ms" ? formatDurationMs(res.value) : formatDurationSecs(res.value);
-    clearDurationInputError(el);
-  } else if (!res.ok) {
-    el.setAttribute("aria-invalid", "true");
-    if (typeof el.setCustomValidity === "function") el.setCustomValidity(res.error);
-  }
-}
-
-function readDurationField(id, options = {}) {
-  const el = document.getElementById(id);
-  const { unit = "s", ...rest } = options;
-  const raw = el ? el.value : "";
-  const res = unit === "ms" ? parseDurationMs(raw, rest) : parseDurationSecs(raw, rest);
-  if (!res.ok) {
-    if (el) {
-      el.setAttribute("aria-invalid", "true");
-      if (typeof el.setCustomValidity === "function") el.setCustomValidity(res.error);
-    }
-    toast(res.error, true);
-    return { ok: false, error: res.error };
-  }
-  clearDurationInputError(el);
-  return { ok: true, value: res.value };
-}
-
-const state = {
-  consoleMode: "global",
-  routeTenant: null,
-  scopes: [],
-  tenant: null,
-  tenants: [],
-  clients: [],
-  resources: [],
-  users: [],
-  selectedUserIds: new Set(),
-  sessions: [],
-  groups: [],
-  editingUserId: null,
-  editingUserGroupsId: null,
-  selectedDetailUserId: null,
-  selectedDetailGroupId: null,
-  keys: [],
-  idps: [],
-  authFlows: [],
-  editingAuthFlowSlug: null,
-  flowBuilderStages: [],
-  flowBuilderRawMode: false,
-  contracts: [],
-  globalContracts: [],
-  editingContractGlobal: false,
-  editingContractSlug: null,
-  focusedContractSourceInput: null,
-  testingContractSlug: null,
-  testingContractGlobal: false,
-  settings: null,
-  serverSettings: null,
-  brandingPreviewSimMode: "light",
-  hooks: {
-    pre_auth: "",
-    post_auth: "",
-    pre_token_issue: "",
-    pre_auth_rest: null,
-    post_auth_rest: null,
-    pre_token_issue_rest: null,
-  },
-  editingApiName: null,
-  activeHookStage: "pre_auth",
-  reauthTenant: null,
-  activeIdpDryRun: null,
-  idpDryRunPollTimer: null,
-  idpDryRunPopup: null,
-  idpDryRunPopupBlocked: false,
-  idpDryRunPollInFlight: false,
-  idpDryRunImmediateRepoll: false,
-  editingClientSecretRotationId: null,
-  activeClientSecretRotationStatus: null,
-  lastRotatedClientSecret: null,
-};
-
-let toastTimer = null;
-const modalState = {
-  opener: null,
-  keydownHandler: null,
-};
-
-class ApiError extends Error {
-  constructor(message, { status = 0, code = null, reauthRequired = false, tenant = null } = {}) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.reauthRequired = reauthRequired;
-    this.tenant = tenant;
-    this.displayed = false;
-  }
-}
-
-function detectConsoleContext() {
-  const m = window.location.pathname.match(/^\/t\/([^/]+)\/console\/?$/);
-  const titleEl = document.getElementById("loginGateTitle");
-  const subEl = document.getElementById("loginGateSubtitle");
-  const btnEl = document.getElementById("loginGateBtn");
-  if (m) {
-    state.consoleMode = "tenant";
-    state.routeTenant = decodeURIComponent(m[1]);
-    state.tenant = state.routeTenant;
-    if (titleEl) titleEl.textContent = `Tenant Admin Console — ${state.routeTenant}`;
-    if (subEl) subEl.textContent = `Sign in to manage users, applications, and security settings for tenant "${state.routeTenant}".`;
-    if (btnEl) btnEl.textContent = `Sign in to administer ${state.routeTenant}`;
-  } else {
-    state.consoleMode = "global";
-    state.routeTenant = null;
-    if (titleEl) titleEl.textContent = "Global Admin Console";
-    if (subEl) subEl.textContent = "Sign in to manage tenants and platform-wide identity settings.";
-    if (btnEl) btnEl.textContent = "Sign in to administer rCIAM";
-  }
-}
-
-function startBffLogin() {
-  if (state.consoleMode === "tenant" && state.routeTenant) {
-    window.location.href = `/bff/login?mode=tenant&tenant=${encodeURIComponent(state.routeTenant)}`;
-  } else {
-    window.location.href = "/bff/login?mode=global";
-  }
-}
-
-function reauthenticateBff() {
-  if (state.consoleMode === "tenant") {
-    const slug = state.reauthTenant || state.routeTenant || state.tenant || state.tenants[0]?.slug || "";
-    window.location.href = `/bff/login?mode=tenant&tenant=${encodeURIComponent(slug)}`;
-  } else {
-    window.location.href = "/bff/login?mode=global";
-  }
-}
-
-async function bffLogout() {
-  await fetch("/bff/logout", { method: "POST", credentials: "same-origin" });
-  window.location.reload();
-}
-
-function esc(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function toast(msg, isError = false) {
-  const el = document.getElementById("toast");
-  if (!el) return;
-  el.textContent = msg;
-  el.classList.toggle("toast-error", Boolean(isError));
-  el.classList.add("show");
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), isError ? 6000 : 3200);
-}
-
-function showErrorBanner({ title = "Error", message = "", reauthRequired = false, tenant = null, showRetry = false }) {
-  const banner = document.getElementById("errorBanner");
-  if (!banner) return;
-  state.reauthTenant = reauthRequired ? (tenant || state.tenant || state.tenants[0]?.slug || null) : null;
-  document.getElementById("errorBannerTitle").textContent = title;
-  document.getElementById("errorBannerMsg").textContent = message;
-  document.getElementById("errorBannerReauthBtn").style.display = reauthRequired ? "inline-block" : "none";
-  document.getElementById("errorBannerRetryBtn").style.display = showRetry ? "inline-block" : "none";
-  banner.style.display = "flex";
-}
-
-function dismissErrorBanner() {
-  const banner = document.getElementById("errorBanner");
-  if (banner) banner.style.display = "none";
-}
-
-async function retryRefreshAll() {
-  dismissErrorBanner();
-  try {
-    await refreshAll();
-  } catch (err) {
-    showError(err, { showRetry: true });
-  }
-}
-
-function showError(err, { showRetry = false } = {}) {
-  const msg = err?.message || String(err || "An unexpected error occurred.");
-  if (err instanceof ApiError && err.reauthRequired) {
-    const alreadyShown = document.getElementById("errorBanner")?.style.display === "flex"
-      && document.getElementById("errorBannerReauthBtn")?.style.display !== "none";
-    showErrorBanner({
-      title: "Session Expired — Re-authentication Required",
-      message: msg,
-      reauthRequired: true,
-      tenant: err.tenant || state.tenant,
-      showRetry: false,
-    });
-    if (!alreadyShown && !err.displayed) {
-      toast(msg, true);
-    }
-    err.displayed = true;
-    return;
-  }
-  if (!err?.displayed) {
-    toast(msg, true);
-    if (err && typeof err === "object") err.displayed = true;
-  }
-  if (showRetry) {
-    showErrorBanner({
-      title: "Failed to Load Data",
-      message: msg,
-      reauthRequired: false,
-      showRetry: true,
-    });
-  }
-}
-
-async function parseApiError(res) {
-  const txt = await res.text();
-  let json = null;
-  try {
-    json = txt ? JSON.parse(txt) : null;
-  } catch {
-    json = null;
-  }
-  const code = json?.error || null;
-  const message = json?.error_description || json?.message || json?.error || txt || `HTTP ${res.status}`;
-  const isExpiredForbidden =
-    res.status === 403 &&
-    code === "access_denied" &&
-    String(message).toLowerCase().includes("expired");
-  const reauthRequired =
-    res.status === 401 || json?.reauth_required === true || isExpiredForbidden;
-  return new ApiError(message, {
-    status: res.status,
-    code,
-    reauthRequired,
-    tenant: json?.tenant || state.tenant,
-  });
-}
-
-window.addEventListener("unhandledrejection", (event) => {
-  if (event.reason) {
-    showError(event.reason);
-    event.preventDefault();
-  }
-});
-
-async function api(path, options = {}) {
-  let res;
-  const activeTenant = state.tenant || state.tenants[0]?.slug;
-  const apiUrl = path.startsWith("/t/")
-    ? `/bff/api${path}`
-    : activeTenant
-      ? `/bff/api/t/${encodeURIComponent(activeTenant)}/admin${path}`
-      : `/bff/api${path}`;
-  try {
-    res = await fetch(apiUrl, {
-      ...options,
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    });
-  } catch (networkErr) {
-    throw new ApiError(`Network error reaching BFF: ${networkErr.message || networkErr}`, { status: 0 });
-  }
-  if (!res.ok) {
-    const err = await parseApiError(res);
-    if (err.reauthRequired) {
-      showError(err);
-    }
-    throw err;
-  }
-  return res.status === 204 || res.status === 201 ? null : res.json();
-}
-
-function switchView(name) {
-  document.querySelectorAll(".view").forEach((v) => (v.style.display = "none"));
-  document.getElementById(`view-${name}`).style.display = "block";
-  document.querySelectorAll(".nav-item").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === name);
-  });
-  closeMobileNavigation();
-}
-
-function toggleMobileNavigation() {
-  const sidebar = document.getElementById("adminSidebar");
-  const toggle = document.getElementById("mobileNavToggle");
-  if (!sidebar || !toggle) return;
-  const open = sidebar.classList.toggle("open");
-  toggle.setAttribute("aria-expanded", open ? "true" : "false");
-}
-
-function closeMobileNavigation() {
-  const sidebar = document.getElementById("adminSidebar");
-  const toggle = document.getElementById("mobileNavToggle");
-  sidebar?.classList.remove("open");
-  toggle?.setAttribute("aria-expanded", "false");
-}
-
-function openModal(id) {
-  const backdrop = document.getElementById(id);
-  if (!backdrop) return;
-  modalState.opener = document.activeElement;
-  backdrop.classList.add("open");
-  backdrop.setAttribute("role", "presentation");
-  const modal = backdrop.querySelector(".modal");
-  if (modal) {
-    modal.setAttribute("role", "dialog");
-    modal.setAttribute("aria-modal", "true");
-    const heading = modal.querySelector("h3");
-    if (heading) {
-      if (!heading.id) heading.id = `${id}Title`;
-      modal.setAttribute("aria-labelledby", heading.id);
-    }
-  }
-
-  backdrop.querySelectorAll("label").forEach((label) => {
-    if (label.htmlFor) return;
-    const control = label.nextElementSibling;
-    const nestedControl = label.parentElement?.querySelector("input, select, textarea");
-    const target = control && /^(INPUT|SELECT|TEXTAREA)$/.test(control.tagName)
-      ? control
-      : nestedControl;
-    if (target?.id) {
-      label.htmlFor = target.id;
-    }
-  });
-
-  if (modalState.keydownHandler) {
-    document.removeEventListener("keydown", modalState.keydownHandler);
-  }
-  modalState.keydownHandler = (event) => {
-    if (!backdrop.classList.contains("open")) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeModal(id);
-      return;
-    }
-    if (event.key !== "Tab" || !modal) return;
-    const focusable = Array.from(modal.querySelectorAll(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
-    )).filter((element) => element.offsetParent !== null);
-    if (!focusable.length) return;
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-  document.addEventListener("keydown", modalState.keydownHandler);
-  requestAnimationFrame(() => {
-    const initial = modal?.querySelector(
-      '[autofocus], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])',
-    );
-    initial?.focus();
-  });
-}
-function closeModal(id) {
-  const backdrop = document.getElementById(id);
-  if (!backdrop) return;
-  backdrop.classList.remove("open");
-  if (id === "clientModal") {
-    clearGeneratedClientKey();
-  }
-  if (id === "clientSecretRotationModal") {
-    clearRotatedClientSecret();
-    hideRotateClientSecretConfirm();
-    state.editingClientSecretRotationId = null;
-    state.activeClientSecretRotationStatus = null;
-  }
-  if (id === "idpDryRunModal") {
-    stopIdpDryRunPolling();
-  }
-  if (modalState.keydownHandler) {
-    document.removeEventListener("keydown", modalState.keydownHandler);
-    modalState.keydownHandler = null;
-  }
-  if (modalState.opener && typeof modalState.opener.focus === "function") {
-    modalState.opener.focus();
-  }
-}
 function openTenantModal(existing = null) {
   document.getElementById("tenantModalTitle").textContent = existing
     ? `Edit Tenant: ${existing.slug}`
@@ -502,66 +180,6 @@ function openTenantModal(existing = null) {
 function editTenant(slug) {
   const found = state.tenants.find((t) => t.slug === slug);
   if (found) openTenantModal(found);
-}
-const OIDC_PROFILE_ATTRIBUTE_KEYS = [
-  "given_name",
-  "family_name",
-  "middle_name",
-  "nickname",
-  "preferred_username",
-  "profile",
-  "picture",
-  "website",
-  "gender",
-  "birthdate",
-  "zoneinfo",
-  "locale",
-];
-
-function openUserModal(userId = null) {
-  const user = userId ? state.users.find((u) => u.id === userId) : null;
-  state.editingUserId = user ? user.id : null;
-  const titleEl = document.getElementById("userModalTitle");
-  const submitEl = document.getElementById("userModalSubmitBtn");
-  const passEl = document.getElementById("uPass");
-  if (user) {
-    titleEl.textContent = "Edit User";
-    submitEl.textContent = "Save Changes";
-    passEl.placeholder = "Leave blank to keep current password";
-    document.getElementById("uEmail").value = user.email || "";
-    document.getElementById("uName").value = user.display_name || "";
-    passEl.value = "";
-    document.getElementById("uEmailVerified").checked = Boolean(user.email_verified);
-    document.getElementById("uEnabled").checked = Boolean(user.enabled);
-    document.getElementById("uTags").value = formatTags(user.tags);
-    const attrs = user.attributes && typeof user.attributes === "object" ? user.attributes : {};
-    for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
-      const el = document.getElementById(`uAttr_${key}`);
-      if (el) el.value = attrs[key] != null ? String(attrs[key]) : "";
-    }
-    const customAttrs = {};
-    for (const [k, v] of Object.entries(attrs)) {
-      if (!OIDC_PROFILE_ATTRIBUTE_KEYS.includes(k)) customAttrs[k] = v;
-    }
-    document.getElementById("uCustomAttributes").value =
-      Object.keys(customAttrs).length ? JSON.stringify(customAttrs, null, 2) : "";
-  } else {
-    titleEl.textContent = "Create Local User";
-    submitEl.textContent = "Create User";
-    passEl.placeholder = "Min 8 characters";
-    document.getElementById("uEmail").value = "";
-    document.getElementById("uName").value = "";
-    passEl.value = "";
-    document.getElementById("uEmailVerified").checked = true;
-    document.getElementById("uEnabled").checked = true;
-    document.getElementById("uTags").value = "";
-    for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
-      const el = document.getElementById(`uAttr_${key}`);
-      if (el) el.value = "";
-    }
-    document.getElementById("uCustomAttributes").value = "";
-  }
-  openModal("userModal");
 }
 
 function openClientModal(existing = null) {
@@ -710,7 +328,7 @@ function addIdpClaimMappingRow(rule = null) {
     <input type="text" class="idp-map-source" placeholder="Source claim (e.g. department or groups)" value="${esc(rule?.source_claim || "")}" />
     <span class="idp-claim-map-arrow" aria-hidden="true">→</span>
     <input type="text" class="idp-map-target" placeholder="Target attribute (e.g. department or idp_groups)" value="${esc(rule?.target_attribute || "")}" />
-    <button type="button" class="btn btn-secondary btn-sm" title="Remove mapping" onclick="removeIdpClaimMappingRow(this)">✕</button>
+    <button type="button" class="btn btn-secondary btn-sm" title="Remove mapping" data-action="remove-idp-claim-mapping">✕</button>
   `;
   container.appendChild(row);
   updateIdpClaimMappingsEmptyHint();
@@ -786,104 +404,8 @@ function toggleOidcAuthFields() {
   document.getElementById("oidcJwtGroup").style.display = method === "private_key_jwt" ? "block" : "none";
 }
 
-function renderGrantCheckboxes(containerId, selected) {
-  const el = document.getElementById(containerId);
-  el.innerHTML = ALL_GRANTS.map((g) => {
-    const checked = selected.includes(g) ? "checked" : "";
-    return `<label class="checkbox-item"><input type="checkbox" value="${g}" ${checked}/> <span>${g.replace("urn:ietf:params:oauth:grant-type:", "")}</span></label>`;
-  }).join("");
-}
 
-function getCheckedGrants(containerId) {
-  return Array.from(document.querySelectorAll(`#${containerId} input:checked`)).map((i) => i.value);
-}
 
-async function switchActiveTenant(slug) {
-  if (state.consoleMode !== "global" || !slug) return;
-  state.tenant = slug;
-  document.getElementById("activeTenantBadge").textContent = slug;
-  document.getElementById("discoveryLink").href = `/t/${slug}/.well-known/openid-configuration`;
-  await refreshAll();
-}
-
-function renderTenantSwitcher() {
-  const sel = document.getElementById("tenantSwitcher");
-  const badge = document.getElementById("activeTenantBadge");
-  if (!sel || !badge) return;
-  if (state.consoleMode === "global" && state.tenants.length) {
-    sel.innerHTML = state.tenants
-      .map((t) => `<option value="${esc(t.slug)}">${esc(t.display_name)} (${esc(t.slug)})</option>`)
-      .join("");
-    sel.value = state.tenant;
-    sel.style.display = "inline-block";
-    badge.style.display = "none";
-  } else {
-    sel.style.display = "none";
-    badge.style.display = "inline-block";
-    badge.textContent = state.tenant;
-  }
-}
-
-async function refreshAll() {
-  const isGlobal = state.consoleMode === "global";
-  const [tenants, serverSettings, clients, resources, users, sessions, groups, keys, idps, authFlows, tenantInfo, globalScopes, contracts, globalContracts] = await Promise.all([
-    isGlobal ? api("/tenants") : Promise.resolve([]),
-    isGlobal ? api("/settings").catch(() => null) : Promise.resolve(null),
-    api("/clients"),
-    api("/resources").catch(() => []),
-    api("/users"),
-    api("/sessions").catch(() => []),
-    api("/groups"),
-    api("/keys"),
-    api("/idps"),
-    api("/auth-flows").catch(() => []),
-    api("/tenant/settings"),
-    isGlobal ? api("/scopes/global") : Promise.resolve([]),
-    api("/contracts").catch(() => []),
-    isGlobal ? api("/global-contracts").catch(() => []) : Promise.resolve([]),
-  ]);
-  state.tenants = tenants;
-  state.serverSettings = serverSettings;
-  renderTenantSwitcher();
-  renderServerSettings();
-  state.clients = clients;
-  state.resources = resources || [];
-  state.users = users;
-  state.sessions = sessions || [];
-  state.groups = groups;
-  state.keys = keys;
-  state.idps = idps;
-  state.authFlows = authFlows || [];
-  state.contracts = contracts || [];
-  state.globalContracts = globalContracts || [];
-  state.settings = tenantInfo.settings;
-  state.globalScopes = globalScopes || [];
-  state.hooks = {
-    pre_auth: tenantInfo.settings.hooks?.pre_auth || "",
-    post_auth: tenantInfo.settings.hooks?.post_auth || "",
-    pre_token_issue: tenantInfo.settings.hooks?.pre_token_issue || "",
-    pre_auth_rest: tenantInfo.settings.hooks?.pre_auth_rest || null,
-    post_auth_rest: tenantInfo.settings.hooks?.post_auth_rest || null,
-    pre_token_issue_rest: tenantInfo.settings.hooks?.pre_token_issue_rest || null,
-  };
-
-  renderDashboard();
-  renderTenants();
-  renderClients();
-  renderResources();
-  renderUsers();
-  renderUserDetail();
-  renderSessions();
-  renderGroups();
-  renderGroupDetail();
-  renderKeys();
-  renderIdps();
-  renderAuthFlows();
-  renderPolicy();
-  renderContracts();
-  renderExternalApis();
-  selectHookStage(state.activeHookStage, false);
-}
 
 function renderDashboard() {
   const tenantCard = document.getElementById("kpiTenantsCard");
@@ -897,10 +419,10 @@ function renderDashboard() {
   }
   document.getElementById("kpiTenants").textContent = state.tenants.length;
   document.getElementById("kpiClients").textContent = state.clients.length;
-  document.getElementById("kpiUsers").textContent = state.users.length;
+  document.getElementById("kpiUsers").textContent = state.usersTotal ?? state.users.length;
   document.getElementById("kpiKeys").textContent = state.keys.length;
   document.getElementById("kpiIdps").textContent = state.idps.length;
-  const t = state.tenant;
+  const t = esc(state.tenant);
   document.getElementById("quickEndpoints").innerHTML = `
     <div><strong>Issuer:</strong> <code>/t/${t}</code></div>
     <div><strong>Discovery:</strong> <code>/t/${t}/.well-known/openid-configuration</code></div>
@@ -970,10 +492,17 @@ async function saveServerSettings() {
   }
 }
 
-async function clearServerBaseUrl() {
-  const inputEl = document.getElementById("serverBaseUrlInput");
-  if (inputEl) inputEl.value = "";
-  await saveServerSettings();
+function clearServerBaseUrl() {
+  confirmDestructiveAction({
+    title: "Clear Server Base URL Override",
+    message: "Remove the persisted database server base URL override? rCIAM will fall back to static configuration or request headers.",
+    confirmLabel: "Clear Override",
+    onConfirm: async () => {
+      const inputEl = document.getElementById("serverBaseUrlInput");
+      if (inputEl) inputEl.value = "";
+      await saveServerSettings();
+    },
+  });
 }
 
 function renderTenants() {
@@ -989,17 +518,17 @@ function renderTenants() {
     }
     return `
     <tr>
-      <td><code>${t.slug}</code></td>
-      <td>${t.display_name}</td>
-      <td><code>${t.issuer}</code></td>
+      <td><code>${esc(t.slug)}</code></td>
+      <td>${esc(t.display_name)}</td>
+      <td><code>${esc(t.issuer)}</code></td>
       <td>${caps.join(" ") || "-"}</td>
-      <td><code>${Object.keys(s.attributes || {}).length ? JSON.stringify(s.attributes) : "-"}</code></td>
+      <td><code>${Object.keys(s.attributes || {}).length ? esc(JSON.stringify(s.attributes)) : "-"}</code></td>
       <td><span class="badge ${t.enabled ? "badge-green" : "badge-slate"}">${t.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td>${formatDurationSecs(s.access_token_ttl_secs ?? 900)}</td>
+      <td>${esc(formatDurationSecs(s.access_token_ttl_secs ?? 900))}</td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="editTenant('${t.slug}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportConfig('yaml', '${t.slug}')">YAML</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportConfig('json', '${t.slug}')">JSON</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-tenant" data-slug="${esc(t.slug)}">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="yaml" data-slug="${esc(t.slug)}">YAML</button>
+        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="json" data-slug="${esc(t.slug)}">JSON</button>
       </td>
     </tr>
   `;
@@ -1014,7 +543,7 @@ function renderClients() {
     const canRotateSecret = supportsClientSecretRotation(c);
     let authDetail;
     if (c.auth_method === "private_key_jwt") {
-      authDetail = `<div><code>${c.auth_method}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
+      authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
     } else if (canRotateSecret) {
       const effectivePolicy = c.effective_secret_rotation_policy || "manual";
       const scopeNote = c.secret_rotation_policy ? "override" : "tenant";
@@ -1029,9 +558,9 @@ function renderClients() {
     const resPol = c.resource_policy || { mode: "inherit_tenant_default", rules: [] };
     const modeLabel = (resPol.mode || "inherit_tenant_default").replace(/_/g, " ");
     const rulesHtml = (resPol.rules || []).length
-      ? resPol.rules.map((r) => `<div><code>${r.resource_identifier}</code></div>`).join("")
+      ? resPol.rules.map((r) => `<div><code>${esc(r.resource_identifier)}</code></div>`).join("")
       : "";
-    const resources = `<div><span class="badge badge-slate">${modeLabel}</span></div>${rulesHtml}`;
+    const resources = `<div><span class="badge badge-slate">${esc(modeLabel)}</span></div>${rulesHtml}`;
     const flags = [
       `<span class="badge ${c.enabled ? "badge-green" : "badge-slate"}">${c.enabled ? "Enabled" : "Disabled"}</span>`,
     ];
@@ -1047,10 +576,10 @@ function renderClients() {
       (g) => g === "authorization_code" || g === "urn:ietf:params:oauth:grant-type:device_code"
     );
     const accessBtn = supportsUserAssignments
-      ? `<button class="btn btn-secondary btn-sm" onclick="openClientAssignmentsModal('${esc(c.id)}')">Access</button>`
+      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-assignments" data-client-id="${esc(c.id)}">Access</button>`
       : "";
     const rotationBtn = canRotateSecret
-      ? `<button class="btn btn-secondary btn-sm" onclick="openClientSecretRotationModal('${esc(c.id)}')">Secret Rotation</button>`
+      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-secret-rotation" data-client-id="${esc(c.id)}">Secret Rotation</button>`
       : "";
     return `
     <tr>
@@ -1064,432 +593,12 @@ function renderClients() {
       <td>${resources}</td>
       <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
       <td>${flags.join(" ")}</td>
-      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" onclick="editClient('${esc(c.id)}')">Edit</button></td>
+      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Edit</button></td>
     </tr>
   `;
   }).join("");
 }
 
-function formatTags(tags) {
-  if (!tags || typeof tags !== "object") return "";
-  return Object.entries(tags)
-    .map(([k, vals]) => `${k}=${(vals || []).join(",")}`)
-    .join("\n");
-}
-
-function parseTags(raw) {
-  const out = {};
-  for (const line of (raw || "").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || !trimmed.includes("=")) continue;
-    const idx = trimmed.indexOf("=");
-    const key = trimmed.slice(0, idx).trim();
-    const vals = trimmed.slice(idx + 1).split(",").map((s) => s.trim()).filter(Boolean);
-    if (key && vals.length) out[key] = vals;
-  }
-  return out;
-}
-
-function renderTagBadges(tags) {
-  const entries = Object.entries(tags || {});
-  if (!entries.length) return "-";
-  return entries
-    .map(([k, vals]) => `<span class="badge badge-blue" style="margin-right:0.25rem;">${esc(k)}=${esc((vals || []).join(","))}</span>`)
-    .join("");
-}
-
-function renderUsers() {
-  const q = (document.getElementById("userSearch").value || "").toLowerCase();
-  const rows = state.users.filter((u) => u.email.toLowerCase().includes(q) || (u.display_name || "").toLowerCase().includes(q));
-  document.getElementById("usersTable").innerHTML = rows.map((u) => `
-    <tr>
-      <td><input type="checkbox" aria-label="Select ${esc(u.email)}"
-        ${state.selectedUserIds.has(u.id) ? "checked" : ""}
-        onchange="toggleSelectedUser('${esc(u.id)}', this.checked)" /></td>
-      <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
-      <td>${esc(u.display_name || "-")}</td>
-      <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${esc(g)}</span>`).join("") || "-"}</td>
-      <td>${renderTagBadges(u.tags)}</td>
-      <td><span class="badge ${u.email_verified ? "badge-green" : "badge-amber"}">${u.email_verified ? "Verified" : "Pending"}</span></td>
-      <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
-      <td><code>${esc(u.id)}</code></td>
-      <td>
-        <button class="btn btn-secondary btn-sm" onclick="openUserModal('${esc(u.id)}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="openUserGroupsModal('${esc(u.id)}')">Groups</button>
-        <button class="btn btn-secondary btn-sm" onclick="openUserTagsModal('${esc(u.id)}')">Tags</button>
-      </td>
-    </tr>
-  `).join("");
-}
-
-function openUserDetail(userId) {
-  state.selectedDetailUserId = userId;
-  renderUserDetail();
-  switchView("user-detail");
-}
-
-function openCurrentUserEdit() {
-  if (state.selectedDetailUserId) openUserModal(state.selectedDetailUserId);
-}
-
-function openCurrentUserTags() {
-  if (state.selectedDetailUserId) openUserTagsModal(state.selectedDetailUserId);
-}
-
-function openCurrentUserGroups() {
-  if (state.selectedDetailUserId) openUserGroupsModal(state.selectedDetailUserId);
-}
-
-function renderUserDetail() {
-  if (!state.selectedDetailUserId) return;
-  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
-  if (!user) return;
-  document.getElementById("udTitle").textContent = user.display_name || user.email;
-  document.getElementById("udSubtitle").textContent = user.email;
-  document.getElementById("udBadges").innerHTML = `
-    <span class="badge ${user.email_verified ? "badge-green" : "badge-amber"}">${user.email_verified ? "Email Verified" : "Email Pending"}</span>
-    <span class="badge ${user.enabled ? "badge-green" : "badge-slate"}">${user.enabled ? "Active" : "Disabled"}</span>
-  `;
-  document.getElementById("udCoreFields").innerHTML = `
-    <dt>User ID</dt><dd><code>${esc(user.id)}</code></dd>
-    <dt>Email</dt><dd>${esc(user.email)}</dd>
-    <dt>Email Verified</dt><dd>${user.email_verified ? "Yes" : "No"}</dd>
-    <dt>Display Name (name)</dt><dd>${esc(user.display_name || "—")}</dd>
-    <dt>Account Enabled</dt><dd>${user.enabled ? "Yes" : "No"}</dd>
-  `;
-  const attrs = user.attributes && typeof user.attributes === "object" ? user.attributes : {};
-  document.getElementById("udProfileAttrs").innerHTML = OIDC_PROFILE_ATTRIBUTE_KEYS
-    .map((k) => `<dt>${esc(k)}</dt><dd>${attrs[k] != null && attrs[k] !== "" ? esc(String(attrs[k])) : "—"}</dd>`)
-    .join("");
-  const customEntries = Object.entries(attrs).filter(([k]) => !OIDC_PROFILE_ATTRIBUTE_KEYS.includes(k));
-  document.getElementById("udCustomAttrs").innerHTML = customEntries.length
-    ? `<dl class="kv-grid">${customEntries.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</dd>`).join("")}</dl>`
-    : `<span class="subtitle">No custom attributes set.</span>`;
-  document.getElementById("udTags").innerHTML = renderTagBadges(user.tags);
-
-  const memberGroupIds = new Set(user.group_ids || []);
-  const memberGroups = state.groups.filter((g) => memberGroupIds.has(g.id));
-  document.getElementById("udGroupCount").textContent = String(memberGroups.length);
-  document.getElementById("udGroupChips").innerHTML = memberGroups.length
-    ? memberGroups.map((g) => `
-      <span class="chip-item">
-        <button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button>
-        <button type="button" class="chip-remove" title="Remove from ${esc(g.name)}" aria-label="Remove from ${esc(g.name)}"
-          onclick="removeCurrentUserFromGroup('${esc(g.id)}')">&times;</button>
-      </span>
-    `).join("")
-    : `<span class="subtitle">Not a member of any groups yet.</span>`;
-
-  const availableGroups = state.groups.filter((g) => !memberGroupIds.has(g.id));
-  const selectEl = document.getElementById("udAddGroupSelect");
-  if (!availableGroups.length) {
-    selectEl.innerHTML = `<option value="">${state.groups.length ? "User belongs to all groups" : "No groups defined"}</option>`;
-    selectEl.disabled = true;
-  } else {
-    selectEl.disabled = false;
-    selectEl.innerHTML = availableGroups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join("");
-  }
-}
-
-async function addCurrentUserToSelectedGroup() {
-  if (!state.selectedDetailUserId) return;
-  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
-  const groupId = document.getElementById("udAddGroupSelect").value;
-  if (!user || !groupId) return;
-  const nextGroupIds = Array.from(new Set([...(user.group_ids || []), groupId]));
-  await api(`/users/${encodeURIComponent(user.id)}/groups`, {
-    method: "PUT",
-    body: JSON.stringify({ group_ids: nextGroupIds }),
-  });
-  toast("User added to group.");
-  await refreshAll();
-}
-
-async function removeCurrentUserFromGroup(groupId) {
-  if (!state.selectedDetailUserId) return;
-  const user = state.users.find((u) => u.id === state.selectedDetailUserId);
-  if (!user) return;
-  const nextGroupIds = (user.group_ids || []).filter((id) => id !== groupId);
-  await api(`/users/${encodeURIComponent(user.id)}/groups`, {
-    method: "PUT",
-    body: JSON.stringify({ group_ids: nextGroupIds }),
-  });
-  toast("User removed from group.");
-  await refreshAll();
-}
-
-function toggleSelectedUser(userId, selected) {
-  if (selected) state.selectedUserIds.add(userId);
-  else state.selectedUserIds.delete(userId);
-}
-
-function openBatchUserTagsModal() {
-  const count = state.selectedUserIds.size;
-  document.getElementById("batchUserTagsCount").textContent =
-    count ? `${count} user${count === 1 ? "" : "s"} selected. Applying tags replaces each selected user's current tags.` :
-      "No users selected.";
-  document.getElementById("batchUserTagsInput").value = "";
-  openModal("batchUserTagsModal");
-}
-
-async function applyBatchUserTags() {
-  const ids = Array.from(state.selectedUserIds);
-  if (!ids.length) {
-    toast("Select at least one user first.", true);
-    return;
-  }
-  const tags = parseTags(document.getElementById("batchUserTagsInput").value);
-  const outcomes = [];
-  for (const userId of ids) {
-    try {
-      await api(`/users/${encodeURIComponent(userId)}/tags`, {
-        method: "PUT",
-        body: JSON.stringify({ tags }),
-      });
-      outcomes.push({ userId, ok: true });
-    } catch (error) {
-      outcomes.push({ userId, ok: false, error });
-    }
-  }
-  const failures = outcomes.filter((outcome) => !outcome.ok);
-  state.selectedUserIds.clear();
-  closeModal("batchUserTagsModal");
-  await refreshAll();
-  if (failures.length) {
-    toast(`${outcomes.length - failures.length} updated; ${failures.length} failed.`, true);
-  } else {
-    toast(`${outcomes.length} user${outcomes.length === 1 ? "" : "s"} updated.`);
-  }
-}
-
-function openUserTagsModal(userId) {
-  const user = state.users.find((u) => u.id === userId);
-  if (!user) return;
-  state.editingUserTagsId = userId;
-  document.getElementById("utUserEmail").textContent = user.email;
-  document.getElementById("utInput").value = formatTags(user.tags);
-  openModal("userTagsModal");
-}
-
-async function submitUserTags() {
-  if (!state.editingUserTagsId) return;
-  const tags = parseTags(document.getElementById("utInput").value);
-  await api(`/users/${state.editingUserTagsId}/tags`, {
-    method: "PUT",
-    body: JSON.stringify({ tags }),
-  });
-  closeModal("userTagsModal");
-  toast("User tags updated.");
-  await refreshAll();
-}
-
-function renderGroups() {
-  document.getElementById("groupsTable").innerHTML = state.groups.map((g) => {
-    const count = typeof g.member_count === "number"
-      ? g.member_count
-      : state.users.filter((u) => (u.group_ids || []).includes(g.id)).length;
-    return `
-    <tr>
-      <td><button type="button" class="link-btn" onclick="openGroupDetail('${esc(g.id)}')">${esc(g.name)}</button></td>
-      <td>${esc(g.description || "-")}</td>
-      <td><span class="badge badge-blue">${count}</span></td>
-      <td><code>${esc(g.id)}</code></td>
-      <td><button class="btn btn-secondary btn-sm" onclick="openGroupDetail('${esc(g.id)}')">Details</button></td>
-    </tr>
-  `;
-  }).join("");
-}
-
-function openGroupDetail(groupId) {
-  state.selectedDetailGroupId = groupId;
-  const searchEl = document.getElementById("gdUserSearch");
-  if (searchEl) searchEl.value = "";
-  renderGroupDetail();
-  switchView("group-detail");
-}
-
-function renderGroupDetail() {
-  if (!state.selectedDetailGroupId) return;
-  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
-  if (!group) return;
-  const members = state.users.filter((u) => (u.group_ids || []).includes(group.id));
-  document.getElementById("gdTitle").textContent = group.name;
-  document.getElementById("gdSubtitle").textContent = group.description || "No description";
-  document.getElementById("gdMemberCountBadge").textContent = `${members.length} member${members.length === 1 ? "" : "s"}`;
-  document.getElementById("gdMeta").innerHTML = `
-    <dt>Group ID</dt><dd><code>${esc(group.id)}</code></dd>
-    <dt>Name</dt><dd>${esc(group.name)}</dd>
-    <dt>Description</dt><dd>${esc(group.description || "—")}</dd>
-    <dt>Members</dt><dd>${members.length}</dd>
-  `;
-  document.getElementById("gdMembersTable").innerHTML = members.length
-    ? members.map((u) => `
-      <tr>
-        <td><button type="button" class="link-btn" onclick="openUserDetail('${esc(u.id)}')">${esc(u.email)}</button></td>
-        <td>${esc(u.display_name || "-")}</td>
-        <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
-        <td><code>${esc(u.id)}</code></td>
-        <td>
-          <button class="btn btn-secondary btn-sm" onclick="openUserDetail('${esc(u.id)}')">View</button>
-          <button class="btn btn-secondary btn-sm" onclick="removeUserFromCurrentGroup('${esc(u.id)}')">Remove</button>
-        </td>
-      </tr>
-    `).join("")
-    : `<tr><td colspan="5" class="subtitle" style="text-align:center;">No users in this group yet.</td></tr>`;
-  renderGroupDetailAvailableUsers();
-}
-
-function renderGroupDetailAvailableUsers() {
-  if (!state.selectedDetailGroupId) return;
-  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
-  if (!group) return;
-  const q = (document.getElementById("gdUserSearch")?.value || "").toLowerCase();
-  const available = state.users.filter((u) =>
-    !(u.group_ids || []).includes(group.id) &&
-    (u.email.toLowerCase().includes(q) || (u.display_name || "").toLowerCase().includes(q))
-  );
-  const container = document.getElementById("gdAvailableUsers");
-  if (!available.length) {
-    container.innerHTML = `<span class="subtitle">${q ? "No matching users available to add." : "All tenant users are already members of this group."}</span>`;
-    return;
-  }
-  container.innerHTML = available.map((u) => `
-    <label class="checkbox-item">
-      <input type="checkbox" value="${esc(u.id)}" />
-      <span>${esc(u.email)}${u.display_name ? ` <span class="subtitle">(${esc(u.display_name)})</span>` : ""}</span>
-    </label>
-  `).join("");
-}
-
-async function addSelectedUsersToCurrentGroup() {
-  if (!state.selectedDetailGroupId) return;
-  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
-  if (!group) return;
-  const selectedIds = Array.from(document.querySelectorAll("#gdAvailableUsers input[type=checkbox]:checked")).map((cb) => cb.value);
-  if (!selectedIds.length) {
-    toast("Select at least one user to add.", true);
-    return;
-  }
-  const existingIds = state.users.filter((u) => (u.group_ids || []).includes(group.id)).map((u) => u.id);
-  const nextUserIds = Array.from(new Set([...existingIds, ...selectedIds]));
-  await api(`/groups/${encodeURIComponent(group.id)}/members`, {
-    method: "PUT",
-    body: JSON.stringify({ user_ids: nextUserIds }),
-  });
-  toast(`${selectedIds.length} user${selectedIds.length === 1 ? "" : "s"} added to ${group.name}.`);
-  await refreshAll();
-}
-
-async function removeUserFromCurrentGroup(userId) {
-  if (!state.selectedDetailGroupId) return;
-  const group = state.groups.find((g) => g.id === state.selectedDetailGroupId);
-  if (!group) return;
-  const nextUserIds = state.users
-    .filter((u) => (u.group_ids || []).includes(group.id) && u.id !== userId)
-    .map((u) => u.id);
-  await api(`/groups/${encodeURIComponent(group.id)}/members`, {
-    method: "PUT",
-    body: JSON.stringify({ user_ids: nextUserIds }),
-  });
-  toast(`User removed from ${group.name}.`);
-  await refreshAll();
-}
-
-function openGroupModal() {
-  document.getElementById("gName").value = "";
-  document.getElementById("gDesc").value = "";
-  openModal("groupModal");
-}
-
-async function submitGroup() {
-  const name = document.getElementById("gName").value.trim();
-  const description = document.getElementById("gDesc").value.trim() || null;
-  if (!name) { toast("Group name is required."); return; }
-  await api("/groups", { method: "POST", body: JSON.stringify({ name, description }) });
-  closeModal("groupModal");
-  toast("Group created.");
-  await refreshAll();
-}
-
-function openUserGroupsModal(userId) {
-  const user = state.users.find((u) => u.id === userId);
-  if (!user) return;
-  state.editingUserGroupsId = userId;
-  document.getElementById("ugUserEmail").textContent = user.email;
-  const selected = new Set(user.group_ids || []);
-  const container = document.getElementById("ugList");
-  if (!state.groups.length) {
-    container.innerHTML = `<span class="subtitle">No groups defined for this tenant yet.</span>`;
-  } else {
-    container.innerHTML = state.groups.map((g) => `
-      <label class="checkbox-item">
-        <input type="checkbox" value="${g.id}" ${selected.has(g.id) ? "checked" : ""} /> ${g.name}
-      </label>
-    `).join("");
-  }
-  openModal("userGroupsModal");
-}
-
-async function submitUserGroups() {
-  if (!state.editingUserGroupsId) return;
-  const group_ids = Array.from(document.querySelectorAll("#ugList input[type=checkbox]:checked")).map((cb) => cb.value);
-  await api(`/users/${state.editingUserGroupsId}/groups`, {
-    method: "PUT",
-    body: JSON.stringify({ group_ids }),
-  });
-  closeModal("userGroupsModal");
-  toast("User groups updated.");
-  await refreshAll();
-}
-
-async function openClientAssignmentsModal(clientId) {
-  state.editingClientAssignmentsId = clientId;
-  document.getElementById("caClientId").textContent = clientId;
-  const current = await api(`/clients/${encodeURIComponent(clientId)}/assignments`);
-  const selectedUsers = new Set(current.user_ids || []);
-  const selectedGroups = new Set(current.group_ids || []);
-
-  const groupsEl = document.getElementById("caGroupsList");
-  if (!state.groups.length) {
-    groupsEl.innerHTML = `<span class="subtitle">No groups defined for this tenant yet.</span>`;
-  } else {
-    groupsEl.innerHTML = state.groups.map((g) => `
-      <label class="checkbox-item">
-        <input type="checkbox" value="${esc(g.id)}" ${selectedGroups.has(g.id) ? "checked" : ""} /> ${esc(g.name)}
-      </label>
-    `).join("");
-  }
-
-  const usersEl = document.getElementById("caUsersList");
-  if (!state.users.length) {
-    usersEl.innerHTML = `<span class="subtitle">No local users defined for this tenant yet.</span>`;
-  } else {
-    usersEl.innerHTML = state.users.map((u) => `
-      <label class="checkbox-item">
-        <input type="checkbox" value="${esc(u.id)}" ${selectedUsers.has(u.id) ? "checked" : ""} /> ${esc(u.email)}
-      </label>
-    `).join("");
-  }
-
-  openModal("clientAssignmentsModal");
-}
-
-function clearClientAssignments() {
-  document.querySelectorAll("#caGroupsList input[type=checkbox], #caUsersList input[type=checkbox]")
-    .forEach((cb) => { cb.checked = false; });
-}
-
-async function submitClientAssignments() {
-  if (!state.editingClientAssignmentsId) return;
-  const group_ids = Array.from(document.querySelectorAll("#caGroupsList input[type=checkbox]:checked")).map((cb) => cb.value);
-  const user_ids = Array.from(document.querySelectorAll("#caUsersList input[type=checkbox]:checked")).map((cb) => cb.value);
-  await api(`/clients/${encodeURIComponent(state.editingClientAssignmentsId)}/assignments`, {
-    method: "PUT",
-    body: JSON.stringify({ user_ids, group_ids }),
-  });
-  closeModal("clientAssignmentsModal");
-  toast("Client access assignments updated.");
-}
 
 function populateClientSecretRotationModal(status) {
   state.activeClientSecretRotationStatus = status;
@@ -1585,26 +694,26 @@ async function saveClientSecretRotation() {
   }
 }
 
-async function deleteClientSecretWebhook() {
+function deleteClientSecretWebhook() {
   const id = state.editingClientSecretRotationId;
   if (!id) return;
-  const btn = document.getElementById("csrDeleteWebhookBtn");
-  btn.disabled = true;
-  btn.textContent = "Unregistering...";
-  try {
-    await api(`/clients/${encodeURIComponent(id)}/secret-rotation/webhook`, {
-      method: "DELETE",
-    });
-    const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
-    populateClientSecretRotationModal(refreshed);
-    await refreshAll();
-    toast("Rotation webhook unregistered.");
-  } catch (err) {
-    showError(err);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Unregister Webhook";
-  }
+  confirmDestructiveAction({
+    title: "Unregister Rotation Webhook",
+    message: `Unregister the client secret rotation webhook for "${id}"?`,
+    confirmLabel: "Unregister Webhook",
+    onConfirm: async () => {
+      const btn = document.getElementById("csrDeleteWebhookBtn");
+      await withButtonLoading(btn, async () => {
+        await api(`/clients/${encodeURIComponent(id)}/secret-rotation/webhook`, {
+          method: "DELETE",
+        });
+        const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
+        populateClientSecretRotationModal(refreshed);
+        await refreshAll();
+        toast("Rotation webhook unregistered.");
+      }, "Unregistering...");
+    },
+  });
 }
 
 function showRotateClientSecretConfirm() {
@@ -1687,11 +796,6 @@ async function copyRotatedClientSecret() {
   }
 }
 
-function formatSessionTs(iso) {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleString();
-}
 
 async function loadSessions() {
   state.sessions = await api("/sessions").catch(() => []);
@@ -1704,7 +808,7 @@ function renderSessions() {
     const sp = state.settings.session_policy || {};
     const maxTtl = sp.max_ttl_secs ?? 43200;
     const idle = sp.inactivity_timeout_secs ? formatDurationSecs(sp.inactivity_timeout_secs) : "Disabled";
-    summaryEl.innerHTML = `Max TTL: <strong>${formatDurationSecs(maxTtl)}</strong> &nbsp;|&nbsp; Inactivity Timeout: <strong>${idle}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${state.sessions.length}</strong>`;
+    summaryEl.innerHTML = `Max TTL: <strong>${esc(formatDurationSecs(maxTtl))}</strong> &nbsp;|&nbsp; Inactivity Timeout: <strong>${esc(idle)}</strong> &nbsp;|&nbsp; Active Sessions: <strong>${esc(state.sessions.length)}</strong>`;
   }
   const tbody = document.getElementById("sessionsTable");
   if (!tbody) return;
@@ -1727,12 +831,12 @@ function renderSessions() {
       </td>
       <td><code title="${esc(s.id)}">${esc(s.id.slice(0, 8))}…</code></td>
       <td>${(s.amr || []).map((a) => `<span class="badge">${esc(a)}</span>`).join(" ") || "—"}</td>
-      <td>${formatSessionTs(s.last_activity_at)}</td>
-      <td>${formatSessionTs(s.expires_at)}</td>
-      <td>${s.idle_expires_at ? formatSessionTs(s.idle_expires_at) : `<span style="color:var(--muted);">None</span>`}</td>
+      <td>${esc(formatSessionTs(s.last_activity_at))}</td>
+      <td>${esc(formatSessionTs(s.expires_at))}</td>
+      <td>${s.idle_expires_at ? esc(formatSessionTs(s.idle_expires_at)) : `<span style="color:var(--muted);">None</span>`}</td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="extendSession('${esc(s.id)}')">Extend</button>
-        <button class="btn btn-danger btn-sm" onclick="revokeSession('${esc(s.id)}')">Revoke</button>
+        <button class="btn btn-secondary btn-sm" data-action="extend-session" data-session-id="${esc(s.id)}">Extend</button>
+        <button class="btn btn-danger btn-sm" data-action="revoke-session" data-session-id="${esc(s.id)}">Revoke</button>
       </td>
     </tr>
   `).join("");
@@ -1748,23 +852,34 @@ async function extendSession(sessionId) {
   await loadSessions();
 }
 
-async function revokeSession(sessionId) {
-  await api(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
-  toast("Session revoked and linked refresh tokens invalidated.");
-  await loadSessions();
+function revokeSession(sessionId) {
+  confirmDestructiveAction({
+    title: "Revoke Session",
+    message: `Revoke session "${sessionId}"? Linked refresh tokens will also be invalidated immediately.`,
+    confirmLabel: "Revoke Session",
+    onConfirm: async () => {
+      await api(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      toast("Session revoked and linked refresh tokens invalidated.");
+      await loadSessions();
+    },
+  });
 }
 
 function renderKeys() {
-  document.getElementById("keysTable").innerHTML = state.keys.map((k) => `
+  document.getElementById("keysTable").innerHTML = state.keys.map((k) => {
+    const keyUse = k.key_use || (String(k.algorithm || "").startsWith("ML-KEM") ? "enc" : "sig");
+    return `
     <tr>
-      <td><code>${k.id}</code></td>
-      <td><code>${k.algorithm}</code></td>
-      <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${k.status}</span></td>
-      <td>${new Date(k.created_at).toLocaleString()}</td>
-      <td>${k.retires_at ? new Date(k.retires_at).toLocaleString() : "-"}</td>
-      <td>${k.status === "active" ? `<button class="btn btn-secondary btn-sm" onclick="deactivateKey('${k.id}')">Deactivate</button>` : "-"}</td>
+      <td><code>${esc(k.id)}</code></td>
+      <td><code>${esc(k.algorithm)}</code></td>
+      <td><span class="badge ${keyUse === "enc" ? "badge-blue" : "badge-slate"}">${esc(keyUse)}</span></td>
+      <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${esc(k.status)}</span></td>
+      <td>${esc(formatSessionTs(k.created_at))}</td>
+      <td>${k.retires_at ? esc(formatSessionTs(k.retires_at)) : "-"}</td>
+      <td>${k.status === "active" ? `<button type="button" class="btn btn-danger btn-sm" data-action="deactivate-key" data-key-id="${esc(k.id)}">Deactivate</button>` : "-"}</td>
     </tr>
-  `).join("");
+  `;
+  }).join("");
 
   const jwtClients = state.clients.filter((c) => c.auth_method === "private_key_jwt");
   const clientKeysTbody = document.getElementById("clientCredentialKeysTable");
@@ -1777,16 +892,16 @@ function renderKeys() {
     const keyBadges = keys.length
       ? keys.map((k) => {
         const alg = k.alg || k.crv || k.kty || "JWK";
-        return `<div><code>${k.kid || "(no kid)"}</code> <span class="badge badge-slate">${alg}</span></div>`;
+        return `<div><code>${esc(k.kid || "(no kid)")}</code> <span class="badge badge-slate">${esc(alg)}</span></div>`;
       }).join("")
       : `<span style="color:var(--muted);">-</span>`;
     return `
       <tr>
-        <td><code>${c.id}</code></td>
-        <td>${c.name}</td>
+        <td><code>${esc(c.id)}</code></td>
+        <td>${esc(c.name)}</td>
         <td>${keyBadges}</td>
-        <td>${c.jwks_uri ? `<code>${c.jwks_uri}</code>` : "-"}</td>
-        <td><button class="btn btn-secondary btn-sm" onclick="editClient('${c.id}')">Manage Keys</button></td>
+        <td>${c.jwks_uri ? `<code>${esc(c.jwks_uri)}</code>` : "-"}</td>
+        <td><button class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Manage Keys</button></td>
       </tr>
     `;
   }).join("");
@@ -1814,224 +929,14 @@ function renderIdps() {
       <td><span class="badge ${i.enabled ? "badge-green" : "badge-slate"}">${i.enabled ? "Enabled" : "Disabled"}</span></td>
       <td><code>/t/${esc(state.tenant)}/federation/${protoPath}/${esc(i.slug)}/login</code></td>
       <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" onclick="openIdpDryRun('${esc(i.slug)}')">Dry Run</button>
-        <button class="btn btn-secondary btn-sm" onclick="editIdp('${esc(i.slug)}')">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="open-idp-dry-run" data-slug="${esc(i.slug)}">Dry Run</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-idp" data-slug="${esc(i.slug)}">Edit</button>
       </td>
     </tr>
   `;
   }).join("");
 }
 
-function renderPolicy() {
-  if (!state.settings) return;
-  const setDurationField = (id, value, unit = "s") => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.value = value === null || value === undefined
-      ? ""
-      : (unit === "ms" ? formatDurationMs(value) : formatDurationSecs(value));
-    clearDurationInputError(el);
-  };
-  setDurationField("polAccessTtl", state.settings.access_token_ttl_secs ?? 900);
-  setDurationField("polIdTtl", state.settings.id_token_ttl_secs ?? 900);
-  setDurationField("polRefreshTtl", state.settings.refresh_token_ttl_secs ?? 86400 * 30);
-  setDurationField("polKeyGrace", state.settings.key_grace_period_secs ?? 86400);
-  const sp = state.settings.session_policy || {};
-  setDurationField("polSessionMaxTtl", sp.max_ttl_secs ?? 43200);
-  setDurationField("polSessionInactivity", sp.inactivity_timeout_secs ?? null);
-  document.getElementById("polRequirePkce").checked = state.settings.require_pkce_for_public_clients;
-  document.getElementById("polGroupsAccess").checked = state.settings.include_groups_in_access_token ?? true;
-  document.getElementById("polGroupsId").checked = state.settings.include_groups_in_id_token ?? true;
-  renderGrantCheckboxes("polGrantsGrid", state.settings.allowed_grants || []);
-
-  const cimd = state.settings.cimd || {};
-  document.getElementById("polCimdEnabled").checked = cimd.enabled ?? true;
-  document.getElementById("polCimdBlockPrivate").checked = cimd.block_private_networks ?? true;
-  document.getElementById("polCimdAllowedDomains").value = (cimd.allowed_domains || []).join(", ");
-  document.getElementById("polCimdBlockedDomains").value = (cimd.blocked_domains || []).join(", ");
-  document.getElementById("polCimdAllowedScopes").value = (cimd.allowed_scopes || []).join(" ");
-  renderGrantCheckboxes("polCimdGrantsGrid", cimd.allowed_grants || []);
-  document.getElementById("polCimdRequireJwtObo").checked = cimd.require_private_key_jwt_for_obo ?? true;
-  const cimdRes = cimd.resource_policy || {};
-  document.getElementById("polCimdResDefault").value = cimdRes.default_access || "deny_all";
-  document.getElementById("polCimdResHonorDoc").checked = cimdRes.honor_document_resources ?? true;
-  document.getElementById("polCimdResAllowed").value = (cimdRes.allowed_resources || []).join(", ");
-  document.getElementById("polCimdResBlocked").value = (cimdRes.blocked_resources || []).join(", ");
-
-  const te = state.settings.token_exchange || {};
-  document.getElementById("polTeEnabled").checked = te.enabled ?? true;
-  document.getElementById("polTeDownscope").checked = te.require_scope_downscoping ?? true;
-  document.getElementById("polTeAllowImpersonation").checked = te.allow_impersonation ?? false;
-  document.getElementById("polTeRequireActorToken").checked = te.require_actor_token ?? false;
-  document.getElementById("polTeMaxDepth").value = te.max_delegation_depth ?? 3;
-  setDurationField("polTeMaxTtl", te.max_ttl_secs ?? 300);
-  document.getElementById("polTeBlockedScopes").value =
-    (te.blocked_scopes || ["rciam:admin", "rciam:admin:global", "offline_access"]).join(" ");
-  document.getElementById("polTeAllowedAudiences").value = (te.allowed_audiences || []).join(", ");
-
-  const dpop = state.settings.dpop || {};
-  document.getElementById("polDpopEnabled").checked = dpop.enabled ?? true;
-  document.getElementById("polDpopRequirePublic").checked = dpop.require_dpop_for_public_clients ?? false;
-  document.getElementById("polDpopRequireNonce").checked = dpop.require_nonce ?? false;
-  setDurationField("polDpopMaxAge", dpop.proof_max_age_secs ?? 60);
-  document.getElementById("polDpopAlgs").value = (dpop.allowed_algs || ["ES256", "ES384", "EdDSA", "RS256"]).join(" ");
-
-  const par = state.settings.par || {};
-  document.getElementById("polParEnabled").checked = par.enabled ?? true;
-  document.getElementById("polParRequire").checked = par.require_pushed_authorization_requests ?? false;
-  setDurationField("polParTtl", par.request_uri_ttl_secs ?? 90);
-
-  const csr = state.settings.client_secret_rotation || {};
-  document.getElementById("polSecRotPolicy").value = csr.policy || "manual";
-  setDurationField("polSecRotGrace", csr.grace_period_secs ?? 86400);
-  document.getElementById("polSecRotAdminEmail").value = csr.default_admin_email || "";
-  document.getElementById("polSecRotWebhookUrl").value = csr.default_webhook_url || "";
-  clearDurationInputError(document.getElementById("polSecRotWebhookUrl"));
-  const csrSecretInput = document.getElementById("polSecRotWebhookSecret");
-  csrSecretInput.value = "";
-  csrSecretInput.placeholder = csr.default_webhook_has_secret
-    ? "Configured (leave blank to keep existing)"
-    : "Optional HMAC-SHA256 signing secret";
-  document.getElementById("polSecRotWebhookSecretBadge").style.display = csr.default_webhook_has_secret ? "inline-block" : "none";
-  document.getElementById("polSecRotClearSecretWrap").style.display = csr.default_webhook_has_secret ? "flex" : "none";
-  document.getElementById("polSecRotClearSecret").checked = false;
-
-  const resPolicy = state.settings.resource_policy || {};
-  document.getElementById("polResRequireRegistered").checked = resPolicy.require_registered_resources ?? true;
-  document.getElementById("polResDefaultAccess").value = resPolicy.default_client_access || "deny_by_default";
-
-  const dcr = state.settings.dcr || {};
-  document.getElementById("polDcrEnabled").checked = dcr.enabled ?? false;
-  document.getElementById("polDcrRequireIat").checked = dcr.require_initial_access_token ?? true;
-  document.getElementById("polDcrDefaultConsent").checked = dcr.default_consent_required ?? true;
-  document.getElementById("polDcrRequireHttpsRedirect").checked = dcr.require_https_redirect_uris ?? false;
-  document.getElementById("polDcrIatScope").value = dcr.required_initial_access_scope ?? "rciam:dcr";
-  document.getElementById("polDcrAllowedAuthMethods").value = (dcr.allowed_auth_methods || ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"]).join(" ");
-  document.getElementById("polDcrAllowedGrants").value = (dcr.allowed_grants || ["authorization_code", "refresh_token"]).join(" ");
-  document.getElementById("polDcrBlockedScopes").value = (dcr.blocked_scopes || ["rciam:admin", "rciam:admin:global"]).join(" ");
-  document.getElementById("polDcrAllowedScopes").value = (dcr.allowed_scopes || []).join(" ");
-  const dcrRes = dcr.resource_policy || {};
-  document.getElementById("polDcrResDefault").value = dcrRes.default_access || "deny_all";
-  document.getElementById("polDcrResAllowed").value = (dcrRes.allowed_resources || []).join(", ");
-  document.getElementById("polDcrResDefaultResources").value = (dcrRes.default_resources || []).join(", ");
-  document.getElementById("polDcrResBlocked").value = (dcrRes.blocked_resources || []).join(", ");
-  document.getElementById("polDcrSoftwareJwks").value = dcr.trusted_software_statement_jwks
-    ? JSON.stringify(dcr.trusted_software_statement_jwks, null, 2)
-    : "";
-
-  const reg = state.settings.self_registration || {};
-  document.getElementById("polRegEnabled").checked = reg.enabled ?? false;
-  document.getElementById("polRegRequireEmailVerif").checked = reg.require_email_verification ?? true;
-  document.getElementById("polRegAllowedDomains").value = (reg.allowed_email_domains || []).join(", ");
-  document.getElementById("polRegBlockedDomains").value = (reg.blocked_email_domains || []).join(", ");
-  document.getElementById("polRegAllowedCidrs").value = (reg.allowed_ip_cidrs || []).join(", ");
-  document.getElementById("polRegBlockedCidrs").value = (reg.blocked_ip_cidrs || []).join(", ");
-  document.getElementById("polRegDefaultGroups").value = (reg.default_groups || []).join(", ");
-  setDurationField("polRegVerifTtl", reg.verification_token_ttl_secs ?? 86400);
-  document.getElementById("polRegRateMax").value = reg.rate_limit_max_requests ?? 10;
-  setDurationField("polRegRateWindow", reg.rate_limit_window_secs ?? 300);
-  const regCap = reg.captcha || {};
-  document.getElementById("polRegCaptchaEnabled").checked = regCap.enabled ?? false;
-  document.getElementById("polRegCaptchaProvider").value = regCap.provider || "builtin";
-  document.getElementById("polRegCaptchaSiteKey").value = regCap.site_key || "";
-  document.getElementById("polRegCaptchaSecretKey").value = regCap.secret_key || "";
-  const regBot = reg.bot_detection || {};
-  document.getElementById("polRegBotHoneypot").checked = regBot.honeypot_enabled ?? true;
-  setDurationField("polRegBotMinSecs", regBot.min_submit_secs ?? 2);
-  document.getElementById("polRegBotUa").checked = regBot.block_suspicious_user_agents ?? true;
-
-  const pw = state.settings.password_policy || {};
-  document.getElementById("polPwMinLen").value = pw.min_length ?? 8;
-  document.getElementById("polPwMaxLen").value = pw.max_length ?? 128;
-  document.getElementById("polPwUpper").checked = pw.require_uppercase ?? true;
-  document.getElementById("polPwLower").checked = pw.require_lowercase ?? true;
-  document.getElementById("polPwDigit").checked = pw.require_digit ?? true;
-  document.getElementById("polPwSpecial").checked = pw.require_special ?? true;
-  document.getElementById("polPwNoEmail").checked = pw.disallow_email_substring ?? true;
-  document.getElementById("polPwForbidden").value = (pw.forbidden_passwords || []).join(", ");
-
-  document.getElementById("polTenantAttrs").value = JSON.stringify(state.settings.attributes || {}, null, 2);
-
-  renderBranding(state.settings.branding || {});
-  renderScopes();
-}
-
-function renderScopes() {
-  const globalScopes = state.globalScopes || [];
-  const globalNames = new Set(globalScopes.map((s) => s.name));
-  document.getElementById("globalScopesTable").innerHTML = globalScopes.map((s) => `
-    <tr>
-      <td><code>${s.name}</code></td>
-      <td>${s.description || "-"}</td>
-      <td><span class="badge ${s.standard ? "badge-blue" : "badge-green"}">${s.standard ? "Global Standard (OIDC)" : "Global Custom"}</span></td>
-      <td>${s.standard ? "-" : `<button class="btn btn-secondary btn-sm" onclick="removeGlobalScope('${s.name}')">Remove</button>`}</td>
-    </tr>
-  `).join("");
-
-  const tenantScopes = (state.settings?.supported_scopes || []).filter((s) => !globalNames.has(s.name));
-  document.getElementById("scopesTable").innerHTML = tenantScopes.length
-    ? tenantScopes.map((s) => `
-      <tr>
-        <td><code>${s.name}</code></td>
-        <td>${s.description || "-"}</td>
-        <td><span class="badge badge-amber">Tenant Custom</span></td>
-        <td><button class="btn btn-secondary btn-sm" onclick="removeScope('${s.name}')">Remove</button></td>
-      </tr>
-    `).join("")
-    : `<tr><td colspan="4" style="color:var(--muted);">No tenant-specific custom scopes defined.</td></tr>`;
-}
-
-async function addGlobalScope() {
-  const name = document.getElementById("newGlobalScopeName").value.trim();
-  const description = document.getElementById("newGlobalScopeDesc").value.trim();
-  if (!name) return;
-  await api("/scopes/global", {
-    method: "POST",
-    body: JSON.stringify({ name, description }),
-  });
-  document.getElementById("newGlobalScopeName").value = "";
-  document.getElementById("newGlobalScopeDesc").value = "";
-  toast(`Global scope '${name}' saved.`);
-  await refreshAll();
-}
-
-async function removeGlobalScope(name) {
-  await api(`/scopes/global/${encodeURIComponent(name)}`, { method: "DELETE" });
-  toast(`Global scope '${name}' removed.`);
-  await refreshAll();
-}
-
-async function addCustomScope() {
-  const name = document.getElementById("newScopeName").value.trim();
-  const description = document.getElementById("newScopeDesc").value.trim();
-  if (!name) return;
-  if ((state.globalScopes || []).some((s) => s.name === name)) {
-    toast(`'${name}' is already a global scope.`);
-    return;
-  }
-  const scopes = [...(state.settings.supported_scopes || [])];
-  if (!scopes.some((s) => s.name === name)) {
-    scopes.push({ name, description, standard: false });
-  }
-  await api("/tenant/settings", {
-    method: "PUT",
-    body: JSON.stringify({ ...state.settings, supported_scopes: scopes }),
-  });
-  document.getElementById("newScopeName").value = "";
-  document.getElementById("newScopeDesc").value = "";
-  toast(`Tenant scope '${name}' added.`);
-  await refreshAll();
-}
-
-async function removeScope(name) {
-  const scopes = (state.settings.supported_scopes || []).filter((s) => s.name !== name);
-  await api("/tenant/settings", {
-    method: "PUT",
-    body: JSON.stringify({ ...state.settings, supported_scopes: scopes }),
-  });
-  toast(`Tenant scope '${name}' removed.`);
-  await refreshAll();
-}
 
 const HOOK_TEMPLATES = {
   pre_auth: `/**
@@ -2293,7 +1198,14 @@ function selectHookStage(stage, capturePrev = true) {
     return;
   }
   state.activeHookStage = stage;
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.stage === stage));
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const active = b.dataset.stage === stage;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    if (active && b.id) {
+      document.getElementById("hookEditorPanel")?.setAttribute("aria-labelledby", b.id);
+    }
+  });
   document.getElementById("hookEditor").value = state.hooks[stage] || "";
 
   const rest = state.hooks[`${stage}_rest`] || null;
@@ -2305,154 +1217,28 @@ function selectHookStage(stage, capturePrev = true) {
   document.getElementById("restHookFailOpen").checked = Boolean(rest?.fail_open);
 }
 
-function renderExternalApis() {
-  const apis = state.settings?.external_apis || [];
-  const tbody = document.getElementById("externalApisTable");
-  if (!apis.length) {
-    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);">No external REST APIs configured.</td></tr>`;
-  } else {
-    tbody.innerHTML = apis.map((a) => `
-      <tr>
-        <td><strong>${a.name}</strong></td>
-        <td><code>${a.base_url}</code></td>
-        <td><span class="badge badge-slate">${a.auth?.type || "none"}</span></td>
-        <td>${formatDurationMs(a.timeout_ms ?? 5000)}</td>
-        <td>
-          <button class="btn btn-secondary btn-sm" onclick="openApiModal('${a.name}')">Edit</button>
-          <button class="btn btn-secondary btn-sm" onclick="deleteExternalApi('${a.name}')">Delete</button>
-        </td>
-      </tr>
-    `).join("");
-  }
 
-  const sel = document.getElementById("restHookApi");
-  const prev = sel.value;
-  sel.innerHTML = `<option value="">(None / Direct URL)</option>` +
-    apis.map((a) => `<option value="${a.name}">${a.name} (${a.auth?.type || "none"})</option>`).join("");
-  sel.value = prev;
-}
-
-function toggleApiAuthFields() {
-  const t = document.getElementById("apiAuthType").value;
-  document.getElementById("apiAuthBasic").style.display = t === "basic" ? "grid" : "none";
-  document.getElementById("apiAuthKey").style.display = t === "api_key" ? "grid" : "none";
-  document.getElementById("apiAuthCc").style.display = t === "client_credentials" ? "grid" : "none";
-}
-
-function openApiModal(name = null) {
-  state.editingApiName = name;
-  const existing = name ? (state.settings?.external_apis || []).find((a) => a.name === name) : null;
-  document.getElementById("apiModalTitle").textContent = existing ? `Edit API: ${name}` : "Add External API Connection";
-  document.getElementById("apiName").value = existing?.name || "";
-  document.getElementById("apiName").disabled = Boolean(existing);
-  document.getElementById("apiBaseUrl").value = existing?.base_url || "";
-  const apiTimeoutEl = document.getElementById("apiTimeoutMs");
-  apiTimeoutEl.value = formatDurationMs(existing?.timeout_ms ?? 5000);
-  clearDurationInputError(apiTimeoutEl);
-
-  const auth = existing?.auth || { type: "none" };
-  document.getElementById("apiAuthType").value = auth.type || "none";
-  document.getElementById("apiBasicUser").value = auth.username || "";
-  document.getElementById("apiBasicPass").value = auth.password || "";
-  document.getElementById("apiKeyHeader").value = auth.header_name || "X-API-Key";
-  document.getElementById("apiKeyPrefix").value = auth.prefix || "";
-  document.getElementById("apiKeyValue").value = auth.api_key || "";
-  document.getElementById("apiCcClientId").value = auth.client_id || "rciam-hook-client";
-  document.getElementById("apiCcAud").value = auth.audience || "";
-  document.getElementById("apiCcScopes").value = (auth.scopes || []).join(" ");
-  const apiCcTtlEl = document.getElementById("apiCcTtl");
-  apiCcTtlEl.value = formatDurationSecs(auth.ttl_secs ?? 300);
-  clearDurationInputError(apiCcTtlEl);
-  toggleApiAuthFields();
-  openModal("apiModal");
-}
-
-async function submitExternalApi() {
-  const name = document.getElementById("apiName").value.trim();
-  const base_url = document.getElementById("apiBaseUrl").value.trim();
-  if (!name || !base_url) { toast("Name and Base URL are required."); return; }
-
-  const timeoutRes = readDurationField("apiTimeoutMs", {
-    unit: "ms",
-    min: 1,
-    allowEmpty: true,
-    label: "API timeout",
+async function generateActiveKey(btn = null) {
+  const alg = (document.getElementById("keyGenAlgorithm")?.value || "").trim();
+  const body = alg ? JSON.stringify({ algorithm: alg }) : undefined;
+  await withButtonLoading(btn, async () => {
+    await api("/keys/generate", { method: "POST", ...(body ? { body } : {}) });
+    toast(alg ? `New active key (${alg}) generated.` : "New active signing key generated.");
+    await refreshAll();
   });
-  if (!timeoutRes.ok) return;
+}
 
-  const authType = document.getElementById("apiAuthType").value;
-  let auth = { type: "none" };
-  if (authType === "basic") {
-    auth = {
-      type: "basic",
-      username: document.getElementById("apiBasicUser").value,
-      password: document.getElementById("apiBasicPass").value,
-    };
-  } else if (authType === "api_key") {
-    auth = {
-      type: "api_key",
-      header_name: document.getElementById("apiKeyHeader").value.trim() || "X-API-Key",
-      prefix: document.getElementById("apiKeyPrefix").value.trim() || null,
-      api_key: document.getElementById("apiKeyValue").value,
-    };
-  } else if (authType === "client_credentials") {
-    const ccTtlRes = readDurationField("apiCcTtl", {
-      unit: "s",
-      min: 1,
-      defaultValue: 300,
-      label: "Client credentials Token TTL",
-    });
-    if (!ccTtlRes.ok) return;
-    const scopes = document.getElementById("apiCcScopes").value.split(/\s+/).filter(Boolean);
-    auth = {
-      type: "client_credentials",
-      client_id: document.getElementById("apiCcClientId").value.trim() || "rciam-hook-client",
-      audience: document.getElementById("apiCcAud").value.trim() || null,
-      scopes,
-      ttl_secs: ccTtlRes.value,
-    };
-  }
-
-  const entry = {
-    name,
-    base_url,
-    timeout_ms: timeoutRes.value,
-    auth,
-  };
-  const apis = [...(state.settings.external_apis || [])];
-  const idx = apis.findIndex((a) => a.name === name);
-  if (idx >= 0) apis[idx] = entry;
-  else apis.push(entry);
-
-  await api("/tenant/settings", {
-    method: "PUT",
-    body: JSON.stringify({ ...state.settings, external_apis: apis }),
+function deactivateKey(keyId) {
+  confirmDestructiveAction({
+    title: "Deactivate Key",
+    message: `Deactivate key "${keyId}"? It will remain published in JWKS during the configured grace period.`,
+    confirmLabel: "Deactivate Key",
+    onConfirm: async () => {
+      await api(`/keys/${encodeURIComponent(keyId)}/deactivate`, { method: "POST" });
+      toast(`Key ${keyId} deactivated (retained in JWKS for grace period).`);
+      await refreshAll();
+    },
   });
-  closeModal("apiModal");
-  toast(`API connection '${name}' saved.`);
-  await refreshAll();
-}
-
-async function deleteExternalApi(name) {
-  const apis = (state.settings.external_apis || []).filter((a) => a.name !== name);
-  await api("/tenant/settings", {
-    method: "PUT",
-    body: JSON.stringify({ ...state.settings, external_apis: apis }),
-  });
-  toast(`API connection '${name}' deleted.`);
-  await refreshAll();
-}
-
-async function generateActiveKey() {
-  await api("/keys/generate", { method: "POST" });
-  toast("New active signing key generated.");
-  await refreshAll();
-}
-
-async function deactivateKey(keyId) {
-  await api(`/keys/${encodeURIComponent(keyId)}/deactivate`, { method: "POST" });
-  toast(`Key ${keyId} deactivated (retained in JWKS for grace period).`);
-  await refreshAll();
 }
 
 async function rotateActiveKey() {
@@ -2464,55 +1250,33 @@ async function rotateActiveKey() {
     Number.isFinite(graceSecs)
       ? `Existing signing keys remain published in JWKS for ${formatDuration(graceSecs)} after rotation.`
       : "Existing signing keys remain published in JWKS for the tenant's configured grace period.";
+  const algSel = document.getElementById("keyRotateAlgorithm");
+  if (algSel) algSel.value = "";
   const confirmButton = document.getElementById("confirmKeyRotationBtn");
   confirmButton.disabled = false;
   confirmButton.textContent = "Rotate Signing Keys";
   openModal("keyRotationModal");
 }
 
-function formatDuration(seconds) {
-  if (!Number.isFinite(seconds) || seconds < 0) return "the configured grace period";
-  return formatDurationSecs(seconds);
-}
 
 async function confirmKeyRotation() {
   const confirmButton = document.getElementById("confirmKeyRotationBtn");
-  confirmButton.disabled = true;
-  confirmButton.textContent = "Rotating...";
-  try {
-    await api("/keys/rotate", { method: "POST" });
-    closeModal("keyRotationModal");
-    toast("Signing keys rotated. Previous keys remain available during the configured grace period.");
-    await refreshAll();
-  } catch (error) {
-    confirmButton.disabled = false;
-    confirmButton.textContent = "Rotate Signing Keys";
-    showError(error);
-  }
+  const alg = (document.getElementById("keyRotateAlgorithm")?.value || "").trim();
+  const body = alg ? JSON.stringify({ algorithm: alg }) : undefined;
+  await withButtonLoading(confirmButton, async () => {
+    try {
+      await api("/keys/rotate", { method: "POST", ...(body ? { body } : {}) });
+      closeModal("keyRotationModal");
+      toast(alg
+        ? `Keys rotated (${alg}). Previous keys remain available during the configured grace period.`
+        : "Signing keys rotated. Previous keys remain available during the configured grace period.");
+      await refreshAll();
+    } catch (error) {
+      showError(error);
+    }
+  }, "Rotating...");
 }
 
-function showTenantAttributesError(fieldId, errorId, message) {
-  const field = document.getElementById(fieldId);
-  const error = document.getElementById(errorId);
-  if (error) {
-    error.textContent = message;
-    error.style.display = "block";
-  }
-  if (field) {
-    field.setAttribute("aria-invalid", "true");
-    field.focus();
-  }
-}
-
-function clearTenantAttributesError(fieldId, errorId) {
-  const field = document.getElementById(fieldId);
-  const error = document.getElementById(errorId);
-  if (error) {
-    error.textContent = "";
-    error.style.display = "none";
-  }
-  if (field) field.removeAttribute("aria-invalid");
-}
 
 async function submitTenant() {
   let attributes = {};
@@ -2591,7 +1355,7 @@ async function submitConfigImport() {
   const res = await fetch(`/bff/api/t/${encodeURIComponent(state.tenant)}/admin/config/import?${params.toString()}`, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": contentType },
+    headers: { "Content-Type": contentType, "X-Requested-With": "rciam-console" },
     body: payload,
   });
   if (!res.ok) {
@@ -2629,11 +1393,6 @@ async function exportConfig(format, tenantSlug = null) {
   toast(`Exported ${tenantSlug || "all tenants"} as ${format.toUpperCase()}.`);
 }
 
-function parseOptionalBool(val) {
-  if (val === "true") return true;
-  if (val === "false") return false;
-  return null;
-}
 
 function loadClientKeyFile(event) {
   const file = event.target?.files?.[0];
@@ -2732,10 +1491,10 @@ function renderClientJwksList() {
     return `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.4rem 0.6rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);">
         <div style="font-size:0.82rem;min-width:0;overflow:hidden;text-overflow:ellipsis;">
-          <code>${k.kid || "(no kid)"}</code>
-          <span style="color:var(--muted);margin-left:0.4rem;">${label}</span>
+          <code>${esc(k.kid || "(no kid)")}</code>
+          <span style="color:var(--muted);margin-left:0.4rem;">${esc(label)}</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="removeClientJwk(${idx})">Remove</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="remove-client-jwk" data-index="${idx}">Remove</button>
       </div>
     `;
   }).join("");
@@ -2899,7 +1658,7 @@ async function importClientKey() {
   }
 }
 
-async function submitClient() {
+async function submitClient(btn = null) {
   const redirects = document.getElementById("cRedirects").value.split("\n").map((s) => s.trim()).filter(Boolean);
   const authMethod = document.getElementById("cAuth").value;
   const isSecret = authMethod === "client_secret_basic" || authMethod === "client_secret_post";
@@ -2924,8 +1683,8 @@ async function submitClient() {
     kind: document.getElementById("cKind").value,
     auth_method: authMethod,
     secret,
-    jwks,
-    jwks_uri: jwksUri,
+    jwks: jwks ?? null,
+    jwks_uri: jwksUri ?? null,
     redirect_uris: redirects,
     allowed_grants: getCheckedGrants("cGrantsGrid"),
     allowed_scopes: document.getElementById("cScopes").value.trim(),
@@ -2946,71 +1705,17 @@ async function submitClient() {
     payload.secret_rotation_policy = document.getElementById("cSecretRotationPolicy").value || null;
     payload.admin_email = document.getElementById("cAdminEmail").value.trim();
   }
-  await api("/clients", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-  closeModal("clientModal");
-  toast("Client saved.");
-  await refreshAll();
-}
-
-async function submitUser() {
-  const email = document.getElementById("uEmail").value.trim();
-  if (!email) {
-    toast("Email is required.", true);
-    return;
-  }
-  let attributes = {};
-  const customRaw = document.getElementById("uCustomAttributes").value.trim();
-  if (customRaw) {
-    try {
-      const parsed = JSON.parse(customRaw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        toast("Custom attributes must be a JSON object.", true);
-        return;
-      }
-      attributes = { ...parsed };
-    } catch {
-      toast("Custom attributes JSON is invalid.", true);
-      return;
-    }
-  }
-  for (const key of OIDC_PROFILE_ATTRIBUTE_KEYS) {
-    const el = document.getElementById(`uAttr_${key}`);
-    const val = el ? el.value.trim() : "";
-    if (val) attributes[key] = val;
-    else delete attributes[key];
-  }
-  const passwordRaw = document.getElementById("uPass").value;
-  const payload = {
-    email,
-    display_name: document.getElementById("uName").value.trim() || (state.editingUserId ? "" : null),
-    email_verified: document.getElementById("uEmailVerified").checked,
-    enabled: document.getElementById("uEnabled").checked,
-    tags: parseTags(document.getElementById("uTags").value),
-    attributes,
-  };
-  if (passwordRaw) payload.password = passwordRaw;
-
-  if (state.editingUserId) {
-    await api(`/users/${encodeURIComponent(state.editingUserId)}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-    toast("User updated.");
-  } else {
-    payload.password = passwordRaw || null;
-    await api("/users", {
+  await withButtonLoading(btn, async () => {
+    await api("/clients", {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    toast("User created.");
-  }
-  state.editingUserId = null;
-  closeModal("userModal");
-  await refreshAll();
+    closeModal("clientModal");
+    toast("Client saved.");
+    await refreshAll();
+  });
 }
+
 
 async function submitIdp() {
   const slug = document.getElementById("iSlug").value.trim();
@@ -3082,10 +1787,6 @@ async function saveAndDryRunIdp() {
 // Federated IDP Dry-Run Diagnostics
 // ---------------------------------------------------------------------------
 
-function isSafeHttpUrl(url) {
-  if (!url || typeof url !== "string") return false;
-  return /^https?:\/\//i.test(url) || url.startsWith("/");
-}
 
 function formatDryRunValue(val) {
   if (val === undefined) return "undefined";
@@ -3115,6 +1816,7 @@ function startIdpDryRunPolling() {
 }
 
 window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin) return;
   const data = event?.data;
   if (!data || typeof data !== "object" || data.type !== "rciam:idp-dry-run-complete") {
     return;
@@ -3340,9 +2042,9 @@ function renderIdpDryRunSession(session) {
     metaParts.push(`SP Entity ID: <code>${esc(session.request_details.sp_entity_id)}</code>`);
   }
   if (session.completed_at) {
-    metaParts.push(`Completed: ${formatSessionTs(session.completed_at)}`);
+    metaParts.push(`Completed: ${esc(formatSessionTs(session.completed_at))}`);
   } else if (session.expires_at) {
-    metaParts.push(`Expires: ${formatSessionTs(session.expires_at)}`);
+    metaParts.push(`Expires: ${esc(formatSessionTs(session.expires_at))}`);
   }
   document.getElementById("idpDryRunMetaLine").innerHTML = metaParts.join(" &nbsp;·&nbsp; ");
 
@@ -3385,7 +2087,7 @@ function renderIdpDryRunSession(session) {
          </div>`;
     const launchBtnHtml = isSafeHttpUrl(session.authorization_url)
       ? `<div style="margin-top:0.7rem;">
-           <button type="button" class="btn btn-sm" onclick="reopenIdpDryRunPopup()">Open IDP Login Window</button>
+           <button type="button" class="btn btn-sm" data-action="reopen-idp-dry-run-popup">Open IDP Login Window</button>
          </div>`
       : "";
     bodyEl.innerHTML = `
@@ -3509,7 +2211,7 @@ function renderIdpDryRunSession(session) {
       <div class="dryrun-section">
         <div class="dryrun-section-head">
           <h4 class="dryrun-section-title">Actionable Advice &amp; Warnings</h4>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Edit IDP &amp; Mappings</button>
         </div>
         <ul class="dryrun-advice-list">${itemsHtml}</ul>
       </div>
@@ -3614,7 +2316,7 @@ function renderIdpDryRunSession(session) {
     claimMappingsHtml = `
       <div style="margin-top:0.75rem;padding:0.65rem 0.8rem;border:1px dashed var(--border);border-radius:6px;font-size:0.82rem;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;">
         <span>No custom Attribute / Claim Mappings are configured for this Identity Provider.</span>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Configure Claim Mappings</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Configure Claim Mappings</button>
       </div>
     `;
   }
@@ -3623,7 +2325,7 @@ function renderIdpDryRunSession(session) {
     <div class="dryrun-section">
       <div class="dryrun-section-head">
         <h4 class="dryrun-section-title">Resolved Identity &amp; Claim Mapping Evaluation</h4>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="editIdpFromDryRun()">Edit IDP &amp; Mappings</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp-from-dry-run">Edit IDP &amp; Mappings</button>
       </div>
       ${identityHtml}
       ${claimMappingsHtml}
@@ -3870,7 +2572,7 @@ function renderIdpDryRunSession(session) {
       ? `<div style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
              <div class="dryrun-kv-label">Decoded &lt;samlp:Response&gt; XML</div>
-             <button type="button" class="btn btn-secondary btn-sm" onclick="copyActiveDryRunSamlXml()">Copy XML</button>
+             <button type="button" class="btn btn-secondary btn-sm" data-action="copy-active-dry-run-saml-xml">Copy XML</button>
            </div>
            <pre class="dryrun-code-block">${esc(saml.decoded_xml)}</pre>
          </div>`
@@ -3915,746 +2617,6 @@ function renderIdpDryRunSession(session) {
   bodyEl.innerHTML = `${outcomeBannerHtml}${adviceSectionHtml}${identityAndMappingsSectionHtml}${oidcSectionHtml}${samlSectionHtml}`;
 }
 
-function openTokenPolicyReview() {
-  const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
-  if (rawAttrs) {
-    try {
-      const parsed = JSON.parse(rawAttrs);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        showTenantAttributesError(
-          "polTenantAttrs",
-          "polTenantAttrsError",
-          "Tenant attributes must be a JSON object.",
-        );
-        return;
-      }
-    } catch (error) {
-      showTenantAttributesError(
-        "polTenantAttrs",
-        "polTenantAttrsError",
-        `Invalid JSON: ${error.message}`,
-      );
-      return;
-    }
-  }
-
-  const accessTtl = readDurationField("polAccessTtl", { min: 1, label: "Access Token TTL" });
-  if (!accessTtl.ok) return;
-  const idTtl = readDurationField("polIdTtl", { min: 1, label: "ID Token TTL" });
-  if (!idTtl.ok) return;
-  const refreshTtl = readDurationField("polRefreshTtl", { min: 1, label: "Refresh Token TTL" });
-  if (!refreshTtl.ok) return;
-  const keyGrace = readDurationField("polKeyGrace", { min: 0, label: "Deactivated Key JWKS Grace" });
-  if (!keyGrace.ok) return;
-  const sessionMaxTtl = readDurationField("polSessionMaxTtl", { min: 60, defaultValue: 43200, label: "Session Max TTL" });
-  if (!sessionMaxTtl.ok) return;
-  const sessionInactivity = readDurationField("polSessionInactivity", { min: 1, allowEmpty: true, label: "Session Inactivity Timeout" });
-  if (!sessionInactivity.ok) return;
-  const teMaxTtl = readDurationField("polTeMaxTtl", { min: 1, defaultValue: 300, label: "Max Exchanged Token TTL" });
-  if (!teMaxTtl.ok) return;
-  const dpopMaxAge = readDurationField("polDpopMaxAge", { min: 5, defaultValue: 60, label: "DPoP Proof Max Age" });
-  if (!dpopMaxAge.ok) return;
-  const parTtl = readDurationField("polParTtl", { min: 10, defaultValue: 90, label: "PAR Request URI TTL" });
-  if (!parTtl.ok) return;
-  const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
-  if (!secRotGrace.ok) return;
-  if (!validateWebhookSecretRequiresUrl("polSecRotWebhookUrl", "polSecRotWebhookSecret", "Fallback webhook URL")) {
-    return;
-  }
-
-  const summary = [
-    ["Access token TTL", formatDurationSecs(accessTtl.value)],
-    ["ID token TTL", formatDurationSecs(idTtl.value)],
-    ["Refresh token TTL", formatDurationSecs(refreshTtl.value)],
-    ["Signing key JWKS grace", formatDurationSecs(keyGrace.value)],
-    ["Session max TTL", formatDurationSecs(sessionMaxTtl.value)],
-    ["Session inactivity timeout", sessionInactivity.value != null ? formatDurationSecs(sessionInactivity.value) : "Disabled"],
-    ["Client secret rotation policy", formatSecretRotationPolicy(document.getElementById("polSecRotPolicy").value)],
-    ["Client secret rotation grace", formatDurationSecs(secRotGrace.value)],
-    ["PKCE for public clients", document.getElementById("polRequirePkce").checked ? "Required" : "Not required"],
-    ["Groups in access tokens", document.getElementById("polGroupsAccess").checked ? "Included" : "Not included"],
-    ["Groups in ID tokens", document.getElementById("polGroupsId").checked ? "Included" : "Not included"],
-  ];
-  document.getElementById("tokenPolicyReviewSummary").innerHTML =
-    '<dl class="review-list">' +
-    summary.map(([label, value]) =>
-      `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`,
-    ).join("") +
-    "</dl>";
-  openModal("tokenPolicyReviewModal");
-}
-
-async function confirmTenantPolicyReview() {
-  const button = document.getElementById("confirmTokenPolicyBtn");
-  button.disabled = true;
-  button.textContent = "Applying...";
-  try {
-    const saved = await saveTenantPolicy("Tenant settings updated.");
-    if (saved) closeModal("tokenPolicyReviewModal");
-  } catch (error) {
-    showError(error);
-  } finally {
-    button.disabled = false;
-    button.textContent = "Apply Changes";
-  }
-}
-
-async function saveTenantPolicy(successMessage = "Tenant settings updated.") {
-  let attributes = {};
-  const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
-  if (rawAttrs) {
-    try {
-      const parsed = JSON.parse(rawAttrs);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        attributes = parsed;
-      } else {
-        showTenantAttributesError(
-          "polTenantAttrs",
-          "polTenantAttrsError",
-          "Tenant attributes must be a JSON object.",
-        );
-        return;
-      }
-    } catch (e) {
-      showTenantAttributesError(
-        "polTenantAttrs",
-        "polTenantAttrsError",
-        `Invalid JSON: ${e.message}`,
-      );
-      return;
-    }
-  }
-  const swJwksRaw = document.getElementById("polDcrSoftwareJwks").value.trim();
-  let swJwks = null;
-  if (swJwksRaw) {
-    try {
-      swJwks = JSON.parse(swJwksRaw);
-    } catch {
-      return toast("DCR Trusted Software Statement JWKS must be valid JSON.", true);
-    }
-  }
-  const branding = validateAndReadBranding();
-  if (!branding) {
-    return false;
-  }
-  const accessTtl = readDurationField("polAccessTtl", { min: 1, label: "Access Token TTL" });
-  if (!accessTtl.ok) return false;
-  const idTtl = readDurationField("polIdTtl", { min: 1, label: "ID Token TTL" });
-  if (!idTtl.ok) return false;
-  const refreshTtl = readDurationField("polRefreshTtl", { min: 1, label: "Refresh Token TTL" });
-  if (!refreshTtl.ok) return false;
-  const keyGrace = readDurationField("polKeyGrace", { min: 0, label: "Deactivated Key JWKS Grace" });
-  if (!keyGrace.ok) return false;
-  const sessionMaxTtl = readDurationField("polSessionMaxTtl", { min: 60, defaultValue: 43200, label: "Session Max TTL" });
-  if (!sessionMaxTtl.ok) return false;
-  const sessionInactivity = readDurationField("polSessionInactivity", { min: 1, allowEmpty: true, label: "Session Inactivity Timeout" });
-  if (!sessionInactivity.ok) return false;
-  const teMaxTtl = readDurationField("polTeMaxTtl", { min: 1, defaultValue: 300, label: "Max Exchanged Token TTL" });
-  if (!teMaxTtl.ok) return false;
-  const dpopMaxAge = readDurationField("polDpopMaxAge", { min: 5, defaultValue: 60, label: "DPoP Proof Max Age" });
-  if (!dpopMaxAge.ok) return false;
-  const parTtl = readDurationField("polParTtl", { min: 10, defaultValue: 90, label: "PAR Request URI TTL" });
-  if (!parTtl.ok) return false;
-  const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
-  if (!secRotGrace.ok) return false;
-  const regVerifTtl = readDurationField("polRegVerifTtl", { min: 60, defaultValue: 86400, label: "Verification Token TTL" });
-  if (!regVerifTtl.ok) return false;
-  const regRateWindow = readDurationField("polRegRateWindow", { min: 1, defaultValue: 300, label: "IP Throttle Window" });
-  if (!regRateWindow.ok) return false;
-  const regBotMinSecs = readDurationField("polRegBotMinSecs", { min: 0, defaultValue: 0, label: "Min Form Submit Time" });
-  if (!regBotMinSecs.ok) return false;
-  if (!validateWebhookSecretRequiresUrl("polSecRotWebhookUrl", "polSecRotWebhookSecret", "Fallback webhook URL")) {
-    return false;
-  }
-
-  const secRotWebhookUrl = document.getElementById("polSecRotWebhookUrl").value.trim() || null;
-  const secRotWebhookSecretInput = document.getElementById("polSecRotWebhookSecret").value;
-  const secRotClearSecret = document.getElementById("polSecRotClearSecret").checked;
-  const clientSecretRotation = {
-    policy: document.getElementById("polSecRotPolicy").value || "manual",
-    grace_period_secs: secRotGrace.value,
-    default_admin_email: document.getElementById("polSecRotAdminEmail").value.trim() || null,
-    default_webhook_url: secRotWebhookUrl,
-  };
-  if (secRotWebhookSecretInput) {
-    clientSecretRotation.default_webhook_secret = secRotWebhookSecretInput;
-  } else if (secRotClearSecret) {
-    clientSecretRotation.default_webhook_secret = "";
-  }
-  const updated = {
-    ...(state.settings || {}),
-    access_token_ttl_secs: accessTtl.value,
-    id_token_ttl_secs: idTtl.value,
-    refresh_token_ttl_secs: refreshTtl.value,
-    key_grace_period_secs: keyGrace.value,
-    session_policy: {
-      max_ttl_secs: sessionMaxTtl.value,
-      inactivity_timeout_secs: sessionInactivity.value,
-    },
-    client_secret_rotation: clientSecretRotation,
-    require_pkce_for_public_clients: document.getElementById("polRequirePkce").checked,
-    include_groups_in_access_token: document.getElementById("polGroupsAccess").checked,
-    include_groups_in_id_token: document.getElementById("polGroupsId").checked,
-    allowed_grants: getCheckedGrants("polGrantsGrid"),
-    supported_scopes: state.settings.supported_scopes || [],
-    resource_policy: {
-      require_registered_resources: document.getElementById("polResRequireRegistered").checked,
-      default_client_access: document.getElementById("polResDefaultAccess").value || "deny_by_default",
-    },
-    hooks: state.settings.hooks,
-    external_apis: state.settings.external_apis || [],
-    attributes,
-    cimd: {
-      enabled: document.getElementById("polCimdEnabled").checked,
-      block_private_networks: document.getElementById("polCimdBlockPrivate").checked,
-      allowed_domains: document.getElementById("polCimdAllowedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
-      blocked_domains: document.getElementById("polCimdBlockedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
-      allowed_scopes: document.getElementById("polCimdAllowedScopes").value.split(/\s+/).filter(Boolean),
-      allowed_grants: getCheckedGrants("polCimdGrantsGrid"),
-      require_private_key_jwt_for_obo: document.getElementById("polCimdRequireJwtObo").checked,
-      resource_policy: {
-        default_access: document.getElementById("polCimdResDefault").value || "deny_all",
-        honor_document_resources: document.getElementById("polCimdResHonorDoc").checked,
-        allowed_resources: document.getElementById("polCimdResAllowed").value.split(",").map((s) => s.trim()).filter(Boolean),
-        blocked_resources: document.getElementById("polCimdResBlocked").value.split(",").map((s) => s.trim()).filter(Boolean),
-      },
-    },
-    token_exchange: {
-      enabled: document.getElementById("polTeEnabled").checked,
-      allow_impersonation: document.getElementById("polTeAllowImpersonation").checked,
-      require_actor_token: document.getElementById("polTeRequireActorToken").checked,
-      require_scope_downscoping: document.getElementById("polTeDownscope").checked,
-      max_delegation_depth: Number(document.getElementById("polTeMaxDepth").value) || 3,
-      max_ttl_secs: teMaxTtl.value,
-      blocked_scopes: document.getElementById("polTeBlockedScopes").value.split(/\s+/).filter(Boolean),
-      allowed_audiences: document.getElementById("polTeAllowedAudiences").value.split(",").map((s) => s.trim()).filter(Boolean),
-    },
-    dpop: {
-      enabled: document.getElementById("polDpopEnabled").checked,
-      require_dpop_for_public_clients: document.getElementById("polDpopRequirePublic").checked,
-      require_nonce: document.getElementById("polDpopRequireNonce").checked,
-      proof_max_age_secs: dpopMaxAge.value,
-      allowed_algs: document.getElementById("polDpopAlgs").value.split(/\s+/).filter(Boolean),
-    },
-    par: {
-      enabled: document.getElementById("polParEnabled").checked,
-      require_pushed_authorization_requests: document.getElementById("polParRequire").checked,
-      request_uri_ttl_secs: parTtl.value,
-    },
-    dcr: {
-      ...(state.settings.dcr || {}),
-      enabled: document.getElementById("polDcrEnabled").checked,
-      require_initial_access_token: document.getElementById("polDcrRequireIat").checked,
-      required_initial_access_scope: document.getElementById("polDcrIatScope").value.trim() || "rciam:dcr",
-      allowed_grants: document.getElementById("polDcrAllowedGrants").value.split(/\s+/).filter(Boolean),
-      allowed_auth_methods: document.getElementById("polDcrAllowedAuthMethods").value.split(/\s+/).filter(Boolean),
-      allowed_scopes: document.getElementById("polDcrAllowedScopes").value.split(/\s+/).filter(Boolean),
-      blocked_scopes: document.getElementById("polDcrBlockedScopes").value.split(/\s+/).filter(Boolean),
-      resource_policy: {
-        default_access: document.getElementById("polDcrResDefault").value || "deny_all",
-        allowed_resources: document.getElementById("polDcrResAllowed").value.split(",").map((s) => s.trim()).filter(Boolean),
-        default_resources: document.getElementById("polDcrResDefaultResources").value.split(",").map((s) => s.trim()).filter(Boolean),
-        blocked_resources: document.getElementById("polDcrResBlocked").value.split(",").map((s) => s.trim()).filter(Boolean),
-      },
-      default_consent_required: document.getElementById("polDcrDefaultConsent").checked,
-      require_https_redirect_uris: document.getElementById("polDcrRequireHttpsRedirect").checked,
-      trusted_software_statement_jwks: swJwks,
-    },
-    self_registration: {
-      enabled: document.getElementById("polRegEnabled").checked,
-      allowed_email_domains: document.getElementById("polRegAllowedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
-      blocked_email_domains: document.getElementById("polRegBlockedDomains").value.split(",").map((s) => s.trim()).filter(Boolean),
-      allowed_ip_cidrs: document.getElementById("polRegAllowedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
-      blocked_ip_cidrs: document.getElementById("polRegBlockedCidrs").value.split(",").map((s) => s.trim()).filter(Boolean),
-      require_email_verification: document.getElementById("polRegRequireEmailVerif").checked,
-      verification_token_ttl_secs: regVerifTtl.value,
-      default_groups: document.getElementById("polRegDefaultGroups").value.split(",").map((s) => s.trim()).filter(Boolean),
-      rate_limit_max_requests: Number(document.getElementById("polRegRateMax").value) || 10,
-      rate_limit_window_secs: regRateWindow.value,
-      captcha: {
-        enabled: document.getElementById("polRegCaptchaEnabled").checked,
-        provider: document.getElementById("polRegCaptchaProvider").value || "builtin",
-        site_key: document.getElementById("polRegCaptchaSiteKey").value.trim() || null,
-        secret_key: document.getElementById("polRegCaptchaSecretKey").value.trim() || null,
-      },
-      bot_detection: {
-        honeypot_enabled: document.getElementById("polRegBotHoneypot").checked,
-        min_submit_secs: regBotMinSecs.value,
-        block_suspicious_user_agents: document.getElementById("polRegBotUa").checked,
-      },
-    },
-    password_policy: {
-      min_length: Number(document.getElementById("polPwMinLen").value) || 8,
-      max_length: Number(document.getElementById("polPwMaxLen").value) || 128,
-      require_uppercase: document.getElementById("polPwUpper").checked,
-      require_lowercase: document.getElementById("polPwLower").checked,
-      require_digit: document.getElementById("polPwDigit").checked,
-      require_special: document.getElementById("polPwSpecial").checked,
-      disallow_email_substring: document.getElementById("polPwNoEmail").checked,
-      forbidden_passwords: document.getElementById("polPwForbidden").value.split(",").map((s) => s.trim()).filter(Boolean),
-    },
-    branding,
-  };
-  await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });
-  toast(successMessage);
-  await refreshAll();
-  return true;
-}
-
-const BRANDING_PRESET_DEFAULTS = {
-  modern: {
-    light: { primary: "#f97316", accent: "#3b82f6", background: "#f8fafc", surface: "#ffffff", text: "#0f172a", muted: "#64748b", border: "#e2e8f0" },
-    dark: { primary: "#f97316", accent: "#60a5fa", background: "#0b1120", surface: "#111827", text: "#f1f5f9", muted: "#94a3b8", border: "#263248" },
-  },
-  minimal: {
-    light: { primary: "#18181b", accent: "#52525b", background: "#ffffff", surface: "#fafafa", text: "#18181b", muted: "#71717a", border: "#e4e4e7" },
-    dark: { primary: "#f4f4f5", accent: "#a1a1aa", background: "#09090b", surface: "#18181b", text: "#fafafa", muted: "#a1a1aa", border: "#27272a" },
-  },
-  corporate: {
-    light: { primary: "#1d4ed8", accent: "#0284c7", background: "#f1f5f9", surface: "#ffffff", text: "#0f172a", muted: "#475569", border: "#cbd5e1" },
-    dark: { primary: "#3b82f6", accent: "#38bdf8", background: "#0f172a", surface: "#1e293b", text: "#f8fafc", muted: "#94a3b8", border: "#334155" },
-  },
-};
-
-const BRANDING_COLOR_TOKENS = [
-  { key: "primary_color", suffix: "PrimaryColor", label: "Primary Color", defaultKey: "primary" },
-  { key: "accent_color", suffix: "AccentColor", label: "Accent Color", defaultKey: "accent" },
-  { key: "background_color", suffix: "BackgroundColor", label: "Background Color", defaultKey: "background" },
-  { key: "surface_color", suffix: "SurfaceColor", label: "Surface Color", defaultKey: "surface" },
-  { key: "text_color", suffix: "TextColor", label: "Text Color", defaultKey: "text" },
-];
-
-const BRANDING_URL_FIELDS = [
-  { id: "brandLogoUrl", key: "logo_url", label: "Logo URL" },
-  { id: "brandFaviconUrl", key: "favicon_url", label: "Favicon URL" },
-  { id: "brandSupportUrl", key: "support_url", label: "Support URL" },
-  { id: "brandPrivacyUrl", key: "privacy_url", label: "Privacy Policy URL" },
-  { id: "brandTermsUrl", key: "terms_url", label: "Terms of Service URL" },
-];
-
-function getEffectiveBrandingPreviewMode(colorMode) {
-  if (colorMode === "light" || colorMode === "dark") return colorMode;
-  return state.brandingPreviewSimMode || "light";
-}
-
-function getBrandingPresetPalette(preset, colorMode) {
-  const presetEntry = BRANDING_PRESET_DEFAULTS[preset] || BRANDING_PRESET_DEFAULTS.modern;
-  const effMode = getEffectiveBrandingPreviewMode(colorMode);
-  return presetEntry[effMode] || presetEntry.light;
-}
-
-function isValidBrandingUrl(value) {
-  if (!value) return true;
-  if (value.startsWith("/")) return true;
-  if (value.startsWith("https://")) return true;
-  if (value.startsWith("http://localhost") || value.startsWith("http://127.0.0.1")) return true;
-  return false;
-}
-
-function isValidHexColor(value) {
-  if (!value) return true;
-  return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
-}
-
-function hexToPickerValue(hex, fallback = "#000000") {
-  if (!isValidHexColor(hex) || !hex) return fallback;
-  if (hex.length === 4) {
-    return `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`.toLowerCase();
-  }
-  return hex.slice(0, 7).toLowerCase();
-}
-
-function showBrandingError(message) {
-  const el = document.getElementById("brandingValidationError");
-  if (!el) return;
-  if (!message) {
-    el.textContent = "";
-    el.style.display = "none";
-  } else {
-    el.textContent = message;
-    el.style.display = "block";
-  }
-}
-
-function renderBranding(branding = {}) {
-  showBrandingError("");
-  document.getElementById("brandDisplayName").value = branding.display_name || "";
-  document.getElementById("brandTagline").value = branding.tagline || "";
-  document.getElementById("brandLogoUrl").value = branding.logo_url || "";
-  document.getElementById("brandLogoAlt").value = branding.logo_alt || "";
-  document.getElementById("brandFaviconUrl").value = branding.favicon_url || "";
-  document.getElementById("brandSupportUrl").value = branding.support_url || "";
-  document.getElementById("brandPrivacyUrl").value = branding.privacy_url || "";
-  document.getElementById("brandTermsUrl").value = branding.terms_url || "";
-  document.getElementById("brandFooterText").value = branding.footer_text || "";
-
-  document.getElementById("brandPreset").value = branding.preset || "modern";
-  document.getElementById("brandColorMode").value = branding.color_mode || "auto";
-  document.getElementById("brandLayout").value = branding.layout || "centered";
-  document.getElementById("brandBorderRadius").value = branding.border_radius || "rounded";
-  document.getElementById("brandFontFamily").value = branding.font_family || "system";
-
-  for (const field of BRANDING_URL_FIELDS) {
-    document.getElementById(field.id)?.classList.remove("input-invalid");
-  }
-
-  const palette = getBrandingPresetPalette(
-    document.getElementById("brandPreset").value,
-    document.getElementById("brandColorMode").value
-  );
-  for (const token of BRANDING_COLOR_TOKENS) {
-    const val = branding[token.key] || "";
-    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
-    const pickerEl = document.getElementById(`brand${token.suffix}Picker`);
-    if (hexEl) {
-      hexEl.value = val;
-      hexEl.placeholder = `Default (${palette[token.defaultKey]})`;
-      hexEl.classList.remove("input-invalid");
-    }
-    if (pickerEl) {
-      pickerEl.value = hexToPickerValue(val, palette[token.defaultKey]);
-    }
-  }
-
-  updateBrandingPreview();
-}
-
-function syncColorFromPicker(suffix) {
-  const pickerEl = document.getElementById(`brand${suffix}Picker`);
-  const hexEl = document.getElementById(`brand${suffix}Hex`);
-  if (!pickerEl || !hexEl) return;
-  hexEl.value = pickerEl.value;
-  hexEl.classList.remove("input-invalid");
-  showBrandingError("");
-  updateBrandingPreview();
-}
-
-function syncColorFromHex(suffix) {
-  const pickerEl = document.getElementById(`brand${suffix}Picker`);
-  const hexEl = document.getElementById(`brand${suffix}Hex`);
-  if (!pickerEl || !hexEl) return;
-  const raw = hexEl.value.trim();
-  if (!raw) {
-    hexEl.classList.remove("input-invalid");
-    const token = BRANDING_COLOR_TOKENS.find((t) => t.suffix === suffix);
-    const palette = getBrandingPresetPalette(
-      document.getElementById("brandPreset").value,
-      document.getElementById("brandColorMode").value
-    );
-    if (token) pickerEl.value = palette[token.defaultKey];
-    showBrandingError("");
-    updateBrandingPreview();
-    return;
-  }
-  if (isValidHexColor(raw)) {
-    hexEl.classList.remove("input-invalid");
-    pickerEl.value = hexToPickerValue(raw, pickerEl.value);
-    showBrandingError("");
-    updateBrandingPreview();
-  } else {
-    hexEl.classList.add("input-invalid");
-  }
-}
-
-function resetBrandColor(suffix) {
-  const hexEl = document.getElementById(`brand${suffix}Hex`);
-  if (!hexEl) return;
-  hexEl.value = "";
-  syncColorFromHex(suffix);
-}
-
-function clearAllBrandColors() {
-  for (const token of BRANDING_COLOR_TOKENS) {
-    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
-    if (hexEl) hexEl.value = "";
-  }
-  onBrandingThemeOptionChange();
-}
-
-function onBrandingThemeOptionChange() {
-  const preset = document.getElementById("brandPreset").value;
-  const colorMode = document.getElementById("brandColorMode").value;
-  const palette = getBrandingPresetPalette(preset, colorMode);
-  for (const token of BRANDING_COLOR_TOKENS) {
-    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
-    const pickerEl = document.getElementById(`brand${token.suffix}Picker`);
-    if (hexEl) {
-      hexEl.placeholder = `Default (${palette[token.defaultKey]})`;
-      if (!hexEl.value.trim() && pickerEl) {
-        pickerEl.value = palette[token.defaultKey];
-      }
-    }
-  }
-  updateBrandingPreview();
-}
-
-function setBrandingPreviewSimMode(mode) {
-  state.brandingPreviewSimMode = mode === "dark" ? "dark" : "light";
-  onBrandingThemeOptionChange();
-}
-
-function resetBrandingToDefaults() {
-  renderBranding({
-    preset: "modern",
-    color_mode: "auto",
-    layout: "centered",
-    border_radius: "rounded",
-    font_family: "system",
-  });
-}
-
-function validateAndReadBranding() {
-  showBrandingError("");
-  const errors = [];
-
-  for (const field of BRANDING_URL_FIELDS) {
-    const el = document.getElementById(field.id);
-    if (!el) continue;
-    const val = el.value.trim();
-    if (!isValidBrandingUrl(val)) {
-      el.classList.add("input-invalid");
-      errors.push(`${field.label} must start with https://, http://localhost, http://127.0.0.1, or /`);
-    } else {
-      el.classList.remove("input-invalid");
-    }
-  }
-
-  const colors = {};
-  for (const token of BRANDING_COLOR_TOKENS) {
-    const hexEl = document.getElementById(`brand${token.suffix}Hex`);
-    const val = (hexEl?.value || "").trim();
-    if (!isValidHexColor(val)) {
-      hexEl?.classList.add("input-invalid");
-      errors.push(`${token.label} must be a valid CSS hex color (#RGB, #RRGGBB, or #RRGGBBAA).`);
-    } else {
-      hexEl?.classList.remove("input-invalid");
-      colors[token.key] = val || null;
-    }
-  }
-
-  if (errors.length > 0) {
-    const msg = errors[0];
-    showBrandingError(msg);
-    toast(msg, true);
-    return null;
-  }
-
-  const opt = (id) => {
-    const v = (document.getElementById(id)?.value || "").trim();
-    return v || null;
-  };
-
-  return {
-    display_name: opt("brandDisplayName"),
-    logo_url: opt("brandLogoUrl"),
-    logo_alt: opt("brandLogoAlt"),
-    favicon_url: opt("brandFaviconUrl"),
-    tagline: opt("brandTagline"),
-    support_url: opt("brandSupportUrl"),
-    privacy_url: opt("brandPrivacyUrl"),
-    terms_url: opt("brandTermsUrl"),
-    footer_text: opt("brandFooterText"),
-    preset: document.getElementById("brandPreset")?.value || "modern",
-    color_mode: document.getElementById("brandColorMode")?.value || "auto",
-    layout: document.getElementById("brandLayout")?.value || "centered",
-    border_radius: document.getElementById("brandBorderRadius")?.value || "rounded",
-    font_family: document.getElementById("brandFontFamily")?.value || "system",
-    ...colors,
-  };
-}
-
-async function saveBrandingSettings() {
-  showBrandingError("");
-  try {
-    const saved = await saveTenantPolicy("Branding & theme settings updated.");
-    if (saved) {
-      showBrandingError("");
-    }
-  } catch (err) {
-    const msg = err?.message || "Failed to save branding & theme settings.";
-    showBrandingError(msg);
-    showError(err);
-  }
-}
-
-function updateBrandingPreview() {
-  const stage = document.getElementById("brandingPreviewStage");
-  const metaEl = document.getElementById("brandingPreviewMeta");
-  const modeToggle = document.getElementById("brandingPreviewModeToggle");
-  if (!stage) return;
-
-  const preset = document.getElementById("brandPreset")?.value || "modern";
-  const colorMode = document.getElementById("brandColorMode")?.value || "auto";
-  const layout = document.getElementById("brandLayout")?.value || "centered";
-  const radius = document.getElementById("brandBorderRadius")?.value || "rounded";
-  const font = document.getElementById("brandFontFamily")?.value || "system";
-
-  const effMode = getEffectiveBrandingPreviewMode(colorMode);
-  const palette = getBrandingPresetPalette(preset, colorMode);
-
-  if (modeToggle) {
-    modeToggle.style.display = colorMode === "auto" ? "inline-flex" : "none";
-    modeToggle.querySelectorAll(".preview-mode-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === effMode);
-    });
-  }
-  if (metaEl) {
-    metaEl.textContent = `${preset} · ${colorMode}${colorMode === "auto" ? ` (${effMode})` : ""} · ${layout.replace("_", " ")}`;
-  }
-
-  const pickColor = (suffix, fallback) => {
-    const raw = (document.getElementById(`brand${suffix}Hex`)?.value || "").trim();
-    return raw && isValidHexColor(raw) ? raw : fallback;
-  };
-
-  const primary = pickColor("PrimaryColor", palette.primary);
-  const accent = pickColor("AccentColor", palette.accent);
-  const bg = pickColor("BackgroundColor", palette.background);
-  const surface = pickColor("SurfaceColor", palette.surface);
-  const text = pickColor("TextColor", palette.text);
-
-  const radiusMap = {
-    sharp: { card: "3px", btn: "3px" },
-    rounded: { card: "12px", btn: "8px" },
-    pill: { card: "20px", btn: "999px" },
-  };
-  const r = radiusMap[radius] || radiusMap.rounded;
-
-  const fontMap = {
-    system: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-    sans: '"Inter", "Helvetica Neue", Arial, sans-serif',
-    serif: 'Georgia, "Times New Roman", Times, serif',
-    mono: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-  };
-
-  const shadow = preset === "minimal"
-    ? "none"
-    : preset === "corporate"
-      ? "0 4px 14px rgba(15, 23, 42, 0.08)"
-      : "0 12px 28px -6px rgba(15, 23, 42, 0.14)";
-
-  stage.style.setProperty("--prev-primary", primary);
-  stage.style.setProperty("--prev-accent", accent);
-  stage.style.setProperty("--prev-bg", bg);
-  stage.style.setProperty("--prev-surface", surface);
-  stage.style.setProperty("--prev-text", text);
-  stage.style.setProperty("--prev-muted", palette.muted);
-  stage.style.setProperty("--prev-border", palette.border);
-  stage.style.setProperty("--prev-radius", r.card);
-  stage.style.setProperty("--prev-btn-radius", r.btn);
-  stage.style.setProperty("--prev-font", fontMap[font] || fontMap.system);
-  stage.style.setProperty("--prev-shadow", shadow);
-
-  const tenantObj = (state.tenants || []).find((t) => t.slug === state.tenant);
-  const displayName = (document.getElementById("brandDisplayName")?.value || "").trim()
-    || tenantObj?.display_name
-    || state.tenant
-    || "rCIAM";
-  const tagline = (document.getElementById("brandTagline")?.value || "").trim()
-    || "Sign in to continue to your account";
-  const logoUrl = (document.getElementById("brandLogoUrl")?.value || "").trim();
-  const logoAlt = (document.getElementById("brandLogoAlt")?.value || "").trim() || `${displayName} logo`;
-  const footerText = (document.getElementById("brandFooterText")?.value || "").trim();
-  const supportUrl = (document.getElementById("brandSupportUrl")?.value || "").trim();
-  const privacyUrl = (document.getElementById("brandPrivacyUrl")?.value || "").trim();
-  const termsUrl = (document.getElementById("brandTermsUrl")?.value || "").trim();
-
-  const monogram = esc(displayName.charAt(0).toUpperCase() || "R");
-  const safeLogoUrl = logoUrl && isValidBrandingUrl(logoUrl) ? logoUrl : "";
-  const brandVisual = safeLogoUrl
-    ? `<img class="prev-logo-img" src="${esc(safeLogoUrl)}" alt="${esc(logoAlt)}" onerror="this.style.display='none';this.nextElementSibling.style.display='grid';" /><div class="prev-monogram" style="display:none;">${monogram}</div>`
-    : `<div class="prev-monogram">${monogram}</div>`;
-
-  const brandHeaderHtml = `
-    <div class="prev-brand-head">
-      ${brandVisual}
-      <div class="prev-display-name">${esc(displayName)}</div>
-      <div class="prev-tagline">${esc(tagline)}</div>
-    </div>
-  `;
-
-  const footerLinks = [
-    supportUrl && isValidBrandingUrl(supportUrl) ? `<a class="prev-link" href="${esc(supportUrl)}" target="_blank" rel="noopener">Support</a>` : "",
-    privacyUrl && isValidBrandingUrl(privacyUrl) ? `<a class="prev-link" href="${esc(privacyUrl)}" target="_blank" rel="noopener">Privacy</a>` : "",
-    termsUrl && isValidBrandingUrl(termsUrl) ? `<a class="prev-link" href="${esc(termsUrl)}" target="_blank" rel="noopener">Terms</a>` : "",
-  ].filter(Boolean);
-
-  const footerHtml = (footerText || footerLinks.length > 0)
-    ? `
-      <div class="prev-footer">
-        ${footerText ? `<div>${esc(footerText)}</div>` : ""}
-        ${footerLinks.length > 0 ? `<div class="prev-footer-links">${footerLinks.join("")}</div>` : ""}
-      </div>
-    `
-    : "";
-
-  const formHtml = `
-    <div class="prev-form-group">
-      <label class="prev-label">Email address</label>
-      <input class="prev-input" type="email" value="alex@example.com" aria-label="Preview email" />
-    </div>
-    <div class="prev-form-group">
-      <label class="prev-label">Password</label>
-      <div class="prev-input-wrap">
-        <input id="prevSamplePassword" class="prev-input" type="password" value="••••••••••••" aria-label="Preview password" style="padding-right:3rem;" />
-        <button type="button" class="prev-eye-btn" onclick="togglePreviewPassword(this)">Show</button>
-      </div>
-    </div>
-    <button type="button" class="prev-btn-primary" onclick="triggerPreviewSignIn()">Sign In</button>
-    <div class="prev-link-row">
-      <a class="prev-link" href="#preview-passkey" onclick="event.preventDefault();triggerPreviewSignIn('Passkey prompt simulated')">Use a passkey</a>
-      <a class="prev-link" href="#preview-forgot" onclick="event.preventDefault();">Forgot password?</a>
-    </div>
-    <div id="prevActionFeedback" class="prev-feedback"></div>
-  `;
-
-  if (layout === "split_screen") {
-    stage.innerHTML = `
-      <div class="prev-shell prev-layout-split">
-        <div class="prev-split-aside">
-          ${brandHeaderHtml}
-          <div style="font-size:0.72rem;opacity:0.8;">Protected by rCIAM Identity</div>
-        </div>
-        <div class="prev-split-main">
-          <div class="prev-card">
-            <div style="font-weight:700;font-size:0.95rem;margin-bottom:0.75rem;">Sign in</div>
-            ${formHtml}
-          </div>
-          ${footerHtml}
-        </div>
-      </div>
-    `;
-  } else {
-    stage.innerHTML = `
-      <div class="prev-shell prev-layout-centered">
-        <div class="prev-card">
-          ${brandHeaderHtml}
-          ${formHtml}
-        </div>
-        ${footerHtml}
-      </div>
-    `;
-  }
-}
-
-function togglePreviewPassword(btn) {
-  const input = document.getElementById("prevSamplePassword");
-  if (!input) return;
-  const isPw = input.type === "password";
-  input.type = isPw ? "text" : "password";
-  btn.textContent = isPw ? "Hide" : "Show";
-}
-
-function triggerPreviewSignIn(customMsg = "Sign-in preview submitted") {
-  const el = document.getElementById("prevActionFeedback");
-  if (!el) return;
-  el.textContent = customMsg;
-  el.style.display = "block";
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => {
-    el.style.display = "none";
-  }, 2000);
-}
 
 async function saveHooks() {
   if (!captureCurrentHookStage()) return;
@@ -4703,11 +2665,11 @@ function renderContracts() {
               <td>${esc(c.display_name || "")}</td>
               <td>${c.extends ? `<code>${esc(c.extends)}</code>` : '<span style="color:var(--muted);">—</span>'}</td>
               <td><span class="badge badge-blue">${(c.claims || []).length} rules</span></td>
-              <td>v${c.version || 1}</td>
+              <td>v${esc(c.version || 1)}</td>
               <td style="display:flex;gap:0.4rem;">
-                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', false)">Edit</button>
-                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', false)">Test</button>
-                <button class="btn btn-danger btn-sm" onclick="deleteContract('${esc(c.slug)}')">Delete</button>
+                <button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="false">Edit</button>
+                <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="false">Test</button>
+                <button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}" data-global="false">Delete</button>
               </td>
             </tr>`,
         )
@@ -4724,15 +2686,16 @@ function renderContracts() {
               <td><code>global:${esc(c.slug)}</code></td>
               <td>${esc(c.display_name || "")}</td>
               <td><span class="badge badge-slate">${(c.claims || []).length} rules</span></td>
-              <td>v${c.version || 1}</td>
+              <td>v${esc(c.version || 1)}</td>
               <td style="display:flex;gap:0.4rem;">
-                <button class="btn btn-secondary btn-sm" onclick="editContract('${esc(c.slug)}', true)">Edit</button>
-                <button class="btn btn-secondary btn-sm" onclick="openContractTestModal('${esc(c.slug)}', true)">Test</button>
+                ${state.consoleMode === "global" ? `<button class="btn btn-secondary btn-sm" data-action="edit-contract" data-slug="${esc(c.slug)}" data-global="true">Edit</button>` : ""}
+                <button class="btn btn-secondary btn-sm" data-action="test-contract" data-slug="${esc(c.slug)}" data-global="true">Test</button>
+                ${state.consoleMode === "global" ? `<button class="btn btn-danger btn-sm" data-action="delete-contract" data-slug="${esc(c.slug)}" data-global="true">Delete</button>` : ""}
               </td>
             </tr>`,
         )
         .join("")
-      : '<tr><td colspan="5" style="color:var(--muted);">No global contracts visible (requires <code>rciam:admin:global</code>).</td></tr>';
+      : '<tr><td colspan="5" style="color:var(--muted);">No global token contracts defined.</td></tr>';
   }
 }
 
@@ -4821,7 +2784,7 @@ function addContractRuleRow(rule = null) {
       <label title="Required claim" style="margin:0;font-size:0.75rem;display:flex;align-items:center;gap:0.2rem;">
         <input class="tc-r-req" type="checkbox" ${rule?.required ? "checked" : ""} /> req
       </label>
-      <button type="button" class="btn btn-danger btn-sm" onclick="this.closest('.tc-rule-row').remove()">✕</button>
+      <button type="button" class="btn btn-danger btn-sm" data-action="remove-contract-rule-row">✕</button>
     </div>
   `;
 
@@ -4923,7 +2886,7 @@ function renderAttributeAssistant() {
           .map(
             (item) => `<button type="button" class="btn btn-secondary btn-sm"
                 title="${esc(item.hint)} (${esc(item.type)})"
-                onclick="applyDiscoveredAttribute('${esc(item.path)}', '${esc(item.claim)}', '${esc(item.type)}')">
+                data-action="apply-discovered-attribute" data-path="${esc(item.path)}" data-claim="${esc(item.claim)}" data-type="${esc(item.type)}">
                 <code>${esc(item.path)}</code>
                 <span style="color:var(--muted);font-size:0.72rem;margin-left:0.25rem;">${esc(item.hint)}</span>
               </button>`,
@@ -5039,10 +3002,20 @@ async function submitContract() {
   await refreshAll();
 }
 
-async function deleteContract(slug) {
-  await api(`/contracts/${encodeURIComponent(slug)}`, { method: "DELETE" });
-  toast(`Deleted contract ${slug}.`);
-  await refreshAll();
+function deleteContract(slug, isGlobal = false) {
+  const endpoint = isGlobal
+    ? `/global-contracts/${encodeURIComponent(slug)}`
+    : `/contracts/${encodeURIComponent(slug)}`;
+  confirmDestructiveAction({
+    title: `Delete ${isGlobal ? "Global" : "Tenant"} Token Contract`,
+    message: `Delete ${isGlobal ? "global " : ""}token contract "${slug}"? Clients or resources referencing it may fall back to defaults.`,
+    confirmLabel: "Delete Contract",
+    onConfirm: async () => {
+      await api(endpoint, { method: "DELETE" });
+      toast(`Deleted ${isGlobal ? "global " : ""}contract ${slug}.`);
+      await refreshAll();
+    },
+  });
 }
 
 function openContractTestModal(slug, isGlobal) {
@@ -5141,15 +3114,15 @@ function renderResources() {
   if (!tbody) return;
   tbody.innerHTML = (state.resources || []).map((r) => `
     <tr>
-      <td><code>${r.identifier}</code></td>
-      <td>${r.name || "-"}</td>
-      <td><code>${r.allowed_scopes || "*"}</code></td>
-      <td>${r.token_ttl_secs != null ? formatDurationSecs(r.token_ttl_secs) : "Tenant default"}</td>
-      <td><code>${r.token_contract || "-"}</code></td>
+      <td><code>${esc(r.identifier)}</code></td>
+      <td>${esc(r.name || "-")}</td>
+      <td><code>${esc(r.allowed_scopes || "*")}</code></td>
+      <td>${r.token_ttl_secs != null ? esc(formatDurationSecs(r.token_ttl_secs)) : "Tenant default"}</td>
+      <td><code>${esc(r.token_contract || "-")}</code></td>
       <td><span class="badge ${r.enabled ? "badge-green" : "badge-slate"}">${r.enabled ? "Enabled" : "Disabled"}</span></td>
       <td>
-        <button class="btn btn-secondary btn-sm" onclick="editResource('${r.id}')">Edit</button>
-        <button class="btn btn-secondary btn-sm" onclick="deleteResource('${r.id}')">Delete</button>
+        <button class="btn btn-secondary btn-sm" data-action="edit-resource" data-resource-id="${esc(r.id)}">Edit</button>
+        <button class="btn btn-secondary btn-sm" data-action="delete-resource" data-resource-id="${esc(r.id)}">Delete</button>
       </td>
     </tr>
   `).join("") || '<tr><td colspan="7" style="color:var(--muted);">No resources registered for this tenant yet.</td></tr>';
@@ -5161,13 +3134,17 @@ function populateResourceContractDropdown(selected = "") {
   const opts = ['<option value="">Default (Tenant / Client)</option>'];
   (state.contracts || []).forEach((c) => {
     const val = `tenant:${c.slug}`;
-    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Tenant: ${c.slug}</option>`);
+    opts.push(`<option value="${esc(val)}" ${selected === val ? "selected" : ""}>Tenant: ${esc(c.slug)}</option>`);
   });
   (state.globalContracts || []).forEach((c) => {
     const val = `global:${c.slug}`;
-    opts.push(`<option value="${val}" ${selected === val ? "selected" : ""}>Global: ${c.slug}</option>`);
+    opts.push(`<option value="${esc(val)}" ${selected === val ? "selected" : ""}>Global: ${esc(c.slug)}</option>`);
   });
+  if (selected && !opts.some((o) => o.includes(`value="${esc(selected)}"`))) {
+    opts.push(`<option value="${esc(selected)}" selected>${esc(selected)}</option>`);
+  }
   sel.innerHTML = opts.join("");
+  sel.value = selected || "";
 }
 
 function openResourceModal(existing = null) {
@@ -5218,11 +3195,17 @@ async function saveResource() {
   await refreshAll();
 }
 
-async function deleteResource(id) {
-  if (!confirm("Delete this tenant resource?")) return;
-  await api(`/resources/${encodeURIComponent(id)}`, { method: "DELETE" });
-  toast("Resource deleted.");
-  await refreshAll();
+function deleteResource(id) {
+  confirmDestructiveAction({
+    title: "Delete Resource",
+    message: "Delete this tenant resource? Clients referencing it may lose access to its audience.",
+    confirmLabel: "Delete Resource",
+    onConfirm: async () => {
+      await api(`/resources/${encodeURIComponent(id)}`, { method: "DELETE" });
+      toast("Resource deleted.");
+      await refreshAll();
+    },
+  });
 }
 
 function updateClientResourcePolicyVisibility() {
@@ -5241,7 +3224,7 @@ function addClientResourceRuleRow(rule = null) {
   row.style.cssText = "display:grid;grid-template-columns:1.2fr 1fr 1fr auto;gap:0.4rem;align-items:center;";
   const datalistId = `res-options-${Math.random().toString(36).slice(2, 8)}`;
   const optionsHtml = (state.resources || [])
-    .map((r) => `<option value="${r.identifier}">${r.name || r.identifier}</option>`)
+    .map((r) => `<option value="${esc(r.identifier)}">${esc(r.name || r.identifier)}</option>`)
     .join("");
   const scopesVal = Array.isArray(rule?.allowed_scopes)
     ? rule.allowed_scopes.join(" ")
@@ -5249,12 +3232,12 @@ function addClientResourceRuleRow(rule = null) {
   const grantsVal = Array.isArray(rule?.allowed_grants) ? rule.allowed_grants.join(", ") : "";
   row.innerHTML = `
     <div>
-      <input type="text" class="crr-id" list="${datalistId}" placeholder="Resource identifier" value="${rule?.resource_identifier || ""}" />
+      <input type="text" class="crr-id" list="${datalistId}" placeholder="Resource identifier" value="${esc(rule?.resource_identifier || "")}" />
       <datalist id="${datalistId}">${optionsHtml}</datalist>
     </div>
-    <input type="text" class="crr-scopes" placeholder="Scopes override (space-sep)" value="${scopesVal}" />
-    <input type="text" class="crr-grants" placeholder="Grants override (comma-sep)" value="${grantsVal}" />
-    <button type="button" class="btn btn-secondary btn-sm" onclick="this.parentElement.remove()">✕</button>
+    <input type="text" class="crr-scopes" placeholder="Scopes override (space-sep)" value="${esc(scopesVal)}" />
+    <input type="text" class="crr-grants" placeholder="Grants override (comma-sep)" value="${esc(grantsVal)}" />
+    <button type="button" class="btn btn-secondary btn-sm" data-action="remove-client-resource-rule-row">✕</button>
   `;
   container.appendChild(row);
 }
@@ -5280,29 +3263,6 @@ function collectClientResourcePolicy() {
 // Authentication Flows & Visual Stage-by-Stage Builder
 // ---------------------------------------------------------------------------
 
-const AUTHENTICATOR_LABELS = {
-  password: "Password",
-  passkey: "Passkey (WebAuthn)",
-  identity_provider: "External IDP",
-  totp: "TOTP MFA",
-  email_otp: "Email OTP",
-  mfa_enrollment: "Inline MFA Enrollment",
-  identifier: "Identifier (Email First)",
-  custom_script: "Custom JS / REST Step",
-};
-
-const REQUIREMENT_LABELS = {
-  required: "Required",
-  alternative: "Alternative (OR)",
-  conditional: "Conditional",
-  disabled: "Disabled",
-};
-
-const MFA_ENFORCEMENT_LABELS = {
-  optional: "Optional",
-  if_enrolled: "If Enrolled",
-  required_with_inline_enrollment: "Required (Inline Enrollment)",
-};
 
 function populateClientAuthFlowDropdown(selectedSlug = "") {
   const sel = document.getElementById("cAuthFlowSlug");
@@ -5320,662 +3280,886 @@ function populateClientAuthFlowDropdown(selectedSlug = "") {
   sel.value = selectedSlug || "";
 }
 
-function describeCondition(cond) {
-  if (!cond) return "Always";
-  switch (cond.type) {
-    case "has_registered_idps":
-      return "tenant has ≥ 1 enabled IDP (0 IDPs → skipped)";
-    case "user_has_mfa_enrolled":
-      return "user already has MFA enrolled";
-    case "auth_method_is":
-      return `auth method is "${cond.method || ""}"`;
-    case "tag_matches":
-      return cond.value
-        ? `tag "${cond.key || ""}" = "${cond.value}"`
-        : `tag "${cond.key || ""}" is present`;
-    case "cel":
-      return `CEL: ${cond.expression || ""}`;
-    case "not":
-      return `NOT (${describeCondition(cond.condition)})`;
-    case "and":
-      return (cond.conditions || []).map(describeCondition).join(" AND ");
-    case "or":
-      return (cond.conditions || []).map(describeCondition).join(" OR ");
-    default:
-      return cond.type || "Conditional";
+
+window.addEventListener("unhandledrejection", (event) => {
+  if (event.reason && !isAbortError(event.reason)) {
+    showError(event.reason);
+    event.preventDefault();
+  }
+});
+
+async function switchActiveTenant(slug) {
+  if (state.consoleMode !== "global" || !slug) return;
+  state.tenant = slug;
+  resetTenantContextState();
+  if (state.activeView === "user-detail") {
+    switchView("users");
+  } else if (state.activeView === "group-detail") {
+    switchView("groups");
+  }
+  const badge = document.getElementById("activeTenantBadge");
+  if (badge) badge.textContent = slug;
+  const discoveryLink = document.getElementById("discoveryLink");
+  if (discoveryLink) {
+    discoveryLink.href = `/t/${encodeURIComponent(slug)}/.well-known/openid-configuration`;
+  }
+  await refreshAll();
+}
+
+function renderTenantSwitcher() {
+  const sel = document.getElementById("tenantSwitcher");
+  const badge = document.getElementById("activeTenantBadge");
+  if (!sel || !badge) return;
+  if (state.consoleMode === "global" && state.tenants.length) {
+    sel.innerHTML = state.tenants
+      .map((t) => `<option value="${esc(t.slug)}">${esc(t.display_name)} (${esc(t.slug)})</option>`)
+      .join("");
+    sel.value = state.tenant;
+    sel.style.display = "inline-block";
+    badge.style.display = "none";
+  } else {
+    sel.style.display = "none";
+    badge.style.display = "inline-block";
+    badge.textContent = state.tenant;
   }
 }
 
-function rootToStages(root) {
-  if (!root) return [];
-  if (root.type === "authenticator") {
-    return [{
-      id: "stage-1",
-      name: "Stage 1",
-      steps: [structuredClone(root)],
-    }];
+async function retryRefreshAll() {
+  dismissErrorBanner();
+  try {
+    await refreshAll();
+  } catch (err) {
+    showError(err, { showRetry: true });
   }
-  const children = root.steps || [];
-  const hasSubFlows = children.some((c) => c.type === "sub_flow");
-  if (hasSubFlows) {
-    return children.map((c, idx) => {
-      if (c.type === "sub_flow") {
-        return {
-          id: c.id || `stage-${idx + 1}`,
-          name: c.name || `Stage ${idx + 1}`,
-          steps: (c.steps || []).map((s) => structuredClone(s)),
-        };
+}
+
+async function refreshAll() {
+  if (state.refreshAbortController) {
+    state.refreshAbortController.abort();
+  }
+  const controller = new AbortController();
+  state.refreshAbortController = controller;
+  const { signal } = controller;
+  const seq = ++state.refreshSeq;
+
+  const isGlobal = state.consoleMode === "global";
+  const failed = [];
+  let reauthErr = null;
+
+  const capture = async (label, promise, fallback) => {
+    try {
+      return await promise;
+    } catch (err) {
+      if (isAbortError(err) || signal.aborted) {
+        return fallback;
       }
-      return {
-        id: `stage-${idx + 1}`,
-        name: `Stage ${idx + 1}`,
-        steps: [structuredClone(c)],
-      };
-    });
-  }
-  return [{
-    id: root.id || "stage-1",
-    name: root.name || "Stage 1",
-    steps: children.map((s) => structuredClone(s)),
-  }];
-}
-
-function stagesToRoot(stages, flowName) {
-  return {
-    type: "sub_flow",
-    id: "root",
-    name: flowName || "Custom Flow",
-    requirement: "required",
-    steps: stages.map((st, idx) => ({
-      type: "sub_flow",
-      id: st.id || `stage-${idx + 1}`,
-      name: st.name || `Stage ${idx + 1}`,
-      requirement: "required",
-      steps: st.steps || [],
-    })),
+      if (err instanceof ApiError && err.reauthRequired && !reauthErr) {
+        reauthErr = err;
+      }
+      failed.push(`${label}: ${err?.message || String(err)}`);
+      return fallback;
+    }
   };
-}
 
-function summarizeFlowStages(stages) {
-  if (!stages.length) return "No stages configured yet. Add a stage to define the login journey.";
-  const parts = stages.map((st, idx) => {
-    const active = (st.steps || []).filter((s) => s.requirement !== "disabled");
-    if (!active.length) return `Stage ${idx + 1} (${st.name}): no active steps`;
-    const stepDescs = active.map((s) => {
-      const label = AUTHENTICATOR_LABELS[s.kind] || s.kind;
-      const req = s.requirement || "required";
-      let detail = label;
-      if (s.kind === "identity_provider" && s.config?.idp_slugs?.length) {
-        detail += ` [${s.config.idp_slugs.join(", ")}]`;
-      }
-      if (["totp", "email_otp", "mfa_enrollment"].includes(s.kind) && s.config?.mfa_enforcement) {
-        detail += ` (${MFA_ENFORCEMENT_LABELS[s.config.mfa_enforcement] || s.config.mfa_enforcement})`;
-      }
-      if (req === "conditional") {
-        return `${detail} if ${describeCondition(s.condition)}`;
-      }
-      if (req === "alternative") {
-        return `${detail} (OR)`;
-      }
-      return detail;
-    });
-    return `Stage ${idx + 1} (${st.name}): ${stepDescs.join(" / ")}`;
-  });
-  return parts.join(" → ");
-}
-
-function renderAuthFlows() {
-  const sel = document.getElementById("tenantDefaultFlowSelect");
-  if (sel) {
-    const currentDefault = state.settings?.default_auth_flow_slug || "";
-    const opts = ['<option value="">browser-default (Built-in Default)</option>'];
-    (state.authFlows || []).forEach((f) => {
-      const tag = f.is_builtin ? "Built-in" : "Custom";
-      opts.push(`<option value="${esc(f.slug)}">${esc(f.display_name)} (${esc(f.slug)} — ${tag})</option>`);
-    });
-    sel.innerHTML = opts.join("");
-    sel.value = currentDefault;
+  const userParams = new URLSearchParams();
+  userParams.set("limit", String(state.usersPageSize));
+  userParams.set("offset", String(state.usersOffset));
+  if (state.usersSearch.trim()) {
+    userParams.set("search", state.usersSearch.trim());
   }
 
-  const listEl = document.getElementById("authFlowsList");
-  if (!listEl) return;
-  if (!state.authFlows || !state.authFlows.length) {
-    listEl.innerHTML = '<div class="card" style="color:var(--muted);">No authentication flows found.</div>';
+  const [
+    tenants,
+    serverSettings,
+    clients,
+    resources,
+    usersMeta,
+    sessions,
+    groups,
+    keys,
+    idps,
+    authFlows,
+    tenantInfo,
+    scopesResp,
+    contracts,
+    globalContracts,
+  ] = await Promise.all([
+    isGlobal ? capture("Tenants", api("/tenants", { signal, suppressReauthToast: true }), []) : Promise.resolve([]),
+    isGlobal ? capture("Server settings", api("/settings", { signal, suppressReauthToast: true }), null) : Promise.resolve(null),
+    capture("Clients", api("/clients", { signal, suppressReauthToast: true }), []),
+    capture("Resources", api("/resources", { signal, suppressReauthToast: true }), []),
+    capture("Users", apiWithMeta(`/users?${userParams.toString()}`, { signal, suppressReauthToast: true }), { data: [], totalCount: null }),
+    capture("Sessions", api("/sessions", { signal, suppressReauthToast: true }), []),
+    capture("Groups", api("/groups", { signal, suppressReauthToast: true }), []),
+    capture("Signing keys", api("/keys", { signal, suppressReauthToast: true }), []),
+    capture("Identity providers", api("/idps", { signal, suppressReauthToast: true }), []),
+    capture("Auth flows", api("/auth-flows", { signal, suppressReauthToast: true }), []),
+    capture("Tenant settings", api("/tenant/settings", { signal, suppressReauthToast: true }), null),
+    isGlobal
+      ? capture("Global scopes", api("/scopes/global", { signal, suppressReauthToast: true }), [])
+      : capture("Scopes", api("/scopes", { signal, suppressReauthToast: true }), { global: [] }),
+    capture("Token contracts", api("/contracts", { signal, suppressReauthToast: true }), []),
+    capture("Global contracts", api("/global-contracts", { signal, suppressReauthToast: true }), []),
+  ]);
+
+  if (seq !== state.refreshSeq || signal.aborted) {
     return;
   }
 
-  listEl.innerHTML = state.authFlows.map((f) => {
-    const stages = rootToStages(f.root);
-    const summary = summarizeFlowStages(stages);
-    const typeBadge = f.is_builtin
-      ? '<span class="badge badge-blue">Built-in</span>'
-      : '<span class="badge badge-amber">Custom</span>';
-    const statusBadge = f.enabled
-      ? '<span class="badge badge-green">Enabled</span>'
-      : '<span class="badge badge-slate">Disabled</span>';
-    const acrHtml = f.acr_value ? ` · ACR: <code>${esc(f.acr_value)}</code>` : "";
-    const actions = f.is_builtin
-      ? `<button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone &amp; Customize</button>`
-      : `<button class="btn btn-secondary btn-sm" onclick="editAuthFlow('${esc(f.slug)}')">Edit</button>
-         <button class="btn btn-secondary btn-sm" onclick="cloneAuthFlow('${esc(f.slug)}')">Clone</button>
-         <button class="btn btn-secondary btn-sm" onclick="deleteAuthFlow('${esc(f.slug)}')">Delete</button>`;
-
-    return `
-      <div class="flow-card">
-        <div>
-          <div class="flow-card-head">
-            <div>
-              <div class="flow-card-title">${esc(f.display_name)}</div>
-              <div class="flow-card-meta"><code>${esc(f.slug)}</code>${acrHtml}</div>
-            </div>
-            <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">${typeBadge}${statusBadge}</div>
-          </div>
-          <div class="flow-card-summary" style="margin-top:0.75rem;">${esc(summary)}</div>
-        </div>
-        <div class="flow-card-actions">${actions}</div>
-      </div>
-    `;
-  }).join("");
-}
-
-async function saveTenantDefaultAuthFlow() {
-  if (!state.settings) return;
-  const slug = document.getElementById("tenantDefaultFlowSelect").value || null;
-  const updated = { ...state.settings, default_auth_flow_slug: slug };
-  await api("/tenant/settings", { method: "PUT", body: JSON.stringify(updated) });
-  toast("Tenant default authentication flow updated.");
-  await refreshAll();
-}
-
-function makeDefaultStep(kind = "password") {
-  return {
-    type: "authenticator",
-    id: `${kind}-${Math.random().toString(36).slice(2, 6)}`,
-    kind,
-    requirement: "required",
-    condition: null,
-    config: {
-      idp_slugs: [],
-      mfa_enforcement: "if_enrolled",
-      allowed_mfa_methods: [],
-      script_config: null,
-    },
-  };
-}
-
-function openAuthFlowModal(existing = null, cloneMode = false) {
-  state.editingAuthFlowSlug = existing && !cloneMode ? existing.slug : null;
-  state.flowBuilderRawMode = false;
-  document.getElementById("afRawToggleBtn").textContent = "Show Raw JSON";
-  document.getElementById("afVisualBuilder").style.display = "block";
-  document.getElementById("afRawJsonSection").style.display = "none";
-
-  document.getElementById("authFlowModalTitle").textContent = existing && !cloneMode
-    ? `Edit Flow: ${existing.slug}`
-    : cloneMode && existing
-      ? `Clone Flow: ${existing.slug}`
-      : "New Authentication Flow";
-
-  const slugEl = document.getElementById("afSlug");
-  slugEl.value = existing ? (cloneMode ? `${existing.slug}-custom` : existing.slug) : "";
-  slugEl.disabled = Boolean(existing && !cloneMode);
-
-  document.getElementById("afDisplayName").value = existing
-    ? (cloneMode ? `${existing.display_name} (Custom)` : existing.display_name)
-    : "";
-  document.getElementById("afAcrValue").value = existing?.acr_value || "";
-  document.getElementById("afEnabled").checked = existing ? existing.enabled : true;
-
-  state.flowBuilderStages = existing
-    ? rootToStages(existing.root)
-    : [{
-      id: "primary",
-      name: "Primary Authentication",
-      steps: [makeDefaultStep("password")],
-    }];
-
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-  openModal("authFlowModal");
-}
-
-function editAuthFlow(slug) {
-  const found = state.authFlows.find((f) => f.slug === slug);
-  if (found) openAuthFlowModal(found, false);
-}
-
-function cloneAuthFlow(slug) {
-  const found = state.authFlows.find((f) => f.slug === slug);
-  if (found) openAuthFlowModal(found, true);
-}
-
-async function deleteAuthFlow(slug) {
-  if (!confirm(`Delete authentication flow "${slug}"?`)) return;
-  await api(`/auth-flows/${encodeURIComponent(slug)}`, { method: "DELETE" });
-  toast("Authentication flow deleted.");
-  await refreshAll();
-}
-
-function updateFlowLiveSummary() {
-  const el = document.getElementById("afLiveSummary");
-  if (!el) return;
-  const summary = summarizeFlowStages(state.flowBuilderStages);
-  el.innerHTML = `<strong>Plain-English Summary:</strong> ${esc(summary)}`;
-}
-
-function addAuthFlowStage() {
-  const idx = state.flowBuilderStages.length + 1;
-  state.flowBuilderStages.push({
-    id: `stage-${idx}`,
-    name: `Stage ${idx}`,
-    steps: [makeDefaultStep("totp")],
-  });
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function moveAuthFlowStage(idx, dir) {
-  const target = idx + dir;
-  if (target < 0 || target >= state.flowBuilderStages.length) return;
-  const [item] = state.flowBuilderStages.splice(idx, 1);
-  state.flowBuilderStages.splice(target, 0, item);
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function removeAuthFlowStage(idx) {
-  state.flowBuilderStages.splice(idx, 1);
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function updateStageName(stageIdx, val) {
-  state.flowBuilderStages[stageIdx].name = val;
-  updateFlowLiveSummary();
-}
-
-function addAuthFlowStep(stageIdx) {
-  state.flowBuilderStages[stageIdx].steps.push(makeDefaultStep("password"));
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function moveAuthFlowStep(stageIdx, stepIdx, dir) {
-  const steps = state.flowBuilderStages[stageIdx].steps;
-  const target = stepIdx + dir;
-  if (target < 0 || target >= steps.length) return;
-  const [item] = steps.splice(stepIdx, 1);
-  steps.splice(target, 0, item);
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function removeAuthFlowStep(stageIdx, stepIdx) {
-  state.flowBuilderStages[stageIdx].steps.splice(stepIdx, 1);
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function updateStepKind(stageIdx, stepIdx, kind) {
-  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
-  step.kind = kind;
-  if (!step.config) step.config = {};
-  if (kind === "custom_script" && !step.config.script_config) {
-    step.config.script_config = {
-      script: "",
-      rest_endpoint: null,
-      hook_stage: "post_auth",
-      interactive: false,
-      prompt_fields: [],
-      fail_open: false,
+  state.tenants = tenants || [];
+  state.serverSettings = serverSettings;
+  renderTenantSwitcher();
+  renderServerSettings();
+  state.clients = clients || [];
+  state.resources = resources || [];
+  const usersArr = Array.isArray(usersMeta?.data) ? usersMeta.data : [];
+  state.users = usersArr;
+  state.usersTotal = usersMeta?.totalCount !== null && usersMeta?.totalCount !== undefined
+    ? usersMeta.totalCount
+    : state.usersOffset + usersArr.length;
+  state.sessions = sessions || [];
+  state.groups = groups || [];
+  state.keys = keys || [];
+  state.idps = idps || [];
+  state.authFlows = authFlows || [];
+  state.contracts = contracts || [];
+  state.globalContracts = globalContracts || [];
+  if (tenantInfo?.settings) {
+    state.settings = tenantInfo.settings;
+  }
+  state.globalScopes = isGlobal
+    ? (Array.isArray(scopesResp) ? scopesResp : [])
+    : (Array.isArray(scopesResp?.global) ? scopesResp.global : []);
+  if (state.settings) {
+    state.hooks = {
+      pre_auth: state.settings.hooks?.pre_auth || "",
+      post_auth: state.settings.hooks?.post_auth || "",
+      pre_token_issue: state.settings.hooks?.pre_token_issue || "",
+      pre_auth_rest: state.settings.hooks?.pre_auth_rest || null,
+      post_auth_rest: state.settings.hooks?.post_auth_rest || null,
+      pre_token_issue_rest: state.settings.hooks?.pre_token_issue_rest || null,
     };
   }
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
 
-function updateStepRequirement(stageIdx, stepIdx, req) {
-  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
-  step.requirement = req;
-  if (req === "conditional" && !step.condition) {
-    step.condition = { type: "has_registered_idps" };
-  } else if (req !== "conditional") {
-    step.condition = null;
-  }
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
+  renderDashboard();
+  renderTenants();
+  renderClients();
+  renderResources();
+  renderUsers();
+  renderUserDetail();
+  renderSessions();
+  renderGroups();
+  renderGroupDetail();
+  renderKeys();
+  renderIdps();
+  renderAuthFlows();
+  renderPolicy();
+  renderContracts();
+  renderExternalApis();
+  selectHookStage(state.activeHookStage, false);
 
-function updateStepConditionType(stageIdx, stepIdx, condType) {
-  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
-  switch (condType) {
-    case "has_registered_idps":
-      step.condition = { type: "has_registered_idps" };
-      break;
-    case "user_has_mfa_enrolled":
-      step.condition = { type: "user_has_mfa_enrolled" };
-      break;
-    case "auth_method_is":
-      step.condition = { type: "auth_method_is", method: "pwd" };
-      break;
-    case "tag_matches":
-      step.condition = { type: "tag_matches", key: "", value: null };
-      break;
-    case "cel":
-      step.condition = { type: "cel", expression: "true" };
-      break;
-  }
-  renderFlowBuilderStages();
-  updateFlowLiveSummary();
-}
-
-function updateStepConditionField(stageIdx, stepIdx, field, val) {
-  const cond = state.flowBuilderStages[stageIdx].steps[stepIdx].condition;
-  if (!cond) return;
-  cond[field] = field === "value" && val === "" ? null : val;
-  updateFlowLiveSummary();
-}
-
-function updateStepIdpSlugs(stageIdx, stepIdx, raw) {
-  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
-  step.config = step.config || {};
-  step.config.idp_slugs = raw.split(",").map((s) => s.trim()).filter(Boolean);
-  updateFlowLiveSummary();
-}
-
-function updateStepMfaEnforcement(stageIdx, stepIdx, val) {
-  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
-  step.config = step.config || {};
-  step.config.mfa_enforcement = val;
-  updateFlowLiveSummary();
-}
-
-function ensureScriptConfig(step) {
-  step.config = step.config || {};
-  if (!step.config.script_config) {
-    step.config.script_config = {
-      script: "",
-      rest_endpoint: null,
-      hook_stage: "post_auth",
-      interactive: false,
-      prompt_fields: [],
-      fail_open: false,
-    };
-  }
-  return step.config.script_config;
-}
-
-function updateScriptField(stageIdx, stepIdx, field, val) {
-  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
-  if (field === "rest_url") {
-    cfg.rest_endpoint = val.trim()
-      ? { url: val.trim(), timeout_ms: 3000, headers: {}, fail_open: Boolean(cfg.fail_open) }
-      : null;
-  } else {
-    cfg[field] = val;
-    if (field === "fail_open" && cfg.rest_endpoint) {
-      cfg.rest_endpoint.fail_open = Boolean(val);
-    }
-  }
-  if (field === "interactive") {
-    renderFlowBuilderStages();
-  }
-  updateFlowLiveSummary();
-}
-
-function addPromptField(stageIdx, stepIdx) {
-  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
-  cfg.prompt_fields = cfg.prompt_fields || [];
-  cfg.prompt_fields.push({ name: "field_1", label: "Custom Field", field_type: "text", required: true });
-  renderFlowBuilderStages();
-}
-
-function updatePromptField(stageIdx, stepIdx, fIdx, field, val) {
-  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
-  if (cfg.prompt_fields?.[fIdx]) {
-    cfg.prompt_fields[fIdx][field] = val;
-  }
-}
-
-function removePromptField(stageIdx, stepIdx, fIdx) {
-  const cfg = ensureScriptConfig(state.flowBuilderStages[stageIdx].steps[stepIdx]);
-  cfg.prompt_fields.splice(fIdx, 1);
-  renderFlowBuilderStages();
-}
-
-function renderConditionHtml(stageIdx, stepIdx, cond) {
-  const t = cond?.type || "has_registered_idps";
-  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "tag_matches", "cel"].includes(t);
-  let extra = "";
-  if (t === "auth_method_is") {
-    extra = `<label>Auth Method (e.g. pwd, hwk, fed)</label>
-      <input type="text" value="${esc(cond?.method || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'method',this.value)" />`;
-  } else if (t === "tag_matches") {
-    extra = `<div class="row-2" style="margin-top:0.4rem;">
-      <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'key',this.value)" /></div>
-      <div><label style="margin-top:0;">Expected Value (optional)</label><input type="text" value="${esc(cond?.value || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'value',this.value)" /></div>
-    </div>`;
-  } else if (t === "cel") {
-    extra = `<label>CEL Expression</label>
-      <input type="text" style="font-family:monospace;" value="${esc(cond?.expression || "")}" oninput="updateStepConditionField(${stageIdx},${stepIdx},'expression',this.value)" />`;
-  } else if (!isKnown) {
-    extra = `<div style="font-size:0.8rem;color:var(--muted);margin-top:0.35rem;">Complex condition (${esc(describeCondition(cond))}) — edit in Raw JSON if needed.</div>`;
-  }
-
-  return `
-    <div class="flow-step-subbox">
-      <label style="margin-top:0;">Run This Step Only When</label>
-      <select onchange="updateStepConditionType(${stageIdx},${stepIdx},this.value)">
-        <option value="has_registered_idps" ${t === "has_registered_idps" ? "selected" : ""}>Tenant has ≥ 1 enabled Identity Provider</option>
-        <option value="user_has_mfa_enrolled" ${t === "user_has_mfa_enrolled" ? "selected" : ""}>User already has MFA enrolled</option>
-        <option value="auth_method_is" ${t === "auth_method_is" ? "selected" : ""}>Primary auth method matches</option>
-        <option value="tag_matches" ${t === "tag_matches" ? "selected" : ""}>Required tag matches</option>
-        <option value="cel" ${t === "cel" ? "selected" : ""}>Custom CEL expression</option>
-      </select>
-      ${extra}
-    </div>
-  `;
-}
-
-function renderStepOptionsHtml(stageIdx, stepIdx, step) {
-  if (step.kind === "identity_provider") {
-    const slugs = (step.config?.idp_slugs || []).join(", ");
-    return `
-      <div class="flow-step-subbox">
-        <label style="margin-top:0;">Allowed IDP Slugs (comma-separated, leave empty for all enabled IDPs)</label>
-        <input type="text" value="${esc(slugs)}" placeholder="e.g. corp-saml, google-oidc" oninput="updateStepIdpSlugs(${stageIdx},${stepIdx},this.value)" />
-      </div>
-    `;
-  }
-  if (["totp", "email_otp", "mfa_enrollment"].includes(step.kind)) {
-    const enf = step.config?.mfa_enforcement || "if_enrolled";
-    return `
-      <div class="flow-step-subbox">
-        <label style="margin-top:0;">MFA Enforcement Policy</label>
-        <select onchange="updateStepMfaEnforcement(${stageIdx},${stepIdx},this.value)">
-          <option value="optional" ${enf === "optional" ? "selected" : ""}>Optional</option>
-          <option value="if_enrolled" ${enf === "if_enrolled" ? "selected" : ""}>If Enrolled</option>
-          <option value="required_with_inline_enrollment" ${enf === "required_with_inline_enrollment" ? "selected" : ""}>Required (with Inline Enrollment)</option>
-        </select>
-      </div>
-    `;
-  }
-  if (step.kind === "custom_script") {
-    const cfg = step.config?.script_config || {};
-    const fields = cfg.prompt_fields || [];
-    const fieldsHtml = cfg.interactive ? `
-      <div style="margin-top:0.6rem;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <label style="margin:0;">Prompt Fields</label>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="addPromptField(${stageIdx},${stepIdx})">+ Add Field</button>
-        </div>
-        ${fields.map((pf, fIdx) => `
-          <div class="flow-prompt-field-row">
-            <input type="text" placeholder="name" value="${esc(pf.name || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'name',this.value)" />
-            <input type="text" placeholder="Label" value="${esc(pf.label || "")}" oninput="updatePromptField(${stageIdx},${stepIdx},${fIdx},'label',this.value)" />
-            <select onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'field_type',this.value)">
-              <option value="text" ${pf.field_type === "text" ? "selected" : ""}>text</option>
-              <option value="password" ${pf.field_type === "password" ? "selected" : ""}>password</option>
-              <option value="email" ${pf.field_type === "email" ? "selected" : ""}>email</option>
-              <option value="number" ${pf.field_type === "number" ? "selected" : ""}>number</option>
-            </select>
-            <label class="checkbox-item"><input type="checkbox" ${pf.required !== false ? "checked" : ""} onchange="updatePromptField(${stageIdx},${stepIdx},${fIdx},'required',this.checked)" /> Req</label>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="removePromptField(${stageIdx},${stepIdx},${fIdx})">✕</button>
-          </div>
-        `).join("")}
-      </div>
-    ` : "";
-
-    return `
-      <div class="flow-step-subbox">
-        <label style="margin-top:0;">JavaScript Script (optional)</label>
-        <textarea rows="3" style="font-family:monospace;font-size:0.8rem;" oninput="updateScriptField(${stageIdx},${stepIdx},'script',this.value)">${esc(cfg.script || "")}</textarea>
-        <label>REST Endpoint URL (optional)</label>
-        <input type="text" placeholder="https://example.com/auth-step" value="${esc(cfg.rest_endpoint?.url || "")}" oninput="updateScriptField(${stageIdx},${stepIdx},'rest_url',this.value)" />
-        <div style="display:flex;gap:1.25rem;margin-top:0.65rem;flex-wrap:wrap;">
-          <label class="checkbox-item"><input type="checkbox" ${cfg.interactive ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'interactive',this.checked)" /> Interactive Form Step</label>
-          <label class="checkbox-item"><input type="checkbox" ${cfg.fail_open ? "checked" : ""} onchange="updateScriptField(${stageIdx},${stepIdx},'fail_open',this.checked)" /> Fail Open on Error</label>
-        </div>
-        ${fieldsHtml}
-      </div>
-    `;
-  }
-  return "";
-}
-
-function renderFlowBuilderStages() {
-  const container = document.getElementById("afStagesContainer");
-  if (!container) return;
-  container.innerHTML = state.flowBuilderStages.map((stage, sIdx) => {
-    const stepsHtml = (stage.steps || []).map((step, stIdx) => {
-      const authOpts = Object.entries(AUTHENTICATOR_LABELS).map(([k, lbl]) =>
-        `<option value="${k}" ${step.kind === k ? "selected" : ""}>${lbl}</option>`
-      ).join("");
-      const reqOpts = Object.entries(REQUIREMENT_LABELS).map(([k, lbl]) =>
-        `<option value="${k}" ${step.requirement === k ? "selected" : ""}>${lbl}</option>`
-      ).join("");
-      const condHtml = step.requirement === "conditional" ? renderConditionHtml(sIdx, stIdx, step.condition) : "";
-      const optsHtml = renderStepOptionsHtml(sIdx, stIdx, step);
-      return `
-        <div class="flow-step-card">
-          <div class="flow-step-row">
-            <div>
-              <label style="margin-top:0;">Authenticator</label>
-              <select onchange="updateStepKind(${sIdx},${stIdx},this.value)">${authOpts}</select>
-            </div>
-            <div>
-              <label style="margin-top:0;">Requirement</label>
-              <select onchange="updateStepRequirement(${sIdx},${stIdx},this.value)">${reqOpts}</select>
-            </div>
-            <div style="display:flex;gap:0.3rem;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},-1)" title="Move Up">↑</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStep(${sIdx},${stIdx},1)" title="Move Down">↓</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStep(${sIdx},${stIdx})" title="Remove Step">✕</button>
-            </div>
-          </div>
-          ${condHtml}
-          ${optsHtml}
-        </div>
-      `;
-    }).join("");
-
-    return `
-      <div class="flow-stage-card">
-        <div class="flow-stage-header">
-          <div style="display:flex;align-items:center;gap:0.6rem;flex:1;">
-            <span class="flow-stage-num">Stage ${sIdx + 1}</span>
-            <input type="text" style="margin-top:0;max-width:280px;" value="${esc(stage.name)}" oninput="updateStageName(${sIdx},this.value)" />
-          </div>
-          <div style="display:flex;gap:0.35rem;">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},-1)" title="Move Stage Up">↑</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="moveAuthFlowStage(${sIdx},1)" title="Move Stage Down">↓</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="removeAuthFlowStage(${sIdx})" title="Remove Stage">✕</button>
-          </div>
-        </div>
-        ${stepsHtml}
-        <button type="button" class="btn btn-secondary btn-sm" onclick="addAuthFlowStep(${sIdx})">+ Add Step</button>
-      </div>
-    `;
-  }).join("");
-}
-
-function toggleAuthFlowRawJson() {
-  const btn = document.getElementById("afRawToggleBtn");
-  const visual = document.getElementById("afVisualBuilder");
-  const rawSec = document.getElementById("afRawJsonSection");
-  const rawEl = document.getElementById("afRawJson");
-  if (!state.flowBuilderRawMode) {
-    const root = stagesToRoot(state.flowBuilderStages, document.getElementById("afDisplayName").value.trim());
-    rawEl.value = JSON.stringify(root, null, 2);
-    state.flowBuilderRawMode = true;
-    btn.textContent = "Show Visual Builder";
-    visual.style.display = "none";
-    rawSec.style.display = "block";
-  } else {
-    try {
-      const parsed = JSON.parse(rawEl.value);
-      state.flowBuilderStages = rootToStages(parsed);
-      renderFlowBuilderStages();
-      updateFlowLiveSummary();
-    } catch {
-      return toast("Invalid FlowNode JSON.", true);
-    }
-    state.flowBuilderRawMode = false;
-    btn.textContent = "Show Raw JSON";
-    visual.style.display = "block";
-    rawSec.style.display = "none";
-  }
-}
-
-async function submitAuthFlow() {
-  const slug = document.getElementById("afSlug").value.trim();
-  const displayName = document.getElementById("afDisplayName").value.trim();
-  const acrValue = document.getElementById("afAcrValue").value.trim() || null;
-  const enabled = document.getElementById("afEnabled").checked;
-  if (!slug || !displayName) {
-    return toast("Slug and Display Name are required.", true);
-  }
-  let root;
-  if (state.flowBuilderRawMode) {
-    try {
-      root = JSON.parse(document.getElementById("afRawJson").value);
-    } catch {
-      return toast("Invalid FlowNode JSON.", true);
-    }
-  } else {
-    root = stagesToRoot(state.flowBuilderStages, displayName);
-  }
-
-  if (state.editingAuthFlowSlug) {
-    await api(`/auth-flows/${encodeURIComponent(state.editingAuthFlowSlug)}`, {
-      method: "PUT",
-      body: JSON.stringify({
-        display_name: displayName,
-        acr_value: acrValue,
-        enabled,
-        root,
-      }),
+  if (reauthErr) {
+    showError(reauthErr);
+  } else if (failed.length) {
+    showErrorBanner({
+      title: "Some Data Failed to Load",
+      message: failed.join(" · "),
+      reauthRequired: false,
+      showRetry: true,
     });
-    toast("Authentication flow updated.");
   } else {
-    await api("/auth-flows", {
-      method: "POST",
-      body: JSON.stringify({
-        slug,
-        display_name: displayName,
-        acr_value: acrValue,
-        enabled,
-        root,
-      }),
-    });
-    toast("Authentication flow created.");
+    dismissErrorBanner();
   }
-  closeModal("authFlowModal");
-  await refreshAll();
+}
+
+registerRefreshAll(refreshAll);
+
+registerModalCloseHook("clientModal", () => {
+  clearGeneratedClientKey();
+});
+registerModalCloseHook("clientSecretRotationModal", () => {
+  clearRotatedClientSecret();
+  hideRotateClientSecretConfirm();
+  state.editingClientSecretRotationId = null;
+  state.activeClientSecretRotationStatus = null;
+});
+registerModalCloseHook("idpDryRunModal", () => {
+  stopIdpDryRunPolling();
+});
+
+let delegatedHandlersRegistered = false;
+
+function handleDelegatedClick(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "start-bff-login":
+      startBffLogin();
+      break;
+    case "reauthenticate-bff":
+      reauthenticateBff();
+      break;
+    case "bff-logout":
+      bffLogout();
+      break;
+    case "retry-refresh-all":
+      retryRefreshAll();
+      break;
+    case "dismiss-error-banner":
+      dismissErrorBanner();
+      break;
+    case "toggle-mobile-nav":
+      toggleMobileNavigation();
+      break;
+    case "close-mobile-nav":
+      closeMobileNavigation();
+      break;
+    case "switch-view":
+      switchView(target.dataset.view);
+      break;
+    case "close-modal":
+      closeModal(target.dataset.modal);
+      break;
+    case "confirm-action-submit":
+      runConfirmedAction();
+      break;
+    case "save-server-settings":
+      saveServerSettings();
+      break;
+    case "clear-server-base-url":
+      clearServerBaseUrl();
+      break;
+    case "open-config-import-modal":
+      openConfigImportModal();
+      break;
+    case "submit-config-import":
+      submitConfigImport();
+      break;
+    case "open-tenant-modal":
+      openTenantModal();
+      break;
+    case "submit-tenant":
+      submitTenant();
+      break;
+    case "edit-tenant":
+      editTenant(target.dataset.slug);
+      break;
+    case "export-config":
+      exportConfig(target.dataset.format, target.dataset.slug);
+      break;
+    case "open-client-modal":
+      openClientModal();
+      break;
+    case "submit-client":
+      submitClient(target);
+      break;
+    case "edit-client":
+      editClient(target.dataset.clientId);
+      break;
+    case "open-client-assignments":
+      openClientAssignmentsModal(target.dataset.clientId);
+      break;
+    case "clear-client-assignments":
+      clearClientAssignments();
+      break;
+    case "submit-client-assignments":
+      submitClientAssignments(target);
+      break;
+    case "remove-client-assigned-user":
+      removeClientAssignedUser(target.dataset.userId);
+      break;
+    case "open-client-secret-rotation":
+      openClientSecretRotationModal(target.dataset.clientId);
+      break;
+    case "save-client-secret-rotation":
+      saveClientSecretRotation();
+      break;
+    case "delete-client-secret-webhook":
+      deleteClientSecretWebhook();
+      break;
+    case "show-rotate-client-secret-confirm":
+      showRotateClientSecretConfirm();
+      break;
+    case "hide-rotate-client-secret-confirm":
+      hideRotateClientSecretConfirm();
+      break;
+    case "confirm-rotate-client-secret":
+      confirmRotateClientSecret();
+      break;
+    case "copy-rotated-client-secret":
+      copyRotatedClientSecret();
+      break;
+    case "add-client-resource-rule-row":
+      addClientResourceRuleRow();
+      break;
+    case "remove-client-resource-rule-row":
+      target.parentElement?.remove();
+      break;
+    case "generate-client-keypair":
+      generateClientKeypair();
+      break;
+    case "download-generated-private-key":
+      downloadGeneratedPrivateKey(target.dataset.format);
+      break;
+    case "copy-generated-private-key":
+      copyGeneratedPrivateKey();
+      break;
+    case "import-client-key":
+      importClientKey();
+      break;
+    case "remove-client-jwk":
+      removeClientJwk(Number(target.dataset.index));
+      break;
+    case "open-user-modal":
+      openUserModal();
+      break;
+    case "submit-user":
+      submitUser(target);
+      break;
+    case "open-batch-user-tags-modal":
+      openBatchUserTagsModal();
+      break;
+    case "apply-batch-user-tags":
+      applyBatchUserTags(target);
+      break;
+    case "open-user-detail":
+      openUserDetail(target.dataset.userId);
+      break;
+    case "open-current-user-edit":
+      openCurrentUserEdit();
+      break;
+    case "open-current-user-tags":
+      openCurrentUserTags();
+      break;
+    case "open-current-user-groups":
+      openCurrentUserGroups();
+      break;
+    case "edit-user":
+      openUserModal(target.dataset.userId);
+      break;
+    case "open-user-groups":
+      openUserGroupsModal(target.dataset.userId);
+      break;
+    case "submit-user-groups":
+      submitUserGroups(target);
+      break;
+    case "open-user-tags":
+      openUserTagsModal(target.dataset.userId);
+      break;
+    case "submit-user-tags":
+      submitUserTags(target);
+      break;
+    case "add-current-user-to-selected-group":
+      addCurrentUserToSelectedGroup();
+      break;
+    case "remove-current-user-from-group":
+      removeCurrentUserFromGroup(target.dataset.groupId);
+      break;
+    case "users-prev-page":
+      usersPrevPage();
+      break;
+    case "users-next-page":
+      usersNextPage();
+      break;
+    case "open-group-modal":
+      openGroupModal();
+      break;
+    case "edit-group":
+      openGroupModal(target.dataset.groupId);
+      break;
+    case "submit-group":
+      submitGroup(target);
+      break;
+    case "open-group-detail":
+      openGroupDetail(target.dataset.groupId);
+      break;
+    case "add-selected-users-to-current-group":
+      addSelectedUsersToCurrentGroup(target);
+      break;
+    case "remove-user-from-current-group":
+      removeUserFromCurrentGroup(target.dataset.userId);
+      break;
+    case "load-sessions":
+      loadSessions();
+      break;
+    case "extend-session":
+      extendSession(target.dataset.sessionId);
+      break;
+    case "revoke-session":
+      revokeSession(target.dataset.sessionId);
+      break;
+    case "generate-active-key":
+      generateActiveKey(target);
+      break;
+    case "rotate-active-key":
+      rotateActiveKey();
+      break;
+    case "confirm-key-rotation":
+      confirmKeyRotation();
+      break;
+    case "deactivate-key":
+      deactivateKey(target.dataset.keyId);
+      break;
+    case "open-idp-modal":
+      openIdpModal();
+      break;
+    case "submit-idp":
+      submitIdp();
+      break;
+    case "save-and-dry-run-idp":
+      saveAndDryRunIdp();
+      break;
+    case "discover-oidc-metadata":
+      discoverOidcMetadata();
+      break;
+    case "add-idp-claim-mapping-row":
+      addIdpClaimMappingRow();
+      break;
+    case "remove-idp-claim-mapping":
+      removeIdpClaimMappingRow(target);
+      break;
+    case "open-idp-dry-run":
+      openIdpDryRun(target.dataset.slug);
+      break;
+    case "edit-idp":
+      editIdp(target.dataset.slug);
+      break;
+    case "reopen-idp-dry-run-popup":
+      reopenIdpDryRunPopup(event);
+      break;
+    case "rerun-active-idp-dry-run":
+      rerunActiveIdpDryRun();
+      break;
+    case "copy-idp-dry-run-callback-url":
+      copyIdpDryRunCallbackUrl();
+      break;
+    case "edit-idp-from-dry-run":
+      editIdpFromDryRun();
+      break;
+    case "copy-active-dry-run-saml-xml":
+      copyActiveDryRunSamlXml();
+      break;
+    case "save-dcr-policy":
+      saveDcrPolicy(target);
+      break;
+    case "save-cimd-policy":
+      saveCimdPolicy(target);
+      break;
+    case "save-registration-policy":
+      saveRegistrationPolicy(target);
+      break;
+    case "save-resource-policy":
+      saveResourcePolicy(target);
+      break;
+    case "save-branding-policy":
+      saveBrandingPolicy(target);
+      break;
+    case "open-token-policy-review":
+      openTokenPolicyReview();
+      break;
+    case "confirm-tenant-policy-review":
+      confirmTenantPolicyReview();
+      break;
+    case "reset-brand-color":
+      resetBrandColor(target.dataset.suffix);
+      break;
+    case "clear-all-brand-colors":
+      clearAllBrandColors();
+      break;
+    case "reset-branding-to-defaults":
+      resetBrandingToDefaults();
+      break;
+    case "set-branding-preview-sim-mode":
+      setBrandingPreviewSimMode(target.dataset.mode);
+      break;
+    case "toggle-preview-password":
+      togglePreviewPassword(target);
+      break;
+    case "trigger-preview-sign-in":
+      event.preventDefault();
+      triggerPreviewSignIn(target.dataset.msg || undefined);
+      break;
+    case "prevent-default":
+      event.preventDefault();
+      break;
+    case "add-global-scope":
+      addGlobalScope(target);
+      break;
+    case "remove-global-scope":
+      removeGlobalScope(target.dataset.scopeName);
+      break;
+    case "add-custom-scope":
+      addCustomScope(target);
+      break;
+    case "remove-scope":
+      removeScope(target.dataset.scopeName);
+      break;
+    case "open-api-modal":
+      openApiModal(target.dataset.apiName || null);
+      break;
+    case "submit-external-api":
+      submitExternalApi(target);
+      break;
+    case "delete-external-api":
+      deleteExternalApi(target.dataset.apiName);
+      break;
+    case "select-hook-stage":
+      selectHookStage(target.dataset.stage);
+      break;
+    case "insert-hook-template":
+      insertHookTemplate();
+      break;
+    case "save-hooks":
+      saveHooks();
+      break;
+    case "open-contract-modal":
+      openContractModal(null, target.dataset.global === "true");
+      break;
+    case "submit-contract":
+      submitContract();
+      break;
+    case "edit-contract":
+      editContract(target.dataset.slug, target.dataset.global === "true");
+      break;
+    case "test-contract":
+      openContractTestModal(target.dataset.slug, target.dataset.global === "true");
+      break;
+    case "run-contract-test":
+      runContractTest();
+      break;
+    case "delete-contract":
+      deleteContract(target.dataset.slug, target.dataset.global === "true");
+      break;
+    case "add-contract-rule-row":
+      addContractRuleRow();
+      break;
+    case "remove-contract-rule-row":
+      target.closest(".tc-rule-row")?.remove();
+      break;
+    case "insert-cel-snippet":
+      insertCelSnippet(target.dataset.snippet);
+      break;
+    case "apply-discovered-attribute":
+      applyDiscoveredAttribute(target.dataset.path, target.dataset.claim, target.dataset.type);
+      break;
+    case "open-resource-modal":
+      openResourceModal();
+      break;
+    case "save-resource":
+      saveResource();
+      break;
+    case "edit-resource":
+      editResource(target.dataset.resourceId);
+      break;
+    case "delete-resource":
+      deleteResource(target.dataset.resourceId);
+      break;
+    case "save-tenant-default-auth-flow":
+      saveTenantDefaultAuthFlow(target);
+      break;
+    case "open-auth-flow-modal":
+      openAuthFlowModal();
+      break;
+    case "toggle-auth-flow-raw-json":
+      toggleAuthFlowRawJson();
+      break;
+    case "add-auth-flow-stage":
+      addAuthFlowStage();
+      break;
+    case "submit-auth-flow":
+      submitAuthFlow(target);
+      break;
+    case "clone-auth-flow":
+      cloneAuthFlow(target.dataset.slug);
+      break;
+    case "edit-auth-flow":
+      editAuthFlow(target.dataset.slug);
+      break;
+    case "delete-auth-flow":
+      deleteAuthFlow(target.dataset.slug);
+      break;
+    case "add-prompt-field":
+      addPromptField(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx));
+      break;
+    case "remove-prompt-field":
+      removePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+      );
+      break;
+    case "move-auth-flow-step":
+      moveAuthFlowStep(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.dir),
+      );
+      break;
+    case "remove-auth-flow-step":
+      removeAuthFlowStep(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx));
+      break;
+    case "move-auth-flow-stage":
+      moveAuthFlowStage(Number(target.dataset.stageIdx), Number(target.dataset.dir));
+      break;
+    case "remove-auth-flow-stage":
+      removeAuthFlowStage(Number(target.dataset.stageIdx));
+      break;
+    case "add-auth-flow-step":
+      addAuthFlowStep(Number(target.dataset.stageIdx));
+      break;
+    default:
+      break;
+  }
+}
+
+function handleDelegatedChange(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "switch-active-tenant":
+      switchActiveTenant(target.value);
+      break;
+    case "load-config-import-file":
+      loadConfigImportFile(event);
+      break;
+    case "load-client-key-file":
+      loadClientKeyFile(event);
+      break;
+    case "update-client-auth-fields":
+      updateClientAuthFields();
+      break;
+    case "update-client-resource-policy-visibility":
+      updateClientResourcePolicyVisibility();
+      break;
+    case "toggle-idp-fields":
+      toggleIdpFields();
+      break;
+    case "toggle-oidc-auth-fields":
+      toggleOidcAuthFields();
+      break;
+    case "toggle-api-auth-fields":
+      toggleApiAuthFields();
+      break;
+    case "on-branding-theme-option-change":
+      onBrandingThemeOptionChange();
+      break;
+    case "update-branding-preview":
+      updateBrandingPreview();
+      break;
+    case "populate-test-auth-context":
+      populateTestAuthContext();
+      break;
+    case "sync-webhook-secret-clear":
+      syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
+      break;
+    case "toggle-dpop-alg":
+      toggleDpopAlgCheckbox(target.dataset.alg, target.checked);
+      break;
+    case "toggle-selected-user":
+      toggleSelectedUser(target.dataset.userId, target.checked);
+      break;
+    case "toggle-client-assigned-user":
+      toggleClientAssignedUser(target.dataset.userId, target.checked);
+      break;
+    case "update-stage-requirement":
+      updateStageRequirement(Number(target.dataset.stageIdx), target.value);
+      break;
+    case "update-stage-condition-type":
+      updateStageConditionType(Number(target.dataset.stageIdx), target.value);
+      break;
+    case "update-step-condition-type":
+      updateStepConditionType(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-step-mfa-enforcement":
+      updateStepMfaEnforcement(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "toggle-step-mfa-method":
+      toggleStepAllowedMfaMethod(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.method,
+        target.checked,
+      );
+      break;
+    case "update-script-api-name":
+      updateScriptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        "rest_api_name",
+        target.value,
+      );
+      break;
+    case "update-prompt-field-select":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-prompt-field-bool":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.checked,
+      );
+      break;
+    case "update-script-field-bool":
+      updateScriptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.checked,
+      );
+      break;
+    case "update-step-kind":
+      updateStepKind(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-step-requirement":
+      updateStepRequirement(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    default:
+      break;
+  }
+}
+
+function handleDelegatedInput(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  switch (action) {
+    case "render-clients":
+      renderClients();
+      break;
+    case "render-users":
+      onUserSearchInput(target.value);
+      break;
+    case "render-sessions":
+      renderSessions();
+      break;
+    case "render-group-detail-available-users":
+      onGroupDetailSearchInput(target.value);
+      break;
+    case "search-client-assignment-users":
+      onClientAssignmentsSearchInput(target.value);
+      break;
+    case "render-client-jwks-list":
+      renderClientJwksList();
+      break;
+    case "sync-color-from-picker":
+      syncColorFromPicker(target.dataset.suffix);
+      break;
+    case "sync-color-from-hex":
+      syncColorFromHex(target.dataset.suffix);
+      break;
+    case "update-branding-preview":
+      updateBrandingPreview();
+      break;
+    case "sync-dpop-alg-checkboxes":
+      syncDpopAlgCheckboxesFromInput();
+      break;
+    case "populate-test-auth-context":
+      populateTestAuthContext();
+      break;
+    case "clear-duration-input-error":
+      clearDurationInputError(target);
+      break;
+    case "clear-tenant-attributes-error":
+      clearTenantAttributesError(target.dataset.fieldId, target.dataset.errorId);
+      break;
+    case "sync-webhook-secret-clear":
+      syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
+      break;
+    case "update-stage-condition-field":
+      updateStageConditionField(Number(target.dataset.stageIdx), target.dataset.field, target.value);
+      break;
+    case "update-step-condition-field":
+      updateStepConditionField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-step-idp-slugs":
+      updateStepIdpSlugs(Number(target.dataset.stageIdx), Number(target.dataset.stepIdx), target.value);
+      break;
+    case "update-prompt-field":
+      updatePromptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        Number(target.dataset.fieldIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-script-field":
+      updateScriptField(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.dataset.field,
+        target.value,
+      );
+      break;
+    case "update-stage-name":
+      updateStageName(Number(target.dataset.stageIdx), target.value);
+      break;
+    default:
+      break;
+  }
+}
+
+function handleDelegatedFocusOut(event) {
+  const target = event.target?.closest?.("[data-action]");
+  if (!target) return;
+  if (target.dataset.action === "normalize-duration-input" || target.dataset.durationUnit) {
+    normalizeDurationInput(target);
+  }
+}
+
+function handleDelegatedSubmit(event) {
+  const target = event.target?.closest?.("form[data-action]");
+  if (!target) return;
+  event.preventDefault();
+}
+
+function setupDelegatedEventHandlers() {
+  if (delegatedHandlersRegistered) return;
+  delegatedHandlersRegistered = true;
+  document.addEventListener("click", handleDelegatedClick);
+  document.addEventListener("change", handleDelegatedChange);
+  document.addEventListener("input", handleDelegatedInput);
+  document.addEventListener("focusout", handleDelegatedFocusOut);
+  document.addEventListener("submit", handleDelegatedSubmit);
+}
+
+function showLoginErrorFromQuery() {
+  const loginErrorEl = document.getElementById("loginError");
+  if (!loginErrorEl) return;
+  const params = new URLSearchParams(window.location.search || "");
+  const authError = params.get("auth_error");
+  if (authError) {
+    loginErrorEl.textContent = authError;
+    loginErrorEl.style.display = "block";
+  }
+}
+
+function showLoginGate() {
+  const gate = document.getElementById("loginGate");
+  const shell = document.getElementById("appShell");
+  if (shell) shell.style.display = "none";
+  if (gate) gate.style.display = "block";
 }
 
 async function init() {
+  setupDelegatedEventHandlers();
   detectConsoleContext();
+  showLoginErrorFromQuery();
   const loginErrorEl = document.getElementById("loginError");
   let res;
   try {
@@ -5985,6 +4169,7 @@ async function init() {
       loginErrorEl.textContent = `Unable to reach BFF: ${networkErr.message || networkErr}`;
       loginErrorEl.style.display = "block";
     }
+    showLoginGate();
     return;
   }
   if (!res.ok) {
@@ -5993,15 +4178,20 @@ async function init() {
       loginErrorEl.textContent = err.message;
       loginErrorEl.style.display = "block";
     }
+    showLoginGate();
     return;
   }
   const info = await res.json();
-  if (!info.authenticated) return;
+  if (!info.authenticated) {
+    showLoginGate();
+    return;
+  }
   if (state.consoleMode === "tenant" && (info.mode !== "tenant" || info.tenant !== state.routeTenant)) {
     if (loginErrorEl) {
       loginErrorEl.textContent = `Signed in as ${info.mode || "global"} (${info.tenant}); please sign in to tenant "${state.routeTenant}".`;
       loginErrorEl.style.display = "block";
     }
+    showLoginGate();
     return;
   }
   state.consoleMode = info.mode || state.consoleMode;
@@ -6011,7 +4201,7 @@ async function init() {
     el.style.display = state.consoleMode === "global" ? "" : "none";
   });
   document.getElementById("activeTenantBadge").textContent = state.tenant;
-  document.getElementById("discoveryLink").href = `/t/${state.tenant}/.well-known/openid-configuration`;
+  document.getElementById("discoveryLink").href = `/t/${encodeURIComponent(state.tenant || "")}/.well-known/openid-configuration`;
   document.getElementById("loginGate").style.display = "none";
   document.getElementById("appShell").style.display = "flex";
   try {

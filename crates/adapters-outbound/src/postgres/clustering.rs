@@ -1,9 +1,10 @@
 use async_trait::async_trait;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::ports::repositories::{CacheInvalidator, CacheTopic};
+use rciam_domain::ports::repositories::{CacheInvalidator, CacheTopic, RegistrationChallengeStore};
 use rciam_domain::values::ids::TenantId;
 
 const CHANNEL: &str = "rciam_cache_invalidation";
@@ -116,6 +117,7 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
         "DELETE FROM pushed_authorization_requests WHERE ctid IN (SELECT ctid FROM pushed_authorization_requests WHERE expires_at < NOW() OR consumed_at IS NOT NULL LIMIT 1000)",
         "DELETE FROM auth_flow_sessions WHERE ctid IN (SELECT s.ctid FROM auth_flow_sessions s WHERE s.expires_at < NOW() AND NOT EXISTS (SELECT 1 FROM federation_auth_states f WHERE f.flow_session_id = s.id) LIMIT 1000)",
         "DELETE FROM dpop_jti_replay WHERE ctid IN (SELECT ctid FROM dpop_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
+        "DELETE FROM assertion_jti_replay WHERE ctid IN (SELECT ctid FROM assertion_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM federation_state_fences WHERE ctid IN (SELECT ctid FROM federation_state_fences WHERE expires_at < NOW() LIMIT 1000)",
     ];
     for sql in tables {
@@ -168,4 +170,93 @@ where
         .await;
     let _ = conn.close().await;
     result.map(|()| true)
+}
+
+/// Valkey-backed store for cluster-shared single-use registration challenge nonces
+/// and fixed-window registration rate limiting.
+#[derive(Clone)]
+pub struct ValkeyRegistrationChallengeStore {
+    conn: ConnectionManager,
+}
+
+impl ValkeyRegistrationChallengeStore {
+    /// Connects to a standalone Valkey/Redis instance with a 5-second command timeout.
+    pub async fn connect(url: &str) -> Result<Self, DomainError> {
+        let client = redis::Client::open(url).map_err(|e| {
+            DomainError::Internal(format!("invalid registration challenge store URL: {e}"))
+        })?;
+        let config = ConnectionManagerConfig::new()
+            .set_response_timeout(Some(std::time::Duration::from_secs(5)));
+        let conn = ConnectionManager::new_with_config(client, config)
+            .await
+            .map_err(|e| {
+                DomainError::Internal(format!(
+                    "registration challenge store connection failed: {e}"
+                ))
+            })?;
+        Ok(Self { conn })
+    }
+}
+
+#[async_trait]
+impl RegistrationChallengeStore for ValkeyRegistrationChallengeStore {
+    async fn consume_challenge_nonce(
+        &self,
+        tenant_id: TenantId,
+        nonce: &str,
+        ttl_secs: u64,
+    ) -> Result<bool, DomainError> {
+        let key = format!("rciam:reg:nonce:{}:{nonce}", tenant_id.as_uuid());
+        let ttl = ttl_secs.max(1);
+        let mut conn = self.conn.clone();
+        let mut cmd = redis::cmd("SET");
+        cmd.arg(&key).arg("1").arg("NX").arg("EX").arg(ttl);
+        let res: Option<String> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cmd.query_async(&mut conn),
+        )
+        .await
+        .map_err(|_| DomainError::Internal("registration nonce store command timed out".into()))?
+        .map_err(|e| {
+            DomainError::Internal(format!("registration nonce store command failed: {e}"))
+        })?;
+        Ok(res.is_some())
+    }
+
+    async fn check_rate_limit(
+        &self,
+        tenant_id: TenantId,
+        key: &str,
+        max_attempts: u32,
+        window_secs: u64,
+    ) -> Result<bool, DomainError> {
+        if max_attempts == 0 {
+            return Ok(false);
+        }
+        let window = window_secs.max(1);
+        let now_secs = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
+        let window_bucket = now_secs / window;
+        let rl_key = format!("rciam:reg:rl:{}:{window_bucket}:{key}", tenant_id.as_uuid());
+        let expire_secs = i64::try_from(window.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut conn = self.conn.clone();
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("INCR")
+            .arg(&rl_key)
+            .cmd("EXPIRE")
+            .arg(&rl_key)
+            .arg(expire_secs);
+        let (count, _): (u64, i64) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pipe.query_async(&mut conn),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::Internal("registration rate limit store command timed out".into())
+        })?
+        .map_err(|e| {
+            DomainError::Internal(format!("registration rate limit store command failed: {e}"))
+        })?;
+        Ok(count <= u64::from(max_attempts))
+    }
 }

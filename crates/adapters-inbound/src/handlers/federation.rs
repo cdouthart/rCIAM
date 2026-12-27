@@ -6,7 +6,6 @@ use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::CookieJar;
-use axum_extra::extract::cookie::{Cookie, SameSite};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -20,7 +19,8 @@ use rciam_domain::values::ids::SessionId;
 use crate::error::AppError;
 use crate::extractors::TenantContext;
 use crate::handlers::auth_ui::{
-    FLOW_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, clear_flow_session_cookie, extract_required_tags,
+    FLOW_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, build_session_cookie, clear_flow_session_cookie,
+    extract_required_tags, is_https_issuer, safe_return_to,
 };
 use crate::templates::TemplateEngine;
 
@@ -54,13 +54,6 @@ fn idp_slug_from_path(params: &HashMap<String, String>) -> &str {
     params.get("idp_slug").map_or("", String::as_str)
 }
 
-fn safe_return_to(raw: Option<&str>, fallback: String) -> String {
-    match raw {
-        Some(r) if r.starts_with('/') && !r.starts_with("//") => r.to_owned(),
-        _ => fallback,
-    }
-}
-
 /// Initiates upstream OIDC Relying Party login (`GET /federation/oidc/{idp_slug}/login`).
 pub async fn oidc_login(
     TenantContext(tenant): TenantContext,
@@ -80,14 +73,6 @@ pub async fn oidc_login(
     Ok(Redirect::to(&url))
 }
 
-fn session_cookie(session_id: SessionId) -> Cookie<'static> {
-    Cookie::build((SESSION_COOKIE_NAME, session_id.as_uuid().to_string()))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .build()
-}
-
 async fn finish_federation_callback(
     tenant: &Tenant,
     engine: &AuthFlowEngine,
@@ -96,6 +81,7 @@ async fn finish_federation_callback(
 ) -> Result<(CookieJar, Redirect), AppError> {
     let fallback = format!("/t/{}/account/security", tenant.slug);
     let dest = safe_return_to(result.return_to.as_deref(), fallback);
+    let secure = is_https_issuer(tenant);
 
     let flow_sid = result.flow_session_id.or_else(|| {
         jar.get(FLOW_SESSION_COOKIE_NAME)
@@ -109,8 +95,8 @@ async fn finish_federation_callback(
         {
             FlowStepOutcome::Completed(session) => {
                 let jar = jar
-                    .add(session_cookie(session.id))
-                    .add(clear_flow_session_cookie());
+                    .add(build_session_cookie(session.id, secure))
+                    .remove(clear_flow_session_cookie(secure));
                 return Ok((jar, Redirect::to(&dest)));
             }
             FlowStepOutcome::Prompt(_) => {
@@ -123,7 +109,7 @@ async fn finish_federation_callback(
         }
     }
 
-    let jar = jar.add(session_cookie(result.session.id));
+    let jar = jar.add(build_session_cookie(result.session.id, secure));
     Ok((jar, Redirect::to(&dest)))
 }
 

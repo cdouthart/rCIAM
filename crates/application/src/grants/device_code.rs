@@ -197,6 +197,7 @@ impl DeviceAuthorizationService {
             session_id: None,
             expires_at: now + Duration::seconds(600),
             last_polled_at: None,
+            consumed_at: None,
             interval_secs: interval,
             created_at: now,
         };
@@ -463,6 +464,13 @@ impl GrantHandler for DeviceCodeGrantHandler {
             });
         }
 
+        if record.consumed_at.is_some() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "device_code has already been used".into(),
+            });
+        }
+
         self.tokens.update_device_code_poll(record.id, now).await?;
 
         match record.status {
@@ -491,10 +499,36 @@ impl GrantHandler for DeviceCodeGrantHandler {
         )
         .await?;
 
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
+        if !user.email_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email address must be verified before tokens can be issued".into(),
+            });
+        }
+
+        // Atomically redeem the approved device code so it can only be exchanged once,
+        // even when several polling requests race.
+        let record = self
+            .tokens
+            .consume_approved_device_code(ctx.tenant.id, &hash, now)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidGrant,
+                description: "device_code has already been used or is no longer valid".into(),
+            })?;
+
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
         let now_ts = now.timestamp();
-        let ttl = ctx.tenant.settings.access_token_ttl_secs;
-        let exp = now_ts.saturating_add(i64::try_from(ttl).unwrap_or(900));
+        let access_ttl = ctx
+            .resource_ttl_secs
+            .unwrap_or(ctx.tenant.settings.access_token_ttl_secs);
+        let exp = now_ts.saturating_add(i64::try_from(access_ttl).unwrap_or(900));
         let scope_str = ScopeSet::to_space_delimited(&record.scope);
 
         let effective_resources = downscope_resources(&ctx.resources, &record.resources)?;
@@ -526,6 +560,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
+            ctx.resource_token_contract.as_ref(),
             GrantType::DeviceCode,
             &scope_list,
             Some(&user),
@@ -570,7 +605,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
         Ok(TokenResponse {
             access_token,
             token_type,
-            expires_in: ttl,
+            expires_in: access_ttl,
             scope: (!scope_str.is_empty()).then_some(scope_str),
             refresh_token,
             id_token: None,

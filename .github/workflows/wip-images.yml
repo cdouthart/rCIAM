@@ -66,8 +66,6 @@ jobs:
             dockerfile: docker/bff.Dockerfile
           - image: rciam-mcp
             dockerfile: docker/mcp.Dockerfile
-          - image: rciam-ui
-            dockerfile: docker/ui.Dockerfile
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,7 +136,6 @@ jobs:
           - rciam-server
           - rciam-bff
           - rciam-mcp
-          - rciam-ui
     steps:
       - name: Download per-arch digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

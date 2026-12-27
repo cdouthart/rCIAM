@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -33,7 +34,7 @@ use crate::templates::TemplateEngine;
 pub const SESSION_COOKIE_NAME: &str = "rciam_sid";
 pub const FLOW_SESSION_COOKIE_NAME: &str = "rciam_flow_sid";
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
@@ -41,6 +42,17 @@ pub struct LoginRequest {
     pub tags: BTreeMap<String, String>,
     #[serde(default)]
     pub return_to: Option<String>,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("tags", &self.tags)
+            .field("return_to", &self.return_to)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -63,7 +75,7 @@ pub struct LoginPageQuery {
     pub extra: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct LoginFormInput {
     pub email: String,
     #[serde(default)]
@@ -75,7 +87,19 @@ pub struct LoginFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for LoginFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginFormInput")
+            .field("email", &self.email)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("step_kind", &self.step_kind)
+            .field("node_id", &self.node_id)
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct MfaVerifyFormInput {
     #[serde(default)]
     pub pending_id: Option<Uuid>,
@@ -88,7 +112,20 @@ pub struct MfaVerifyFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for MfaVerifyFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaVerifyFormInput")
+            .field("pending_id", &self.pending_id)
+            .field("flow_session_id", &self.flow_session_id)
+            .field("node_id", &self.node_id)
+            .field("method", &self.method)
+            .field("code", &"[REDACTED]")
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct MfaEnrollFormInput {
     #[serde(default)]
     pub flow_session_id: Option<Uuid>,
@@ -101,15 +138,44 @@ pub struct MfaEnrollFormInput {
     pub return_to: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for MfaEnrollFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaEnrollFormInput")
+            .field("flow_session_id", &self.flow_session_id)
+            .field("node_id", &self.node_id)
+            .field("action", &self.action)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("return_to", &self.return_to)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct PasswordChangeFormInput {
     pub current_password: String,
     pub new_password: String,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for PasswordChangeFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordChangeFormInput")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 pub struct TotpConfirmFormInput {
     pub code: String,
+}
+
+impl fmt::Debug for TotpConfirmFormInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpConfirmFormInput")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,27 +200,43 @@ pub struct PasskeyLoginFinishInput {
     pub response: serde_json::Value,
 }
 
-pub(crate) fn build_session_cookie(sid: SessionId) -> Cookie<'static> {
+pub(crate) fn is_https_issuer(tenant: &Tenant) -> bool {
+    tenant.issuer.as_str().starts_with("https://")
+}
+
+pub(crate) fn build_session_cookie(sid: SessionId, secure: bool) -> Cookie<'static> {
     Cookie::build((SESSION_COOKIE_NAME, sid.as_uuid().to_string()))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
+        .secure(secure)
         .build()
 }
 
-pub(crate) fn build_flow_session_cookie(flow_sid: Uuid) -> Cookie<'static> {
+pub(crate) fn clear_session_cookie(secure: bool) -> Cookie<'static> {
+    Cookie::build((SESSION_COOKIE_NAME, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(secure)
+        .build()
+}
+
+pub(crate) fn build_flow_session_cookie(flow_sid: Uuid, secure: bool) -> Cookie<'static> {
     Cookie::build((FLOW_SESSION_COOKIE_NAME, flow_sid.to_string()))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
+        .secure(secure)
         .build()
 }
 
-pub(crate) fn clear_flow_session_cookie() -> Cookie<'static> {
+pub(crate) fn clear_flow_session_cookie(secure: bool) -> Cookie<'static> {
     Cookie::build((FLOW_SESSION_COOKIE_NAME, ""))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
+        .secure(secure)
         .build()
 }
 
@@ -185,7 +267,7 @@ fn extract_session_id(jar: &CookieJar) -> Result<SessionId, AppError> {
     Ok(sid)
 }
 
-fn safe_return_to(raw: Option<&str>, fallback: String) -> String {
+pub(crate) fn safe_return_to(raw: Option<&str>, fallback: String) -> String {
     match raw {
         Some(r) if r.starts_with('/') && !r.starts_with("//") => r.to_owned(),
         _ => fallback,
@@ -475,16 +557,17 @@ async fn handle_flow_ui_outcome(
         current = next;
     }
 
+    let secure = is_https_issuer(tenant);
     match current {
         FlowStepOutcome::Completed(session) => {
             let jar = jar
-                .add(build_session_cookie(session.id))
-                .remove(clear_flow_session_cookie());
+                .add(build_session_cookie(session.id, secure))
+                .remove(clear_flow_session_cookie(secure));
             Ok((jar, Redirect::to(return_to)).into_response())
         }
         FlowStepOutcome::Redirect(url) => Ok((jar, Redirect::to(&url)).into_response()),
         FlowStepOutcome::Prompt(prompt) => {
-            let jar = jar.add(build_flow_session_cookie(prompt.flow_session_id));
+            let jar = jar.add(build_flow_session_cookie(prompt.flow_session_id, secure));
             let html = render_prompt_html(tenant, templates, &prompt, return_to, None)?;
             Ok((status, jar, Html(html)).into_response())
         }
@@ -651,7 +734,10 @@ pub async fn login_form(
                 )?;
                 return Ok((
                     StatusCode::UNAUTHORIZED,
-                    jar.add(build_flow_session_cookie(flow_sid)),
+                    jar.add(build_flow_session_cookie(
+                        flow_sid,
+                        is_https_issuer(&tenant),
+                    )),
                     Html(html),
                 )
                     .into_response());
@@ -722,7 +808,7 @@ pub async fn mfa_verify_form(
         .complete_mfa_challenge(&tenant, pending_id, method, &form.code)
         .await?;
     Ok((
-        jar.add(build_session_cookie(session.id)),
+        jar.add(build_session_cookie(session.id, is_https_issuer(&tenant))),
         Redirect::to(&return_to),
     )
         .into_response())
@@ -852,7 +938,7 @@ pub async fn login(
         .await?
     {
         LoginOutcome::Authenticated(session) => Ok((
-            jar.add(build_session_cookie(session.id)),
+            jar.add(build_session_cookie(session.id, is_https_issuer(&tenant))),
             Json(LoginResponse {
                 session_id: Some(session.id.as_uuid()),
                 user_id: session.user_id.map(|u| u.as_uuid()),
@@ -894,11 +980,7 @@ pub async fn logout_redirect(
             .await?;
         auth.logout(tenant.id, sid).await?;
     }
-    let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .build();
+    let removal = clear_session_cookie(is_https_issuer(&tenant));
     let fallback = safe_return_to(
         q.post_logout_redirect_uri.as_deref(),
         format!("/t/{}/auth/login", tenant.slug),
@@ -923,11 +1005,7 @@ pub async fn logout(
     if let Ok(sid) = extract_session_id(&jar) {
         auth.logout(tenant.id, sid).await?;
     }
-    let removal = Cookie::build((SESSION_COOKIE_NAME, ""))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .build();
+    let removal = clear_session_cookie(is_https_issuer(&tenant));
     Ok((jar.remove(removal), StatusCode::NO_CONTENT))
 }
 
@@ -1155,7 +1233,7 @@ pub async fn passkey_login_finish(
         .finish_passkey_login(&tenant, body.ceremony_id, &rp_id, &origin, body.response)
         .await?;
     Ok((
-        jar.add(build_session_cookie(session.id)),
+        jar.add(build_session_cookie(session.id, is_https_issuer(&tenant))),
         Json(LoginResponse {
             session_id: Some(session.id.as_uuid()),
             user_id: session.user_id.map(|u| u.as_uuid()),
@@ -1191,5 +1269,82 @@ mod tests {
                 ("region".to_owned(), "us-east".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn session_and_flow_cookies_set_secure_attribute_only_for_https_issuers()
+    -> Result<(), DomainError> {
+        use chrono::Utc;
+        use rciam_domain::models::tenant::TenantSettings;
+        use rciam_domain::values::ids::TenantId;
+        use rciam_domain::values::web::{IssuerUrl, TenantSlug};
+
+        let make_tenant = |issuer: &str| -> Result<Tenant, DomainError> {
+            Ok(Tenant {
+                id: TenantId::new(),
+                slug: TenantSlug::parse("dev")?,
+                display_name: "Dev".into(),
+                issuer: IssuerUrl::parse(issuer)?,
+                enabled: true,
+                settings: TenantSettings::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+        };
+
+        let https_tenant = make_tenant("https://auth.example.com/t/dev")?;
+        let http_tenant = make_tenant("http://localhost:8080/t/dev")?;
+        assert!(is_https_issuer(&https_tenant));
+        assert!(!is_https_issuer(&http_tenant));
+
+        let sid = SessionId::new();
+        let fid = Uuid::new_v4();
+
+        for cookie in [
+            build_session_cookie(sid, is_https_issuer(&https_tenant)),
+            clear_session_cookie(is_https_issuer(&https_tenant)),
+            build_flow_session_cookie(fid, is_https_issuer(&https_tenant)),
+            clear_flow_session_cookie(is_https_issuer(&https_tenant)),
+        ] {
+            assert_eq!(cookie.secure(), Some(true));
+            assert!(
+                cookie.to_string().contains("Secure"),
+                "expected Secure flag on HTTPS cookie: {cookie}"
+            );
+        }
+
+        for cookie in [
+            build_session_cookie(sid, is_https_issuer(&http_tenant)),
+            clear_session_cookie(is_https_issuer(&http_tenant)),
+            build_flow_session_cookie(fid, is_https_issuer(&http_tenant)),
+            clear_flow_session_cookie(is_https_issuer(&http_tenant)),
+        ] {
+            assert_eq!(cookie.secure(), Some(false));
+            assert!(
+                !cookie.to_string().contains("Secure"),
+                "unexpected Secure flag on HTTP cookie: {cookie}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auth_ui_dtos_redact_secrets_in_debug() {
+        let login = LoginRequest {
+            email: "a@example.com".into(),
+            password: "pw_secret_login".into(),
+            tags: BTreeMap::new(),
+            return_to: None,
+        };
+        assert!(!format!("{login:?}").contains("pw_secret_login"));
+
+        let pw_change = PasswordChangeFormInput {
+            current_password: "pw_secret_cur".into(),
+            new_password: "pw_secret_new".into(),
+        };
+        let pw_dbg = format!("{pw_change:?}");
+        assert!(!pw_dbg.contains("pw_secret_cur"));
+        assert!(!pw_dbg.contains("pw_secret_new"));
+        assert!(pw_dbg.contains("[REDACTED]"));
     }
 }

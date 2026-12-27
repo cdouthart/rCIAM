@@ -21,6 +21,7 @@ pub struct TotpEnrollment {
     pub user_id: UserId,
     pub secret_base32: SecretString,
     pub verified: bool,
+    pub last_used_step: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 

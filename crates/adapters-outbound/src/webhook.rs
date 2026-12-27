@@ -3,16 +3,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
-use reqwest::Client as HttpClient;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
-use url::Url;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::client::{is_non_public_ip, validate_webhook_url_with_options};
+use rciam_domain::models::client::validate_webhook_url_with_options;
 use rciam_domain::ports::webhook::{ClientSecretWebhookDispatcher, ClientSecretWebhookPayload};
 
+use crate::http_ssrf::{SsrfHttpClient, SsrfHttpRequest, SsrfPolicy};
+
 type HmacSha256 = Hmac<Sha256>;
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Computes the `X-rCIAM-Signature-256` header value (`sha256=<hex>`) over `"{timestamp}.{body}"`.
 ///
@@ -32,43 +33,10 @@ pub fn compute_webhook_signature(secret: &str, timestamp: &str, body: &[u8]) -> 
     Some(format!("sha256={hex}"))
 }
 
-/// Resolves the webhook target host and rejects any private, loopback, link-local,
-/// unspecified, broadcast, or multicast IP address (prevents DNS-based SSRF).
-async fn verify_resolved_host(url: &Url, allow_localhost: bool) -> Result<(), DomainError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| DomainError::Validation("invalid webhook URL: missing host".into()))?;
-    let port = url.port_or_known_default().unwrap_or(443);
-
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| DomainError::Internal(format!("webhook host resolution failed: {e}")))?;
-
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        let ip = addr.ip();
-        if allow_localhost && ip.is_loopback() {
-            continue;
-        }
-        if is_non_public_ip(ip) {
-            return Err(DomainError::Validation(format!(
-                "webhook URL host '{host}' resolved to disallowed non-public IP {ip}"
-            )));
-        }
-    }
-    if !saw_any {
-        return Err(DomainError::Internal(format!(
-            "webhook host '{host}' resolved to no addresses"
-        )));
-    }
-    Ok(())
-}
-
 /// Outbound HTTP adapter for delivering `client_secret` rotation webhooks.
 #[derive(Clone)]
 pub struct HttpWebhookDispatcher {
-    http: HttpClient,
+    http: SsrfHttpClient,
     allow_localhost: bool,
 }
 
@@ -81,13 +49,8 @@ impl Default for HttpWebhookDispatcher {
 impl HttpWebhookDispatcher {
     #[must_use]
     pub fn new() -> Self {
-        let http = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| HttpClient::new());
         Self {
-            http,
+            http: SsrfHttpClient::new(),
             allow_localhost: false,
         }
     }
@@ -111,18 +74,12 @@ impl ClientSecretWebhookDispatcher for HttpWebhookDispatcher {
         validate_webhook_url_with_options(webhook_url, self.allow_localhost)
             .map_err(|msg| DomainError::Validation(format!("invalid webhook URL: {msg}")))?;
 
-        let parsed = Url::parse(webhook_url)
-            .map_err(|e| DomainError::Validation(format!("invalid webhook URL: {e}")))?;
-        verify_resolved_host(&parsed, self.allow_localhost).await?;
-
         let body = serde_json::to_vec(payload)
             .map_err(|e| DomainError::Internal(format!("serialize webhook payload: {e}")))?;
 
         let timestamp: DateTime<Utc> = Utc::now();
         let timestamp_str = timestamp.to_rfc3339();
-        let mut req = self
-            .http
-            .post(webhook_url)
+        let mut req = SsrfHttpRequest::post_bytes(webhook_url, body.clone())
             .header("Content-Type", "application/json")
             .header("X-rCIAM-Event", &payload.event)
             .header("X-rCIAM-Timestamp", &timestamp_str);
@@ -135,16 +92,21 @@ impl ClientSecretWebhookDispatcher for HttpWebhookDispatcher {
             req = req.header("X-rCIAM-Signature-256", sig);
         }
 
-        let resp = req
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| DomainError::Internal(format!("webhook delivery failed: {e}")))?;
+        let policy = SsrfPolicy::strict()
+            .with_allow_localhost(self.allow_localhost)
+            .with_timeout(Duration::from_secs(10))
+            .with_max_body_bytes(MAX_WEBHOOK_RESPONSE_BYTES);
 
-        if !resp.status().is_success() {
+        let resp = self
+            .http
+            .send(req, &policy)
+            .await
+            .map_err(DomainError::from)?;
+
+        if !resp.status.is_success() {
             return Err(DomainError::Internal(format!(
                 "webhook endpoint returned HTTP {}",
-                resp.status().as_u16()
+                resp.status.as_u16()
             )));
         }
 
@@ -152,7 +114,7 @@ impl ClientSecretWebhookDispatcher for HttpWebhookDispatcher {
             webhook_url = webhook_url,
             client_id = %payload.client_id,
             tenant = %payload.tenant_slug,
-            status = resp.status().as_u16(),
+            status = resp.status.as_u16(),
             "dispatched client_secret rotation webhook"
         );
         Ok(())
@@ -220,5 +182,86 @@ mod tests {
         assert!(validate_webhook_url_with_options("http://127.0.0.1:9000/hook", true).is_ok());
         assert!(validate_webhook_url_with_options("http://localhost:9000/hook", true).is_ok());
         assert!(validate_webhook_url_with_options("http://169.254.169.254/hook", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn webhook_dispatcher_delivers_to_localhost_opt_in_and_rejects_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = ClientSecretWebhookPayload {
+            event: "client.secret_rotated".into(),
+            tenant_id: "t-1".into(),
+            tenant_slug: "dev".into(),
+            client_id: "app-1".into(),
+            client_name: "App".into(),
+            client_secret: "sec-123".into(),
+            policy: "30_days".into(),
+            trigger: "manual".into(),
+            rotated_at: Utc::now(),
+            previous_secret_expires_at: None,
+            next_rotation_at: None,
+        };
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ok_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        // Default dispatcher rejects localhost.
+        let prod_dispatcher = HttpWebhookDispatcher::new();
+        assert!(
+            prod_dispatcher
+                .dispatch(&format!("http://{ok_addr}/hook"), None, &payload)
+                .await
+                .is_err()
+        );
+
+        // Localhost opt-in delivers signed webhook.
+        let test_dispatcher = HttpWebhookDispatcher::new().with_allow_localhost(true);
+        let secret = SecretString::from("whsec_test".to_owned());
+        test_dispatcher
+            .dispatch(&format!("http://{ok_addr}/hook"), Some(&secret), &payload)
+            .await
+            .unwrap();
+        let req_str = rx.await.unwrap();
+        assert!(req_str.contains("POST /hook HTTP/1.1"));
+        assert!(
+            req_str
+                .to_lowercase()
+                .contains("x-rciam-signature-256: sha256=")
+        );
+
+        // Redirect response is rejected without following.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/meta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        assert!(
+            test_dispatcher
+                .dispatch(&format!("http://{redir_addr}/hook"), None, &payload)
+                .await
+                .is_err()
+        );
     }
 }

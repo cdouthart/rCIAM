@@ -68,7 +68,7 @@ podman compose down -v
 
 ### Run a local 2-node cluster
 
-To test clustering behavior locally, use [docker-compose.cluster.yml](docker-compose.cluster.yml). It starts two `rciam-server` nodes (`rciam-1` and `rciam-2`) behind an Nginx load balancer ([docker/nginx-cluster.conf](docker/nginx-cluster.conf)) sharing PostgreSQL, Valkey (federation state, registration challenges, and audit streams), and Mailpit, plus the BFF/UI and MCP server connected through the load balancer.
+To test clustering behavior locally, use [docker-compose.cluster.yml](docker-compose.cluster.yml). It starts two `rciam-server` nodes (`rciam-1` and `rciam-2`) behind an Nginx load balancer ([docker/nginx-cluster.conf](docker/nginx-cluster.conf)) sharing PostgreSQL (persistence, sessions, and federation state), Valkey (registration challenges and audit streams), and Mailpit, plus the BFF/UI and MCP server connected through the load balancer.
 
 Additional ports required: `8081` (node 1) and `8082` (node 2), alongside the single-node ports above.
 

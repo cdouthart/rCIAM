@@ -257,6 +257,7 @@ docker-build-multiarch: ## Export multi-arch OCI archives to DIST_DIR (requires 
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/mcp.Dockerfile -t $(MCP_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-mcp.oci.tar" .
 
 compose-up: ## Start the full local stack with Docker/Podman Compose
+	@mkdir -p local/bootstrap.d
 	$(DOCKER) compose up --build
 
 compose-down: ## Stop the local Docker/Podman Compose stack
@@ -269,9 +270,11 @@ compose-logs: ## Tail logs from the local Docker/Podman Compose stack
 	$(DOCKER) compose logs -f
 
 cluster-up: ## Start the local 2-node cluster with Docker/Podman Compose
+	@mkdir -p local/bootstrap.d
 	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) up --build
 
 cluster-up-d: ## Start the local 2-node cluster in detached mode
+	@mkdir -p local/bootstrap.d
 	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) up --build -d
 
 cluster-down: ## Stop the local 2-node cluster

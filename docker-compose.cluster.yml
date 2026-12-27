@@ -36,10 +36,15 @@ x-rciam-common: &rciam-common
     RCIAM_DATABASE__URL: "postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-rciam}"
     RCIAM_DATABASE__MAX_CONNECTIONS: "20"
     RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/local/bootstrap.d"
-    RCIAM_FEDERATION_STATE__BACKEND: "valkey"
+    # Federation state defaults to shared PostgreSQL across replicas because the `valkey`
+    # federation-state backend requires synchronous PostgreSQL standby replication for replay fencing.
+    # Keeping `VALKEY_URL` set shares `ValkeyRegistrationChallengeStore` across rciam-1 and rciam-2.
+    RCIAM_FEDERATION_STATE__BACKEND: "${RCIAM_FEDERATION_STATE_BACKEND:-postgres}"
     RCIAM_FEDERATION_STATE__VALKEY_URL: "redis://valkey:6379"
     RCIAM_FEDERATION_STATE__VALKEY_CLUSTER: "false"
     RCIAM_AUDIT__VALKEY__URL: "redis://valkey:6379"
+    RCIAM_AUDIT__PII_HMAC_SECRET: "${RCIAM_AUDIT_PII_HMAC_SECRET:-local-cluster-audit-pii-hmac-secret-change-me}"
+    RCIAM_SECURITY__MASTER_KEY: "${RCIAM_MASTER_KEY:-0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20}"
     RCIAM_SECURITY__DPOP_NONCE_SECRET: "${RCIAM_DPOP_NONCE_SECRET:-local-cluster-dpop-nonce-secret-change-me}"
     RCIAM_SECURITY__REGISTRATION_HMAC_SECRET: "${RCIAM_REGISTRATION_HMAC_SECRET:-local-cluster-registration-hmac-secret-change-me}"
     RCIAM_EMAIL__TRANSPORT: "smtp"

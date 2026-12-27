@@ -5,7 +5,7 @@
 
 # --- Project metadata & tools ------------------------------------------------
 APP_NAME      ?= rciam
-BINS          ?= rciam-server rciam-bff rciam-mcp
+BINS          ?= rciam-server rciam-bff rciam-mcp rciam
 BIN_FLAGS     := $(foreach b,$(BINS),--bin $(b))
 CARGO         ?= cargo
 RUSTUP        ?= rustup

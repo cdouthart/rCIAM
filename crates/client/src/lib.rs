@@ -1,13 +1,39 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Client, Method};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
+use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
+
+/// Structured error returned by [`RciamClient`] raw requests.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("rCIAM returned HTTP {status}: {body}")]
+    Http { status: u16, body: String },
+
+    #[error("request to rCIAM failed: {0}")]
+    Transport(String),
+
+    #[error("{0}")]
+    Validation(String),
+
+    #[error("failed to parse rCIAM JSON response: {0}")]
+    Parse(String),
+}
+
+/// Raw HTTP response returned by [`RciamClient::request_raw`].
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub content_type: Option<String>,
+    pub body: String,
+}
 
 /// Per-request auth credentials forwarded verbatim to rCIAM.
 ///
@@ -109,6 +135,47 @@ impl RciamClient {
         })
     }
 
+    /// Returns the normalized base URL (without a trailing slash).
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns a reference to the underlying [`reqwest::Client`] for protocol flows
+    /// such as OAuth 2.0 Device Authorization form posts.
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    /// Resolves a relative API path (e.g. `/openapi.json` or `/t/admin/admin/clients?limit=10`)
+    /// against the configured base URL. Rejects absolute URLs targeting a different origin.
+    pub fn build_url(&self, path: &str) -> Result<String, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("invalid path: must not be empty".to_owned());
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Err(
+                "expected a relative API path (e.g. /t/admin/admin/clients), not a full URL"
+                    .to_owned(),
+            );
+        }
+        let base =
+            Url::parse(&self.base_url).map_err(|e| format!("invalid rCIAM base URL: {e}"))?;
+        let joined = if trimmed.starts_with('/') {
+            format!("{}{}", self.base_url, trimmed)
+        } else {
+            format!("{}/{}", self.base_url, trimmed)
+        };
+        let parsed =
+            Url::parse(&joined).map_err(|e| format!("invalid API path '{trimmed}': {e}"))?;
+        if parsed.origin() != base.origin() {
+            return Err(format!(
+                "API path '{trimmed}' resolves outside configured base URL origin"
+            ));
+        }
+        Ok(parsed.into())
+    }
+
     /// Builds a tenant-scoped URL (`/t/{tenant_slug}/{segments...}`) using safe path-segment
     /// insertion so traversal (`..`), query (`?`), and fragment (`#`) injection are impossible.
     pub fn build_tenant_url(&self, tenant_slug: &str, segments: &[&str]) -> Result<String, String> {
@@ -152,6 +219,43 @@ impl RciamClient {
         Ok(url.into())
     }
 
+    /// Builds a [`HeaderMap`] containing `x-request-id` and `Authorization` (if present).
+    pub fn build_headers(&self, auth: &ForwardedAuth) -> Result<HeaderMap, ClientError> {
+        let mut headers = HeaderMap::new();
+        let req_id = Uuid::new_v4().to_string();
+        if let Ok(val) = HeaderValue::from_str(&req_id) {
+            headers.insert("x-request-id", val);
+        }
+
+        if let Some(auth_header) = auth
+            .authorization
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let hv = HeaderValue::from_str(auth_header).map_err(|_| {
+                ClientError::Validation("invalid Authorization header value".to_owned())
+            })?;
+            headers.insert(AUTHORIZATION, hv);
+        } else if let Some(token) = &self.fallback_bearer {
+            let exposed = token.expose_secret().trim();
+            let formatted = if let Some((scheme, rest)) = exposed.split_once(char::is_whitespace)
+                && scheme.eq_ignore_ascii_case("bearer")
+            {
+                format!("Bearer {}", rest.trim())
+            } else if exposed.contains(' ') {
+                exposed.to_owned()
+            } else {
+                format!("Bearer {exposed}")
+            };
+            let hv = HeaderValue::from_str(&formatted).map_err(|_| {
+                ClientError::Validation("invalid configured bearer token".to_owned())
+            })?;
+            headers.insert(AUTHORIZATION, hv);
+        }
+
+        Ok(headers)
+    }
+
     /// Sends a GET request returning parsed JSON (or a formatted error string).
     pub async fn get_json(&self, url: &str, auth: &ForwardedAuth) -> Result<Value, String> {
         self.request_json(Method::GET, url, auth, Option::<&Value>::None)
@@ -178,10 +282,96 @@ impl RciamClient {
         self.request_json(Method::PUT, url, auth, Some(body)).await
     }
 
+    /// Sends a PATCH request with a JSON body.
+    pub async fn patch_json<B: Serialize + Sync>(
+        &self,
+        url: &str,
+        auth: &ForwardedAuth,
+        body: &B,
+    ) -> Result<Value, String> {
+        self.request_json(Method::PATCH, url, auth, Some(body))
+            .await
+    }
+
     /// Sends a DELETE request returning parsed JSON, or `{ "ok": true, "status": <u16> }` for empty bodies.
     pub async fn delete_json(&self, url: &str, auth: &ForwardedAuth) -> Result<Value, String> {
         self.request_json(Method::DELETE, url, auth, Option::<&Value>::None)
             .await
+    }
+
+    /// Sends an HTTP request with optional raw body bytes and extra headers, returning a
+    /// [`RawResponse`] for callers that need status codes, headers, or non-JSON bodies.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        url: &str,
+        auth: &ForwardedAuth,
+        extra_headers: &HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> Result<RawResponse, ClientError> {
+        let mut headers = self.build_headers(auth)?;
+        for (name, value) in extra_headers {
+            headers.insert(name.clone(), value.clone());
+        }
+
+        let mut req = self.http.request(method, url).headers(headers);
+        if let Some(bytes) = body {
+            req = req.body(bytes);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ClientError::Transport(format!("failed to read response body: {e}")))?;
+
+        Ok(RawResponse {
+            status: status.as_u16(),
+            status_text: status.to_string(),
+            content_type,
+            body,
+        })
+    }
+
+    /// Sends a typed JSON request and returns a structured [`ClientError`] on failure.
+    pub async fn request_json_typed<B: Serialize + Sync>(
+        &self,
+        method: Method,
+        url: &str,
+        auth: &ForwardedAuth,
+        body: Option<&B>,
+    ) -> Result<Value, ClientError> {
+        let mut extra = HeaderMap::new();
+        let payload = match body {
+            Some(b) => {
+                extra.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                Some(serde_json::to_vec(b).map_err(|e| ClientError::Parse(e.to_string()))?)
+            }
+            None => None,
+        };
+
+        let raw = self.request_raw(method, url, auth, &extra, payload).await?;
+        if !(200..300).contains(&raw.status) {
+            return Err(ClientError::Http {
+                status: raw.status,
+                body: raw.body,
+            });
+        }
+
+        if raw.body.trim().is_empty() {
+            return Ok(serde_json::json!({ "ok": true, "status": raw.status }));
+        }
+
+        serde_json::from_str(&raw.body).map_err(|e| ClientError::Parse(e.to_string()))
     }
 
     async fn request_json<B: Serialize + Sync>(
@@ -191,60 +381,9 @@ impl RciamClient {
         auth: &ForwardedAuth,
         body: Option<&B>,
     ) -> Result<Value, String> {
-        let mut headers = HeaderMap::new();
-        let req_id = Uuid::new_v4().to_string();
-        if let Ok(val) = HeaderValue::from_str(&req_id) {
-            headers.insert("x-request-id", val);
-        }
-
-        if let Some(auth_header) = auth
-            .authorization
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let hv = HeaderValue::from_str(auth_header)
-                .map_err(|_| "invalid Authorization header value".to_owned())?;
-            headers.insert(AUTHORIZATION, hv);
-        } else if let Some(token) = &self.fallback_bearer {
-            let exposed = token.expose_secret().trim();
-            let formatted = if let Some((scheme, rest)) = exposed.split_once(char::is_whitespace)
-                && scheme.eq_ignore_ascii_case("bearer")
-            {
-                format!("Bearer {}", rest.trim())
-            } else if exposed.contains(' ') {
-                exposed.to_owned()
-            } else {
-                format!("Bearer {exposed}")
-            };
-            let hv = HeaderValue::from_str(&formatted)
-                .map_err(|_| "invalid configured bearer token".to_owned())?;
-            headers.insert(AUTHORIZATION, hv);
-        }
-
-        let mut req = self.http.request(method, url).headers(headers);
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-
-        let resp = req
-            .send()
+        self.request_json_typed(method, url, auth, body)
             .await
-            .map_err(|e| format!("request to rCIAM failed: {e}"))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed to read rCIAM response body: {e}"))?;
-
-        if !status.is_success() {
-            return Err(format!("rCIAM returned HTTP {status}: {text}"));
-        }
-
-        if text.trim().is_empty() {
-            return Ok(serde_json::json!({ "ok": true, "status": status.as_u16() }));
-        }
-
-        serde_json::from_str(&text).map_err(|e| format!("failed to parse rCIAM JSON response: {e}"))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -274,6 +413,21 @@ mod tests {
                 "expected err for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn build_url_resolves_relative_and_rejects_absolute() {
+        let client = RciamClient::new("http://127.0.0.1:8080/".to_owned(), None).unwrap();
+        assert_eq!(
+            client.build_url("/openapi.json").unwrap(),
+            "http://127.0.0.1:8080/openapi.json"
+        );
+        assert_eq!(
+            client.build_url("t/admin/admin/clients?limit=5").unwrap(),
+            "http://127.0.0.1:8080/t/admin/admin/clients?limit=5"
+        );
+        assert!(client.build_url("https://evil.example/steal").is_err());
+        assert!(client.build_url("").is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@ rCIAM is an enterprise-grade identity and access management platform that serves
 - **Session management** with comprehensive user/group management
 - **Admin UI & Backend-for-Frontend** (`ui/`, `apps/bff`) for browser-based administration over the core REST API
 - **MCP Server** (`apps/mcp`) exposing Model Context Protocol tools and resources over the core REST API
+- **CLI** (`apps/cli`, binary `rciam`) providing a `gh`-style, agent-friendly command-line interface over the core REST API
 - **Horizontally scalable** architecture for clustering
 
 **Key Design Principles:**
@@ -40,11 +41,13 @@ rCIAM/
 │   ├── domain/                # Pure domain models, value objects, errors, and port traits
 │   ├── application/           # Use cases, grant handlers, auth flows, admin/federation/token services
 │   ├── adapters-inbound/      # Axum HTTP handlers, wire DTOs, extractors, router, utoipa OpenAPI 3.1 (core API)
-│   └── adapters-outbound/     # PostgreSQL/SQLx repositories, crypto/JWKS, federation, MFA, scripting, audit, webhooks
+│   ├── adapters-outbound/     # PostgreSQL/SQLx repositories, crypto/JWKS, federation, MFA, scripting, audit, webhooks
+│   └── client/                # Shared HTTP API client & path validators for downstream Rust consumers
 ├── apps/                      # Runnable binaries
 │   ├── server/                # rciam-server: binary entrypoint, DI wiring, config, background workers
 │   ├── bff/                   # rciam-bff: OIDC Backend-for-Frontend for the Admin UI
-│   └── mcp/                   # rciam-mcp: standalone Model Context Protocol server
+│   ├── mcp/                   # rciam-mcp: standalone Model Context Protocol server
+│   └── cli/                   # rciam: agent-friendly CLI over the core REST API
 ├── ui/                        # Admin Console SPA (index.html, app.js, styles.css)
 ├── migrations/                # SQL schema migrations
 ├── config/                    # Layered config and bootstrap manifests
@@ -107,7 +110,8 @@ pub struct GetTenantUseCase<R: TenantRepository> {
      - Add/update read-only & diagnostic tools (always enabled) for read/discovery APIs.
      - Add/update curated write tools (gated behind `--allow-writes` / `MCP_ALLOW_WRITES=true`) for safe management APIs.
      - High-risk operations intentionally excluded from `rciam-mcp` (e.g., manual client secret rotation returning plaintext secrets, signing key rotation/deactivation, JS hook deployment, raw config import/export, bulk destructive deletes) must be explicitly evaluated and documented in `docs/mcp.md` rather than silently omitted.
-  4. **Definition of Done**: A core application API change is incomplete until both the Admin UI application and MCP server have been reviewed and updated (or an explicit reason is documented when an endpoint is strictly non-admin/protocol-only or intentionally excluded by `rciam-mcp` safety policy).
+  4. **CLI (`apps/cli/` and `docs/cli.md`)**: Update resource subcommands in `apps/cli/src/` when routes, path parameters, or query parameters change (while `rciam api` and `rciam schema` automatically track the live OpenAPI 3.1 spec).
+  5. **Definition of Done**: A core application API change is incomplete until the Admin UI application, MCP server, and CLI have been reviewed and updated (or an explicit reason is documented when an endpoint is strictly non-admin/protocol-only or intentionally excluded by `rciam-mcp` safety policy).
 - Define OpenAPI/JSON Schema specifications alongside implementation using `utoipa`
 - Document error responses explicitly
 - Maintain backward compatibility; version breaking changes

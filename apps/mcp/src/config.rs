@@ -250,7 +250,7 @@ impl McpConfig {
         let public_url = validate_http_url("MCP_PUBLIC_URL", &raw_public_url)?;
         let default_tenant = default_tenant
             .map(|slug| {
-                crate::client::validate_slug("MCP_TENANT", &slug)
+                rciam_client::validate_slug("MCP_TENANT", &slug)
                     .map(str::to_owned)
                     .map_err(anyhow::Error::msg)
             })

@@ -86,6 +86,7 @@
     sessionState = window.__IMPECCABLE_LIVE_SESSION__?.createLiveBrowserSessionState({
       prefix: PREFIX,
       storage: liveStorage,
+      onStale: () => showToast('Live session changed in another tab. Reload this tab to resume saving checkpoints.', 8000),
     });
   } catch (err) {
     console.error('[impeccable] Live mode could not create its session state.', err);
@@ -8197,7 +8198,6 @@
     return {
       type: 'checkpoint',
       id: currentSessionId,
-      revision: sessionState.nextCheckpointRevision(),
       revisionDomain: 'browser',
       owner: browserOwner,
       phase: String(state || '').toLowerCase(),
@@ -8215,21 +8215,28 @@
 
   function sendCheckpoint(reason) {
     if (!currentSessionId) return Promise.resolve(null);
-    return sendEvent(checkpointPayload(reason)).catch(() => null);
+    const payload = checkpointPayload(reason);
+    return sessionState.nextCheckpointRevision().then((revision) => {
+      if (revision == null || currentSessionId !== payload.id) return null;
+      return sendEvent({ ...payload, revision });
+    }).catch(() => null);
   }
 
   function sendSteerCheckpoint(id, reason, extra) {
     if (!id) return Promise.resolve(null);
-    return sendEvent({
+    const payload = {
       type: 'checkpoint',
       id,
-      revision: sessionState.nextCheckpointRevision(),
       revisionDomain: 'browser',
       owner: browserOwner,
       phase: 'steer',
       reason,
       pageUrl: location.pathname,
       ...(extra || {}),
+    };
+    return sessionState.nextSteerCheckpointRevision().then((revision) => {
+      if (revision == null) return null;
+      return sendEvent({ ...payload, revision });
     }).catch(() => null);
   }
 
@@ -10090,7 +10097,7 @@ void main() {
 
   function loadSession() {
     const saved = sessionState.loadSession();
-    // localStorage is per-origin, and two projects routinely reuse the same
+    // Browser storage is per-origin, and two projects routinely reuse the same
     // localhost port. A saved session stamped with another project's appRoot
     // is that project's leftover, never a session this server can complete;
     // resuming it freezes the picker behind an unfinishable banner.
@@ -10471,7 +10478,7 @@ void main() {
     const variants = wrapper.querySelectorAll('[data-impeccable-variant]:not([data-impeccable-variant="original"])');
     arrivedVariants = variants.length;
 
-    // Restore state from localStorage if available
+    // Restore the saved state if available
     const saved = loadSession();
     if (saved && saved.id === sessionId) {
       applySavedSessionMeta(saved);
@@ -10885,15 +10892,16 @@ void main() {
   }
 
   /**
-   * Send is visible once the pill expands (or has text) so the collapsed 104px
-   * pill keeps room for the full "Steer…" placeholder while auto-focused. It
-   * disappears while a steer is in flight, the same way the mic does.
+   * Send is visible once the pill is open for typing and enabled once there is
+   * something to send. It disappears entirely while a steer is in flight, the
+   * same way the mic does: a second submit during the lock has nowhere to go.
    */
   function syncPageChatSendButton() {
     if (!pageChatSendBtn) return;
     const P = pageChatPalette();
     const hasText = !!pageChatInput?.value.trim();
-    const visible = !steerLocked && (pageChatExpanded || hasText);
+    const focused = pageChatInput && activeElementDeep() === pageChatInput;
+    const visible = !steerLocked && (pageChatExpanded || hasText || focused);
     pageChatSendBtn.style.display = visible ? 'inline-flex' : 'none';
     pageChatSendBtn.disabled = !visible || !hasText;
     pageChatSendBtn.style.background = P.accent;
@@ -12742,7 +12750,7 @@ void main() {
     hasSidecar: false,
     present: null,          // true/false once fetch resolves
     raw: null,              // raw DESIGN.md for the raw tab
-    mdNewerThanJson: false, // compatibility stale-hint flag
+    mdNewerThanJson: false, // stale-hint flag
     loading: false,
     error: null,
     collapsed: {            // narrative-section accordion state
@@ -13238,7 +13246,7 @@ void main() {
     box.className = 'stale';
     box.innerHTML = `
       <span class="stale-dot"></span>
-      <span class="stale-text"><strong>The design sidecar may be out of date with DESIGN.md.</strong> Run <code>${IMPECCABLE_COMMAND} document</code> to refresh the sidecar.</span>
+      <span class="stale-text"><strong>DESIGN.md is newer than .impeccable/design.json.</strong> Run <code>${IMPECCABLE_COMMAND} document</code> to refresh the sidecar.</span>
     `;
     return box;
   }
@@ -13954,9 +13962,13 @@ void main() {
     syncPageChatFocus('init-complete');
   }
 
+  function start() {
+    sessionState.ready.then(init);
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    document.addEventListener('DOMContentLoaded', start);
   } else {
-    init();
+    start();
   }
 })();

@@ -67,6 +67,41 @@ docker compose down -v
 podman compose down -v
 ```
 
+### Run a local 2-node cluster
+
+To test clustering behavior locally, use [docker-compose.cluster.yml](docker-compose.cluster.yml). It starts two `rciam-server` nodes (`rciam-1` and `rciam-2`) behind an Nginx load balancer ([docker/nginx-cluster.conf](docker/nginx-cluster.conf)) sharing PostgreSQL (persistence, sessions, and federation state), Valkey (registration challenges and audit streams), and Mailpit, plus the BFF/UI and MCP server connected through the load balancer.
+
+Additional ports required: `8081` (node 1) and `8082` (node 2), alongside the single-node ports above.
+
+```bash
+make cluster-up      # foreground (add DOCKER=podman for Podman)
+make cluster-up-d    # detached
+make cluster-ps      # check service status
+make cluster-logs    # tail logs
+```
+
+Or invoke Compose directly:
+
+```bash
+docker compose -f docker-compose.cluster.yml up --build
+```
+
+Verify load balancing across both nodes (inspect the `X-Upstream-Addr` response header):
+
+```bash
+curl -i http://localhost:8080/healthz
+curl http://localhost:8081/readyz   # rciam-1 direct
+curl http://localhost:8082/readyz   # rciam-2 direct
+```
+
+Stop the cluster and remove its volumes:
+
+```bash
+make cluster-down-v  # or make cluster-down to keep volumes
+```
+
+The cluster Compose file uses an isolated project name (`rciam-cluster`), separate volumes, and local-only development secrets.
+
 ## Run without Compose
 
 Running native rCIAM binaries directly is supported on Linux (`x86_64` and `aarch64`). On macOS, Windows, and other non-Linux platforms, use Docker or Podman containers as shown in [Quick start](#quick-start).

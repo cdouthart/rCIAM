@@ -10,8 +10,9 @@ BIN_FLAGS     := $(foreach b,$(BINS),--bin $(b))
 CARGO         ?= cargo
 RUSTUP        ?= rustup
 # Container CLI (docker or podman)
-DOCKER        ?= docker
-MSRV          ?= 1.88.0
+DOCKER               ?= docker
+CLUSTER_COMPOSE_FILE ?= docker-compose.cluster.yml
+MSRV                 ?= 1.88.0
 
 VERSION       ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.1.0")
 DIST_DIR      ?= dist
@@ -75,6 +76,7 @@ endif
 	dist dist-target checksums \
 	docker-build docker-build-server docker-build-bff docker-build-mcp docker-build-multiarch \
 	compose-up compose-down compose-down-v compose-logs \
+	cluster-up cluster-up-d cluster-down cluster-down-v cluster-logs cluster-ps \
 	clean
 
 # --- Help --------------------------------------------------------------------
@@ -84,6 +86,7 @@ help: ## Show this help message
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@printf "\nVariables:\n"
 	@printf "  %-24s %s\n" "DOCKER" "$(DOCKER) (override with DOCKER=podman)"
+	@printf "  %-24s %s\n" "CLUSTER_COMPOSE_FILE" "$(CLUSTER_COMPOSE_FILE)"
 	@printf "  %-24s %s\n" "CROSS_TOOL" "$(CROSS_TOOL) (resolved: $(CROSS_CMD))"
 	@printf "  %-24s %s\n" "CROSS_TARGETS" "$(CROSS_TARGETS)"
 	@printf "  %-24s %s\n" "TARGET" "(for build-target / dist-target)"
@@ -254,6 +257,7 @@ docker-build-multiarch: ## Export multi-arch OCI archives to DIST_DIR (requires 
 	$(DOCKER) buildx build --platform $(DOCKER_PLATFORMS) -f docker/mcp.Dockerfile -t $(MCP_IMAGE) --output "type=oci,dest=$(DIST_DIR)/rciam-mcp.oci.tar" .
 
 compose-up: ## Start the full local stack with Docker/Podman Compose
+	@mkdir -p local/bootstrap.d
 	$(DOCKER) compose up --build
 
 compose-down: ## Stop the local Docker/Podman Compose stack
@@ -264,6 +268,26 @@ compose-down-v: ## Stop the local Docker/Podman Compose stack and remove volumes
 
 compose-logs: ## Tail logs from the local Docker/Podman Compose stack
 	$(DOCKER) compose logs -f
+
+cluster-up: ## Start the local 2-node cluster with Docker/Podman Compose
+	@mkdir -p local/bootstrap.d
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) up --build
+
+cluster-up-d: ## Start the local 2-node cluster in detached mode
+	@mkdir -p local/bootstrap.d
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) up --build -d
+
+cluster-down: ## Stop the local 2-node cluster
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) down
+
+cluster-down-v: ## Stop the local 2-node cluster and remove volumes
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) down -v
+
+cluster-logs: ## Tail logs from the local 2-node cluster
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) logs -f
+
+cluster-ps: ## Show status of local 2-node cluster services
+	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) ps
 
 ##@ Cleanup
 

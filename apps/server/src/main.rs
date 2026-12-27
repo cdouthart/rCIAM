@@ -308,10 +308,20 @@ async fn build_audit_pipeline(
         dispatcher,
         consumer_transport,
         consumer_group: cfg.audit.valkey.consumer_group.clone(),
-        consumer_name: format!("rciam-server-{}", std::process::id()),
+        consumer_name: build_audit_consumer_name(
+            std::env::var("HOSTNAME").ok().as_deref(),
+            std::process::id(),
+        ),
     };
 
     Ok((audit_publisher, pii_hasher, Some(audit_workers)))
+}
+
+fn build_audit_consumer_name(hostname: Option<&str>, pid: u32) -> String {
+    match hostname.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(host) => format!("rciam-server-{host}-{pid}"),
+        None => format!("rciam-server-{pid}"),
+    }
 }
 
 async fn wait_for_shutdown_signal() {
@@ -400,4 +410,22 @@ async fn seed_bootstrap(state: &AppState, dirs_spec: &str) -> anyhow::Result<()>
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_audit_consumer_name;
+
+    #[test]
+    fn audit_consumer_name_disambiguates_container_replicas_by_hostname() {
+        assert_eq!(
+            build_audit_consumer_name(Some("rciam-1-pod"), 1),
+            "rciam-server-rciam-1-pod-1"
+        );
+        assert_eq!(
+            build_audit_consumer_name(Some("   "), 42),
+            "rciam-server-42"
+        );
+        assert_eq!(build_audit_consumer_name(None, 1), "rciam-server-1");
+    }
 }

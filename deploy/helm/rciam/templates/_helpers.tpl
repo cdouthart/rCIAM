@@ -116,11 +116,54 @@ Resolved ServiceAccount names
 {{- end }}
 {{- end }}
 
+{{- define "rciam.devDatabaseUrl" -}}
+{{- if .Values.secrets.dev.databaseUrl -}}
+{{- .Values.secrets.dev.databaseUrl -}}
+{{- else -}}
+{{- printf "postgres://%s:%s@%s-postgres:5432/%s" .Values.postgresql.local.user .Values.postgresql.local.password (include "rciam.fullname" .) .Values.postgresql.local.database -}}
+{{- end -}}
+{{- end }}
+
+{{- define "rciam.devValkeyUrl" -}}
+{{- if .Values.secrets.dev.auditValkeyUrl -}}
+{{- .Values.secrets.dev.auditValkeyUrl -}}
+{{- else -}}
+{{- printf "redis://%s-valkey:6379" (include "rciam.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "rciam.devBffValkeyUrl" -}}
+{{- if .Values.secrets.dev.bffValkeyUrl -}}
+{{- .Values.secrets.dev.bffValkeyUrl -}}
+{{- else -}}
+{{- printf "redis://%s-valkey:6379" (include "rciam.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "rciam.smtpHost" -}}
+{{- if .Values.server.config.email.smtp.host -}}
+{{- .Values.server.config.email.smtp.host -}}
+{{- else if .Values.mailpit.enabled -}}
+{{- printf "%s-mailpit" (include "rciam.fullname" .) -}}
+{{- else -}}
+{{- "" -}}
+{{- end -}}
+{{- end }}
+
 {{/*
-Validate secret source configuration
+Validate secret source and mutually exclusive data-plane configuration
 */}}
 {{- define "rciam.validateSecrets" -}}
+{{- if and .Values.openbao.enabled .Values.secrets.createDevSecrets }}
+{{- fail "openbao.enabled and secrets.createDevSecrets cannot both be true." }}
+{{- end }}
 {{- if and (not .Values.openbao.enabled) (not .Values.secrets.createDevSecrets) (not .Values.secrets.existingServerSecret) }}
 {{- fail "You must configure one of: openbao.enabled=true, secrets.existingServerSecret, or secrets.createDevSecrets=true (local dev only)." }}
+{{- end }}
+{{- if and .Values.bff.enabled (not .Values.openbao.enabled) (not .Values.secrets.createDevSecrets) (not .Values.secrets.existingBffSecret) }}
+{{- fail "When bff.enabled=true and using existingServerSecret, you must also set secrets.existingBffSecret." }}
+{{- end }}
+{{- if and .Values.postgresql.local.enabled .Values.postgresql.cnpg.enabled }}
+{{- fail "postgresql.local.enabled and postgresql.cnpg.enabled cannot both be true." }}
 {{- end }}
 {{- end }}

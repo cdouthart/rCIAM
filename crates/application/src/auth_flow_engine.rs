@@ -281,6 +281,22 @@ impl AuthFlowEngine {
             .ok_or_else(|| DomainError::Validation(format!("auth flow '{flow_slug}' not found")))
     }
 
+    /// Filters `required_tags` to only keys defined on at least one user or identity provider
+    /// in the tenant.
+    pub async fn filter_defined_tags(
+        &self,
+        tenant_id: TenantId,
+        required_tags: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, DomainError> {
+        crate::filter_to_defined_tags(
+            tenant_id,
+            self.users.as_ref(),
+            Some(self.federation.federation_repo()),
+            required_tags,
+        )
+        .await
+    }
+
     /// Starts a new `AuthFlowSession` and returns the initial prompt (or immediate completion).
     pub async fn start_flow(
         &self,
@@ -295,13 +311,9 @@ impl AuthFlowEngine {
             )
             .await?;
 
-        let filtered_tags = crate::filter_to_defined_tags(
-            tenant.id,
-            self.users.as_ref(),
-            Some(self.federation.federation_repo()),
-            &input.required_tags,
-        )
-        .await?;
+        let filtered_tags = self
+            .filter_defined_tags(tenant.id, &input.required_tags)
+            .await?;
 
         let now = Utc::now();
         let mut flow_session = AuthFlowSession {

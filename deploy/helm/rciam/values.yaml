@@ -58,18 +58,22 @@ secrets:
   # Generates plaintext dev Secrets matching docker-compose.yml defaults.
   createDevSecrets: false
   dev:
-    databaseUrl: "postgres://postgres:postgres@rciam-postgres:5432/rciam"
-    auditValkeyUrl: "redis://rciam-valkey:6379"
+    # Leave URL fields empty to auto-derive from the release fullname (e.g. `<fullname>-postgres`).
+    databaseUrl: ""
+    auditValkeyUrl: ""
     auditHmacSecret: "dev-audit-hmac-secret-change-in-prod"
     masterKey: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     dpopNonceSecret: "local-dpop-nonce-secret-change-in-prod"
     registrationHmacSecret: "local-registration-hmac-secret-change-in-prod"
     bffClientSecret: "bff-dev-secret"
-    bffValkeyUrl: "redis://rciam-valkey:6379"
+    bffValkeyUrl: ""
 
 # OpenBao integration using External Secrets Operator (Vault-compatible KV v2 API).
 openbao:
   enabled: false
+  # External Secrets Operator API version (`external-secrets.io/v1` is GA in ESO 0.16+ / 1.x).
+  # Override to `external-secrets.io/v1beta1` only on legacy ESO clusters.
+  esoApiVersion: "external-secrets.io/v1"
   # Create a namespace-scoped SecretStore pointing to OpenBao.
   # Set to false if reusing an existing ClusterSecretStore.
   createSecretStore: true
@@ -165,6 +169,8 @@ server:
       # "postgres" (default, safe for local/tenant-isolated) or "valkey" (requires 2-phase rollout + sync PG quorum).
       backend: "postgres"
       valkeyCluster: false
+      # Set true during Phase 1 dual-read rollout when using an external Valkey instance/cluster.
+      valkeyUrlEnabled: false
     audit:
       enabled: true
       transport: "valkey_streams"
@@ -191,9 +197,12 @@ server:
       # Inline YAML manifest content mounted when bootstrap.enabled=true (e.g., local dev).
       manifestYaml: ""
 
-  # Optional Helm pre-install/pre-upgrade hook running `rciam-server --migrate-only`.
+  # Optional pre-upgrade Helm hook Job + install-time initContainer running `rciam-server --migrate-only`.
   migrationJob:
     enabled: false
+    # Run `--migrate-only` as an initContainer on rciam-server pods so initial `helm install`
+    # waits cleanly for ServiceAccount, ESO Secrets, and in-cluster CNPG resources.
+    initContainer: true
     useSeparateDatabaseUrl: true
     backoffLimit: 3
     ttlSecondsAfterFinished: 300
@@ -291,6 +300,7 @@ bff:
     valkeyCluster: false
     valkeyEnabled: true
     allowDevSecret: false
+    logFormat: "" # Defaults to server.config.logFormat when empty
     rustLog: "info,rciam_bff=info"
 
   extraEnv: []
@@ -359,6 +369,7 @@ mcp:
     allowedHosts: "localhost,localhost:8090,127.0.0.1,127.0.0.1:8090"
     tenant: "admin"
     allowWrites: false
+    logFormat: "" # Defaults to server.config.logFormat when empty
     rustLog: "info,rciam_mcp=info"
 
   extraEnv: []
@@ -422,9 +433,20 @@ networkPolicy:
   ingressNamespaceSelector:
     matchLabels:
       rciam.io/allow-ingress: "true"
+  # Namespace selector for CloudNativePG operator control-plane probes/management (port 8000).
+  cnpgOperatorNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: cnpg-system
+  # Namespace selector for Hyperspike Valkey operator (ports 6379/16379).
+  valkeyOperatorNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: valkey-operator-system
   # Optional explicit CIDRs for external managed Postgres/Valkey (Option A tenant-isolated).
   externalPostgresCidrs: []
   externalValkeyCidrs: []
+  externalSmtpCidrs:
+    - "0.0.0.0/0"
+    - "::/0"
   externalSmtpPorts:
     - 587
     - 465
@@ -465,6 +487,13 @@ postgresql:
     database: "rciam"
     storageSize: "5Gi"
     storageClassName: ""
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
   # CloudNativePG HA Cluster (requires CloudNativePG operator 1.31+).
   cnpg:
     enabled: false
@@ -497,6 +526,13 @@ valkey:
     image: "valkey/valkey:8-alpine"
     storageSize: "1Gi"
     storageClassName: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
   # Hyperspike Valkey Operator Cluster for federation state (requires operator 0.5.4+ and cert-manager).
   stateCluster:
     enabled: false
@@ -511,5 +547,11 @@ valkey:
 
 mailpit:
   enabled: false
-  image: "axllent/mailpit:latest"
-  storageSize: "1Gi"
+  image: "axllent/mailpit:v1.24.2"
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

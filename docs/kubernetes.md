@@ -105,7 +105,7 @@ Each customer/tenant receives a dedicated Kubernetes namespace (e.g., `rciam-acm
 - Dedicated `ServiceAccount`s (`automountServiceAccountToken: false`)
 - Dedicated **OpenBao** secret paths and encryption keys (`master-key`, `dpop-nonce-secret`, `registration-hmac-secret`, `audit-hmac-secret`)
 - Dedicated **Ingress** TLS hostnames (`auth.<tenant>.example.com`, `admin.<tenant>.example.com`)
-- Pre-install/pre-upgrade Helm migration Hook (`rciam-server --migrate-only`) so runtime pods can use non-DDL database credentials
+- Install-time `migrate` `initContainer` + `pre-upgrade` Helm migration Hook (`rciam-server --migrate-only`) so runtime pods can use non-DDL database credentials
 
 ### Data Plane Strategy: Option A (Recommended Default)
 
@@ -147,7 +147,8 @@ This profile defaults to **Option A — External Managed PostgreSQL & Valkey per
      --set 'ingress.tls[0].hosts={auth.acme.example.com,admin.acme.example.com}'
    ```
 
-For automated onboarding at scale, store one minimal values file per tenant in Git and deploy via Argo CD `ApplicationSet` (Git directory generator) or Flux `Kustomization` / `HelmRelease`.
+- **Single-tenant vs. control-plane tenant**: By default `values-tenant-isolated.yaml` sets `server.config.globalAdminTenant: "admin"` and `bff.config.globalTenant: "admin"`. For a single-customer instance serving only `acme`, override both to `acme` (or set `globalAdminTenant: ""` to disable control-plane pinning).
+- **Automated onboarding**: For onboarding at scale, store one minimal values file per tenant in Git and deploy via Argo CD `ApplicationSet` (Git directory generator) or Flux `Kustomization` / `HelmRelease`.
 
 ---
 
@@ -169,7 +170,9 @@ Serves many logical rCIAM tenants (`https://auth.example.com/t/<slug>`) on a sha
 - **`rciam-bff`**: `2` replicas, `PodDisruptionBudget` (`minAvailable: 1`), **stateless** with Valkey sessions & PKCE store (no sticky cookies required).
 - **`rciam-mcp`**: `1` replica, `strategy: Recreate`, `allowWrites: false` by default.
 - **Trusted proxies**: Set `server.config.trustedProxies` to your Ingress controller / load balancer CIDR so client IP rate limiting and audit logs record the real caller IP.
-- **Least-privilege migrations**: `server.migrationJob.enabled: true` runs `rciam-server --migrate-only` as a Helm `pre-install,pre-upgrade` hook using `migration-database-url`, while runtime pods set `server.config.database.runMigrations: false` and connect with `database-url`.
+- **Least-privilege migrations**: `server.migrationJob.enabled: true` runs `rciam-server --migrate-only` as an `initContainer` on initial `helm install` (waiting cleanly for `ServiceAccount`, ESO-synced `Secret`, and in-cluster CNPG resources) and as a Helm `pre-upgrade` hook on upgrades using `migration-database-url`, while runtime pods set `server.config.database.runMigrations: false` and connect with `database-url`.
+- **CNPG role & OpenBao credential wiring**: When `postgresql.cnpg.enabled: true`, provision separate `rciam_migrator` (DDL owner) and `rciam_app` (DML runtime) roles via CNPG `managed.roles` or post-bootstrap SQL, then store both connection strings in OpenBao (`secret/data/rciam/prod/server`) under `migration-database-url` and `database-url`.
+- **Structured JSON logging**: `rciam-server`, `rciam-bff`, and `rciam-mcp` all emit JSON logs when `server.config.logFormat: "json"` (override individually with `bff.config.logFormat` / `mcp.config.logFormat`).
 
 ### 2-Phase Federation State Rollout (SaaS Only)
 
@@ -185,7 +188,7 @@ Serves many logical rCIAM tenants (`https://auth.example.com/t/<slug>`) on a sha
 
 ## 4. OpenBao Secrets Management
 
-The Helm chart integrates with **OpenBao** via **External Secrets Operator (`external-secrets.io/v1beta1`)** using OpenBao's Vault-compatible KV v2 API and Kubernetes authentication.
+The Helm chart integrates with **OpenBao** via **External Secrets Operator (`external-secrets.io/v1`, configurable via `openbao.esoApiVersion`)** using OpenBao's Vault-compatible KV v2 API and Kubernetes authentication.
 
 ### Recommended KV v2 Secret Layout
 
@@ -234,6 +237,14 @@ Verify sync in Kubernetes:
 ```bash
 kubectl -n rciam-prod get secretstore,externalsecret
 ```
+
+### Day-1 Tenant & Admin Bootstrap
+
+Production profiles (`values-tenant-isolated.yaml` and `values-saas-multitenant.yaml`) keep `server.config.bootstrap.enabled: false`. On a brand-new database:
+
+1. Prepare a temporary bootstrap manifest containing your initial tenant (`admin` or `<tenant>`), an `rciam-admin-bff` confidential client whose `secret` matches `bff/client-secret` in OpenBao, and an initial administrator user with `rciam:admin` / `rciam:admin:global` group membership.
+2. Temporarily mount that Secret/ConfigMap via `server.extraVolumes` + `server.extraVolumeMounts` and run one `helm upgrade` with `server.config.bootstrap.enabled: true` (bootstrap is idempotent).
+3. Verify login via the Admin Console (`bff.config.publicUrl`) or `rciam auth login`, then immediately set `server.config.bootstrap.enabled: false` and remove the temporary bootstrap Secret/ConfigMap.
 
 ### Secret Rotation Notes
 - **`master-key`**: Add the previous key to `RCIAM_SECURITY__RETIRED_MASTER_KEYS` and increment `server.config.security.masterKeyId` before rotating so existing encrypted secrets remain readable during re-encryption.

@@ -583,7 +583,10 @@ pub async fn login_page(
     jar: CookieJar,
     Query(q): Query<LoginPageQuery>,
 ) -> Result<Response, AppError> {
-    let required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
+    let raw_required_tags = extract_required_tags(q.return_to.as_deref(), &q.extra);
+    let required_tags = engine
+        .filter_defined_tags(tenant.id, &raw_required_tags)
+        .await?;
     let return_to = safe_return_to(
         q.return_to.as_deref(),
         format!("/t/{}/account/security", tenant.slug),

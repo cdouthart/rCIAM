@@ -62,7 +62,7 @@
           "end_line": 1413
         }
       ],
-      "detail": "Terminates browser OIDC auth, sets HttpOnly cookies, enforces CSRF middleware, stores sessions in Valkey (or bounded in-memory fallback), and proxies /bff/api/* and /t/* to rciam-server."
+      "detail": "Terminates browser OIDC auth, sets HttpOnly cookies, enforces CSRF middleware, stores sessions and single-use PKCE transactions in Valkey (or bounded in-memory fallback), and proxies /bff/api/* and /t/* to rciam-server."
     },
     {
       "id": "mcp",
@@ -351,7 +351,7 @@
           "end_line": 98
         }
       ],
-      "detail": "Valkey Streams (rciam:audit:events), registration challenges, BFF session store, and optional versioned federation state backend."
+      "detail": "Valkey Streams (rciam:audit:events), registration challenges, BFF session & PKCE transaction store, and optional versioned federation state backend."
     },
     {
       "id": "smtp",
@@ -485,7 +485,7 @@
     {
       "from": "bff",
       "to": "valkey",
-      "label": "Session store",
+      "label": "Sessions & PKCE store",
       "variant": "dashed",
       "citations": [
         {

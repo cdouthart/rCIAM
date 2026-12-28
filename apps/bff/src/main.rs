@@ -542,7 +542,13 @@ async fn bff_login(
         return_to,
         expires_at_epoch_secs: now_epoch.saturating_add(PKCE_TX_TTL.as_secs()),
     };
-    st.pkce_store.insert(tx_id, tx).await;
+    if let Err(err) = st.pkce_store.insert(tx_id, tx).await {
+        tracing::error!(error = %err, tx_id = %tx_id, "failed to persist BFF PKCE transaction");
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication store temporarily unavailable. Please try again.".into(),
+        ));
+    }
 
     let tx_cookie = build_tx_cookie(tx_id, st.cfg.is_secure());
 
@@ -724,7 +730,8 @@ async fn bff_callback(
         };
 
     let sid = Uuid::new_v4();
-    st.sessions
+    if let Err(err) = st
+        .sessions
         .insert(
             sid,
             BffSession::new(
@@ -736,7 +743,16 @@ async fn bff_callback(
                 st.cfg.session_ttl_secs,
             ),
         )
-        .await;
+        .await
+    {
+        tracing::error!(error = %err, sid = %sid, "failed to persist BFF session");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            jar.remove(clear_tx),
+            "Session store temporarily unavailable. Please try again.",
+        )
+            .into_response();
+    }
 
     let sid_cookie = build_sid_cookie(sid, secure);
 
@@ -889,109 +905,155 @@ async fn refresh_session_token(
     let refresh_lock = st.refresh_lock_for(sid).await;
     let _guard = refresh_lock.lock().await;
 
-    let Some(current) = st.sessions.get(sid).await else {
-        return Err((
-            "Your BFF session has expired. Please sign in again.".into(),
-            None,
-        ));
-    };
-
-    // Another concurrent request already refreshed the token while we waited on the lock.
-    if current.access_token != failed_access_token {
-        return Ok(current.access_token);
-    }
-
-    let Some(rt) = current.refresh_token.clone() else {
-        st.sessions.remove(sid).await;
-        st.remove_refresh_lock(sid).await;
-        return Err((
-            "Your access token has expired and no refresh token is available. Please sign in again."
-                .into(),
-            Some(current.tenant),
-        ));
-    };
-
-    let token_url = format!(
-        "{}/t/{}/oauth/token",
-        st.cfg.rciam_internal_url.trim_end_matches('/'),
-        current.tenant
-    );
-    let basic = STANDARD.encode(format!(
-        "{}:{}",
-        st.cfg.client_id,
-        st.cfg.client_secret.expose_secret()
-    ));
-
-    let res = match st
-        .http
-        .post(&token_url)
-        .header(AUTHORIZATION, format!("Basic {basic}"))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", rt.as_str()),
-        ])
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(error = %e, tenant = %current.tenant, "BFF refresh token request failed");
+    // Coordinate across BFF replicas via Valkey so concurrent requests straddling
+    // access-token expiry do not replay a rotated refresh token and revoke the family.
+    let lock_owner = Uuid::new_v4().to_string();
+    let mut dist_lock_acquired = false;
+    for _ in 0..30 {
+        let Some(current) = st.sessions.get(sid).await else {
+            drop(_guard);
+            if Arc::strong_count(&refresh_lock) == 2 {
+                st.remove_refresh_lock(sid).await;
+            }
             return Err((
-                format!("Failed to reach token endpoint to refresh session: {e}"),
-                Some(current.tenant),
+                "Your BFF session has expired. Please sign in again.".into(),
+                None,
             ));
+        };
+        if current.access_token != failed_access_token {
+            drop(_guard);
+            if Arc::strong_count(&refresh_lock) == 2 {
+                st.remove_refresh_lock(sid).await;
+            }
+            return Ok(current.access_token);
         }
-    };
-
-    if !res.status().is_success() {
-        let status = res.status();
-        let txt = res.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<serde_json::Value>(&txt)
-            .ok()
-            .and_then(|j| {
-                j.get("error_description")
-                    .or_else(|| j.get("error"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| {
-                if txt.is_empty() {
-                    format!("HTTP {status}")
-                } else {
-                    txt
-                }
-            });
-        tracing::warn!(status = %status, detail = %detail, tenant = %current.tenant, "BFF refresh token rejected");
-        st.sessions.remove(sid).await;
-        st.remove_refresh_lock(sid).await;
-        return Err((
-            format!(
-                "Your session has expired and could not be refreshed ({detail}). Please sign in again."
-            ),
-            Some(current.tenant),
-        ));
+        match st.sessions.try_acquire_refresh_lock(sid, &lock_owner).await {
+            Ok(true) => {
+                dist_lock_acquired = true;
+                break;
+            }
+            Ok(false) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, sid = %sid, "BFF distributed refresh lock unavailable; proceeding with local lock");
+                break;
+            }
+        }
     }
 
-    let tok: TokenResponse = match res.json().await {
-        Ok(t) => t,
-        Err(e) => {
+    let result = async {
+        let Some(current) = st.sessions.get(sid).await else {
+            return Err((
+                "Your BFF session has expired. Please sign in again.".into(),
+                None,
+            ));
+        };
+
+        // Another concurrent request already refreshed the token while we waited on the lock.
+        if current.access_token != failed_access_token {
+            return Ok(current.access_token);
+        }
+
+        let Some(rt) = current.refresh_token.clone() else {
             st.sessions.remove(sid).await;
-            st.remove_refresh_lock(sid).await;
             return Err((
-                format!("Invalid refresh token response from server: {e}"),
+                "Your access token has expired and no refresh token is available. Please sign in again."
+                    .into(),
+                Some(current.tenant),
+            ));
+        };
+
+        let token_url = format!(
+            "{}/t/{}/oauth/token",
+            st.cfg.rciam_internal_url.trim_end_matches('/'),
+            current.tenant
+        );
+        let basic = STANDARD.encode(format!(
+            "{}:{}",
+            st.cfg.client_id,
+            st.cfg.client_secret.expose_secret()
+        ));
+
+        let res = match st
+            .http
+            .post(&token_url)
+            .header(AUTHORIZATION, format!("Basic {basic}"))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt.as_str()),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, tenant = %current.tenant, "BFF refresh token request failed");
+                return Err((
+                    format!("Failed to reach token endpoint to refresh session: {e}"),
+                    Some(current.tenant),
+                ));
+            }
+        };
+
+        if !res.status().is_success() {
+            let status = res.status();
+            let txt = res.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&txt)
+                .ok()
+                .and_then(|j| {
+                    j.get("error_description")
+                        .or_else(|| j.get("error"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    if txt.is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        txt
+                    }
+                });
+            tracing::warn!(status = %status, detail = %detail, tenant = %current.tenant, "BFF refresh token rejected");
+            st.sessions.remove(sid).await;
+            return Err((
+                format!(
+                    "Your session has expired and could not be refreshed ({detail}). Please sign in again."
+                ),
                 Some(current.tenant),
             ));
         }
-    };
 
-    let refreshed_scopes = extract_scopes_from_jwt_payload(&tok.access_token);
-    let new_access = tok.access_token.clone();
-    let new_refresh = tok.refresh_token.or(Some(rt));
-    st.sessions
-        .update_tokens(sid, tok.access_token, new_refresh, refreshed_scopes)
-        .await;
+        let tok: TokenResponse = match res.json().await {
+            Ok(t) => t,
+            Err(e) => {
+                st.sessions.remove(sid).await;
+                return Err((
+                    format!("Invalid refresh token response from server: {e}"),
+                    Some(current.tenant),
+                ));
+            }
+        };
 
-    Ok(new_access)
+        let refreshed_scopes = extract_scopes_from_jwt_payload(&tok.access_token);
+        let new_access = tok.access_token.clone();
+        let new_refresh = tok.refresh_token.or(Some(rt));
+        st.sessions
+            .update_tokens(sid, tok.access_token, new_refresh, refreshed_scopes)
+            .await;
+
+        Ok(new_access)
+    }
+    .await;
+
+    if dist_lock_acquired {
+        st.sessions.release_refresh_lock(sid, &lock_owner).await;
+    }
+    drop(_guard);
+    if Arc::strong_count(&refresh_lock) == 2 {
+        st.remove_refresh_lock(sid).await;
+    }
+    result
 }
 
 #[derive(Clone, Default)]
@@ -1374,13 +1436,25 @@ async fn rciam_proxy(
     Ok(out)
 }
 
+fn init_tracing() {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let format = std::env::var("BFF_LOG_FORMAT")
+        .or_else(|_| std::env::var("RCIAM_LOG_FORMAT"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if format == "json" {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     let cfg = BffConfig::from_env()?;
     let bind_addr = cfg.bind_addr;
@@ -1852,7 +1926,8 @@ mod tests {
                     Some("rt-1"),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state.clone());
 
         let mut handles = Vec::new();
@@ -1900,7 +1975,8 @@ mod tests {
                     Some("rt-expired"),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state.clone());
 
         let res = app
@@ -1979,7 +2055,8 @@ mod tests {
                 sid,
                 test_session(ConsoleMode::Tenant, "acme", &["rciam:admin"], "tok", None),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         for (method, forbidden_uri) in [
@@ -2081,7 +2158,8 @@ mod tests {
                     Some("rt-1"),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state.clone());
 
         let res = app
@@ -2179,7 +2257,8 @@ mod tests {
                     None,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         let res = app
@@ -2396,7 +2475,8 @@ mod tests {
                     None,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         for (uri, expected) in [
@@ -2515,7 +2595,8 @@ mod tests {
                     expires_at_epoch_secs: now_epoch_secs().saturating_sub(1),
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let res = app
             .clone()
             .oneshot(
@@ -2608,7 +2689,8 @@ mod tests {
                     expires_at_epoch_secs: now_epoch_secs().saturating_add(PKCE_TX_TTL.as_secs()),
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state.clone());
 
         let res = app
@@ -3018,7 +3100,8 @@ mod tests {
                     None,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         let res = app
@@ -3207,7 +3290,8 @@ mod tests {
                     Some("rt-old"),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
 
         let new_tok = refresh_session_token(&state, sid, "old-token")
             .await
@@ -3254,7 +3338,8 @@ mod tests {
                     None,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         let res = app
@@ -3314,7 +3399,8 @@ mod tests {
                 sid,
                 test_session(ConsoleMode::Tenant, "acme", &["rciam:admin"], "tok", None),
             )
-            .await;
+            .await
+            .unwrap();
         let app = build_router(state);
 
         let users_res = app
@@ -3342,5 +3428,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gc_res.status(), StatusCode::OK);
+    }
+
+    struct FailingPkceStore;
+
+    #[async_trait::async_trait]
+    impl BffPkceStore for FailingPkceStore {
+        async fn insert(&self, _tx_id: Uuid, _tx: StoredPkceTx) -> Result<(), String> {
+            Err("valkey down".into())
+        }
+        async fn take(&self, _tx_id: Uuid) -> Option<StoredPkceTx> {
+            None
+        }
+        #[cfg(test)]
+        async fn contains(&self, _tx_id: Uuid) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn bff_login_returns_503_when_pkce_store_insert_fails() {
+        let mut state = test_bff_state("http://127.0.0.1:8080".into());
+        state.pkce_store = Arc::new(FailingPkceStore);
+        let app = build_router(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/bff/login?mode=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get(SET_COOKIE).is_none());
     }
 }

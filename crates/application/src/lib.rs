@@ -70,11 +70,30 @@ pub async fn filter_to_defined_tags(
     if required_tags.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
-    let mut defined_keys = users.list_tag_keys_for_tenant(tenant_id).await?;
-    if let Some(fed) = federation {
-        for idp in fed.list_idps(tenant_id).await? {
-            defined_keys.extend(idp.tags.into_keys());
-        }
+    let idps = match federation {
+        Some(fed) => fed.list_idps(tenant_id).await?,
+        None => Vec::new(),
+    };
+    filter_to_defined_tags_with_idps(tenant_id, users, &idps, required_tags).await
+}
+
+/// Variant of [`filter_to_defined_tags`] that reuses an already-loaded slice of tenant IdPs
+/// and only queries `users.list_tag_keys_for_tenant` when unresolved tag keys remain.
+pub async fn filter_to_defined_tags_with_idps(
+    tenant_id: rciam_domain::values::ids::TenantId,
+    users: &dyn rciam_domain::ports::repositories::UserRepository,
+    idps: &[rciam_domain::models::federation::IdentityProvider],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, rciam_domain::error::DomainError> {
+    if required_tags.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut defined_keys: std::collections::BTreeSet<String> = idps
+        .iter()
+        .flat_map(|idp| idp.tags.keys().cloned())
+        .collect();
+    if required_tags.keys().any(|k| !defined_keys.contains(k)) {
+        defined_keys.extend(users.list_tag_keys_for_tenant(tenant_id).await?);
     }
     Ok(required_tags
         .iter()

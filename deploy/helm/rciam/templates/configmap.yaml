@@ -30,7 +30,7 @@ data:
   RCIAM_EMAIL__FROM_NAME: {{ .Values.server.config.email.fromName | quote }}
   RCIAM_EMAIL__LOG_SENSITIVE_PAYLOADS: {{ .Values.server.config.email.logSensitivePayloads | quote }}
   {{- if eq .Values.server.config.email.transport "smtp" }}
-  RCIAM_EMAIL__SMTP__HOST: {{ .Values.server.config.email.smtp.host | quote }}
+  RCIAM_EMAIL__SMTP__HOST: {{ include "rciam.smtpHost" . | quote }}
   RCIAM_EMAIL__SMTP__PORT: {{ .Values.server.config.email.smtp.port | int64 | quote }}
   RCIAM_EMAIL__SMTP__TLS: {{ .Values.server.config.email.smtp.tls | quote }}
   {{- end }}
@@ -71,6 +71,7 @@ data:
   BFF_UI_DIR: {{ .Values.bff.config.uiDir | quote }}
   BFF_VALKEY_CLUSTER: {{ .Values.bff.config.valkeyCluster | quote }}
   BFF_ALLOW_DEV_SECRET: {{ .Values.bff.config.allowDevSecret | quote }}
+  BFF_LOG_FORMAT: {{ default .Values.server.config.logFormat .Values.bff.config.logFormat | quote }}
   RUST_LOG: {{ .Values.bff.config.rustLog | quote }}
 ---
 {{- end }}
@@ -94,5 +95,6 @@ data:
   MCP_ALLOWED_HOSTS: {{ .Values.mcp.config.allowedHosts | quote }}
   MCP_TENANT: {{ .Values.mcp.config.tenant | quote }}
   MCP_ALLOW_WRITES: {{ .Values.mcp.config.allowWrites | quote }}
+  MCP_LOG_FORMAT: {{ default .Values.server.config.logFormat .Values.mcp.config.logFormat | quote }}
   RUST_LOG: {{ .Values.mcp.config.rustLog | quote }}
 {{- end }}

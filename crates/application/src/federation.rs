@@ -187,14 +187,14 @@ impl FederationService {
         tenant_id: rciam_domain::values::ids::TenantId,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<Vec<IdentityProvider>, DomainError> {
-        let filtered = crate::filter_to_defined_tags(
+        let idps = self.repo.list_idps(tenant_id).await?;
+        let filtered = crate::filter_to_defined_tags_with_idps(
             tenant_id,
             self.users.as_ref(),
-            Some(self.repo.as_ref()),
+            &idps,
             required_tags,
         )
         .await?;
-        let idps = self.repo.list_idps(tenant_id).await?;
         Ok(idps
             .into_iter()
             .filter(|i| i.enabled && rciam_domain::models::tags_match_required(&i.tags, &filtered))
@@ -235,10 +235,11 @@ impl FederationService {
         required_tags: &std::collections::BTreeMap<String, String>,
         flow_session_id: Option<Uuid>,
     ) -> Result<String, DomainError> {
-        let filtered = crate::filter_to_defined_tags(
+        let idps = self.repo.list_idps(tenant.id).await?;
+        let filtered = crate::filter_to_defined_tags_with_idps(
             tenant.id,
             self.users.as_ref(),
-            Some(self.repo.as_ref()),
+            &idps,
             required_tags,
         )
         .await?;
@@ -431,10 +432,11 @@ impl FederationService {
         required_tags: &std::collections::BTreeMap<String, String>,
         flow_session_id: Option<Uuid>,
     ) -> Result<String, DomainError> {
-        let filtered = crate::filter_to_defined_tags(
+        let idps = self.repo.list_idps(tenant.id).await?;
+        let filtered = crate::filter_to_defined_tags_with_idps(
             tenant.id,
             self.users.as_ref(),
-            Some(self.repo.as_ref()),
+            &idps,
             required_tags,
         )
         .await?;

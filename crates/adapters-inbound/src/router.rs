@@ -15083,4 +15083,57 @@ tenants:
         .into_owned();
         assert!(body.contains("ABCD-EFGH"));
     }
+
+    #[tokio::test]
+    async fn login_page_reuses_flow_session_when_undefined_query_params_are_present() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let first_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?utm_source=campaign")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_res.status(), StatusCode::OK);
+        let flow_cookie = first_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let kv = s.split(';').next()?;
+                kv.starts_with("rciam_flow_sid=").then(|| kv.to_owned())
+            })
+            .unwrap();
+
+        let second_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?utm_source=campaign")
+                    .header(COOKIE, &flow_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_res.status(), StatusCode::OK);
+        let second_flow_cookie = second_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let kv = s.split(';').next()?;
+                kv.starts_with("rciam_flow_sid=").then(|| kv.to_owned())
+            });
+        assert_eq!(
+            second_flow_cookie.as_deref(),
+            Some(flow_cookie.as_str()),
+            "login_page should reuse the existing flow session when only undefined query params are present"
+        );
+    }
 }

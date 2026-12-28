@@ -131,7 +131,7 @@ fn build_http_router(
         middleware::from_fn_with_state(auth_state, require_auth_header),
     );
 
-    let readyz_url = format!("{}/healthz", cfg.rciam_url.trim_end_matches('/'));
+    let readyz_url = format!("{}/readyz", cfg.rciam_url.trim_end_matches('/'));
     let readyz_http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
@@ -188,17 +188,32 @@ fn build_http_router(
         .layer(TraceLayer::new_for_http()))
 }
 
+fn init_tracing() {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let format = std::env::var("MCP_LOG_FORMAT")
+        .or_else(|_| std::env::var("RCIAM_LOG_FORMAT"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // In stdio mode, logs MUST go to stderr so stdout stays pure JSON-RPC.
+    if format == "json" {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(env_filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(env_filter)
+            .init();
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = McpConfig::from_env_and_args()?;
 
-    // In stdio mode, logs MUST go to stderr so stdout stays pure JSON-RPC.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     // Defense-in-depth: never attach a static fallback bearer token in Streamable HTTP mode.
     let fallback_bearer = match cfg.transport {
@@ -534,5 +549,66 @@ mod tests {
                 "mcp:8090"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn readyz_checks_upstream_readyz_and_reports_ok_or_503() {
+        use axum::routing::get;
+
+        let upstream_ok = Router::new().route(
+            "/readyz",
+            get(|| async { Json(serde_json::json!({ "status": "ok", "database": "ok" })) }),
+        );
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_ok, upstream_ok).await;
+        });
+
+        let mut cfg = test_cfg();
+        cfg.rciam_url = format!("http://{addr_ok}");
+        let client = RciamClient::new(cfg.rciam_url.clone(), None).unwrap();
+        let app_ok = build_http_router(&cfg, client, Some("admin".into()), false).unwrap();
+        let res_ok = app_ok
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+
+        let upstream_down = Router::new().route(
+            "/readyz",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "db_down" })),
+                )
+            }),
+        );
+        let listener_down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_down = listener_down.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_down, upstream_down).await;
+        });
+
+        let mut cfg_down = test_cfg();
+        cfg_down.rciam_url = format!("http://{addr_down}");
+        let client_down = RciamClient::new(cfg_down.rciam_url.clone(), None).unwrap();
+        let app_down =
+            build_http_router(&cfg_down, client_down, Some("admin".into()), false).unwrap();
+        let res_down = app_down
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_down.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

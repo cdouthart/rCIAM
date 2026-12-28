@@ -8,7 +8,10 @@ metadata:
     {{- include "rciam.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    # Run as a pre-upgrade hook only: on initial `helm install`, ServiceAccount,
+    # ESO-synced Secrets, and in-cluster CNPG resources do not exist yet; the
+    # `migrate` initContainer in server.yaml handles initial install migrations.
+    "helm.sh/hook": pre-upgrade
     "helm.sh/hook-weight": "0"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
@@ -46,6 +49,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "rciam.serverSecretName" . }}
                   key: {{ ternary "migration-database-url" "database-url" .Values.server.migrationJob.useSeparateDatabaseUrl }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.server.migrationJob.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}

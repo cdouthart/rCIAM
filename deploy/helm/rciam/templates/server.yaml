@@ -55,6 +55,31 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if and .Values.server.migrationJob.enabled .Values.server.migrationJob.initContainer }}
+      initContainers:
+        - name: migrate
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args:
+            - --migrate-only
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: RCIAM_LOG_FORMAT
+              value: {{ .Values.server.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.server.config.rustLog | quote }}
+            - name: RCIAM_DATABASE__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: {{ ternary "migration-database-url" "database-url" .Values.server.migrationJob.useSeparateDatabaseUrl }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.server.migrationJob.resources | nindent 12 }}
+      {{- end }}
       containers:
         - name: server
           image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
@@ -99,7 +124,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "rciam.serverSecretName" . }}
                   key: registration-hmac-secret
-            {{- if .Values.valkey.stateCluster.enabled }}
+            {{- if or .Values.valkey.stateCluster.enabled .Values.server.config.federationState.valkeyUrlEnabled (eq .Values.server.config.federationState.backend "valkey") }}
             - name: RCIAM_FEDERATION_STATE__VALKEY_URL
               valueFrom:
                 secretKeyRef:

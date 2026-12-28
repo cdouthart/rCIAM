@@ -166,6 +166,7 @@ Execute mutations strictly in the order below so every referenced scope, contrac
    - Automatically provisions the tenant record, an initial active signing key, and the default `rciam-admin-bff` client.
 2. **Configure Signing & Encryption Keys** (only if non-default algorithm or JWE encryption key was requested):
    - Rotate signing key to desired algorithm: `rciam --tenant <SLUG> api POST /t/<SLUG>/admin/keys/rotate --input -` with `{"algorithm": "<ALG>"}`.
+   - Note: `tenant upsert` always generates an initial `EdDSA` signing key, so rotating on a greenfield tenant leaves it in `retiring` state. If JWKS should only publish the chosen algorithm, deactivate it via `rciam --tenant <SLUG> api POST /t/<SLUG>/admin/keys/<INITIAL_EDDSA_KID>/deactivate`.
    - Generate post-quantum encryption key if requested: `rciam --tenant <SLUG> api POST /t/<SLUG>/admin/keys/generate --input -` with `{"algorithm": "ML-KEM-768"}`.
 3. **Upsert & Dry-Run Token Contracts** (before settings, resources, or clients reference `token_contract`):
    - `rciam --tenant <SLUG> contract upsert <CONTRACT_SLUG> --input -`

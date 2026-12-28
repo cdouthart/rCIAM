@@ -76,6 +76,10 @@ EOF
 # Rotate active signing key to ES256 (retains old key in retiring grace period)
 echo '{"algorithm": "ES256"}' | rciam --tenant acme api POST /t/acme/admin/keys/rotate --input -
 
+# Optional on a greenfield tenant: deactivate the default EdDSA key created by `tenant upsert`
+# so JWKS only advertises the newly rotated signing algorithm.
+# rciam --tenant acme api POST /t/acme/admin/keys/<INITIAL_EDDSA_KID>/deactivate
+
 # Generate a post-quantum JWE encryption key alongside the active signing key
 echo '{"algorithm": "ML-KEM-768"}' | rciam --tenant acme api POST /t/acme/admin/keys/generate --input -
 ```

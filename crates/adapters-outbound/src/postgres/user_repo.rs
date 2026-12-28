@@ -168,7 +168,7 @@ impl UserRepository for PostgresUserRepository {
         let keys: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT jsonb_object_keys(tags) \
              FROM users \
-             WHERE tenant_id = $1 AND jsonb_typeof(tags) = 'object'",
+             WHERE tenant_id = $1 AND jsonb_typeof(tags) = 'object' AND tags <> '{}'::jsonb",
         )
         .bind(tenant_id.as_uuid())
         .fetch_all(&self.pool)

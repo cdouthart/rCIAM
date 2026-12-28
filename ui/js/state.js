@@ -90,15 +90,15 @@ export const MFA_ENFORCEMENT_LABELS = {
 
 export const BRANDING_PRESET_DEFAULTS = {
   modern: {
-    light: { primary: "#f97316", accent: "#3b82f6", background: "#f8fafc", surface: "#ffffff", text: "#0f172a", muted: "#64748b", border: "#e2e8f0" },
-    dark: { primary: "#f97316", accent: "#60a5fa", background: "#0b1120", surface: "#111827", text: "#f1f5f9", muted: "#94a3b8", border: "#263248" },
+    light: { primary: "#2563eb", accent: "#4f46e5", background: "#f1f5f9", surface: "#ffffff", text: "#0f172a", muted: "#64748b", border: "#e2e8f0" },
+    dark: { primary: "#2563eb", accent: "#4f46e5", background: "#0b1120", surface: "#111827", text: "#f8fafc", muted: "#94a3b8", border: "#1e293b" },
   },
   minimal: {
-    light: { primary: "#18181b", accent: "#52525b", background: "#ffffff", surface: "#fafafa", text: "#18181b", muted: "#71717a", border: "#e4e4e7" },
+    light: { primary: "#18181b", accent: "#52525b", background: "#ffffff", surface: "#ffffff", text: "#18181b", muted: "#71717a", border: "#e4e4e7" },
     dark: { primary: "#f4f4f5", accent: "#a1a1aa", background: "#09090b", surface: "#18181b", text: "#fafafa", muted: "#a1a1aa", border: "#27272a" },
   },
   corporate: {
-    light: { primary: "#1d4ed8", accent: "#0284c7", background: "#f1f5f9", surface: "#ffffff", text: "#0f172a", muted: "#475569", border: "#cbd5e1" },
+    light: { primary: "#1e40af", accent: "#0f766e", background: "#f8fafc", surface: "#ffffff", text: "#0f172a", muted: "#475569", border: "#cbd5e1" },
     dark: { primary: "#3b82f6", accent: "#38bdf8", background: "#0f172a", surface: "#1e293b", text: "#f8fafc", muted: "#94a3b8", border: "#334155" },
   },
 };

@@ -1,13 +1,13 @@
-# 5. Signing Keys (JWKS) & Identity Providers
+# 5. Signing Keys & Identity Providers
 
-## Signing Keys (JWKS)
+## Signing Keys
 
-Navigate to **Security & Federation → Signing Keys (JWKS)** to manage the active tenant's cryptographic keys.
+Navigate to **Auth & Security → Signing Keys** to manage the active tenant's cryptographic keys.
 
 ![Signing Keys and Client Credential Keys](assets/05-signing-keys.png)
 
 ### Tenant Token Signing & Encryption Keys (Published JWKS)
-These keys sign Access and ID tokens (or provide post-quantum key encapsulation) for the tenant and are published at `/.well-known/jwks.json`. The table's **Use** column distinguishes signing keys (`sig`) from encryption keys (`enc`).
+These keys sign Access and ID tokens (or provide post-quantum key encapsulation) for the tenant and are published at `/.well-known/jwks.json`. The table's **Use** column distinguishes signing keys (`sig`) from encryption keys (`enc`), each key ID (`kid`) includes a **Copy** button, and statuses clearly read **`Active — signing`** / **`Active — encrypting`** or **`Grace Period — verifying only`**.
 - **Key Generation Algorithm**: Use the algorithm selector next to **+ Generate Active Key** to pick **Tenant default (sig)**, a specific signing (`sig`) algorithm (`EdDSA`, `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), or a post-quantum encryption (`enc`) algorithm (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`).
 - **+ Generate Active Key**: Creates a new active key using the selected algorithm and corresponding `key_use` (`sig` or `enc`).
 - **Rotate All Keys**: Opens a confirmation showing the selected tenant, algorithm/`key_use` selector, and the configured deactivated-key JWKS grace period. Confirming deactivates the tenant's active keys, generates a replacement using the chosen algorithm (or the tenant's configured default), and retains the previous keys in JWKS until the grace period expires. Cancel, Escape, or closing the confirmation makes no change.
@@ -20,11 +20,11 @@ The lower card provides a read-only summary of all clients configured with `priv
 
 ## External Identity Providers
 
-Navigate to **Security & Federation → Identity Providers** to configure external OIDC or SAML 2.0 identity providers for federated login.
+Navigate to **Auth & Security → Identity Providers** to configure external OIDC or SAML 2.0 identity providers for federated login.
 
 ![External Identity Providers List](assets/05-idps-list.png)
 
-Each row displays the IdP's **Slug**, **Display Name** (with a count badge when claim mappings are configured), **Protocol** (`OIDC` / `SAML2`), **Tags**, **Status**, generated **Login / ACS** endpoint (`/t/{tenant}/federation/{protocol}/{slug}/login`), and **Dry Run** / **Edit** actions.
+Each row displays the IdP's **Slug**, **Display Name** (with a count badge when claim mappings are configured), **Protocol** (`OIDC` / `SAML2`), **Tags**, **Status**, copyable **Login / ACS** endpoint (`/t/{tenant}/federation/{protocol}/{slug}/login`), and sticky **Dry Run** / **Edit** actions.
 
 ### Adding or Editing an OIDC Identity Provider
 Click **+ Add Identity Provider** (or **Edit** on a row) and select **OIDC (Relying Party)**:
@@ -33,9 +33,9 @@ Click **+ Add Identity Provider** (or **Edit** on a row) and select **OIDC (Rely
 
 - **Issuer URL + Discover Metadata**: Enter the upstream issuer URL and click **Discover Metadata** to auto-populate endpoints.
 - **Client ID** & **Remote Client Auth Method**: `client_secret_post`, `client_secret_basic`, or `private_key_jwt` (with optional `kid` and PKCS#8 PEM private key).
-- **Endpoints**: Authorization Endpoint, Token Endpoint, JWKS URI, and optional End Session Endpoint (RP-initiated logout).
-- **Logout Capabilities**: `Front-Channel Logout Supported`, `Back-Channel Logout Supported`.
-- **Scopes**, **Attribute / Claim Mappings**, **Tags** (`key=val1,val2`), and **Identity Provider Enabled**.
+- **Endpoints**: Authorization Endpoint, Token Endpoint, and JWKS URI.
+- **Logout & Advanced OIDC Settings** (collapsible `<details>`): Optional End Session Endpoint (RP-initiated logout), `Front-Channel Logout Supported`, `Back-Channel Logout Supported`, and **Scopes**.
+- **Attribute / Claim Mappings**, **Tags** (`key=val1,val2`), and **Identity Provider Enabled**. Required fields and incomplete claim mapping rows validate inline beneath the field.
 
 ### Adding or Editing a SAML 2.0 Identity Provider
 Switch **Protocol** to **SAML 2.0 (Service Provider)**:
@@ -54,12 +54,12 @@ In the **Attribute / Claim Mappings** section of the Identity Provider modal, cl
 ### Running IDP Dry-Run Diagnostics
 Before (or after) enabling an external Identity Provider for end users, you can execute a live end-to-end **Dry Run** to verify upstream credentials, certificates, redirect/ACS registration, and attribute mappings:
 
-1. Click **Dry Run** on any row in **Security & Federation → Identity Providers**, or click **Save & Dry Run** directly inside the Identity Provider modal.
+1. Click **Dry Run** on any row in **Auth & Security → Identity Providers**, or click **Save & Dry Run** directly inside the Identity Provider modal.
    - Dry runs work even when **Identity Provider Enabled** is unchecked, allowing you to validate a new IdP before exposing it on tenant login screens.
 2. **Standard Callback / ACS Reuse & Zero Side Effects**:
    - Dry runs reuse the tenant's standard registered OIDC Redirect URI (`/t/{tenant}/federation/oidc/{slug}/callback`) or SAML Assertion Consumer Service URL (`/t/{tenant}/federation/saml/{slug}/acs`), routed via short-lived `state` / `RelayState` — no extra callback URLs need to be registered at the upstream IdP.
    - Completing authentication in the popup window performs **zero user or session side effects**: no transient federated session is persisted, no local `users` rows are created or updated, no `post_auth` hooks run, and your active Admin Console session cookie (`rciam_sid`) is never overwritten.
-   - If the browser blocks the popup window, click **Open IDP Login Window** in the diagnostic modal.
+   - If the browser blocks the popup window, click **Open IDP Login Window** in the diagnostic modal. While polling is active, the pending banner displays an animated spinner (honoring reduced-motion preferences).
 3. **Inspecting the Diagnostic Report**:
    - **Outcome & Upstream Errors**: Displays whether authentication succeeded cleanly, succeeded with missing claims/warnings, or failed — surfacing the exact failure stage (`authorization_callback`, `token_exchange`, `id_token_verification`, `saml_response_validation`), OAuth/SAML error code, HTTP status, and error description. Token endpoint error bodies and free-form descriptions are not retained.
    - **OIDC / OAuth 2.0 Payloads**: Shows authorization callback parameters, token endpoint HTTP status and OAuth metadata (`token_type`, `expires_in`, `scope`, token presence flags), granular `id_token` verification badges (`Signature`, `Issuer`, `Audience`, `Nonce`, `Not Expired`), decoded `id_token` JWT header & payload JSON (even when signature, `iss`, or `aud` verification fails), and decoded JWT `access_token` header & payload (or an opaque token indicator). Raw secret tokens are never persisted or rendered.

@@ -302,6 +302,19 @@ Direct, unmistakable operational feedback and focused editing dialogs.
 - **Toast (`.toast`):** Fixed bottom-right (`1.25rem`), Slate Deck fill, `1px solid #263248`, `8px` radius. Error variant uses `#2b1419` fill, crimson border, and `#fecaca` text.
 - **Modal (`.modal`):** Centered dialog (`max-width: 560px`; `.modal-lg`: `min(760px, 95vw)`), `10px` radius, `1.5rem` padding. Becomes a bottom sheet (`12px 12px 0 0`) at `<= 520px`.
 
+### Canonical Tokens & Shared Primitives (Phase 2)
+The stylesheet (`ui/styles.css`) defines canonical semantic custom properties alongside legacy hex aliases (`--bg`, `--surface`, `--accent`, `--accent-text`) so new components compose consistently without inline `style="..."` sprawl:
+- **Surfaces & Borders:** `--bg-canvas`, `--bg-surface`, `--bg-elevated`, `--bg-hover`, `--border-subtle`, `--border-default`, `--border-strong`.
+- **Text & Status:** `--text-primary`, `--text-secondary`, `--text-muted`, `--focus-ring`, plus `--info-*`, `--success-*`, `--warning-*`, and `--danger-*` triplets.
+- **Scale:** 4px-base spacing (`--space-1`..`--space-10`), constrained type scale (`--text-2xs`..`--text-2xl`), consolidated radii (`--radius-sm`..`--radius-pill`), and functional elevation (`--shadow-sticky-col`, `--shadow-modal`).
+- **Primitives:**
+  - `.btn-icon` (`32×32px` ghost icon close button with `✕`) and `.btn-group` / `.actions-group` (`8px` row action spacing).
+  - `.callout` (`.callout-info`, `-warning`, `-danger`, `-success`) for inline notices and warnings.
+  - `.empty-state` and `.skeleton-bar` (reduced-motion safe) for empty and loading table states.
+  - `.bulk-bar` (contextual multi-select actions) and `.dirty-bar` (sticky bottom unsaved-changes bar).
+  - `.sub-tabs` / `.sub-tab-btn` (Clients Directory/DCR/CIMD, Scopes/Contracts, Policy tabs, Client modal tabs).
+  - `.breadcrumb`, `.dropdown` / `.dropdown-menu`, `.policy-fieldset` (conditional disclosure), `.readiness-list`, `.copy-inline` / `.btn-copy-xs`, `.tc-rule-card` (labeled 2-row contract rule editor), `.flow-stage-chips`, `.contrast-grid`, and `.status-dot`.
+
 ### Branding Preview Stage (Signature Component)
 Isolated live login preview (`.branding-preview-stage`) inside the Branding & Theme workspace. Uses scoped `--prev-*` CSS custom properties so tenant theme edits (centered vs. split layouts, light/dark toggle, brand logo/monogram, primary/accent colors) preview cleanly without leaking styles into the Admin Console chrome.
 

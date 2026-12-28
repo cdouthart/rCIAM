@@ -4,19 +4,18 @@
 
 ## Viewing Tenants
 
-Navigate to **Identity & Access → Tenants** to view all tenants on the platform.
+Navigate to **Platform → Tenants** to view all tenants on the platform.
 
 ![Tenants List](assets/02-tenants-list.png)
 
 Each row displays:
-- **Slug**: Unique URL-safe tenant identifier (used in `/t/{slug}/...`).
-- **Display Name**: Human-readable name.
+- **Tenant**: Human-readable display name with the unique URL-safe `slug` underneath.
 - **Issuer URL**: Full OIDC issuer URL (e.g., `http://localhost:8080/t/dev`).
 - **Capabilities**: Active protocol badges (`DPoP`, `PAR`, `DCR`, `CIMD`, `OBO`).
-- **Attributes**: Custom JSON key-value attributes exposed to lifecycle hooks (`ctx.tenant.attributes`).
+- **Attributes**: Count badge for custom JSON key-value attributes exposed to lifecycle hooks (`ctx.tenant.attributes`); edit the tenant to inspect or modify the full JSON.
 - **Status**: `Enabled` or `Disabled`.
 - **Access TTL**: Default access token lifetime (displayed in CLDR narrow duration format, e.g., `15m`).
-- **Actions**: `Edit`, `YAML` (export single tenant), `JSON` (export single tenant).
+- **Actions**: `Switch` (activates the tenant immediately; displays `Active` for the current tenant), `Edit`, `YAML` (export single tenant), `JSON` (export single tenant).
 
 ---
 
@@ -74,6 +73,7 @@ Stored tenant issuer rows in PostgreSQL remain unchanged so clearing the overrid
 
 ### Updating or Clearing
 
-- Enter a base URL (e.g., `http://localhost:8081` or `https://auth.example.com`) in **Persisted Override (Database)** and click **Save Server Settings**.
+- Enter a base URL (e.g., `http://localhost:8081` or `https://auth.example.com`) in **Persisted Override (Database)** and click **Save Server Settings**. Input validation runs inline before saving (rejecting paths, query strings, fragments, and trailing slashes).
+- A live **Issuer URL preview** card updates as you type (e.g., `https://auth.example.com/t/{slug}`).
 - Click **Clear Override** (or submit an empty string / `null` via the API) to delete the persisted database value.
 - After a live base URL change, existing admin tokens issued under the previous origin are automatically refreshed by `rciam-bff` on the next request.

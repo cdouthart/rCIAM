@@ -131,6 +131,7 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
       "openid profile email offline_access tools:read",
     );
 
+    await page.click('#clientModalTabs button[data-client-tab="advanced"]');
     const grantCheckboxes = page.locator('#cGrantsGrid input[type="checkbox"]');
     const count = await grantCheckboxes.count();
     for (let i = 0; i < count; i += 1) {
@@ -142,9 +143,6 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
         await cb.uncheck();
       }
     }
-    await page.locator("#clientModal details.advanced-settings").evaluate((details) => {
-      details.open = true;
-    });
     await page.uncheck("#cConsentRequired");
 
     await page.click('#clientModal button:has-text("Save Client")');
@@ -312,6 +310,7 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
 
   it("updates tenant-level Client Secret Rotation Policy and persists across reload", async () => {
     await switchConsoleView(page, "policies");
+    await page.click('#policySubTabs button[data-policy-tab="rotation"]');
     assert.equal(await page.inputValue("#polSecRotPolicy"), "manual");
     assert.equal(await page.inputValue("#polSecRotGrace"), "1d");
 
@@ -341,6 +340,7 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
     await page.waitForSelector("#appShell", { state: "visible" });
     await switchAdminTenant(page, TENANTS.primary);
     await switchConsoleView(page, "policies");
+    await page.click('#policySubTabs button[data-policy-tab="rotation"]');
     assert.equal(await page.inputValue("#polSecRotPolicy"), "90_days");
     assert.equal(await page.inputValue("#polSecRotGrace"), "12h");
     assert.equal(await page.inputValue("#polSecRotAdminEmail"), "secops@example.com");
@@ -355,10 +355,11 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
     await page.fill("#cName", "UI Confidential Client");
     await page.selectOption("#cAuth", "client_secret_basic");
     await page.selectOption("#cKind", "confidential");
+    await page.fill("#cRedirects", OAUTH_REDIRECT_URI);
+    await page.click('#clientModalTabs button[data-client-tab="credentials"]');
     await page.fill("#cSecret", "ft-ui-initial-secret");
     assert.equal(await page.isVisible("#cSecretRotationPolicy"), true);
     assert.equal(await page.isVisible("#cAdminEmail"), true);
-    await page.fill("#cRedirects", OAUTH_REDIRECT_URI);
 
     await page.click('#clientModal button:has-text("Save Client")');
     await page.waitForSelector("#clientModal.open", { state: "hidden" });
@@ -406,6 +407,7 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
       `expected generated cs_ secret, got length ${newSecret.length}`,
     );
 
+    await page.check("#csrSecretCopiedCheck");
     await page.click('#clientSecretRotationModal .modal-footer button:has-text("Close")');
     await page.waitForSelector("#clientSecretRotationModal.open", { state: "hidden" });
     assert.equal(await page.inputValue("#csrNewSecretValue"), "");

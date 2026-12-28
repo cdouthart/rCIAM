@@ -1,17 +1,22 @@
 # 3. Applications, OAuth Clients, DCR & CIMD
 
-## Applications / Clients
+## Clients
 
-Navigate to **Identity & Access → Applications / Clients** to manage OAuth 2.0 and OIDC clients for the active tenant. Use the **Filter clients...** search box to filter by Client ID or Name.
+Navigate to **Applications → Clients** to manage OAuth 2.0 and OIDC clients for the active tenant. Use the in-page sub-tabs to switch between **Directory**, **Dynamic Registration (DCR)**, and **CIMD Policy**.
+
+Use the **Filter clients...** search box to filter by Client ID or Name. The distilled 6-column table displays **Application** (name + `client_id`), **Type & Auth** (kind, auth method, key count or rotation schedule), **Grants & Flow**, **Resources**, **Status** (`Enabled`/`Disabled`, `DPoP`, `No Consent`, `OBO`), and a sticky **Actions** column (`Access`, `Secret Rotation`, `Edit`).
 
 ![Applications and OAuth Clients List](assets/03-clients-list.png)
 
 ### Registering or Editing a Client
 
-Click **+ New Client** (or **Edit** on an existing client) to open the **Register / Update OAuth Client** modal.
-Enter the core application settings first. Open **Advanced OAuth, resource, and agentic settings** only when the
-client needs protocol-specific resources, contracts, grants, DPoP, or On-Behalf-Of controls. Existing fields remain
-available and unchanged in Edit mode.
+Click **+ New Client** (or **Edit** on an existing client) to open the **Register / Update OAuth Client** modal. The dialog is organized into three tabs:
+
+1. **General & Redirects** — Client ID, Client Name, Client Type, Auth Method, Redirect URIs, Allowed Scopes, and Authentication Flow.
+2. **Credentials & Keys** — Client Secret & Secret Rotation overrides (for secret-based confidential clients) or `private_key_jwt` JWKS management with collapsible keypair generation and public-key import.
+3. **Advanced OAuth & OBO** — Resource Access Policy (RFC 8707), Token Contract, Allowed Grants, DPoP/Consent/Enabled flags, and Agentic OBO Policy (RFC 8693).
+
+Required field and JSON errors are displayed inline inside the relevant tab.
 
 ![Client Modal Basic Settings](assets/03-client-modal-basic.png)
 
@@ -35,8 +40,8 @@ When **Auth Method** is set to `private_key_jwt`, the modal reveals the **Client
 
 - **JWKS URI (optional)**: Remote JWKS endpoint for the client.
 - **Registered Client Public Keys / JWKS (JSON)**: View, add, or remove individual JWKs. *(Note: Client credential public keys are never published in the tenant's `/.well-known/jwks.json`.)*
-- **Generate Keypair (Browser-Side)**: Select an algorithm (`ES256`, `ES384`, `EdDSA`, `RS256`) and optional Key ID (`kid`), then click **Generate Keypair**. The public JWK is added to the client's JWKS automatically, and a one-time **Download Private Key (.pem / .json)** or **Copy PEM** box appears (rCIAM never stores client private keys).
-- **Import Existing Public Key**: Paste or upload a `.pem`, `.jwk`, `.json`, or `.pub` public key and click **Import Key into JWKS**.
+- **Generate Keypair (Browser-Side)**: Open the collapsible **Generate keypair (browser-side)** section, select an algorithm (`ES256`, `ES384`, `EdDSA`, `RS256`) and optional Key ID (`kid`), then click **Generate Keypair**. The public JWK is added to the client's JWKS automatically, and a one-time **Download Private Key (.pem / .json)** or **Copy PEM** box appears (rCIAM never stores client private keys).
+- **Import Existing Public Key**: Open the collapsible **Import existing public key** section, paste or upload a `.pem`, `.jwk`, `.json`, or `.pub` public key, and click **Import Key into JWKS**.
 
 #### Resource Access Policy (RFC 8707)
 Control which tenant resources the client may request:
@@ -90,34 +95,34 @@ curl -s -X PUT http://localhost:8080/t/my-tenant/admin/clients/my-app/assignment
 
 For confidential clients using `client_secret_basic` or `client_secret_post`, click **Secret Rotation** next to **Edit** in **Identity & Access → Applications / Clients** to open the **Client Secret Rotation** modal.
 
-- **Status Summary**: Displays the client's effective rotation policy (client override or inherited from tenant), effective admin email, last rotation timestamp, next scheduled rotation, previous secret grace expiry, and whether the 7-day advance rotation notice has been sent.
+- **Status Summary**: Displays the client's effective rotation policy (client override or inherited from tenant), effective admin email, last rotation timestamp, next scheduled rotation (with **Overdue** / **Due soon** badges), previous secret grace expiry, and whether the 7-day advance rotation notice has been sent.
 - **Policy & Notification Overrides**:
   - **Rotation Policy Override**: Choose `Inherit tenant default`, `Manual only`, or an automatic interval (`Every 30 days`, `Every 60 days`, `Every 90 days`, `Every 180 days`, or `Every 365 days`).
   - **Client Admin Email (optional)**: Override the tenant fallback email for advance warnings and rotation notifications.
   - **Rotation Webhook URL (`https://`, optional)** & **Webhook Signing Secret (HMAC-SHA256, optional)**: Register a webhook notified on secret rotation. Leave the signing secret blank to keep the existing stored secret, or check **Clear stored webhook signing secret** to remove it. Click **Unregister Webhook** to delete the client webhook URL and signing secret.
-- **Manual Rotation**: Click **Rotate Secret Now** and then **Confirm Rotation** to immediately generate a new `client_secret`. The plaintext secret is displayed **once** with a **Copy Secret** button and cleared when the modal closes. The previous secret remains valid during the tenant's configured grace period (or is invalidated immediately when the grace period is `0`).
+- **Manual Rotation**: Click **Rotate Secret Now** and then **Confirm Rotation** to immediately generate a new `client_secret`. The plaintext secret is displayed **once** with a **Copy Secret** button. Check **I have copied this secret** to enable the **Close** button; closing clears the secret from the dialog. The previous secret remains valid during the tenant's configured grace period (or is invalidated immediately when the grace period is `0`).
 
 ---
 
 ## Dynamic Client Registration (DCR — RFC 7591)
 
-Navigate to **Identity & Access → Dynamic Client Reg. (DCR)** to configure self-service client registration at `POST /oauth/register`.
+Navigate to **Applications → Clients → Dynamic Registration (DCR)** (URL `#/clients/dcr`) to configure self-service client registration at `POST /oauth/register`. When **DCR Enabled** is unchecked, dependent policy fields are dimmed and disabled.
 
 ![Dynamic Client Registration Policy](assets/03-dcr-policy.png)
 
 Key controls include:
 - **DCR Enabled**, **Require Initial Access Token** (default scope `rciam:dcr`), **Default Consent Required**, **Require HTTPS Redirect URIs**.
-- **Allowed Auth Methods**, **Allowed Grants**, **Blocked Scopes**, and **Allowed Scopes**.
+- **Allowed Auth Methods** and **Allowed Grants** checkbox grids, plus **Blocked Scopes** and **Allowed Scopes**.
 - **DCR Resource Default Access** (`Deny All`, `Allow Policy List`, `Allow All Tenant Resources`), plus **Allowed**, **Default**, and **Blocked** resource lists.
 - **Trusted Software Statement JWKS (JSON)** for validating signed software statements.
 
-Click **Save DCR Policy** to persist changes.
+Click **Save DCR Policy** (or use the sticky unsaved-changes bar) to persist changes.
 
 ---
 
 ## CIMD Policy (Client ID Metadata Documents)
 
-Navigate to **Identity & Access → CIMD Policy** to govern how `https://` URL-based `client_id` metadata documents are resolved.
+Navigate to **Applications → Clients → CIMD Policy** (URL `#/clients/cimd`) to govern how `https://` URL-based `client_id` metadata documents are resolved. When **Enable CIMD** is unchecked, dependent policy fields are dimmed and disabled.
 
 ![CIMD Policy](assets/03-cimd-policy.png)
 
@@ -127,4 +132,4 @@ Key controls include:
 - **Require `private_key_jwt` for CIMD Token Exchange (OBO)**.
 - **CIMD Resource Default Access**, **Honor CIMD Document `resources`**, and **Allowed / Blocked Resources**.
 
-Click **Save CIMD Policy** to persist changes.
+Click **Save CIMD Policy** (or use the sticky unsaved-changes bar) to persist changes.

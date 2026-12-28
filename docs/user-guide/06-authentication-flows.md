@@ -1,6 +1,6 @@
 # 6. Authentication Flows & Visual Flow Builder
 
-Navigate to **Security & Federation → Authentication Flows** to manage stage-by-stage login, MFA, federation, and custom script journeys.
+Navigate to **Auth & Security → Authentication Flows** to manage stage-by-stage login, MFA, federation, and custom script journeys.
 
 ![Authentication Flows List](assets/06-auth-flows-list.png)
 
@@ -14,7 +14,7 @@ At the top of the page, select the **Tenant Default Authentication Flow** and cl
 
 ## Flow Cards
 
-Each flow card displays its **Display Name**, **Slug**, optional **ACR Value**, **Built-in / Custom** badge, **Enabled / Disabled** badge, and a stage-by-stage summary:
+Each flow card displays its **Display Name**, **Slug**, optional **ACR Value**, **Built-in / Custom** badge, **Enabled / Disabled** badge, and structured **stage pill chips** (e.g., `Primary Auth: Password / Passkey` → `Second Factor: TOTP MFA`):
 - **Built-in flows** offer **Clone & Customize** to create an editable tenant copy.
 - **Custom flows** offer **Edit**, **Clone**, and **Delete**.
 
@@ -26,8 +26,9 @@ Click **+ New Flow**, **Edit**, or **Clone & Customize** to open the **Authentic
 
 ![Visual Authentication Flow Builder](assets/06-auth-flow-builder.png)
 
-- **Metadata**: **Flow Slug**, **Display Name**, optional **ACR Value**, and **Flow Enabled** checkbox.
-- **Live Summary**: Updates in real time as you add or modify stages and steps.
+- **Sticky Header & Live Summary**: The modal header, real-time **Live Summary**, and footer actions remain pinned while scrolling multi-stage flows.
+- **Metadata**: **Flow Slug**, **Display Name**, optional **ACR Value**, **Description**, and **Flow Enabled** checkbox.
+- **Inline Validation**: Saving is blocked with an inline alert if Slug/Display Name is missing or if any enabled stage has zero active steps.
 - **Stages & Steps**:
   - Click **+ Add Stage** to append a stage, rename it, reorder (`↑` / `↓`), or remove it (`✕`).
   - Inside each stage, click **+ Add Step** and choose an authenticator kind:

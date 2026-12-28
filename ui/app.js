@@ -12,15 +12,20 @@ import {
   startBffLogin,
 } from "/js/api.js";
 import {
+  clearFieldError,
   clearTenantAttributesError,
   esc,
   formatIsoTimestampText,
+  formatRelativeTime,
   formatSecretRotationPolicy,
   formatTags,
   getCheckedGrants,
   parseTags,
+  renderEmptyStateRow,
   renderGrantCheckboxes,
+  renderTableSkeleton,
   renderTagBadges,
+  setFieldError,
   showTenantAttributesError,
   supportsClientSecretRotation,
   toast,
@@ -36,7 +41,7 @@ import {
   runConfirmedAction,
   toggleMobileNavigation,
 } from "/js/modal.js";
-import { registerRefreshAll, refreshAll as invokeRefreshAll, switchView } from "/js/nav.js";
+import { parseHashRoute, registerRefreshAll, refreshAll as invokeRefreshAll, switchView } from "/js/nav.js";
 import {
   detectConsoleContext,
   resetTenantContextState,
@@ -111,11 +116,15 @@ import {
   saveRegistrationPolicy,
   saveResourcePolicy,
   saveTenantSettingsPolicy,
+  selectPolicyTab,
   setBrandingPreviewSimMode,
+  setDirtyBarState,
   submitExternalApi,
   syncColorFromHex,
   syncColorFromPicker,
+  syncDcrHiddenFromCheckboxGrids,
   syncDpopAlgCheckboxesFromInput,
+  syncPolicyConditionalDisclosure,
   toggleApiAuthFields,
   toggleDpopAlgCheckbox,
   togglePreviewPassword,
@@ -127,6 +136,7 @@ import {
   addSelectedUsersToCurrentGroup,
   applyBatchUserTags,
   clearClientAssignments,
+  clearUserSelection,
   loadGroupMembers,
   loadUsers,
   onClientAssignmentsSearchInput,
@@ -157,7 +167,9 @@ import {
   submitUserGroups,
   submitUserTags,
   toggleClientAssignedUser,
+  toggleSelectAllUsers,
   toggleSelectedUser,
+  updateUsersBulkBar,
   usersNextPage,
   usersPrevPage,
 } from "/js/views/users-groups.js";
@@ -182,7 +194,27 @@ function editTenant(slug) {
   if (found) openTenantModal(found);
 }
 
+function selectClientModalTab(tab) {
+  const valid = new Set(["general", "credentials", "advanced"]);
+  const active = valid.has(tab) ? tab : "general";
+  document.querySelectorAll("#clientModalTabs .sub-tab-btn").forEach((btn) => {
+    const isAct = btn.dataset.clientTab === active;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", isAct ? "true" : "false");
+  });
+  document.querySelectorAll("#clientModal .client-modal-panel").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.dataset.clientPanel !== active);
+  });
+}
+
 function openClientModal(existing = null) {
+  clearFieldError("cId", "cIdError");
+  const modalErr = document.getElementById("clientModalError");
+  if (modalErr) {
+    modalErr.textContent = "";
+    modalErr.classList?.add("hidden");
+  }
+  selectClientModalTab("general");
   document.getElementById("clientModalTitle").textContent = existing
     ? `Edit Client: ${existing.id}`
     : "Register OAuth Client";
@@ -256,6 +288,9 @@ function editClient(clientId) {
 }
 
 function openIdpModal(existing = null) {
+  clearFieldError("iSlug", "iSlugError");
+  clearFieldError("iName", "iNameError");
+  clearFieldError("iAttrMappingsContainer", "iAttrMappingsError");
   document.getElementById("idpModalTitle").textContent = existing
     ? `Edit Identity Provider: ${existing.slug}`
     : "Add External Identity Provider";
@@ -422,15 +457,83 @@ function renderDashboard() {
   document.getElementById("kpiUsers").textContent = state.usersTotal ?? state.users.length;
   document.getElementById("kpiKeys").textContent = state.keys.length;
   document.getElementById("kpiIdps").textContent = state.idps.length;
-  const t = esc(state.tenant);
-  document.getElementById("quickEndpoints").innerHTML = `
-    <div><strong>Issuer:</strong> <code>/t/${t}</code></div>
-    <div><strong>Discovery:</strong> <code>/t/${t}/.well-known/openid-configuration</code></div>
-    <div><strong>JWKS:</strong> <code>/t/${t}/.well-known/jwks.json</code></div>
-    <div><strong>Token:</strong> <code>/t/${t}/oauth/token</code></div>
-    <div><strong>Authorize:</strong> <code>/t/${t}/oauth/authorize</code></div>
-    <div><strong>PAR:</strong> <code>/t/${t}/oauth/par</code></div>
-  `;
+
+  const hasActiveKey = (state.keys || []).some((k) => k.status === "active");
+  const hasClient = (state.clients || []).length > 0;
+  const hasIdp = (state.idps || []).length > 0;
+  const branding = state.settings?.branding || {};
+  const hasBranding = Boolean(
+    branding.display_name || branding.logo_url || branding.primary_color || branding.preset && branding.preset !== "modern",
+  );
+  const checks = [
+    { label: "Active signing key", ok: hasActiveKey, view: "keys" },
+    { label: "OAuth client registered", ok: hasClient, view: "clients" },
+    { label: "External IdP configured", ok: hasIdp, view: "idps" },
+    { label: "Branding customized", ok: hasBranding, view: "branding" },
+  ];
+  const readyCount = checks.filter((c) => c.ok).length;
+  const readyBadge = document.getElementById("tenantReadinessBadge");
+  if (readyBadge) {
+    readyBadge.textContent = `${readyCount} / ${checks.length} configured`;
+    readyBadge.className = `badge ${readyCount === checks.length ? "badge-green" : readyCount >= 2 ? "badge-amber" : "badge-slate"}`;
+  }
+  const readyList = document.getElementById("tenantReadinessList");
+  if (readyList) {
+    readyList.innerHTML = checks.map((c) => `
+      <li class="readiness-item">
+        <span class="readiness-label">
+          <span class="status-dot ${c.ok ? "status-dot-active" : ""}" aria-hidden="true"></span>
+          ${esc(c.label)}
+        </span>
+        <button type="button" class="link-btn text-xs" data-action="switch-view" data-view="${esc(c.view)}">${c.ok ? "View" : "Configure"} &rarr;</button>
+      </li>
+    `).join("");
+  }
+
+  const t = state.tenant || "";
+  const baseUrl = (state.serverSettings?.effective_server_base_url || "").replace(/\/+$/, "");
+  const endpoints = [
+    ["Issuer", `${baseUrl}/t/${t}`],
+    ["Discovery", `${baseUrl}/t/${t}/.well-known/openid-configuration`],
+    ["JWKS", `${baseUrl}/t/${t}/.well-known/jwks.json`],
+    ["Token", `${baseUrl}/t/${t}/oauth/token`],
+    ["Authorize", `${baseUrl}/t/${t}/oauth/authorize`],
+    ["PAR", `${baseUrl}/t/${t}/oauth/par`],
+  ];
+  document.getElementById("quickEndpoints").innerHTML = endpoints.map(([label, url]) => `
+    <div class="flex-between">
+      <span class="copy-inline"><strong>${esc(label)}:</strong> <code>${esc(url)}</code></span>
+      <button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(url)}" data-copy-label="${esc(label)} URL">Copy</button>
+    </div>
+  `).join("");
+}
+
+function updateServerBaseUrlPreview() {
+  const previewEl = document.getElementById("serverBaseUrlPreview");
+  if (!previewEl) return;
+  const raw = (document.getElementById("serverBaseUrlInput")?.value || "").trim();
+  const effective = (document.getElementById("effectiveServerBaseUrl")?.value || "").trim();
+  const base = (raw || effective || "https://auth.example.com").replace(/\/+$/, "");
+  previewEl.textContent = `${base}/t/{slug}`;
+}
+
+function validateServerBaseUrl(raw) {
+  if (!raw) return null;
+  if (!/^https?:\/\//i.test(raw)) {
+    return "Base URL must start with http:// or https://.";
+  }
+  if (raw.endsWith("/")) {
+    return "Remove trailing slash from base URL.";
+  }
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+      return "Base URL must contain only scheme://host[:port] with no path, query, or fragment.";
+    }
+  } catch {
+    return "Enter a valid URL (e.g. https://auth.example.com).";
+  }
+  return null;
 }
 
 function renderServerSettings() {
@@ -440,13 +543,16 @@ function renderServerSettings() {
   const noticeEl = document.getElementById("serverBaseUrlConfigNotice");
   if (!effectiveEl || !inputEl || !badgeEl || !noticeEl) return;
 
+  clearFieldError("serverBaseUrlInput", "serverBaseUrlError");
   const settings = state.serverSettings;
   if (!settings) {
     effectiveEl.value = "";
     inputEl.value = "";
     badgeEl.textContent = "Unset";
     badgeEl.className = "badge badge-slate";
+    noticeEl.classList?.add("hidden");
     noticeEl.style.display = "none";
+    updateServerBaseUrlPreview();
     return;
   }
 
@@ -456,22 +562,32 @@ function renderServerSettings() {
   if (settings.source === "config") {
     badgeEl.textContent = "Config Override";
     badgeEl.className = "badge badge-blue";
+    noticeEl.classList?.remove("hidden");
     noticeEl.style.display = "block";
     noticeEl.textContent =
       `Active value is overridden by server configuration (RCIAM_SERVER__BASE_URL = ${settings.config_server_base_url}). Remove the static override to use the persisted database value.`;
   } else if (settings.source === "database") {
     badgeEl.textContent = "Database";
     badgeEl.className = "badge badge-green";
+    noticeEl.classList?.add("hidden");
     noticeEl.style.display = "none";
   } else {
     badgeEl.textContent = "Unset";
     badgeEl.className = "badge badge-slate";
+    noticeEl.classList?.add("hidden");
     noticeEl.style.display = "none";
   }
+  updateServerBaseUrlPreview();
 }
 
 async function saveServerSettings() {
+  clearFieldError("serverBaseUrlInput", "serverBaseUrlError");
   const raw = document.getElementById("serverBaseUrlInput")?.value.trim() || "";
+  const validationErr = validateServerBaseUrl(raw);
+  if (validationErr) {
+    setFieldError("serverBaseUrlInput", "serverBaseUrlError", validationErr);
+    return;
+  }
   try {
     const updated = await api("/settings", {
       method: "PUT",
@@ -506,7 +622,13 @@ function clearServerBaseUrl() {
 }
 
 function renderTenants() {
-  document.getElementById("tenantsTable").innerHTML = state.tenants.map((t) => {
+  const tbody = document.getElementById("tenantsTable");
+  if (!tbody) return;
+  if (!state.tenants.length) {
+    renderEmptyStateRow("tenantsTable", 7, "No tenants configured", "Create your first tenant to begin isolating users, clients, and signing keys.", "open-tenant-modal", "+ New Tenant");
+    return;
+  }
+  tbody.innerHTML = state.tenants.map((t) => {
     const s = t.settings || {};
     const caps = [];
     if (s.dpop?.enabled) caps.push('<span class="badge badge-blue">DPoP</span>');
@@ -516,34 +638,49 @@ function renderTenants() {
     if ((s.allowed_grants || []).includes("urn:ietf:params:oauth:grant-type:token-exchange")) {
       caps.push('<span class="badge badge-slate">OBO</span>');
     }
+    const attrCount = Object.keys(s.attributes || {}).length;
+    const isActive = t.slug === state.tenant;
     return `
     <tr>
-      <td><code>${esc(t.slug)}</code></td>
-      <td>${esc(t.display_name)}</td>
+      <td><div class="cell-primary">${esc(t.display_name)}</div><div class="cell-sub"><code>${esc(t.slug)}</code></div></td>
       <td><code>${esc(t.issuer)}</code></td>
-      <td>${caps.join(" ") || "-"}</td>
-      <td><code>${Object.keys(s.attributes || {}).length ? esc(JSON.stringify(s.attributes)) : "-"}</code></td>
+      <td><div class="cell-badges">${caps.join("") || "-"}</div></td>
+      <td>${attrCount ? `<span class="badge badge-slate">${attrCount} attr${attrCount === 1 ? "" : "s"}</span>` : "-"}</td>
       <td><span class="badge ${t.enabled ? "badge-green" : "badge-slate"}">${t.enabled ? "Enabled" : "Disabled"}</span></td>
       <td>${esc(formatDurationSecs(s.access_token_ttl_secs ?? 900))}</td>
-      <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" data-action="edit-tenant" data-slug="${esc(t.slug)}">Edit</button>
-        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="yaml" data-slug="${esc(t.slug)}">YAML</button>
-        <button class="btn btn-secondary btn-sm" data-action="export-config" data-format="json" data-slug="${esc(t.slug)}">JSON</button>
-      </td>
+      <td class="actions-col"><div class="btn-group">
+        ${isActive ? `<span class="badge badge-blue">Active</span>` : `<button type="button" class="btn btn-secondary btn-sm" data-action="switch-to-tenant" data-slug="${esc(t.slug)}">Switch</button>`}
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-tenant" data-slug="${esc(t.slug)}">Edit</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="export-config" data-format="yaml" data-slug="${esc(t.slug)}">YAML</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="export-config" data-format="json" data-slug="${esc(t.slug)}">JSON</button>
+      </div></td>
     </tr>
   `;
   }).join("");
 }
 
 function renderClients() {
+  const tbody = document.getElementById("clientsTable");
+  if (!tbody) return;
   const q = (document.getElementById("clientSearch").value || "").toLowerCase();
   const rows = state.clients.filter((c) => c.id.toLowerCase().includes(q) || c.name.toLowerCase().includes(q));
-  document.getElementById("clientsTable").innerHTML = rows.map((c) => {
+  if (!rows.length) {
+    renderEmptyStateRow(
+      "clientsTable",
+      6,
+      q ? "No matching clients" : "No OAuth clients yet",
+      q ? "Try adjusting your filter or clear the search box." : "Register your first application to issue OAuth 2.0 and OIDC tokens.",
+      q ? null : "open-client-modal",
+      q ? null : "+ New Client",
+    );
+    return;
+  }
+  tbody.innerHTML = rows.map((c) => {
     const keyCount = c.jwks?.keys?.length || 0;
     const canRotateSecret = supportsClientSecretRotation(c);
     let authDetail;
     if (c.auth_method === "private_key_jwt") {
-      authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">${keyCount ? `${keyCount} JWK(s)` : ""}${keyCount && c.jwks_uri ? " · " : ""}${c.jwks_uri ? "jwks_uri" : ""}</div>`;
+      authDetail = `<div class="cell-sub"><code>${esc(c.auth_method)}</code>${keyCount ? ` · ${keyCount} JWK(s)` : ""}${c.jwks_uri ? " · jwks_uri" : ""}</div>`;
     } else if (canRotateSecret) {
       const effectivePolicy = c.effective_secret_rotation_policy || "manual";
       const scopeNote = c.secret_rotation_policy ? "override" : "tenant";
@@ -551,16 +688,14 @@ function renderClients() {
       const nextDate = expDate && !Number.isNaN(expDate.getTime())
         ? ` · next ${expDate.toLocaleDateString()}`
         : "";
-      authDetail = `<div><code>${esc(c.auth_method)}</code></div><div style="font-size:0.75rem;color:var(--muted);">Rotation: ${esc(formatSecretRotationPolicy(effectivePolicy))} (${scopeNote})${esc(nextDate)}</div>`;
+      authDetail = `<div class="cell-sub"><code>${esc(c.auth_method)}</code> · ${esc(formatSecretRotationPolicy(effectivePolicy))} (${scopeNote})${esc(nextDate)}</div>`;
     } else {
-      authDetail = `<code>${esc(c.auth_method)}</code>`;
+      authDetail = `<div class="cell-sub"><code>${esc(c.auth_method)}</code></div>`;
     }
     const resPol = c.resource_policy || { mode: "inherit_tenant_default", rules: [] };
     const modeLabel = (resPol.mode || "inherit_tenant_default").replace(/_/g, " ");
-    const rulesHtml = (resPol.rules || []).length
-      ? resPol.rules.map((r) => `<div><code>${esc(r.resource_identifier)}</code></div>`).join("")
-      : "";
-    const resources = `<div><span class="badge badge-slate">${esc(modeLabel)}</span></div>${rulesHtml}`;
+    const ruleCount = (resPol.rules || []).length;
+    const resources = `<div class="cell-badges"><span class="badge badge-slate">${esc(modeLabel)}</span>${ruleCount ? `<span class="badge badge-blue">${ruleCount} rule${ruleCount === 1 ? "" : "s"}</span>` : ""}</div>`;
     const flags = [
       `<span class="badge ${c.enabled ? "badge-green" : "badge-slate"}">${c.enabled ? "Enabled" : "Disabled"}</span>`,
     ];
@@ -572,28 +707,26 @@ function renderClients() {
     const authFlowLabel = c.auth_flow_slug
       ? `<span class="badge badge-blue">${esc(c.auth_flow_slug)}</span>`
       : `<span class="badge badge-slate">Tenant default</span>`;
+    const grantsBadges = (c.allowed_grants || [])
+      .map((g) => `<code>${esc(g.replace("urn:ietf:params:oauth:grant-type:", ""))}</code>`)
+      .join(" ");
     const supportsUserAssignments = (c.allowed_grants || []).some(
       (g) => g === "authorization_code" || g === "urn:ietf:params:oauth:grant-type:device_code"
     );
     const accessBtn = supportsUserAssignments
-      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-assignments" data-client-id="${esc(c.id)}">Access</button>`
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-action="open-client-assignments" data-client-id="${esc(c.id)}">Access</button>`
       : "";
     const rotationBtn = canRotateSecret
-      ? `<button class="btn btn-secondary btn-sm" data-action="open-client-secret-rotation" data-client-id="${esc(c.id)}">Secret Rotation</button>`
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-action="open-client-secret-rotation" data-client-id="${esc(c.id)}">Secret Rotation</button>`
       : "";
     return `
     <tr>
-      <td><code>${esc(c.id)}</code></td>
-      <td>${esc(c.name)}</td>
-      <td><span class="badge ${c.kind === "confidential" ? "badge-amber" : "badge-blue"}">${esc(c.kind)}</span></td>
-      <td>${authDetail}</td>
-      <td>${authFlowLabel}</td>
-      <td>${c.allowed_grants.map((g) => `<code>${esc(g.replace("urn:ietf:params:oauth:grant-type:", ""))}</code>`).join(" ")}</td>
-      <td><code>${esc(c.allowed_scopes || "-")}</code></td>
+      <td><div class="cell-primary">${esc(c.name)}</div><div class="cell-sub"><code>${esc(c.id)}</code></div></td>
+      <td><span class="badge ${c.kind === "confidential" ? "badge-amber" : "badge-blue"}">${esc(c.kind)}</span>${authDetail}</td>
+      <td><div class="cell-badges">${authFlowLabel}</div><div class="cell-sub">${grantsBadges || "-"}</div></td>
       <td>${resources}</td>
-      <td>${c.redirect_uris.map((u) => `<div><code>${esc(u)}</code></div>`).join("") || "-"}</td>
-      <td>${flags.join(" ")}</td>
-      <td class="actions-col">${accessBtn}${rotationBtn}<button class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Edit</button></td>
+      <td><div class="cell-badges">${flags.join("")}</div></td>
+      <td class="actions-col"><div class="btn-group">${accessBtn}${rotationBtn}<button type="button" class="btn btn-secondary btn-sm" data-action="edit-client" data-client-id="${esc(c.id)}">Edit</button></div></td>
     </tr>
   `;
   }).join("");
@@ -610,9 +743,19 @@ function populateClientSecretRotationModal(status) {
     ? `${effectiveEmail}${status.admin_email ? "" : " (inherited from tenant)"}`
     : "None configured";
   document.getElementById("csrLastRotated").textContent = formatIsoTimestampText(status.client_secret_rotated_at);
-  document.getElementById("csrNextRotation").textContent = status.next_rotation_at
-    ? formatIsoTimestampText(status.next_rotation_at)
-    : "Manual / not scheduled";
+  const nextRotEl = document.getElementById("csrNextRotation");
+  if (status.next_rotation_at) {
+    const dueMs = new Date(status.next_rotation_at).getTime();
+    const diffDays = (dueMs - Date.now()) / (1000 * 60 * 60 * 24);
+    let badge = "";
+    if (!Number.isNaN(diffDays)) {
+      if (diffDays < 0) badge = ' <span class="badge badge-red">Overdue</span>';
+      else if (diffDays <= 7) badge = ' <span class="badge badge-amber">Due soon</span>';
+    }
+    nextRotEl.innerHTML = `${esc(formatIsoTimestampText(status.next_rotation_at))}${badge}`;
+  } else {
+    nextRotEl.textContent = "Manual / not scheduled";
+  }
   document.getElementById("csrPrevSecretExpires").textContent = status.previous_secret_expires_at
     ? formatIsoTimestampText(status.previous_secret_expires_at)
     : "No active grace period";
@@ -724,7 +867,10 @@ function showRotateClientSecretConfirm() {
 function hideRotateClientSecretConfirm() {
   const box = document.getElementById("csrRotateConfirmBox");
   const btn = document.getElementById("csrStartRotateBtn");
-  if (box) box.style.display = "none";
+  if (box) {
+    box.classList?.add("hidden");
+    box.style.display = "none";
+  }
   if (btn) btn.style.display = "inline-block";
 }
 
@@ -733,9 +879,29 @@ function clearRotatedClientSecret() {
   const valEl = document.getElementById("csrNewSecretValue");
   const metaEl = document.getElementById("csrRotatedSecretMeta");
   const boxEl = document.getElementById("csrRotatedSecretBox");
+  const checkEl = document.getElementById("csrSecretCopiedCheck");
+  const closeBtn = document.getElementById("csrCloseBtn");
   if (valEl) valEl.value = "";
   if (metaEl) metaEl.textContent = "";
-  if (boxEl) boxEl.style.display = "none";
+  if (boxEl) {
+    boxEl.classList?.add("hidden");
+    boxEl.style.display = "none";
+  }
+  if (checkEl) checkEl.checked = false;
+  if (closeBtn) closeBtn.disabled = false;
+}
+
+function toggleCsrCloseGuard() {
+  const boxEl = document.getElementById("csrRotatedSecretBox");
+  const checkEl = document.getElementById("csrSecretCopiedCheck");
+  const closeBtn = document.getElementById("csrCloseBtn");
+  if (!closeBtn) return;
+  const secretVisible = boxEl && !boxEl.classList?.contains("hidden") && boxEl.style.display !== "none";
+  if (secretVisible) {
+    closeBtn.disabled = !checkEl?.checked;
+  } else {
+    closeBtn.disabled = false;
+  }
 }
 
 async function confirmRotateClientSecret() {
@@ -763,7 +929,12 @@ async function confirmRotateClientSecret() {
       `Webhook dispatched: ${res.webhook_dispatched ? "Yes" : "No"}`,
     ];
     document.getElementById("csrRotatedSecretMeta").textContent = parts.join(" · ");
-    document.getElementById("csrRotatedSecretBox").style.display = "block";
+    const rotatedBox = document.getElementById("csrRotatedSecretBox");
+    rotatedBox.classList?.remove("hidden");
+    rotatedBox.style.display = "block";
+    const checkEl = document.getElementById("csrSecretCopiedCheck");
+    if (checkEl) checkEl.checked = false;
+    toggleCsrCloseGuard();
     toast("Client secret rotated. Copy the new secret now.");
     try {
       const refreshed = await api(`/clients/${encodeURIComponent(id)}/secret-rotation`);
@@ -812,6 +983,7 @@ function renderSessions() {
   }
   const tbody = document.getElementById("sessionsTable");
   if (!tbody) return;
+  const total = (state.sessions || []).length;
   const q = (document.getElementById("sessionSearch")?.value || "").toLowerCase();
   const rows = (state.sessions || []).filter((s) =>
     !q
@@ -819,25 +991,29 @@ function renderSessions() {
     || (s.user_display_name || "").toLowerCase().includes(q)
     || s.id.toLowerCase().includes(q)
   );
+  const countEl = document.getElementById("sessionCountSummary");
+  if (countEl) {
+    countEl.textContent = q ? `Showing ${rows.length} of ${total} sessions` : `${total} active session${total === 1 ? "" : "s"}`;
+  }
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);text-align:center;">No active sessions</td></tr>`;
+    renderEmptyStateRow("sessionsTable", 7, q ? "No matching sessions" : "No active sessions", q ? "Try adjusting your search filter." : "Sessions appear here after users sign in.");
     return;
   }
   tbody.innerHTML = rows.map((s) => `
     <tr>
       <td>
-        <div><strong>${esc(s.user_email || s.user_id)}</strong></div>
-        ${s.user_display_name ? `<div style="font-size:0.8rem;color:var(--muted);">${esc(s.user_display_name)}</div>` : ""}
+        <div class="cell-primary">${esc(s.user_email || s.user_id)}</div>
+        ${s.user_display_name ? `<div class="cell-sub">${esc(s.user_display_name)}</div>` : ""}
       </td>
-      <td><code title="${esc(s.id)}">${esc(s.id.slice(0, 8))}…</code></td>
+      <td><span class="copy-inline"><code title="${esc(s.id)}">${esc(s.id.slice(0, 8))}…</code><button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(s.id)}" data-copy-label="Session ID">Copy</button></span></td>
       <td>${(s.amr || []).map((a) => `<span class="badge">${esc(a)}</span>`).join(" ") || "—"}</td>
-      <td>${esc(formatSessionTs(s.last_activity_at))}</td>
-      <td>${esc(formatSessionTs(s.expires_at))}</td>
-      <td>${s.idle_expires_at ? esc(formatSessionTs(s.idle_expires_at)) : `<span style="color:var(--muted);">None</span>`}</td>
-      <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" data-action="extend-session" data-session-id="${esc(s.id)}">Extend</button>
-        <button class="btn btn-danger btn-sm" data-action="revoke-session" data-session-id="${esc(s.id)}">Revoke</button>
-      </td>
+      <td title="${esc(formatSessionTs(s.last_activity_at))}">${esc(formatRelativeTime(s.last_activity_at))}</td>
+      <td title="${esc(formatSessionTs(s.expires_at))}">${esc(formatRelativeTime(s.expires_at))}</td>
+      <td title="${s.idle_expires_at ? esc(formatSessionTs(s.idle_expires_at)) : ""}">${s.idle_expires_at ? esc(formatRelativeTime(s.idle_expires_at)) : `<span class="text-muted">None</span>`}</td>
+      <td class="actions-col"><div class="btn-group">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="extend-session" data-session-id="${esc(s.id)}">Extend</button>
+        <button type="button" class="btn btn-danger btn-sm" data-action="revoke-session" data-session-id="${esc(s.id)}">Revoke</button>
+      </div></td>
     </tr>
   `).join("");
 }
@@ -866,25 +1042,33 @@ function revokeSession(sessionId) {
 }
 
 function renderKeys() {
-  document.getElementById("keysTable").innerHTML = state.keys.map((k) => {
-    const keyUse = k.key_use || (String(k.algorithm || "").startsWith("ML-KEM") ? "enc" : "sig");
-    return `
-    <tr>
-      <td><code>${esc(k.id)}</code></td>
-      <td><code>${esc(k.algorithm)}</code></td>
-      <td><span class="badge ${keyUse === "enc" ? "badge-blue" : "badge-slate"}">${esc(keyUse)}</span></td>
-      <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${esc(k.status)}</span></td>
-      <td>${esc(formatSessionTs(k.created_at))}</td>
-      <td>${k.retires_at ? esc(formatSessionTs(k.retires_at)) : "-"}</td>
-      <td>${k.status === "active" ? `<button type="button" class="btn btn-danger btn-sm" data-action="deactivate-key" data-key-id="${esc(k.id)}">Deactivate</button>` : "-"}</td>
-    </tr>
-  `;
-  }).join("");
+  const keysTbody = document.getElementById("keysTable");
+  if (!state.keys.length) {
+    renderEmptyStateRow("keysTable", 7, "No signing keys yet", "Generate or rotate keys to publish a tenant JWKS for token signing.", "open-key-rotation-modal", "Rotate All Keys");
+  } else {
+    keysTbody.innerHTML = state.keys.map((k) => {
+      const keyUse = k.key_use || (String(k.algorithm || "").startsWith("ML-KEM") ? "enc" : "sig");
+      const statusLabel = k.status === "active"
+        ? (keyUse === "enc" ? "Active — encrypting" : "Active — signing")
+        : "Grace Period — verifying only";
+      return `
+      <tr>
+        <td><span class="copy-inline"><code>${esc(k.id)}</code><button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(k.id)}" data-copy-label="Key ID">Copy</button></span></td>
+        <td><code>${esc(k.algorithm)}</code></td>
+        <td><span class="badge ${keyUse === "enc" ? "badge-blue" : "badge-slate"}">${esc(keyUse)}</span></td>
+        <td><span class="badge ${k.status === "active" ? "badge-green" : "badge-amber"}">${esc(statusLabel)}</span></td>
+        <td>${esc(formatSessionTs(k.created_at))}</td>
+        <td>${k.retires_at ? esc(formatSessionTs(k.retires_at)) : "-"}</td>
+        <td class="actions-col">${k.status === "active" ? `<button type="button" class="btn btn-danger btn-sm" data-action="deactivate-key" data-key-id="${esc(k.id)}">Deactivate</button>` : "-"}</td>
+      </tr>
+    `;
+    }).join("");
+  }
 
   const jwtClients = state.clients.filter((c) => c.auth_method === "private_key_jwt");
   const clientKeysTbody = document.getElementById("clientCredentialKeysTable");
   if (!jwtClients.length) {
-    clientKeysTbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);">No clients configured with <code>private_key_jwt</code>.</td></tr>`;
+    renderEmptyStateRow("clientCredentialKeysTable", 5, "No private_key_jwt clients", "Clients configured with private_key_jwt authentication will display their public keys here.");
     return;
   }
   clientKeysTbody.innerHTML = jwtClients.map((c) => {
@@ -911,11 +1095,12 @@ function renderIdps() {
   const tbody = document.getElementById("idpsTable");
   if (!tbody) return;
   if (!state.idps.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);">No external identity providers configured yet.</td></tr>`;
+    renderEmptyStateRow("idpsTable", 7, "No external identity providers", "Connect an OIDC or SAML 2.0 identity provider to enable federated sign-in.", "open-idp-modal", "+ Add Identity Provider");
     return;
   }
   tbody.innerHTML = state.idps.map((i) => {
     const protoPath = i.protocol === "saml2" ? "saml" : "oidc";
+    const loginPath = `/t/${state.tenant}/federation/${protoPath}/${i.slug}/login`;
     const mappingCount = (i.attribute_mapping || []).length;
     const mappingBadge = mappingCount
       ? ` <span class="badge badge-slate" title="${mappingCount} attribute mapping rule(s)">${mappingCount} map${mappingCount === 1 ? "" : "s"}</span>`
@@ -927,11 +1112,11 @@ function renderIdps() {
       <td><span class="badge badge-blue">${esc((i.protocol || "").toUpperCase())}</span></td>
       <td>${renderTagBadges(i.tags)}</td>
       <td><span class="badge ${i.enabled ? "badge-green" : "badge-slate"}">${i.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td><code>/t/${esc(state.tenant)}/federation/${protoPath}/${esc(i.slug)}/login</code></td>
-      <td style="white-space:nowrap;">
-        <button class="btn btn-secondary btn-sm" data-action="open-idp-dry-run" data-slug="${esc(i.slug)}">Dry Run</button>
-        <button class="btn btn-secondary btn-sm" data-action="edit-idp" data-slug="${esc(i.slug)}">Edit</button>
-      </td>
+      <td><span class="copy-inline"><code>${esc(loginPath)}</code><button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(loginPath)}" data-copy-label="Login URL">Copy</button></span></td>
+      <td class="actions-col"><div class="btn-group">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="open-idp-dry-run" data-slug="${esc(i.slug)}">Dry Run</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-idp" data-slug="${esc(i.slug)}">Edit</button>
+      </div></td>
     </tr>
   `;
   }).join("");
@@ -1155,12 +1340,22 @@ function insertHookTemplate() {
   const editor = document.getElementById("hookEditor");
   const current = (editor.value || "").trim();
   const tpl = HOOK_TEMPLATES[state.activeHookStage] || HOOK_TEMPLATES.pre_token_issue;
-  if (current && !confirm("Replace the current hook script in the editor with the starter template?")) {
+  const applyTemplate = () => {
+    editor.value = tpl;
+    state.hooks[state.activeHookStage] = tpl;
+    setDirtyBarState("hooksDirtyBar", true);
+    toast(`Inserted ${state.activeHookStage} starter template.`);
+  };
+  if (current) {
+    confirmDestructiveAction({
+      title: "Replace Hook Script?",
+      message: "Replace the current hook script in the editor with the starter template?",
+      confirmLabel: "Replace Script",
+      onConfirm: applyTemplate,
+    });
     return;
   }
-  editor.value = tpl;
-  state.hooks[state.activeHookStage] = tpl;
-  toast(`Inserted ${state.activeHookStage} starter template.`);
+  applyTemplate();
 }
 
 function captureCurrentHookStage() {
@@ -1443,7 +1638,10 @@ function clearGeneratedClientKey() {
   state.generatedClientPrivateKey = null;
   const box = document.getElementById("cGeneratedKeyBox");
   const pemEl = document.getElementById("cGeneratedPrivKeyPem");
-  if (box) box.style.display = "none";
+  if (box) {
+    box.classList?.add("hidden");
+    box.style.display = "none";
+  }
   if (pemEl) pemEl.value = "";
 }
 
@@ -1577,7 +1775,9 @@ async function generateClientKeypair() {
 
     state.generatedClientPrivateKey = { kid, alg: algName, pem, jwk: privJwk };
     document.getElementById("cGeneratedPrivKeyPem").value = pem;
-    document.getElementById("cGeneratedKeyBox").style.display = "block";
+    const genBox = document.getElementById("cGeneratedKeyBox");
+    genBox.classList?.remove("hidden");
+    genBox.style.display = "block";
     document.getElementById("cKeyGenKid").value = "";
     toast(`Generated ${algName} keypair (${kid}). Public key added to JWKS; download your private key now.`);
   } catch (err) {
@@ -1659,6 +1859,18 @@ async function importClientKey() {
 }
 
 async function submitClient(btn = null) {
+  clearFieldError("cId", "cIdError");
+  const modalErr = document.getElementById("clientModalError");
+  if (modalErr) {
+    modalErr.textContent = "";
+    modalErr.classList?.add("hidden");
+  }
+  const clientId = document.getElementById("cId").value.trim();
+  if (!clientId) {
+    selectClientModalTab("general");
+    setFieldError("cId", "cIdError", "Client ID is required.");
+    return;
+  }
   const redirects = document.getElementById("cRedirects").value.split("\n").map((s) => s.trim()).filter(Boolean);
   const authMethod = document.getElementById("cAuth").value;
   const isSecret = authMethod === "client_secret_basic" || authMethod === "client_secret_post";
@@ -1672,13 +1884,20 @@ async function submitClient(btn = null) {
       try {
         jwks = JSON.parse(jwksRaw);
       } catch {
-        return toast("Invalid JWKS JSON.", true);
+        selectClientModalTab("credentials");
+        if (modalErr) {
+          modalErr.textContent = "Registered JWKS must be valid JSON.";
+          modalErr.classList?.remove("hidden");
+        } else {
+          toast("Invalid JWKS JSON.", true);
+        }
+        return;
       }
     }
     jwksUri = document.getElementById("cJwksUri").value.trim() || null;
   }
   const payload = {
-    id: document.getElementById("cId").value.trim(),
+    id: clientId,
     name: document.getElementById("cName").value.trim(),
     kind: document.getElementById("cKind").value,
     auth_method: authMethod,
@@ -1718,19 +1937,22 @@ async function submitClient(btn = null) {
 
 
 async function submitIdp() {
+  clearFieldError("iSlug", "iSlugError");
+  clearFieldError("iName", "iNameError");
+  clearFieldError("iAttrMappingsContainer", "iAttrMappingsError");
   const slug = document.getElementById("iSlug").value.trim();
   const displayName = document.getElementById("iName").value.trim();
   if (!slug) {
-    toast("Identity Provider slug is required.", true);
+    setFieldError("iSlug", "iSlugError", "Identity Provider slug is required.");
     return null;
   }
   if (!displayName) {
-    toast("Identity Provider display name is required.", true);
+    setFieldError("iName", "iNameError", "Identity Provider display name is required.");
     return null;
   }
   const { mappings: attribute_mapping, error: mappingError } = collectIdpClaimMappings();
   if (mappingError) {
-    toast(mappingError, true);
+    setFieldError("iAttrMappingsContainer", "iAttrMappingsError", mappingError);
     return null;
   }
 
@@ -2093,7 +2315,7 @@ function renderIdpDryRunSession(session) {
     bodyEl.innerHTML = `
       <div class="dryrun-banner dryrun-banner-pending">
         <div class="dryrun-banner-title">
-          <span>Waiting for upstream IDP authentication response…</span>
+          <span><span class="inline-spinner" aria-hidden="true"></span> Waiting for upstream IDP authentication response…</span>
           <span class="badge badge-blue">Polling Live</span>
         </div>
         <div class="dryrun-banner-sub">
@@ -2746,9 +2968,7 @@ function openContractModal(existing = null, isGlobal = false) {
 function addContractRuleRow(rule = null) {
   const list = document.getElementById("tcRulesList");
   const row = document.createElement("div");
-  row.className = "tc-rule-row";
-  row.style.cssText =
-    "display:grid;grid-template-columns:1.1fr 0.85fr 0.85fr 0.75fr 0.7fr 1.8fr auto;gap:0.4rem;align-items:center;padding:0.45rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);";
+  row.className = "tc-rule-row tc-rule-card";
 
   const srcKind = rule?.source?.kind || "path";
   let srcVal = "";
@@ -2760,31 +2980,51 @@ function addContractRuleRow(rule = null) {
   }
 
   row.innerHTML = `
-    <input class="tc-r-name" type="text" placeholder="claim_name" value="${esc(rule?.name || "")}" />
-    <select class="tc-r-target">
-      <option value="access_token" ${rule?.target === "access_token" || !rule?.target ? "selected" : ""}>access_token</option>
-      <option value="id_token" ${rule?.target === "id_token" ? "selected" : ""}>id_token</option>
-      <option value="both" ${rule?.target === "both" ? "selected" : ""}>both</option>
-    </select>
-    <select class="tc-r-type">
-      <option value="string" ${rule?.claim_type === "string" || !rule?.claim_type ? "selected" : ""}>string</option>
-      <option value="bool" ${rule?.claim_type === "bool" ? "selected" : ""}>bool</option>
-      <option value="int" ${rule?.claim_type === "int" ? "selected" : ""}>int</option>
-      <option value="string_list" ${rule?.claim_type === "string_list" ? "selected" : ""}>string_list</option>
-      <option value="json" ${rule?.claim_type === "json" ? "selected" : ""}>json</option>
-    </select>
-    <input class="tc-r-scope" type="text" placeholder="scope (opt)" value="${esc(rule?.required_scope || "")}" />
-    <select class="tc-r-kind">
-      <option value="path" ${srcKind === "path" ? "selected" : ""}>path</option>
-      <option value="cel" ${srcKind === "cel" ? "selected" : ""}>cel</option>
-      <option value="static" ${srcKind === "static" ? "selected" : ""}>static</option>
-    </select>
-    <input class="tc-r-val" type="text" placeholder="user.attributes.dept or CEL expr" style="font-family:monospace;" value="${esc(srcVal)}" />
-    <div style="display:flex;gap:0.3rem;align-items:center;">
-      <label title="Required claim" style="margin:0;font-size:0.75rem;display:flex;align-items:center;gap:0.2rem;">
-        <input class="tc-r-req" type="checkbox" ${rule?.required ? "checked" : ""} /> req
+    <div class="tc-rule-top">
+      <div>
+        <span class="tc-field-label">Claim Name</span>
+        <input class="tc-r-name m-0" type="text" placeholder="claim_name" value="${esc(rule?.name || "")}" />
+      </div>
+      <div>
+        <span class="tc-field-label">Target</span>
+        <select class="tc-r-target m-0">
+          <option value="access_token" ${rule?.target === "access_token" || !rule?.target ? "selected" : ""}>access_token</option>
+          <option value="id_token" ${rule?.target === "id_token" ? "selected" : ""}>id_token</option>
+          <option value="both" ${rule?.target === "both" ? "selected" : ""}>both</option>
+        </select>
+      </div>
+      <div>
+        <span class="tc-field-label">Type</span>
+        <select class="tc-r-type m-0">
+          <option value="string" ${rule?.claim_type === "string" || !rule?.claim_type ? "selected" : ""}>string</option>
+          <option value="bool" ${rule?.claim_type === "bool" ? "selected" : ""}>bool</option>
+          <option value="int" ${rule?.claim_type === "int" ? "selected" : ""}>int</option>
+          <option value="string_list" ${rule?.claim_type === "string_list" ? "selected" : ""}>string_list</option>
+          <option value="json" ${rule?.claim_type === "json" ? "selected" : ""}>json</option>
+        </select>
+      </div>
+      <div>
+        <span class="tc-field-label">Required Scope (opt)</span>
+        <input class="tc-r-scope m-0" type="text" placeholder="scope (opt)" value="${esc(rule?.required_scope || "")}" />
+      </div>
+      <label class="checkbox-item" title="Required claim">
+        <input class="tc-r-req" type="checkbox" ${rule?.required ? "checked" : ""} /> <span>Required</span>
       </label>
-      <button type="button" class="btn btn-danger btn-sm" data-action="remove-contract-rule-row">✕</button>
+    </div>
+    <div class="tc-rule-bottom">
+      <div>
+        <span class="tc-field-label">Source Kind</span>
+        <select class="tc-r-kind m-0">
+          <option value="path" ${srcKind === "path" ? "selected" : ""}>path</option>
+          <option value="cel" ${srcKind === "cel" ? "selected" : ""}>cel</option>
+          <option value="static" ${srcKind === "static" ? "selected" : ""}>static</option>
+        </select>
+      </div>
+      <div>
+        <span class="tc-field-label">Source Expression</span>
+        <input class="tc-r-val m-0 textarea-mono" type="text" placeholder="user.attributes.dept or CEL expr" value="${esc(srcVal)}" />
+      </div>
+      <button type="button" class="btn-icon btn-icon-danger" title="Remove rule" aria-label="Remove claim rule" data-action="remove-contract-rule-row">✕</button>
     </div>
   `;
 
@@ -3112,6 +3352,10 @@ async function runContractTest() {
 function renderResources() {
   const tbody = document.getElementById("resourcesTable");
   if (!tbody) return;
+  if (!(state.resources || []).length) {
+    renderEmptyStateRow("resourcesTable", 7, "No protected resources", "Register an RFC 8707 resource identifier to scope audiences and token contracts.", "open-resource-modal", "+ New Resource");
+    return;
+  }
   tbody.innerHTML = (state.resources || []).map((r) => `
     <tr>
       <td><code>${esc(r.identifier)}</code></td>
@@ -3120,12 +3364,12 @@ function renderResources() {
       <td>${r.token_ttl_secs != null ? esc(formatDurationSecs(r.token_ttl_secs)) : "Tenant default"}</td>
       <td><code>${esc(r.token_contract || "-")}</code></td>
       <td><span class="badge ${r.enabled ? "badge-green" : "badge-slate"}">${r.enabled ? "Enabled" : "Disabled"}</span></td>
-      <td>
-        <button class="btn btn-secondary btn-sm" data-action="edit-resource" data-resource-id="${esc(r.id)}">Edit</button>
-        <button class="btn btn-secondary btn-sm" data-action="delete-resource" data-resource-id="${esc(r.id)}">Delete</button>
-      </td>
+      <td class="actions-col"><div class="btn-group">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="edit-resource" data-resource-id="${esc(r.id)}">Edit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-action="delete-resource" data-resource-id="${esc(r.id)}">Delete</button>
+      </div></td>
     </tr>
-  `).join("") || '<tr><td colspan="7" style="color:var(--muted);">No resources registered for this tenant yet.</td></tr>';
+  `).join("");
 }
 
 function populateResourceContractDropdown(selected = "") {
@@ -3494,9 +3738,16 @@ function handleDelegatedClick(event) {
   if (!target) return;
   const action = target.dataset.action;
   switch (action) {
-    case "start-bff-login":
+    case "start-bff-login": {
+      const loginBtn = document.getElementById("loginGateBtn");
+      if (loginBtn) {
+        loginBtn.disabled = true;
+        loginBtn.setAttribute("aria-busy", "true");
+        loginBtn.textContent = "Redirecting…";
+      }
       startBffLogin();
       break;
+    }
     case "reauthenticate-bff":
       reauthenticateBff();
       break;
@@ -3517,6 +3768,44 @@ function handleDelegatedClick(event) {
       break;
     case "switch-view":
       switchView(target.dataset.view);
+      break;
+    case "select-policy-tab":
+      selectPolicyTab(target.dataset.policyTab);
+      break;
+    case "select-client-modal-tab":
+      selectClientModalTab(target.dataset.clientTab);
+      break;
+    case "toggle-dev-menu": {
+      const menu = document.getElementById("devToolsMenu");
+      const btn = document.getElementById("devToolsToggleBtn");
+      if (menu) {
+        const isOpen = menu.classList.toggle("open");
+        btn?.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      }
+      break;
+    }
+    case "copy-text": {
+      const value = target.dataset.copyValue || "";
+      const label = target.dataset.copyLabel || "Value";
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(value).then(
+          () => toast(`${label} copied to clipboard.`),
+          () => toast(`Unable to copy ${label}.`, true),
+        );
+      } else {
+        toast(`${label}: ${value}`);
+      }
+      break;
+    }
+    case "switch-to-tenant":
+      if (target.dataset.slug) switchActiveTenant(target.dataset.slug);
+      break;
+    case "clear-user-selection":
+      clearUserSelection();
+      break;
+    case "discard-policy-section":
+      renderPolicy();
+      toast("Discarded unsaved changes.");
       break;
     case "close-modal":
       closeModal(target.dataset.modal);
@@ -3960,6 +4249,12 @@ function handleDelegatedChange(event) {
     case "toggle-selected-user":
       toggleSelectedUser(target.dataset.userId, target.checked);
       break;
+    case "toggle-select-all-users":
+      toggleSelectAllUsers(target.checked);
+      break;
+    case "toggle-csr-close-guard":
+      toggleCsrCloseGuard();
+      break;
     case "toggle-client-assigned-user":
       toggleClientAssignedUser(target.dataset.userId, target.checked);
       break;
@@ -4131,11 +4426,91 @@ function handleDelegatedSubmit(event) {
 function setupDelegatedEventHandlers() {
   if (delegatedHandlersRegistered) return;
   delegatedHandlersRegistered = true;
-  document.addEventListener("click", handleDelegatedClick);
-  document.addEventListener("change", handleDelegatedChange);
-  document.addEventListener("input", handleDelegatedInput);
+  document.addEventListener("click", (event) => {
+    const devMenu = document.getElementById("devToolsMenu");
+    if (devMenu?.classList?.contains("open")) {
+      const inside = event.target?.closest?.(".dropdown");
+      if (!inside) {
+        devMenu.classList.remove("open");
+        document.getElementById("devToolsToggleBtn")?.setAttribute("aria-expanded", "false");
+      }
+    }
+    handleDelegatedClick(event);
+  });
+  document.addEventListener("change", (event) => {
+    const el = event.target;
+    if (el?.id === "polDcrEnabled" || el?.id === "polCimdEnabled" || el?.id === "polRegEnabled" || el?.id === "polRegCaptchaEnabled" || el?.id === "polRegCaptchaProvider") {
+      syncPolicyConditionalDisclosure();
+    }
+    if (el?.closest?.("#polDcrAuthMethodsGrid, #polDcrGrantsGrid")) {
+      syncDcrHiddenFromCheckboxGrids();
+    }
+    markDirtyBarForElement(el);
+    handleDelegatedChange(event);
+  });
+  document.addEventListener("input", (event) => {
+    const el = event.target;
+    if (el?.id === "serverBaseUrlInput") {
+      clearFieldError("serverBaseUrlInput", "serverBaseUrlError");
+      updateServerBaseUrlPreview();
+    }
+    markDirtyBarForElement(el);
+    handleDelegatedInput(event);
+  });
   document.addEventListener("focusout", handleDelegatedFocusOut);
   document.addEventListener("submit", handleDelegatedSubmit);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("hashchange", () => {
+      applyHashRoute();
+    });
+  }
+}
+
+function updateHookStageDots() {
+  const stages = ["pre_auth", "post_auth", "pre_token_issue"];
+  for (const stage of stages) {
+    const dot = document.getElementById(`dot-${stage}`);
+    if (!dot) continue;
+    const rawHook = state.hooks?.[stage];
+    const script = typeof rawHook === "string" ? rawHook : (rawHook?.script || "");
+    const hasScript = Boolean(script.trim());
+    const rawRest = state.restHooks?.[stage]?.url ?? rawHook?.rest_webhook?.url ?? "";
+    const hasRest = Boolean(String(rawRest).trim());
+    dot.classList?.toggle("status-dot-active", hasScript || hasRest);
+  }
+}
+
+function markDirtyBarForElement(el) {
+  if (!el || typeof el.closest !== "function") return;
+  if (el.closest("#view-dcr")) setDirtyBarState("dcrDirtyBar", true);
+  else if (el.closest("#view-cimd")) setDirtyBarState("cimdDirtyBar", true);
+  else if (el.closest("#view-registration")) setDirtyBarState("registrationDirtyBar", true);
+  else if (el.closest("#view-policies")) setDirtyBarState("policiesDirtyBar", true);
+  else if (el.closest("#view-branding")) setDirtyBarState("brandingDirtyBar", true);
+  else if (el.closest("#view-hooks")) {
+    setDirtyBarState("hooksDirtyBar", true);
+    if (el.id === "hookEditor") state.hooks[state.activeHookStage] = el.value;
+    if (el.id === "restHookUrl") {
+      if (!state.restHooks[state.activeHookStage]) state.restHooks[state.activeHookStage] = {};
+      state.restHooks[state.activeHookStage].url = el.value.trim();
+    }
+    updateHookStageDots();
+  }
+}
+
+function applyHashRoute() {
+  const route = parseHashRoute();
+  if (!route) return;
+  if (route.view === "user-detail" && route.param) {
+    openUserDetail(route.param);
+  } else if (route.view === "group-detail" && route.param) {
+    openGroupDetail(route.param);
+  } else if (route.view === "policies") {
+    switchView("policies", { updateHash: false, param: route.param });
+    if (route.param) selectPolicyTab(route.param);
+  } else {
+    switchView(route.view, { updateHash: false });
+  }
 }
 
 function showLoginErrorFromQuery() {
@@ -4145,6 +4520,7 @@ function showLoginErrorFromQuery() {
   const authError = params.get("auth_error");
   if (authError) {
     loginErrorEl.textContent = authError;
+    loginErrorEl.classList?.remove("hidden");
     loginErrorEl.style.display = "block";
   }
 }
@@ -4152,6 +4528,12 @@ function showLoginErrorFromQuery() {
 function showLoginGate() {
   const gate = document.getElementById("loginGate");
   const shell = document.getElementById("appShell");
+  const modeBadge = document.getElementById("loginGateModeBadge");
+  if (modeBadge) {
+    const isTenant = state.consoleMode === "tenant";
+    modeBadge.textContent = isTenant ? "Tenant Console" : "Global Admin";
+    modeBadge.className = `badge ${isTenant ? "badge-amber" : "badge-blue"}`;
+  }
   if (shell) shell.style.display = "none";
   if (gate) gate.style.display = "block";
 }
@@ -4167,6 +4549,7 @@ async function init() {
   } catch (networkErr) {
     if (loginErrorEl) {
       loginErrorEl.textContent = `Unable to reach BFF: ${networkErr.message || networkErr}`;
+      loginErrorEl.classList?.remove("hidden");
       loginErrorEl.style.display = "block";
     }
     showLoginGate();
@@ -4176,6 +4559,7 @@ async function init() {
     if (res.status !== 401 && loginErrorEl) {
       const err = await parseApiError(res);
       loginErrorEl.textContent = err.message;
+      loginErrorEl.classList?.remove("hidden");
       loginErrorEl.style.display = "block";
     }
     showLoginGate();
@@ -4189,6 +4573,7 @@ async function init() {
   if (state.consoleMode === "tenant" && (info.mode !== "tenant" || info.tenant !== state.routeTenant)) {
     if (loginErrorEl) {
       loginErrorEl.textContent = `Signed in as ${info.mode || "global"} (${info.tenant}); please sign in to tenant "${state.routeTenant}".`;
+      loginErrorEl.classList?.remove("hidden");
       loginErrorEl.style.display = "block";
     }
     showLoginGate();
@@ -4201,11 +4586,30 @@ async function init() {
     el.style.display = state.consoleMode === "global" ? "" : "none";
   });
   document.getElementById("activeTenantBadge").textContent = state.tenant;
+  const modePill = document.getElementById("consoleModePill");
+  if (modePill) {
+    modePill.textContent = state.consoleMode === "tenant" ? "Tenant" : "Global";
+    modePill.className = `badge ${state.consoleMode === "tenant" ? "badge-amber" : "badge-slate"}`;
+  }
+  const identityPill = document.getElementById("adminIdentityPill");
+  if (identityPill && (info.email || info.sub)) {
+    identityPill.textContent = info.email || info.sub;
+    identityPill.classList?.remove("hidden");
+  }
   document.getElementById("discoveryLink").href = `/t/${encodeURIComponent(state.tenant || "")}/.well-known/openid-configuration`;
   document.getElementById("loginGate").style.display = "none";
   document.getElementById("appShell").style.display = "flex";
+  if (state.clients.length === 0) {
+    renderTableSkeleton("tenantsTable", 7, 3);
+    renderTableSkeleton("clientsTable", 6, 3);
+    renderTableSkeleton("usersTable", 9, 3);
+    renderTableSkeleton("groupsTable", 5, 3);
+    renderTableSkeleton("keysTable", 7, 3);
+  }
+  applyHashRoute();
   try {
     await refreshAll();
+    updateHookStageDots();
   } catch (err) {
     showError(err, { showRetry: !(err instanceof ApiError && err.reauthRequired) });
   }

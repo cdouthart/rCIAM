@@ -539,6 +539,38 @@ const BASE_HTML: &str = r#"<!DOCTYPE html>
       text-decoration: underline;
     }
 
+    .rciam-subnav {
+      display: flex;
+      gap: 0.4rem;
+      margin: 0 0 1.15rem;
+      padding: 0.25rem;
+      background: var(--rciam-surface-subtle);
+      border: 1px solid var(--rciam-border);
+      border-radius: var(--rciam-input-radius);
+    }
+
+    .rciam-subnav a {
+      flex: 1;
+      text-align: center;
+      padding: 0.45rem 0.75rem;
+      border-radius: calc(var(--rciam-input-radius) - 2px);
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--rciam-muted);
+      text-decoration: none;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .rciam-subnav a:hover {
+      color: var(--rciam-text);
+    }
+
+    .rciam-subnav a[aria-current="page"] {
+      background: var(--rciam-surface);
+      color: var(--rciam-text);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
     .rciam-text-center {
       text-align: center;
       margin-top: 1.1rem;
@@ -750,7 +782,11 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 {% endif %}
 {% if show_passkey is not defined or show_passkey %}
 {% if show_password is not defined or show_password %}<div class="rciam-divider">or</div>{% endif %}
-<button type="button" class="secondary" onclick="signInWithPasskey()">Sign in with Passkey</button>
+<div id="passkeyError" class="error" role="alert" style="display:none;">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span id="passkeyErrorText"></span>
+</div>
+<button type="button" id="passkeyBtn" class="secondary" onclick="signInWithPasskey()">Sign in with Passkey</button>
 {% endif %}
 {% if idps %}
 <div class="rciam-divider">Or continue with</div>
@@ -767,24 +803,47 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 </p>
 {% endif %}
 <script>
+function showPasskeyError(msg) {
+  const box = document.getElementById('passkeyError');
+  const txt = document.getElementById('passkeyErrorText');
+  if (!box || !txt) return;
+  txt.textContent = msg;
+  box.style.display = msg ? 'flex' : 'none';
+}
 async function signInWithPasskey() {
-  const email = document.getElementById('email').value;
-  if (!email) { alert('Enter your email first to use a passkey.'); return; }
-  const flowSessionId = '{{ flow_session_id | default("") }}';
-  const startPayload = flowSessionId ? { email, flow_session_id: flowSessionId } : { email };
-  const start = await fetch('/t/{{ tenant_slug }}/auth/passkey/start', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(startPayload)
-  });
-  if (!start.ok) { alert('Passkey login unavailable'); return; }
-  const { ceremony_id, options } = await start.json();
-  const cred = await navigator.credentials.get(options);
-  const fin = await fetch('/t/{{ tenant_slug }}/auth/passkey/finish', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ ceremony_id, response: cred })
-  });
-  if (fin.ok) { window.location.href = '{{ return_to | default("/t/" ~ tenant_slug ~ "/account/security") }}'; }
-  else { alert('Passkey verification failed'); }
+  showPasskeyError('');
+  const emailEl = document.getElementById('email');
+  const email = emailEl ? emailEl.value.trim() : '';
+  if (!email) {
+    showPasskeyError('Enter your email first to use a passkey.');
+    if (emailEl) emailEl.focus();
+    return;
+  }
+  const btn = document.getElementById('passkeyBtn');
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
+  try {
+    const flowSessionId = '{{ flow_session_id | default("") }}';
+    const startPayload = flowSessionId ? { email, flow_session_id: flowSessionId } : { email };
+    const start = await fetch('/t/{{ tenant_slug }}/auth/passkey/start', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(startPayload)
+    });
+    if (!start.ok) { showPasskeyError('Passkey login unavailable.'); return; }
+    const { ceremony_id, options } = await start.json();
+    const cred = await navigator.credentials.get(options);
+    if (!cred) { showPasskeyError('Passkey sign-in was cancelled.'); return; }
+    const fin = await fetch('/t/{{ tenant_slug }}/auth/passkey/finish', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ ceremony_id, response: cred })
+    });
+    if (fin.ok) { window.location.href = '{{ return_to | default("/t/" ~ tenant_slug ~ "/account/security") }}'; }
+    else { showPasskeyError('Passkey verification failed. Please try again.'); }
+  } catch (err) {
+    showPasskeyError('Passkey sign-in was cancelled or failed.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origLabel; }
+  }
 }
 </script>
 {% endblock %}
@@ -811,8 +870,11 @@ const MFA_HTML: &str = r#"{% extends "base.html" %}
   {% if flow_session_id %}<input type="hidden" name="flow_session_id" value="{{ flow_session_id }}" />{% endif %}
   {% if node_id %}<input type="hidden" name="node_id" value="{{ node_id }}" />{% endif %}
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
-  <label for="method">Method</label>
-  <input id="method" name="method" value="{{ method | default('totp') }}" />
+  <label for="method">Verification Method</label>
+  {% set active_method = method | default('totp') %}
+  <select id="method" name="method">
+    <option value="{{ active_method }}" selected>{% if active_method == 'totp' %}Authenticator App (TOTP){% elif active_method == 'email_otp' %}Email Verification Code{% else %}{{ active_method }}{% endif %}</option>
+  </select>
   <label for="code">6-digit Code</label>
   <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus placeholder="000000" />
   <button type="submit">Verify</button>
@@ -935,6 +997,10 @@ const IDENTIFIER_HTML: &str = r#"{% extends "base.html" %}
 
 const ACCOUNT_PASSWORD_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
+<nav class="rciam-subnav" aria-label="Account navigation">
+  <a href="/t/{{ tenant_slug }}/account/security">Security &amp; MFA</a>
+  <a href="/t/{{ tenant_slug }}/account/password" aria-current="page">Password</a>
+</nav>
 <h1>Change Password ({{ tenant_name }})</h1>
 <p class="rciam-subtitle">Choose a strong password for your account.</p>
 {% if error %}
@@ -974,6 +1040,10 @@ const ACCOUNT_PASSWORD_HTML: &str = r#"{% extends "base.html" %}
 
 const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
+<nav class="rciam-subnav" aria-label="Account navigation">
+  <a href="/t/{{ tenant_slug }}/account/security" aria-current="page">Security &amp; MFA</a>
+  <a href="/t/{{ tenant_slug }}/account/password">Password</a>
+</nav>
 <h1>Account Security ({{ tenant_name }})</h1>
 <p class="rciam-subtitle">Manage your two-factor authentication and password settings.</p>
 {% if message %}
@@ -1023,8 +1093,29 @@ const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
   }
   </script>
 {% else %}
+  <div class="rciam-panel" role="status">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+      <span style="font-size:0.9rem;font-weight:600;color:var(--rciam-text);">Authenticator App (TOTP)</span>
+      {% if totp_enrolled %}
+      <span style="font-size:0.8rem;font-weight:600;color:var(--rciam-ok-text);background:var(--rciam-ok-bg);border:1px solid var(--rciam-ok-border);padding:0.15rem 0.55rem;border-radius:999px;">Enrolled</span>
+      {% else %}
+      <span style="font-size:0.8rem;font-weight:600;color:var(--rciam-muted);background:var(--rciam-input-bg);border:1px solid var(--rciam-border);padding:0.15rem 0.55rem;border-radius:999px;">Not enrolled</span>
+      {% endif %}
+    </div>
+    <p style="font-size:0.82rem;color:var(--rciam-muted);margin:0.4rem 0 0;">
+      {% if totp_enrolled %}
+      Your account is protected with a verified authenticator app.
+      {% else %}
+      Add an authenticator app to enable time-based one-time verification codes.
+      {% endif %}
+    </p>
+  </div>
   <form method="post" action="/t/{{ tenant_slug }}/account/mfa/totp/start">
+    {% if totp_enrolled %}
+    <button type="submit" class="secondary">Re-enroll Authenticator App (TOTP)</button>
+    {% else %}
     <button type="submit">Enroll Authenticator App (TOTP)</button>
+    {% endif %}
   </form>
 {% endif %}
 <p class="rciam-text-center">
@@ -1135,14 +1226,14 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
   <label for="email">Email *</label>
   <input id="email" name="email" type="email" required autocomplete="email" oninput="updatePasswordFeedback()" />
 
-  <label for="given_name">First Name (given_name) *</label>
+  <label for="given_name">First name *</label>
   <input id="given_name" name="given_name" type="text" required autocomplete="given-name" />
 
-  <label for="family_name">Last Name (family_name) *</label>
+  <label for="family_name">Last name *</label>
   <input id="family_name" name="family_name" type="text" required autocomplete="family-name" />
 
-  <label for="name">Full Name (name)</label>
-  <input id="name" name="name" type="text" autocomplete="name" placeholder="Optional — defaults to First + Last Name" />
+  <label for="name">Full name (optional)</label>
+  <input id="name" name="name" type="text" autocomplete="name" placeholder="Defaults to first + last name" />
 
   <label for="preferred_username">Preferred Username</label>
   <input id="preferred_username" name="preferred_username" type="text" autocomplete="username" />
@@ -1216,6 +1307,7 @@ const REGISTER_HTML: &str = r#"{% extends "base.html" %}
   {% endif %}
 
   <button type="submit" id="submitBtn">Create Account</button>
+  <div id="pwSubmitStatus" role="status" aria-live="polite" style="font-size:0.8rem;color:var(--rciam-muted);margin-top:0.45rem;min-height:1.1em;"></div>
 </form>
 <p class="rciam-text-center">
   Already have an account?
@@ -1267,9 +1359,17 @@ function updatePasswordFeedback() {
     matchEl.textContent = '';
   }
   const btn = document.getElementById('submitBtn');
+  const statusEl = document.getElementById('pwSubmitStatus');
   if (btn && pw.length > 0) {
     btn.disabled = !allOk;
     btn.style.opacity = allOk ? '1' : '0.6';
+    if (statusEl) {
+      statusEl.textContent = allOk
+        ? ''
+        : 'Complete all password requirements and confirm your password to continue.';
+    }
+  } else if (statusEl) {
+    statusEl.textContent = '';
   }
 }
 </script>
@@ -1694,5 +1794,83 @@ mod tests {
         assert!(html.contains(&format!(r#"dry_run_id: "{dry_id}""#)));
         assert!(html.contains(r#"idp_slug: "okta-prod""#));
         assert!(html.contains("success: true"));
+    }
+
+    #[test]
+    fn hosted_auth_templates_apply_ux_improvements() {
+        let engine = TemplateEngine::new(None);
+
+        let login_html = engine
+            .render(
+                "dev",
+                "login.html",
+                context! { tenant_slug => "dev", tenant_name => "Dev" },
+            )
+            .unwrap();
+        assert!(!login_html.contains("alert("));
+        assert!(login_html.contains(r#"id="passkeyError""#));
+        assert!(login_html.contains(r#"role="alert""#));
+
+        let mfa_html = engine
+            .render(
+                "dev",
+                "mfa.html",
+                context! { tenant_slug => "dev", tenant_name => "Dev", method => "totp" },
+            )
+            .unwrap();
+        assert!(mfa_html.contains(r#"<select id="method" name="method">"#));
+        assert!(mfa_html.contains("Authenticator App (TOTP)"));
+
+        let reg_html = engine
+            .render(
+                "dev",
+                "register.html",
+                context! {
+                    tenant_slug => "dev",
+                    tenant_name => "Dev",
+                    password_policy => context! {
+                        min_length => 8,
+                        max_length => 128,
+                        require_uppercase => true,
+                        require_lowercase => true,
+                        require_digit => true,
+                        require_special => false,
+                        disallow_email_substring => true,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(!reg_html.contains("First Name (given_name)"));
+        assert!(reg_html.contains("First name *"));
+        assert!(reg_html.contains("Last name *"));
+        assert!(reg_html.contains("Full name (optional)"));
+        assert!(reg_html.contains(r#"id="pwSubmitStatus" role="status" aria-live="polite""#));
+
+        let sec_html_not_enrolled = engine
+            .render(
+                "dev",
+                "account_security.html",
+                context! { tenant_slug => "dev", tenant_name => "Dev", totp_enrolled => false },
+            )
+            .unwrap();
+        let sec_html_enrolled = engine
+            .render(
+                "dev",
+                "account_security.html",
+                context! { tenant_slug => "dev", tenant_name => "Dev", totp_enrolled => true },
+            )
+            .unwrap();
+        let pw_html = engine
+            .render(
+                "dev",
+                "account_password.html",
+                context! { tenant_slug => "dev", tenant_name => "Dev" },
+            )
+            .unwrap();
+        assert!(sec_html_not_enrolled.contains(r#"class="rciam-subnav""#));
+        assert!(sec_html_not_enrolled.contains("Not enrolled"));
+        assert!(sec_html_enrolled.contains("Enrolled"));
+        assert!(sec_html_enrolled.contains("Re-enroll Authenticator App (TOTP)"));
+        assert!(pw_html.contains(r#"class="rciam-subnav""#));
     }
 }

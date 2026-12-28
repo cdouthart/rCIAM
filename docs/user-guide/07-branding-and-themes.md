@@ -18,7 +18,8 @@ The left column organizes customization into three cards:
    - **Border Radius**: `Sharp`, `Rounded`, or `Pill`.
    - **Font Family**: `System UI`, `Sans-Serif`, `Serif`, or `Monospace`.
 3. **Color Tokens**:
-   - Override **Primary Color**, **Accent Color**, **Background Color**, **Surface Color**, and **Text Color** using the color picker or CSS hex input (`#RGB`, `#RRGGBB`, `#RRGGBBAA`).
+   - Override **Primary Color**, **Accent Color**, **Background Color**, **Surface Color**, and **Text Color** using the color picker or CSS hex input (`#RGB`, `#RRGGBB`, `#RRGGBBAA`). Preset defaults match the actual hosted login templates (`templates.rs`).
+   - A live **WCAG contrast ratio readout** beneath the tokens evaluates **Button** (`#fff` on Primary) and **Body** (Text on Surface) contrast grades (`AAA`, `AA`, `AA Large`, or `Low`).
    - Use **Reset** on an individual token or **Clear All Overrides** to revert to preset defaults.
 
 ---
@@ -29,4 +30,4 @@ The right column renders an interactive **Live Sign-In Preview** that updates im
 
 ![Branding and Theme Dark Split Screen Preview](assets/07-branding-dark-split.png)
 
-Click **Save Branding & Theme** to persist changes, or **Reset to Defaults** to restore the default theme.
+Click **Save Branding & Theme** (or use the sticky unsaved-changes bar that appears on edit) to persist changes, or **Reset to Defaults** to restore the default theme.

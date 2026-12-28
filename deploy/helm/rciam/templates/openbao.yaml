@@ -1,0 +1,125 @@
+{{- if .Values.openbao.enabled }}
+{{- if .Values.openbao.createSecretStore }}
+apiVersion: {{ .Values.openbao.esoApiVersion | default "external-secrets.io/v1" }}
+kind: SecretStore
+metadata:
+  name: {{ .Values.openbao.secretStoreRef.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  provider:
+    vault:
+      # OpenBao exposes a Vault-compatible HTTP API.
+      server: {{ .Values.openbao.server | quote }}
+      path: {{ .Values.openbao.mountPath | quote }}
+      version: {{ .Values.openbao.kvVersion | quote }}
+      {{- if .Values.openbao.caBundle }}
+      caBundle: {{ .Values.openbao.caBundle | quote }}
+      {{- end }}
+      {{- with .Values.openbao.caProvider }}
+      caProvider:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      auth:
+        kubernetes:
+          mountPath: {{ .Values.openbao.auth.mountPath | quote }}
+          role: {{ .Values.openbao.auth.role | quote }}
+          serviceAccountRef:
+            name: {{ default (include "rciam.serverServiceAccountName" .) .Values.openbao.auth.serviceAccountName | quote }}
+---
+{{- end }}
+apiVersion: {{ .Values.openbao.esoApiVersion | default "external-secrets.io/v1" }}
+kind: ExternalSecret
+metadata:
+  name: {{ include "rciam.serverSecretName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  refreshInterval: {{ .Values.openbao.refreshInterval | quote }}
+  secretStoreRef:
+    name: {{ .Values.openbao.secretStoreRef.name }}
+    kind: {{ .Values.openbao.secretStoreRef.kind }}
+  target:
+    name: {{ include "rciam.serverSecretName" . }}
+    creationPolicy: Owner
+  data:
+    - secretKey: database-url
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.databaseUrl }}
+    {{- if .Values.server.migrationJob.useSeparateDatabaseUrl }}
+    - secretKey: migration-database-url
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.migrationDatabaseUrl }}
+    {{- end }}
+    - secretKey: audit-valkey-url
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.auditValkeyUrl }}
+    - secretKey: audit-hmac-secret
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.auditHmacSecret }}
+    - secretKey: master-key
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.masterKey }}
+    - secretKey: dpop-nonce-secret
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.dpopNonceSecret }}
+    - secretKey: registration-hmac-secret
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.registrationHmacSecret }}
+    {{- if or .Values.valkey.stateCluster.enabled .Values.server.config.federationState.valkeyUrlEnabled (eq .Values.server.config.federationState.backend "valkey") }}
+    - secretKey: state-valkey-url
+      remoteRef:
+        key: {{ .Values.openbao.paths.server }}
+        property: {{ .Values.openbao.serverKeys.stateValkeyUrl }}
+    {{- end }}
+    {{- if .Values.server.config.email.smtp.authEnabled }}
+    - secretKey: smtp-username
+      remoteRef:
+        key: {{ default .Values.openbao.paths.server .Values.openbao.paths.smtp }}
+        property: {{ .Values.openbao.serverKeys.smtpUsername }}
+    - secretKey: smtp-password
+      remoteRef:
+        key: {{ default .Values.openbao.paths.server .Values.openbao.paths.smtp }}
+        property: {{ .Values.openbao.serverKeys.smtpPassword }}
+    {{- end }}
+---
+{{- if .Values.bff.enabled }}
+apiVersion: {{ .Values.openbao.esoApiVersion | default "external-secrets.io/v1" }}
+kind: ExternalSecret
+metadata:
+  name: {{ include "rciam.bffSecretName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+spec:
+  refreshInterval: {{ .Values.openbao.refreshInterval | quote }}
+  secretStoreRef:
+    name: {{ .Values.openbao.secretStoreRef.name }}
+    kind: {{ .Values.openbao.secretStoreRef.kind }}
+  target:
+    name: {{ include "rciam.bffSecretName" . }}
+    creationPolicy: Owner
+  data:
+    - secretKey: client-secret
+      remoteRef:
+        key: {{ .Values.openbao.paths.bff }}
+        property: {{ .Values.openbao.bffKeys.clientSecret }}
+    {{- if .Values.bff.config.valkeyEnabled }}
+    - secretKey: valkey-url
+      remoteRef:
+        key: {{ .Values.openbao.paths.bff }}
+        property: {{ .Values.openbao.bffKeys.valkeyUrl }}
+    {{- end }}
+{{- end }}
+{{- end }}

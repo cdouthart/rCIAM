@@ -1,0 +1,136 @@
+{{- if .Values.bff.enabled }}
+{{- include "rciam.validateSecrets" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rciam.fullname" . }}-bff
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+spec:
+  replicas: {{ .Values.bff.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.commonAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.bff.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 8 }}
+        {{- with .Values.bff.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "rciam.bffServiceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.bff.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.bff.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.bff.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.bff.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.bff.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: bff
+          image: "{{ .Values.bff.image.repository }}:{{ .Values.bff.image.tag }}"
+          imagePullPolicy: {{ .Values.bff.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.bff.service.targetPort }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "rciam.fullname" . }}-bff-config
+          env:
+            - name: BFF_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.bffSecretName" . }}
+                  key: client-secret
+            {{- if .Values.bff.config.valkeyEnabled }}
+            - name: BFF_VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.bffSecretName" . }}
+                  key: valkey-url
+            {{- end }}
+            {{- with .Values.bff.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.bff.resources | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.bff.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.bff.readinessProbe | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rciam.fullname" . }}-bff
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+  {{- with .Values.bff.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.bff.service.type }}
+  selector:
+    {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.bff.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if .Values.bff.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "rciam.fullname" . }}-bff
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+spec:
+  minAvailable: {{ .Values.bff.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 6 }}
+{{- end }}
+{{- end }}

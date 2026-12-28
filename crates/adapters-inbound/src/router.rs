@@ -2908,7 +2908,8 @@ mod tests {
             crypto.clone(),
         )
         .with_clients(client_repo.clone())
-        .with_tenants(tenant_repo.clone());
+        .with_tenants(tenant_repo.clone())
+        .with_federation(fed_repo.clone());
         let test_saml_cert_pem =
             rciam_adapters_outbound::federation::xmldsig::test_support::default_rsa_signer()
                 .cert_pem()
@@ -4651,7 +4652,23 @@ mod tests {
             .unwrap();
         assert_eq!(fed_ok.status(), StatusCode::SEE_OTHER);
 
-        // 4. Local user tag enforcement: untagged alice cannot log in when siteId=site1 is required; tagged bob can
+        // 4. Unknown tag params are ignored; defined tag enforcement still rejects untagged alice and allows tagged bob
+        let alice_unknown_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123","tags":{"nonexistent_param":"abc"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_unknown_ok.status(), StatusCode::OK);
+
         let alice_deny = app
             .clone()
             .oneshot(
@@ -11408,7 +11425,8 @@ tenants:
             crypto.clone(),
         )
         .with_clients(client_repo.clone())
-        .with_tenants(tenant_repo_dyn.clone());
+        .with_tenants(tenant_repo_dyn.clone())
+        .with_federation(fed_repo.clone());
 
         let oidc_fed_client = Arc::new(HttpOidcFederationClient::new().with_allow_localhost(true));
         let federation = FederationService::new(
@@ -14961,5 +14979,161 @@ tenants:
             .unwrap();
         assert!(c2["jwks"].is_null());
         assert!(c2["jwks_uri"].is_null());
+    }
+
+    #[tokio::test]
+    async fn device_page_redirects_unauthenticated_and_renders_when_authenticated() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        // 1. Unauthenticated GET /t/dev/oauth/device redirects to login with return_to preserved.
+        let unauth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/device?user_code=ABCD-EFGH")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::SEE_OTHER);
+        let loc = unauth_res
+            .headers()
+            .get(LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc.starts_with("/t/dev/auth/login?return_to="),
+            "expected login redirect, got: {loc}"
+        );
+        let decoded = url::form_urlencoded::parse(loc.split_once('?').unwrap().1.as_bytes())
+            .find(|(k, _)| k == "return_to")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(decoded, "/t/dev/oauth/device?user_code=ABCD-EFGH");
+        assert!(
+            crate::handlers::auth_ui::extract_required_tags(
+                Some(&decoded),
+                &std::collections::BTreeMap::new()
+            )
+            .is_empty(),
+            "user_code must not be treated as a required authorization tag"
+        );
+
+        // 2. Stale/invalid session cookie also redirects to login.
+        let stale_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/device?user_code=ABCD-EFGH")
+                    .header(COOKIE, "rciam_sid=00000000-0000-0000-0000-000000000001")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status(), StatusCode::SEE_OTHER);
+
+        // 3. Authenticated GET /t/dev/oauth/device renders the approval screen.
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"alice@example.com","password":"password123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let sid_cookie = login_res
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let auth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/device?user_code=ABCD-EFGH")
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(
+            &axum::body::to_bytes(auth_res.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        assert!(body.contains("ABCD-EFGH"));
+    }
+
+    #[tokio::test]
+    async fn login_page_reuses_flow_session_when_undefined_query_params_are_present() {
+        let (app, _tenant, _crypto, _clients) = setup_app().await;
+
+        let first_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?utm_source=campaign")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_res.status(), StatusCode::OK);
+        let flow_cookie = first_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let kv = s.split(';').next()?;
+                kv.starts_with("rciam_flow_sid=").then(|| kv.to_owned())
+            })
+            .unwrap();
+
+        let second_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/auth/login?utm_source=campaign")
+                    .header(COOKIE, &flow_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_res.status(), StatusCode::OK);
+        let second_flow_cookie = second_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let kv = s.split(';').next()?;
+                kv.starts_with("rciam_flow_sid=").then(|| kv.to_owned())
+            });
+        assert_eq!(
+            second_flow_cookie.as_deref(),
+            Some(flow_cookie.as_str()),
+            "login_page should reuse the existing flow session when only undefined query params are present"
+        );
     }
 }

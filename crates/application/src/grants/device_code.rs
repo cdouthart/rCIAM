@@ -225,6 +225,21 @@ impl DeviceAuthorizationService {
         })
     }
 
+    pub async fn has_active_session(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<bool, DomainError> {
+        Ok(crate::session::validate_and_touch_session(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant,
+            session_id,
+        )
+        .await?
+        .is_some())
+    }
+
     pub async fn authorize_user_code(
         &self,
         tenant: &Tenant,

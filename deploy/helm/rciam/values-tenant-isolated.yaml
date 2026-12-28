@@ -1,0 +1,169 @@
+# Profile: Tenant-Isolated (Dedicated Namespace per Customer)
+# Option A (default): External managed PostgreSQL & Valkey per tenant, credentials
+# synced from OpenBao via External Secrets Operator (ESO).
+#
+# Usage (example for tenant "acme"):
+#   helm upgrade --install rciam-acme deploy/helm/rciam \
+#     -f deploy/helm/rciam/values-tenant-isolated.yaml \
+#     --namespace rciam-acme --create-namespace \
+#     --set server.config.baseUrl=https://auth.acme.example.com \
+#     --set bff.config.publicUrl=https://admin.acme.example.com \
+#     --set openbao.auth.role=rciam-acme \
+#     --set openbao.paths.server=rciam/tenants/acme/server \
+#     --set openbao.paths.bff=rciam/tenants/acme/bff \
+#     --set ingress.server.host=auth.acme.example.com \
+#     --set ingress.bff.host=admin.acme.example.com
+
+namespace:
+  create: false
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+secrets:
+  createDevSecrets: false
+
+openbao:
+  enabled: true
+  createSecretStore: true
+  secretStoreRef:
+    kind: SecretStore
+    name: openbao-rciam
+  server: "https://openbao.openbao.svc.cluster.local:8200"
+  mountPath: "secret"
+  kvVersion: "v2"
+  auth:
+    mountPath: "kubernetes"
+    role: "rciam-tenant-example"
+  refreshInterval: "1h"
+  paths:
+    server: "rciam/tenants/example/server"
+    bff: "rciam/tenants/example/bff"
+
+server:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/cdouthart/rciam-server
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: server
+  config:
+    baseUrl: "https://auth.example-tenant.example.com"
+    globalAdminTenant: "admin"
+    trustedProxies:
+      - "10.0.0.0/8"
+    logFormat: "json"
+    rustLog: "info,rciam_server=info"
+    database:
+      maxConnections: 20
+      # Separate migration Job runs with DDL credentials before app rollout.
+      runMigrations: false
+    federationState:
+      backend: "postgres"
+      valkeyCluster: false
+    email:
+      transport: "smtp"
+      fromAddress: "noreply@example-tenant.example.com"
+      fromName: "rCIAM"
+      smtp:
+        host: "smtp.example.com"
+        port: 587
+        tls: "start_tls"
+        authEnabled: true
+    bootstrap:
+      enabled: false
+  migrationJob:
+    enabled: true
+    useSeparateDatabaseUrl: true
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+bff:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/cdouthart/rciam-bff
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  config:
+    publicUrl: "https://admin.example-tenant.example.com"
+    globalTenant: "admin"
+    valkeyEnabled: true
+    valkeyCluster: false
+    allowDevSecret: false
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+mcp:
+  enabled: false
+
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  tls:
+    - secretName: rciam-tenant-tls
+      hosts:
+        - auth.example-tenant.example.com
+        - admin.example-tenant.example.com
+  server:
+    enabled: true
+    host: "auth.example-tenant.example.com"
+  bff:
+    enabled: true
+    host: "admin.example-tenant.example.com"
+  mcp:
+    enabled: false
+
+networkPolicy:
+  enabled: true
+  ingressNamespaceSelector:
+    matchLabels:
+      rciam.io/allow-ingress: "true"
+  # Restrict to your managed DB / Valkey subnet CIDRs in production.
+  externalPostgresCidrs:
+    - "10.0.0.0/8"
+  externalValkeyCidrs:
+    - "10.0.0.0/8"
+  allowHttpsEgress: true
+  allowMailpitEgress: false
+
+resourceQuota:
+  enabled: true
+  hard:
+    requests.cpu: "4"
+    requests.memory: 4Gi
+    limits.cpu: "8"
+    limits.memory: 8Gi
+    persistentvolumeclaims: "2"
+    pods: "12"
+    services: "8"
+
+limitRange:
+  enabled: true
+
+# Option A: External managed PostgreSQL & Valkey (credentials supplied via OpenBao).
+postgresql:
+  local:
+    enabled: false
+  cnpg:
+    enabled: false
+
+valkey:
+  local:
+    enabled: false
+  stateCluster:
+    enabled: false
+
+mailpit:
+  enabled: false

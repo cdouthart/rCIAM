@@ -77,6 +77,9 @@ endif
 	docker-build docker-build-server docker-build-bff docker-build-mcp docker-build-multiarch \
 	compose-up compose-down compose-down-v compose-logs \
 	cluster-up cluster-up-d cluster-down cluster-down-v cluster-logs cluster-ps \
+	helm-lint helm-template k8s-local-up k8s-local-down \
+	kind-load kind-load-server kind-load-bff kind-load-mcp \
+	kind-up kind-down kind-reload-server kind-reload-bff kind-reload-mcp \
 	clean
 
 # --- Help --------------------------------------------------------------------
@@ -288,6 +291,70 @@ cluster-logs: ## Tail logs from the local 2-node cluster
 
 cluster-ps: ## Show status of local 2-node cluster services
 	$(DOCKER) compose -f $(CLUSTER_COMPOSE_FILE) ps
+
+##@ Kubernetes (Helm)
+
+HELM              ?= helm
+HELM_CHART        ?= deploy/helm/rciam
+K8S_NS            ?= rciam
+KIND              ?= kind
+KIND_CLUSTER      ?= kind
+KUBECTL           ?= kubectl
+IMAGE_REPO_PREFIX ?= $(if $(filter podman,$(notdir $(DOCKER))),localhost/,)
+HELM_IMAGE_ARGS   := \
+	--set server.image.repository=$(IMAGE_REPO_PREFIX)rciam-server \
+	--set bff.image.repository=$(IMAGE_REPO_PREFIX)rciam-bff \
+	--set mcp.image.repository=$(IMAGE_REPO_PREFIX)rciam-mcp
+
+helm-lint: ## Lint the rCIAM Helm chart across all deployment profiles
+	$(HELM) lint $(HELM_CHART) -f $(HELM_CHART)/values-local.yaml
+	$(HELM) lint $(HELM_CHART) -f $(HELM_CHART)/values-tenant-isolated.yaml
+	$(HELM) lint $(HELM_CHART) -f $(HELM_CHART)/values-saas-multitenant.yaml
+
+helm-template: ## Render Helm templates for local, tenant-isolated, and saas-multitenant profiles
+	$(HELM) template rciam $(HELM_CHART) -f $(HELM_CHART)/values-local.yaml -n $(K8S_NS) > /dev/null
+	$(HELM) template rciam-acme $(HELM_CHART) -f $(HELM_CHART)/values-tenant-isolated.yaml -n rciam-acme > /dev/null
+	$(HELM) template rciam $(HELM_CHART) -f $(HELM_CHART)/values-saas-multitenant.yaml -n rciam-prod > /dev/null
+	@echo "All Helm profiles rendered successfully."
+
+k8s-local-up: ## Deploy rCIAM to local Kubernetes (Docker Desktop, Podman, minikube, kind)
+	$(HELM) upgrade --install rciam $(HELM_CHART) -f $(HELM_CHART)/values-local.yaml --namespace $(K8S_NS) --create-namespace $(HELM_IMAGE_ARGS)
+
+k8s-local-down: ## Remove local Kubernetes rCIAM Helm release
+	$(HELM) uninstall rciam --namespace $(K8S_NS)
+
+define kind_load_image
+	@set -eu; \
+	tmp="$$(mktemp -t $(1).XXXXXX.tar)"; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	echo "==> Loading $(IMAGE_REPO_PREFIX)$(1):$(IMAGE_TAG) into kind cluster '$(KIND_CLUSTER)'"; \
+	$(DOCKER) save -o "$$tmp" "$(IMAGE_REPO_PREFIX)$(1):$(IMAGE_TAG)"; \
+	$(KIND) load image-archive "$$tmp" --name "$(KIND_CLUSTER)"
+endef
+
+kind-load-server: ## Load rciam-server image into kind (override KIND_CLUSTER=<name>)
+	$(call kind_load_image,rciam-server)
+
+kind-load-bff: ## Load rciam-bff image into kind (override KIND_CLUSTER=<name>)
+	$(call kind_load_image,rciam-bff)
+
+kind-load-mcp: ## Load rciam-mcp image into kind (override KIND_CLUSTER=<name>)
+	$(call kind_load_image,rciam-mcp)
+
+kind-load: kind-load-server kind-load-bff kind-load-mcp ## Load all local images into kind (override KIND_CLUSTER=<name>)
+
+kind-up: docker-build kind-load k8s-local-up ## Build, load into kind, and deploy rCIAM via Helm
+
+kind-down: k8s-local-down ## Remove rCIAM Helm release from kind
+
+kind-reload-server: docker-build-server kind-load-server ## Rebuild, load, and restart rciam-server in kind
+	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-server
+
+kind-reload-bff: docker-build-bff kind-load-bff ## Rebuild, load, and restart rciam-bff in kind
+	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-bff
+
+kind-reload-mcp: docker-build-mcp kind-load-mcp ## Rebuild, load, and restart rciam-mcp in kind
+	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-mcp
 
 ##@ Cleanup
 

@@ -1,0 +1,260 @@
+{{- include "rciam.validateSecrets" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  {{- if not .Values.server.autoscaling.enabled }}
+  replicas: {{ .Values.server.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.commonAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.server.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 8 }}
+        {{- with .Values.server.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "rciam.serverServiceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.server.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.server.migrationJob.enabled .Values.server.migrationJob.initContainer }}
+      initContainers:
+        - name: migrate
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args:
+            - --migrate-only
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: RCIAM_LOG_FORMAT
+              value: {{ .Values.server.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.server.config.rustLog | quote }}
+            - name: RCIAM_DATABASE__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: {{ ternary "migration-database-url" "database-url" .Values.server.migrationJob.useSeparateDatabaseUrl }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.server.migrationJob.resources | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: server
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.service.targetPort }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "rciam.fullname" . }}-server-config
+          env:
+            - name: RCIAM_DATABASE__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: database-url
+            - name: RCIAM_AUDIT__VALKEY__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: audit-valkey-url
+            - name: RCIAM_AUDIT__PII_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: audit-hmac-secret
+            - name: RCIAM_SECURITY__MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: master-key
+            - name: RCIAM_SECURITY__DPOP_NONCE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: dpop-nonce-secret
+            - name: RCIAM_SECURITY__REGISTRATION_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: registration-hmac-secret
+            {{- if or .Values.valkey.stateCluster.enabled .Values.server.config.federationState.valkeyUrlEnabled (eq .Values.server.config.federationState.backend "valkey") }}
+            - name: RCIAM_FEDERATION_STATE__VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: state-valkey-url
+            {{- end }}
+            {{- if .Values.server.config.email.smtp.authEnabled }}
+            - name: RCIAM_EMAIL__SMTP__USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: smtp-username
+            - name: RCIAM_EMAIL__SMTP__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: smtp-password
+            {{- end }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if gt (int .Values.server.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "sleep {{ .Values.server.preStopSleepSeconds }}"
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if and .Values.server.config.bootstrap.enabled .Values.server.config.bootstrap.manifestYaml }}
+            - name: bootstrap
+              mountPath: {{ .Values.server.config.bootstrap.dir }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.server.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          startupProbe:
+            {{- toYaml .Values.server.startupProbe | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.server.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.server.readinessProbe | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if and .Values.server.config.bootstrap.enabled .Values.server.config.bootstrap.manifestYaml }}
+        - name: bootstrap
+          configMap:
+            name: {{ include "rciam.fullname" . }}-bootstrap
+        {{- end }}
+        {{- with .Values.server.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.server.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.server.service.type }}
+  selector:
+    {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.server.service.port }}
+      targetPort: http
+      protocol: TCP
+{{- if .Values.server.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  minAvailable: {{ .Values.server.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+{{- end }}
+{{- if .Values.server.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "rciam.fullname" . }}-server
+  minReplicas: {{ .Values.server.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.server.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.server.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.server.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.server.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.server.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}

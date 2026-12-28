@@ -1,0 +1,27 @@
+{{- if .Values.valkey.stateCluster.enabled }}
+apiVersion: hyperspike.io/v1
+kind: Valkey
+metadata:
+  name: {{ .Values.valkey.stateCluster.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  nodes: {{ .Values.valkey.stateCluster.nodes }}
+  replicas: {{ .Values.valkey.stateCluster.replicas }}
+  tls: {{ .Values.valkey.stateCluster.tls }}
+  issuerRef:
+    name: {{ .Values.valkey.stateCluster.issuerRef.name }}
+    kind: {{ .Values.valkey.stateCluster.issuerRef.kind }}
+  persistence:
+    mode: aof
+    aof:
+      fsync: everysec
+  extraConfig: |
+    maxmemory {{ .Values.valkey.stateCluster.maxMemory }}
+    maxmemory-policy noeviction
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+{{- end }}

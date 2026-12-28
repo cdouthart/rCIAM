@@ -39,6 +39,7 @@ pub struct MfaService {
     users: Arc<dyn UserRepository>,
     tenants: Option<Arc<dyn TenantRepository>>,
     clients: Option<Arc<dyn ClientRepository>>,
+    federation: Option<Arc<dyn rciam_domain::ports::repositories::FederationRepository>>,
     sessions: Arc<dyn SessionRepository>,
     mfa_repo: Arc<dyn MfaRepository>,
     passkey_repo: Arc<dyn PasskeyRepository>,
@@ -69,6 +70,7 @@ impl MfaService {
             users,
             tenants: None,
             clients: None,
+            federation: None,
             sessions,
             mfa_repo,
             passkey_repo,
@@ -91,6 +93,15 @@ impl MfaService {
     #[must_use]
     pub fn with_clients(mut self, clients: Arc<dyn ClientRepository>) -> Self {
         self.clients = Some(clients);
+        self
+    }
+
+    #[must_use]
+    pub fn with_federation(
+        mut self,
+        federation: Arc<dyn rciam_domain::ports::repositories::FederationRepository>,
+    ) -> Self {
+        self.federation = Some(federation);
         self
     }
 
@@ -167,7 +178,14 @@ impl MfaService {
             });
         }
 
-        if !rciam_domain::models::tags_match_required(&user.tags, required_tags) {
+        let filtered_tags = crate::filter_to_defined_tags(
+            tenant.id,
+            self.users.as_ref(),
+            self.federation.as_deref(),
+            required_tags,
+        )
+        .await?;
+        if !rciam_domain::models::tags_match_required(&user.tags, &filtered_tags) {
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Denied,
                 tenant_ref,

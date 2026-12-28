@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "rCIAM Helm Values",
+  "type": "object",
+  "properties": {
+    "server": {
+      "type": "object",
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "config": {
+          "type": "object",
+          "properties": {
+            "logFormat": { "type": "string", "enum": ["text", "json"] },
+            "federationState": {
+              "type": "object",
+              "properties": {
+                "backend": { "type": "string", "enum": ["postgres", "valkey"] },
+                "valkeyCluster": { "type": "boolean" },
+                "valkeyUrlEnabled": { "type": "boolean" }
+              }
+            },
+            "database": {
+              "type": "object",
+              "properties": {
+                "maxConnections": { "type": "integer", "minimum": 1 },
+                "runMigrations": { "type": "boolean" }
+              }
+            },
+            "email": {
+              "type": "object",
+              "properties": {
+                "transport": { "type": "string", "enum": ["logging", "smtp"] },
+                "smtp": {
+                  "type": "object",
+                  "properties": {
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "tls": { "type": "string", "enum": ["none", "start_tls", "tls"] },
+                    "authEnabled": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "migrationJob": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "initContainer": { "type": "boolean" },
+            "useSeparateDatabaseUrl": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "bff": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "config": {
+          "type": "object",
+          "properties": {
+            "valkeyEnabled": { "type": "boolean" },
+            "valkeyCluster": { "type": "boolean" },
+            "allowDevSecret": { "type": "boolean" },
+            "logFormat": { "type": "string", "enum": ["", "text", "json"] }
+          }
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "config": {
+          "type": "object",
+          "properties": {
+            "transport": { "type": "string", "enum": ["http", "stdio"] },
+            "allowWrites": { "type": "boolean" },
+            "logFormat": { "type": "string", "enum": ["", "text", "json"] }
+          }
+        }
+      }
+    },
+    "openbao": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "esoApiVersion": { "type": "string", "enum": ["external-secrets.io/v1", "external-secrets.io/v1beta1"] },
+        "kvVersion": { "type": "string", "enum": ["v1", "v2"] }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "createDevSecrets": { "type": "boolean" },
+        "existingServerSecret": { "type": "string" },
+        "existingBffSecret": { "type": "string" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allowHttpsEgress": { "type": "boolean" },
+        "allowMailpitEgress": { "type": "boolean" },
+        "externalPostgresCidrs": { "type": "array", "items": { "type": "string" } },
+        "externalValkeyCidrs": { "type": "array", "items": { "type": "string" } },
+        "externalSmtpCidrs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "local": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
+        "cnpg": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "instances": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "valkey": {
+      "type": "object",
+      "properties": {
+        "local": { "type": "object", "properties": { "enabled": { "type": "boolean" } } },
+        "stateCluster": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "nodes": { "type": "integer", "minimum": 1 },
+            "replicas": { "type": "integer", "minimum": 0 },
+            "tls": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

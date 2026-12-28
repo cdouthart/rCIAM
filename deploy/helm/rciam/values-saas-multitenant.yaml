@@ -1,0 +1,209 @@
+# Profile: SaaS Multi-Tenant (Shared HA Control & Data Plane)
+# Serves many logical rCIAM tenants (`<baseUrl>/t/<slug>`) with isolated issuers & JWKS.
+# Uses CloudNativePG (sync replication + failover quorum + optional Barman Cloud backups),
+# OpenBao via External Secrets Operator, stateless multi-replica BFF (Valkey sessions + PKCE),
+# Ingress TLS, HPA, PDB, and default-deny NetworkPolicy.
+#
+# Usage:
+#   helm upgrade --install rciam deploy/helm/rciam \
+#     -f deploy/helm/rciam/values-saas-multitenant.yaml \
+#     --namespace rciam-prod --create-namespace
+
+namespace:
+  create: false
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+secrets:
+  createDevSecrets: false
+
+openbao:
+  enabled: true
+  createSecretStore: true
+  secretStoreRef:
+    kind: SecretStore
+    name: openbao-rciam
+  server: "https://openbao.openbao.svc.cluster.local:8200"
+  mountPath: "secret"
+  kvVersion: "v2"
+  auth:
+    mountPath: "kubernetes"
+    role: "rciam-saas-prod"
+  refreshInterval: "1h"
+  paths:
+    server: "rciam/prod/server"
+    bff: "rciam/prod/bff"
+
+server:
+  replicaCount: 3
+  image:
+    repository: ghcr.io/cdouthart/rciam-server
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: server
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: server
+  config:
+    baseUrl: "https://auth.example.com"
+    globalAdminTenant: "admin"
+    trustedProxies:
+      - "10.0.0.0/8"
+    logFormat: "json"
+    rustLog: "info,rciam_server=info"
+    database:
+      # Budget: maxReplicas (6) * 20 = 120 connections + 6 LISTEN + maintenance/operator reserve.
+      maxConnections: 20
+      runMigrations: false
+    federationState:
+      # Start with "postgres". Only flip to "valkey" after deploying valkey.stateCluster
+      # and completing the 2-phase rollout documented in docs/kubernetes.md.
+      backend: "postgres"
+      valkeyCluster: false
+    email:
+      transport: "smtp"
+      fromAddress: "noreply@example.com"
+      fromName: "rCIAM"
+      smtp:
+        host: "smtp.example.com"
+        port: 587
+        tls: "start_tls"
+        authEnabled: true
+    bootstrap:
+      enabled: false
+  migrationJob:
+    enabled: true
+    useSeparateDatabaseUrl: true
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+bff:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: ghcr.io/cdouthart/rciam-bff
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: bff
+  config:
+    publicUrl: "https://admin.example.com"
+    globalTenant: "admin"
+    # Backed by non-cluster Valkey for both sessions and PKCE transactions (fully stateless).
+    valkeyEnabled: true
+    valkeyCluster: false
+    allowDevSecret: false
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+mcp:
+  enabled: true
+  image:
+    repository: ghcr.io/cdouthart/rciam-mcp
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  config:
+    publicUrl: "https://mcp.example.com"
+    rciamPublicUrl: "https://auth.example.com"
+    allowedHosts: "mcp.example.com"
+    tenant: "admin"
+    allowWrites: false
+
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+  tls:
+    - secretName: rciam-saas-tls
+      hosts:
+        - auth.example.com
+        - admin.example.com
+        - mcp.example.com
+  server:
+    enabled: true
+    host: "auth.example.com"
+  bff:
+    enabled: true
+    host: "admin.example.com"
+  mcp:
+    enabled: true
+    host: "mcp.example.com"
+
+networkPolicy:
+  enabled: true
+  ingressNamespaceSelector:
+    matchLabels:
+      rciam.io/allow-ingress: "true"
+  # Non-cluster Valkey used for audit streams, BFF sessions, and PKCE transactions.
+  externalValkeyCidrs:
+    - "10.0.0.0/8"
+  allowHttpsEgress: true
+  allowMailpitEgress: false
+
+postgresql:
+  local:
+    enabled: false
+  cnpg:
+    enabled: true
+    name: "rciam-db"
+    instances: 3
+    database: "rciam"
+    owner: "rciam"
+    storageSize: "50Gi"
+    synchronous:
+      enabled: true
+      method: "any"
+      number: 1
+      dataDurability: "required"
+      failoverQuorum: true
+    enablePodAntiAffinity: true
+    topologyKey: "kubernetes.io/hostname"
+    backup:
+      enabled: false
+      destinationPath: "s3://REPLACE-ME-rciam-backups/cnpg"
+      s3CredentialsSecret: "rciam-backup-credentials"
+      schedule: "0 0 2 * * *"
+      retentionPolicy: "30d"
+
+valkey:
+  local:
+    enabled: false
+  # Optional Hyperspike Valkey Cluster for federation state (enable after verifying operator 0.5.4+
+  # and cert-manager Issuer `rciam-valkey-issuer`).
+  stateCluster:
+    enabled: false
+    name: "rciam-state"
+    nodes: 3
+    replicas: 1
+    tls: true
+    issuerRef:
+      name: "rciam-valkey-issuer"
+      kind: "Issuer"
+    maxMemory: "1gb"
+
+mailpit:
+  enabled: false

@@ -1,0 +1,487 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-default-deny
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "mcp") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.service.targetPort }}
+  egress:
+    # DNS (CoreDNS / kube-system)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # In-cluster PostgreSQL (CNPG or local)
+    {{- if or .Values.postgresql.cnpg.enabled .Values.postgresql.local.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.postgresql.cnpg.name }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+    # External managed PostgreSQL (Option A tenant-isolated)
+    {{- range .Values.networkPolicy.externalPostgresCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+    # In-cluster Valkey (local or Hyperspike state cluster)
+    {{- if or .Values.valkey.local.enabled .Values.valkey.stateCluster.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: valkey
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Values.valkey.stateCluster.name }}
+              app.kubernetes.io/name: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+    # External managed Valkey
+    {{- range .Values.networkPolicy.externalValkeyCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+    # SMTP egress (only when email.transport == "smtp")
+    {{- if and (eq .Values.server.config.email.transport "smtp") .Values.networkPolicy.externalSmtpPorts }}
+    - to:
+        {{- range .Values.networkPolicy.externalSmtpCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.externalSmtpPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if .Values.networkPolicy.allowMailpitEgress }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: mailpit
+      ports:
+        - protocol: TCP
+          port: 1025
+    {{- end }}
+    # Outbound HTTPS (upstream OIDC/SAML IdPs, webhooks)
+    {{- if .Values.networkPolicy.allowHttpsEgress }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- if .Values.bff.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-bff
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.bff.service.targetPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.service.targetPort }}
+    {{- if .Values.valkey.local.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+    {{- range .Values.networkPolicy.externalValkeyCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+{{- end }}
+{{- if .Values.mcp.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-mcp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "mcp") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.mcp.service.targetPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.service.targetPort }}
+{{- end }}
+{{- if .Values.server.migrationJob.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if or .Values.postgresql.cnpg.enabled .Values.postgresql.local.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.postgresql.cnpg.name }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+    {{- range .Values.networkPolicy.externalPostgresCidrs }}
+    - to:
+        - ipBlock:
+            cidr: {{ . | quote }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+{{- end }}
+{{- if .Values.postgresql.cnpg.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-cnpg
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ .Values.postgresql.cnpg.name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.postgresql.cnpg.name }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.cnpgOperatorNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.postgresql.cnpg.name }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- if .Values.postgresql.cnpg.backup.enabled }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}
+{{- if .Values.valkey.stateCluster.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-valkey-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Values.valkey.stateCluster.name }}
+      app.kubernetes.io/name: valkey
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Values.valkey.stateCluster.name }}
+              app.kubernetes.io/name: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 16379
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.valkeyOperatorNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 16379
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Values.valkey.stateCluster.name }}
+              app.kubernetes.io/name: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 16379
+{{- end }}
+{{- if .Values.postgresql.local.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-postgres-local
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "postgres") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+{{- if .Values.valkey.local.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-valkey-local
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "valkey") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "bff") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+{{- end }}
+{{- if .Values.mailpit.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "rciam.fullname" . }}-mailpit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mailpit
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "mailpit") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 1025
+{{- end }}
+{{- end }}

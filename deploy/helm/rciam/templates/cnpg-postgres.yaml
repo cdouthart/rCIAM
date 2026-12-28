@@ -1,0 +1,75 @@
+{{- if .Values.postgresql.cnpg.enabled }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.postgresql.cnpg.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  instances: {{ .Values.postgresql.cnpg.instances }}
+  {{- if .Values.postgresql.cnpg.synchronous.enabled }}
+  postgresql:
+    synchronous:
+      method: {{ .Values.postgresql.cnpg.synchronous.method | quote }}
+      number: {{ .Values.postgresql.cnpg.synchronous.number }}
+      dataDurability: {{ .Values.postgresql.cnpg.synchronous.dataDurability | quote }}
+      failoverQuorum: {{ .Values.postgresql.cnpg.synchronous.failoverQuorum }}
+  {{- end }}
+  bootstrap:
+    initdb:
+      database: {{ .Values.postgresql.cnpg.database }}
+      owner: {{ .Values.postgresql.cnpg.owner }}
+  storage:
+    size: {{ .Values.postgresql.cnpg.storageSize }}
+    {{- if .Values.postgresql.cnpg.storageClassName }}
+    storageClass: {{ .Values.postgresql.cnpg.storageClassName | quote }}
+    {{- end }}
+  affinity:
+    enablePodAntiAffinity: {{ .Values.postgresql.cnpg.enablePodAntiAffinity }}
+    topologyKey: {{ .Values.postgresql.cnpg.topologyKey }}
+  {{- if .Values.postgresql.cnpg.backup.enabled }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ .Values.postgresql.cnpg.name }}-object-store
+  {{- end }}
+{{- if .Values.postgresql.cnpg.backup.enabled }}
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: {{ .Values.postgresql.cnpg.name }}-object-store
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  retentionPolicy: {{ .Values.postgresql.cnpg.backup.retentionPolicy | quote }}
+  configuration:
+    destinationPath: {{ .Values.postgresql.cnpg.backup.destinationPath | quote }}
+    s3Credentials:
+      accessKeyId:
+        name: {{ .Values.postgresql.cnpg.backup.s3CredentialsSecret }}
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: {{ .Values.postgresql.cnpg.backup.s3CredentialsSecret }}
+        key: ACCESS_SECRET_KEY
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ .Values.postgresql.cnpg.name }}-daily
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.postgresql.cnpg.backup.schedule | quote }}
+  backupOwnerReference: self
+  cluster:
+    name: {{ .Values.postgresql.cnpg.name }}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+{{- end }}
+{{- end }}

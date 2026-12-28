@@ -33,21 +33,42 @@ use crate::config::{
 use crate::state::AppState;
 use crate::workers::AuditWorkerConfig;
 
+fn init_tracing() {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let format = std::env::var("RCIAM_LOG_FORMAT")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if format == "json" {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if std::env::args().skip(1).any(|arg| arg == "--print-openapi") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--print-openapi") {
         let doc = openapi_json_pretty().context("failed to serialize OpenAPI 3.1 document")?;
         println!("{doc}");
         return Ok(());
     }
+    let migrate_only = args.iter().any(|arg| arg == "--migrate-only");
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing();
 
     let cfg = AppConfig::load()?;
+    if migrate_only {
+        tracing::info!("running database migrations in --migrate-only mode");
+        let pool =
+            connect_with_retry(&cfg.database.url, cfg.database.max_connections.min(4)).await?;
+        sqlx::migrate!("../../migrations").run(&pool).await?;
+        tracing::info!("database migrations applied; exiting");
+        return Ok(());
+    }
     validate_trusted_proxies(&cfg.server.trusted_proxies)?;
     let config_base_url = cfg
         .server
@@ -76,8 +97,12 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = connect_with_retry(&cfg.database.url, cfg.database.max_connections).await?;
 
-    sqlx::migrate!("../../migrations").run(&pool).await?;
-    tracing::info!("database migrations applied");
+    if cfg.database.run_migrations {
+        sqlx::migrate!("../../migrations").run(&pool).await?;
+        tracing::info!("database migrations applied");
+    } else {
+        tracing::info!("skipping startup database migrations (database.run_migrations = false)");
+    }
 
     let shutdown = CancellationToken::new();
     let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg).await?;

@@ -71,6 +71,8 @@ where
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+    #[serde(default = "default_true")]
+    pub run_migrations: bool,
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -78,6 +80,7 @@ impl std::fmt::Debug for DatabaseConfig {
         f.debug_struct("DatabaseConfig")
             .field("url", &"[REDACTED]")
             .field("max_connections", &self.max_connections)
+            .field("run_migrations", &self.run_migrations)
             .finish()
     }
 }
@@ -873,6 +876,7 @@ max_connections = 10
             database: DatabaseConfig {
                 url: "postgres://user:supersecret_db_pw@db:5432/rciam".into(),
                 max_connections: 10,
+                run_migrations: true,
             },
             bootstrap: None,
             audit: AuditConfig {
@@ -918,6 +922,26 @@ max_connections = 10
             assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
         }
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn database_run_migrations_defaults_true_and_debug_includes_flag() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert!(cfg.database.run_migrations);
+        let dbg = format!("{:?}", cfg.database);
+        assert!(dbg.contains("run_migrations: true"), "got: {dbg}");
+        assert!(!dbg.contains("postgres://"));
     }
 
     #[test]

@@ -161,6 +161,22 @@ impl UserRepository for PostgresUserRepository {
         rows.into_iter().map(User::try_from).collect()
     }
 
+    async fn list_tag_keys_for_tenant(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, DomainError> {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT jsonb_object_keys(tags) \
+             FROM users \
+             WHERE tenant_id = $1 AND jsonb_typeof(tags) = 'object' AND tags <> '{}'::jsonb",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("list user tag keys: {e}")))?;
+        Ok(keys.into_iter().collect())
+    }
+
     async fn list_for_tenant_paginated(
         &self,
         tenant_id: TenantId,

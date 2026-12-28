@@ -58,6 +58,49 @@ pub use grants::refresh_token::RefreshTokenGrantHandler;
 pub use grants::token_exchange::TokenExchangeGrantHandler;
 pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, TokenService};
 pub use hooks::HookPipeline;
+
+/// Filters `required_tags` to only keys defined on at least one user or identity provider
+/// in the tenant. Parameters whose key is not defined on any user or IdP are ignored.
+pub async fn filter_to_defined_tags(
+    tenant_id: rciam_domain::values::ids::TenantId,
+    users: &dyn rciam_domain::ports::repositories::UserRepository,
+    federation: Option<&dyn rciam_domain::ports::repositories::FederationRepository>,
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, rciam_domain::error::DomainError> {
+    if required_tags.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let idps = match federation {
+        Some(fed) => fed.list_idps(tenant_id).await?,
+        None => Vec::new(),
+    };
+    filter_to_defined_tags_with_idps(tenant_id, users, &idps, required_tags).await
+}
+
+/// Variant of [`filter_to_defined_tags`] that reuses an already-loaded slice of tenant IdPs
+/// and only queries `users.list_tag_keys_for_tenant` when unresolved tag keys remain.
+pub async fn filter_to_defined_tags_with_idps(
+    tenant_id: rciam_domain::values::ids::TenantId,
+    users: &dyn rciam_domain::ports::repositories::UserRepository,
+    idps: &[rciam_domain::models::federation::IdentityProvider],
+    required_tags: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, rciam_domain::error::DomainError> {
+    if required_tags.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut defined_keys: std::collections::BTreeSet<String> = idps
+        .iter()
+        .flat_map(|idp| idp.tags.keys().cloned())
+        .collect();
+    if required_tags.keys().any(|k| !defined_keys.contains(k)) {
+        defined_keys.extend(users.list_tag_keys_for_tenant(tenant_id).await?);
+    }
+    Ok(required_tags
+        .iter()
+        .filter(|(k, _)| defined_keys.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect())
+}
 pub use keys::{JwksDocument, KeyManagerService};
 pub use mfa::{LoginOutcome, MfaService};
 pub use registration::{

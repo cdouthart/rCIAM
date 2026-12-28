@@ -82,6 +82,28 @@ jobs:
       - name: Lint test runner shell scripts
         run: shellcheck --severity=warning tests/functional/run.sh tests/conformance/run.sh
 
+      - name: Install Helm for chart validation
+        uses: azure/setup-helm@v4.3.0
+
+      - name: Lint and render Helm chart and Kustomize manifests
+        run: |
+          make helm-lint
+          make helm-template
+          helm template rciam-dev deploy/helm/rciam -f deploy/helm/rciam/values-local.yaml -n rciam-dev > /dev/null
+          if helm template rciam-bad deploy/helm/rciam --set openbao.enabled=true --set secrets.createDevSecrets=true > /dev/null 2>&1; then
+            echo "::error::Expected Helm template to reject openbao.enabled=true with secrets.createDevSecrets=true"
+            exit 1
+          fi
+          if helm template rciam-bad deploy/helm/rciam --set secrets.existingServerSecret=my-server > /dev/null 2>&1; then
+            echo "::error::Expected Helm template to require secrets.existingBffSecret when bff.enabled=true"
+            exit 1
+          fi
+          if helm template rciam-bad deploy/helm/rciam --set secrets.createDevSecrets=true --set postgresql.local.enabled=true --set postgresql.cnpg.enabled=true > /dev/null 2>&1; then
+            echo "::error::Expected Helm template to reject postgresql.local.enabled=true with postgresql.cnpg.enabled=true"
+            exit 1
+          fi
+          kubectl kustomize deploy/kubernetes > /dev/null
+
   msrv:
     name: MSRV Check (Rust 1.88)
     runs-on: ubuntu-latest

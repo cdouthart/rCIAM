@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rciam.fullname" . }}-server-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+data:
+  RCIAM_SERVER__BIND_ADDR: {{ .Values.server.config.bindAddr | quote }}
+  {{- if .Values.server.config.baseUrl }}
+  RCIAM_SERVER__BASE_URL: {{ .Values.server.config.baseUrl | quote }}
+  {{- end }}
+  RCIAM_SERVER__GLOBAL_ADMIN_TENANT: {{ .Values.server.config.globalAdminTenant | quote }}
+  RCIAM_SERVER__TRUSTED_PROXIES: {{ toJson .Values.server.config.trustedProxies | quote }}
+  RCIAM_LOG_FORMAT: {{ .Values.server.config.logFormat | quote }}
+  RUST_LOG: {{ .Values.server.config.rustLog | quote }}
+  RCIAM_DATABASE__MAX_CONNECTIONS: {{ .Values.server.config.database.maxConnections | int64 | quote }}
+  RCIAM_DATABASE__RUN_MIGRATIONS: {{ .Values.server.config.database.runMigrations | quote }}
+  RCIAM_FEDERATION_STATE__BACKEND: {{ .Values.server.config.federationState.backend | quote }}
+  RCIAM_FEDERATION_STATE__VALKEY_CLUSTER: {{ .Values.server.config.federationState.valkeyCluster | quote }}
+  RCIAM_AUDIT__ENABLED: {{ .Values.server.config.audit.enabled | quote }}
+  RCIAM_AUDIT__TRANSPORT: {{ .Values.server.config.audit.transport | quote }}
+  RCIAM_AUDIT__VALKEY__STREAM_KEY: {{ .Values.server.config.audit.streamKey | quote }}
+  RCIAM_AUDIT__VALKEY__CONSUMER_GROUP: {{ .Values.server.config.audit.consumerGroup | quote }}
+  RCIAM_AUDIT__VALKEY__MAX_LEN: {{ .Values.server.config.audit.maxLen | int64 | quote }}
+  RCIAM_AUDIT__BUILT_IN_CONSUMER_ENABLED: {{ .Values.server.config.audit.builtInConsumerEnabled | quote }}
+  RCIAM_EMAIL__TRANSPORT: {{ .Values.server.config.email.transport | quote }}
+  RCIAM_EMAIL__FROM_ADDRESS: {{ .Values.server.config.email.fromAddress | quote }}
+  RCIAM_EMAIL__FROM_NAME: {{ .Values.server.config.email.fromName | quote }}
+  RCIAM_EMAIL__LOG_SENSITIVE_PAYLOADS: {{ .Values.server.config.email.logSensitivePayloads | quote }}
+  {{- if eq .Values.server.config.email.transport "smtp" }}
+  RCIAM_EMAIL__SMTP__HOST: {{ include "rciam.smtpHost" . | quote }}
+  RCIAM_EMAIL__SMTP__PORT: {{ .Values.server.config.email.smtp.port | int64 | quote }}
+  RCIAM_EMAIL__SMTP__TLS: {{ .Values.server.config.email.smtp.tls | quote }}
+  {{- end }}
+  RCIAM_SECURITY__MASTER_KEY_ID: {{ .Values.server.config.security.masterKeyId | quote }}
+  RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP: {{ .Values.server.config.security.allowLocalhostOutboundHttp | quote }}
+  RCIAM_BOOTSTRAP__ENABLED: {{ .Values.server.config.bootstrap.enabled | quote }}
+  RCIAM_BOOTSTRAP__DIR: {{ .Values.server.config.bootstrap.dir | quote }}
+---
+{{- if and .Values.server.config.bootstrap.enabled .Values.server.config.bootstrap.manifestYaml }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rciam.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+data:
+  01-admin-bootstrap.yaml: |
+    {{- .Values.server.config.bootstrap.manifestYaml | nindent 4 }}
+---
+{{- end }}
+{{- if .Values.bff.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rciam.fullname" . }}-bff-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bff
+data:
+  BFF_BIND_ADDR: {{ .Values.bff.config.bindAddr | quote }}
+  BFF_RCIAM_INTERNAL_URL: {{ include "rciam.internalServerUrl" . | quote }}
+  BFF_PUBLIC_URL: {{ .Values.bff.config.publicUrl | quote }}
+  BFF_CLIENT_ID: {{ .Values.bff.config.clientId | quote }}
+  BFF_GLOBAL_TENANT: {{ .Values.bff.config.globalTenant | quote }}
+  BFF_UI_DIR: {{ .Values.bff.config.uiDir | quote }}
+  BFF_VALKEY_CLUSTER: {{ .Values.bff.config.valkeyCluster | quote }}
+  BFF_ALLOW_DEV_SECRET: {{ .Values.bff.config.allowDevSecret | quote }}
+  BFF_LOG_FORMAT: {{ default .Values.server.config.logFormat .Values.bff.config.logFormat | quote }}
+  RUST_LOG: {{ .Values.bff.config.rustLog | quote }}
+---
+{{- end }}
+{{- if .Values.mcp.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rciam.fullname" . }}-mcp-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp
+data:
+  MCP_TRANSPORT: {{ .Values.mcp.config.transport | quote }}
+  MCP_BIND_ADDR: {{ .Values.mcp.config.bindAddr | quote }}
+  MCP_RCIAM_URL: {{ include "rciam.mcpInternalServerUrl" . | quote }}
+  {{- if .Values.mcp.config.rciamPublicUrl }}
+  MCP_RCIAM_PUBLIC_URL: {{ .Values.mcp.config.rciamPublicUrl | quote }}
+  {{- end }}
+  MCP_PUBLIC_URL: {{ .Values.mcp.config.publicUrl | quote }}
+  MCP_ALLOWED_HOSTS: {{ .Values.mcp.config.allowedHosts | quote }}
+  MCP_TENANT: {{ .Values.mcp.config.tenant | quote }}
+  MCP_ALLOW_WRITES: {{ .Values.mcp.config.allowWrites | quote }}
+  MCP_LOG_FORMAT: {{ default .Values.server.config.logFormat .Values.mcp.config.logFormat | quote }}
+  RUST_LOG: {{ .Values.mcp.config.rustLog | quote }}
+{{- end }}

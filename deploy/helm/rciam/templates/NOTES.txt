@@ -1,0 +1,48 @@
+rCIAM has been deployed to namespace `{{ .Release.Namespace }}`.
+
+Services:
+  - rciam-server: http://{{ include "rciam.fullname" . }}-server.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.server.service.port }}
+  {{- if .Values.bff.enabled }}
+  - rciam-bff:    http://{{ include "rciam.fullname" . }}-bff.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.bff.service.port }}
+  {{- end }}
+  {{- if .Values.mcp.enabled }}
+  - rciam-mcp:    http://{{ include "rciam.fullname" . }}-mcp.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.mcp.service.port }}
+  {{- end }}
+
+{{- if .Values.ingress.enabled }}
+
+Ingress endpoints:
+  {{- if .Values.ingress.server.enabled }}
+  - Server: {{ .Values.server.config.baseUrl | default (printf "https://%s" .Values.ingress.server.host) }}
+  {{- end }}
+  {{- if and .Values.bff.enabled .Values.ingress.bff.enabled }}
+  - Console: {{ .Values.bff.config.publicUrl | default (printf "https://%s" .Values.ingress.bff.host) }}
+  {{- end }}
+  {{- if and .Values.mcp.enabled .Values.ingress.mcp.enabled }}
+  - MCP: {{ .Values.mcp.config.publicUrl | default (printf "https://%s" .Values.ingress.mcp.host) }}
+  {{- end }}
+{{- else }}
+
+Local access via port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rciam.fullname" . }}-server 8080:{{ .Values.server.service.port }}
+  {{- if .Values.bff.enabled }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rciam.fullname" . }}-bff 3000:{{ .Values.bff.service.port }}
+  {{- end }}
+  {{- if .Values.mcp.enabled }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rciam.fullname" . }}-mcp 8090:{{ .Values.mcp.service.port }}
+  {{- end }}
+  {{- if .Values.mailpit.enabled }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rciam.fullname" . }}-mailpit 8025:8025
+  {{- end }}
+{{- end }}
+
+{{- if .Values.secrets.createDevSecrets }}
+
+WARNING: Dev secrets are enabled. Do NOT use values-local.yaml outside an isolated local environment.
+{{- end }}
+{{- if .Values.openbao.enabled }}
+
+Secrets are synced from OpenBao ({{ .Values.openbao.server }}) via External Secrets Operator.
+Verify sync status:
+  kubectl -n {{ .Release.Namespace }} get externalsecret
+{{- end }}

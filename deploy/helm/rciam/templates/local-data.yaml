@@ -25,6 +25,9 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # Official postgres entrypoint starts as root to chown/chmod PGDATA
+              # and /run/postgresql, then drops privileges via su-exec/gosu.
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
             seccompProfile:
               type: RuntimeDefault
           ports:
@@ -111,6 +114,9 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # Official valkey entrypoint starts as root to chown/chmod /data
+              # (including appendonlydir), then drops privileges via setpriv/su-exec.
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
             seccompProfile:
               type: RuntimeDefault
           ports:

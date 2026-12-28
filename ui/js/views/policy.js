@@ -719,6 +719,12 @@ export function openTokenPolicyReview() {
   const secRotPolicy = document.getElementById("polSecRotPolicy").value;
   const secRotEmail = document.getElementById("polSecRotAdminEmail").value.trim();
   const secRotWebhook = document.getElementById("polSecRotWebhookUrl").value.trim();
+  const secRotWebhookSecret = (document.getElementById("polSecRotWebhookSecret")?.value || "").trim();
+  const secRotClearSecret = Boolean(document.getElementById("polSecRotClearSecret")?.checked);
+  const prevSecretLabel = prevRot.default_webhook_has_secret ? "Configured" : "Not configured";
+  const nextSecretLabel = secRotClearSecret
+    ? "Cleared"
+    : (secRotWebhookSecret ? "Updated (redacted)" : prevSecretLabel);
 
   const allFields = [
     ["Access token TTL", formatDurationSecs(prev.access_token_ttl_secs ?? 900), formatDurationSecs(accessTtl.value)],
@@ -751,6 +757,7 @@ export function openTokenPolicyReview() {
     ["Client secret rotation grace", formatDurationSecs(prevRot.grace_period_secs ?? 86400), formatDurationSecs(secRotGrace.value)],
     ["Fallback rotation email", prevRot.default_admin_email || "—", secRotEmail || "—"],
     ["Fallback rotation webhook", prevRot.default_webhook_url || "—", secRotWebhook || "—"],
+    ["Fallback webhook signing secret", prevSecretLabel, nextSecretLabel],
     ["Custom tenant attributes", JSON.stringify(prev.attributes || {}), rawAttrs ? JSON.stringify(JSON.parse(rawAttrs)) : "{}"],
   ];
 

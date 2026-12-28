@@ -443,14 +443,13 @@ impl MfaService {
         Ok(())
     }
 
-    /// Returns whether the active session's local user has a verified TOTP enrollment.
-    pub async fn is_totp_enrolled(
+    /// Validates and refreshes the session for the tenant, returning `AccessDenied` if inactive.
+    pub async fn require_active_session(
         &self,
         tenant: &Tenant,
         session_id: SessionId,
-    ) -> Result<bool, DomainError> {
-        let session = self
-            .sessions
+    ) -> Result<Session, DomainError> {
+        self.sessions
             .touch_if_active(
                 tenant.id,
                 session_id,
@@ -461,7 +460,16 @@ impl MfaService {
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "active session required".into(),
-            })?;
+            })
+    }
+
+    /// Returns whether the active session's local user has a verified TOTP enrollment.
+    pub async fn is_totp_enrolled(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<bool, DomainError> {
+        let session = self.require_active_session(tenant, session_id).await?;
 
         let Some(local_user_id) = session.user_id else {
             return Ok(false);

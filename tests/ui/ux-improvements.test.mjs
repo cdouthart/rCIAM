@@ -92,6 +92,8 @@ function loadContext({ hash = "" } = {}) {
     addEventListener() {},
     removeEventListener() {},
   };
+  const historyPushes = [];
+  const historyReplaces = [];
   const windowObj = {
     location: {
       origin: "https://console.example.test",
@@ -102,7 +104,12 @@ function loadContext({ hash = "" } = {}) {
       reload() {},
     },
     history: {
+      pushState(_s, _t, url) {
+        historyPushes.push(url);
+        windowObj.location.hash = url.startsWith("#") ? url : "";
+      },
       replaceState(_s, _t, url) {
+        historyReplaces.push(url);
         windowObj.location.hash = url.startsWith("#") ? url : "";
       },
     },
@@ -152,7 +159,7 @@ function loadContext({ hash = "" } = {}) {
     const raw = fs.readFileSync(path.join(uiDir, rel), "utf8");
     vm.runInContext(stripEsModuleSyntax(raw), ctx, { filename: `ui/${rel}` });
   }
-  return { ctx, state: vm.runInContext("state", ctx), getEl, navItems, windowObj };
+  return { ctx, state: vm.runInContext("state", ctx), getEl, navItems, windowObj, historyPushes, historyReplaces };
 }
 
 describe("UX Improvement Plan regressions & contracts", () => {
@@ -241,5 +248,170 @@ describe("UX Improvement Plan regressions & contracts", () => {
     for (const id of ["tenantsTable", "clientsTable", "groupsTable", "keysTable", "resourcesTable"]) {
       assert.match(getEl(id).innerHTML, /class="empty-state"/, `expected empty-state in ${id}`);
     }
+  });
+
+  it("updates state.hooks.<stage>_rest and stage dots on #restHookUrl input without throwing", () => {
+    const { ctx, state, getEl } = loadContext();
+    state.activeHookStage = "pre_auth";
+    state.hooks.pre_auth = "";
+    state.hooks.pre_auth_rest = null;
+
+    const restInput = getEl("restHookUrl");
+    restInput.value = "https://hooks.example.test/pre-auth";
+    restInput.closest = (sel) => (sel === "#view-hooks" ? {} : null);
+
+    ctx.markDirtyBarForElement(restInput);
+    assert.equal(state.hooks.pre_auth_rest.url, "https://hooks.example.test/pre-auth");
+    assert.equal(getEl("dot-pre_auth").classList.contains("status-dot-active"), true);
+    assert.equal(getEl("hooksDirtyBar").classList.contains("open"), true);
+
+    restInput.value = "   ";
+    ctx.markDirtyBarForElement(restInput);
+    assert.equal(state.hooks.pre_auth_rest, null);
+    assert.equal(getEl("dot-pre_auth").classList.contains("status-dot-active"), false);
+  });
+
+  it("removes .hidden when showing client secret rotation confirmation box", () => {
+    const { ctx, getEl } = loadContext();
+    const box = getEl("csrRotateConfirmBox");
+    const btn = getEl("csrStartRotateBtn");
+
+    ctx.hideRotateClientSecretConfirm();
+    assert.equal(box.classList.contains("hidden"), true);
+    assert.equal(box.style.display, "none");
+
+    ctx.showRotateClientSecretConfirm();
+    assert.equal(box.classList.contains("hidden"), false);
+    assert.equal(box.style.display, "block");
+    assert.equal(btn.style.display, "none");
+  });
+
+  it("restores saved hooks and clears dirty bar when discarding hooks section", () => {
+    const { ctx, state, getEl } = loadContext();
+    state.settings = {
+      hooks: {
+        pre_auth: "console.log('saved');",
+        pre_auth_rest: { url: "https://saved.example.test/hook", api_name: null, timeout_ms: 2000, fail_open: false },
+      },
+    };
+    state.activeHookStage = "pre_auth";
+    state.hooks.pre_auth = "console.log('dirty');";
+    state.hooks.pre_auth_rest = { url: "https://dirty.example.test/hook", api_name: null, timeout_ms: 1000, fail_open: true };
+    getEl("hookEditor").value = "console.log('dirty');";
+    getEl("restHookUrl").value = "https://dirty.example.test/hook";
+    getEl("hooksDirtyBar").classList.add("open");
+
+    const discardBtn = createFakeElement("button");
+    discardBtn.dataset.action = "discard-policy-section";
+    discardBtn.dataset.section = "hooks";
+    ctx.handleDelegatedClick({ target: { closest: (sel) => (sel === "[data-action]" ? discardBtn : null) } });
+
+    assert.equal(state.hooks.pre_auth, "console.log('saved');");
+    assert.equal(state.hooks.pre_auth_rest.url, "https://saved.example.test/hook");
+    assert.equal(getEl("hookEditor").value, "console.log('saved');");
+    assert.equal(getEl("restHookUrl").value, "https://saved.example.test/hook");
+    assert.equal(getEl("dot-pre_auth").classList.contains("status-dot-active"), true);
+    assert.equal(getEl("hooksDirtyBar").classList.contains("open"), false);
+  });
+
+  it("guards clientSecretRotationModal close buttons and closeModal() until secret copied is checked", () => {
+    const { ctx, getEl } = loadContext();
+    const modal = getEl("clientSecretRotationModal");
+    const box = getEl("csrRotatedSecretBox");
+    const check = getEl("csrSecretCopiedCheck");
+    const closeBtn = getEl("csrCloseBtn");
+    const headerCloseBtn = getEl("csrHeaderCloseBtn");
+
+    modal.classList.add("open");
+    box.classList.remove("hidden");
+    box.style.display = "block";
+    check.checked = false;
+
+    ctx.toggleCsrCloseGuard();
+    assert.equal(closeBtn.disabled, true);
+    assert.equal(headerCloseBtn.disabled, true);
+    assert.equal(ctx.closeModal("clientSecretRotationModal"), false);
+    assert.equal(modal.classList.contains("open"), true);
+
+    check.checked = true;
+    ctx.toggleCsrCloseGuard();
+    assert.equal(closeBtn.disabled, false);
+    assert.equal(headerCloseBtn.disabled, false);
+    assert.equal(ctx.closeModal("clientSecretRotationModal"), true);
+    assert.equal(modal.classList.contains("open"), false);
+  });
+
+  it("uses pushState, syncs policy tab hashes, and guards global-only views in tenant mode", () => {
+    const { ctx, state, windowObj, historyPushes, historyReplaces } = loadContext();
+
+    ctx.switchView("clients");
+    ctx.switchView("users");
+    assert.deepEqual(historyPushes, ["#/clients", "#/users"]);
+
+    const tabBtn = createFakeElement("button");
+    tabBtn.dataset.action = "select-policy-tab";
+    tabBtn.dataset.policyTab = "rotation";
+    ctx.handleDelegatedClick({ target: { closest: (sel) => (sel === "[data-action]" ? tabBtn : null) } });
+    assert.equal(windowObj.location.hash, "#/policies/rotation");
+
+    state.consoleMode = "tenant";
+    windowObj.location.hash = "#/tenants";
+    ctx.applyHashRoute();
+    assert.equal(state.activeView, "dashboard");
+    assert.equal(windowObj.location.hash, "#/dashboard");
+    assert.equal(historyReplaces.at(-1), "#/dashboard");
+
+    windowObj.location.hash = "#/server-settings";
+    ctx.applyHashRoute();
+    assert.equal(state.activeView, "dashboard");
+    assert.equal(windowObj.location.hash, "#/dashboard");
+  });
+
+  it("includes redacted webhook signing secret changes in openTokenPolicyReview()", () => {
+    const { ctx, state, getEl } = loadContext();
+    const secretValue = "super-secret-hmac-value-12345";
+    state.settings = {
+      access_token_ttl_secs: 900,
+      id_token_ttl_secs: 900,
+      refresh_token_ttl_secs: 2592000,
+      signing_key_grace_secs: 86400,
+      session_max_ttl_secs: 43200,
+      dpop: { enabled: true, proof_max_age_secs: 60 },
+      par: { enabled: true, request_uri_ttl_secs: 90 },
+      token_exchange: { enabled: true, require_scope_downscoping: true, max_delegation_depth: 3, max_ttl_secs: 300 },
+      client_secret_rotation: { policy: "manual", grace_period_secs: 86400, default_webhook_has_secret: false },
+    };
+    getEl("polAccessTtl").value = "15m";
+    getEl("polIdTtl").value = "15m";
+    getEl("polRefreshTtl").value = "30d";
+    getEl("polKeyGrace").value = "1d";
+    getEl("polSessionMaxTtl").value = "12h";
+    getEl("polSecRotPolicy").value = "manual";
+    getEl("polSecRotGrace").value = "1d";
+    getEl("polTeMaxTtl").value = "5m";
+    getEl("polDpopMaxAge").value = "1m";
+    getEl("polParTtl").value = "1m 30s";
+    getEl("polDpopEnabled").checked = true;
+    getEl("polParEnabled").checked = true;
+    getEl("polTeEnabled").checked = true;
+    getEl("polTeDownscope").checked = true;
+    getEl("polGroupsAccess").checked = true;
+    getEl("polGroupsId").checked = true;
+    getEl("polSecRotWebhookUrl").value = "https://hooks.example.test/rotate";
+    getEl("polSecRotWebhookSecret").value = secretValue;
+    getEl("polSecRotClearSecret").checked = false;
+
+    ctx.openTokenPolicyReview();
+    let html = getEl("tokenPolicyReviewSummary").innerHTML;
+    assert.ok(html.includes("Fallback webhook signing secret"));
+    assert.ok(html.includes("Updated (redacted)"));
+    assert.equal(html.includes(secretValue), false);
+
+    state.settings.client_secret_rotation.default_webhook_has_secret = true;
+    getEl("polSecRotWebhookSecret").value = "";
+    getEl("polSecRotClearSecret").checked = true;
+    ctx.openTokenPolicyReview();
+    html = getEl("tokenPolicyReviewSummary").innerHTML;
+    assert.ok(html.includes("Cleared"));
   });
 });

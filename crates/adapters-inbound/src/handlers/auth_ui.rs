@@ -1016,10 +1016,12 @@ pub async fn logout(
 /// Self-service password change screen (`GET /account/password`).
 pub async fn password_page(
     TenantContext(tenant): TenantContext,
+    State(mfa): State<MfaService>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
 ) -> Result<Html<String>, AppError> {
-    let _ = extract_session_id(&jar)?;
+    let sid = extract_session_id(&jar)?;
+    mfa.require_active_session(&tenant, sid).await?;
     let html = templates.render_with_branding(
         tenant.slug.as_str(),
         &tenant.settings.branding,

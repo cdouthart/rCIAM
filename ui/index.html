@@ -2095,7 +2095,7 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <h3>Client Secret Rotation</h3>
-        <button type="button" class="btn-icon" aria-label="Close client secret rotation" data-action="close-modal" data-modal="clientSecretRotationModal">✕</button>
+        <button type="button" id="csrHeaderCloseBtn" class="btn-icon" aria-label="Close client secret rotation" data-action="close-modal" data-modal="clientSecretRotationModal">✕</button>
       </div>
       <p class="subtitle" style="margin-bottom:0.75rem;">Client: <strong id="csrClientId"></strong></p>
 
@@ -2146,7 +2146,7 @@
       <p id="csrRotateDescription" style="margin:0 0 0.75rem;font-size:0.84rem;color:var(--muted);">Generate a new client secret immediately and notify any configured admin email and webhook.</p>
       <button type="button" class="btn btn-secondary" id="csrStartRotateBtn" data-action="show-rotate-client-secret-confirm">Rotate Secret Now</button>
 
-      <div id="csrRotateConfirmBox" style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--amber);border-radius:8px;background:rgba(245, 158, 11, 0.08);">
+      <div id="csrRotateConfirmBox" class="hidden" style="margin-top:0.75rem;padding:0.75rem;border:1px solid var(--amber);border-radius:8px;background:rgba(245, 158, 11, 0.08);">
         <div style="font-weight:600;font-size:0.88rem;color:#fbbf24;margin-bottom:0.25rem;">Confirm Immediate Rotation</div>
         <p style="margin:0 0 0.65rem;font-size:0.82rem;color:var(--text);">
           A new client secret will be generated immediately and shown once. The previous secret remains valid during the tenant grace period (or is invalidated immediately if grace period is 0).

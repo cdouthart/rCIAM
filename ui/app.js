@@ -37,11 +37,19 @@ import {
   closeModal,
   confirmDestructiveAction,
   openModal,
+  registerModalCloseGuard,
   registerModalCloseHook,
   runConfirmedAction,
   toggleMobileNavigation,
 } from "/js/modal.js";
-import { parseHashRoute, registerRefreshAll, refreshAll as invokeRefreshAll, switchView } from "/js/nav.js";
+import {
+  isViewAllowedInMode,
+  parseHashRoute,
+  registerRefreshAll,
+  refreshAll as invokeRefreshAll,
+  switchView,
+  updateHashForView,
+} from "/js/nav.js";
 import {
   detectConsoleContext,
   resetTenantContextState,
@@ -860,8 +868,13 @@ function deleteClientSecretWebhook() {
 }
 
 function showRotateClientSecretConfirm() {
-  document.getElementById("csrRotateConfirmBox").style.display = "block";
-  document.getElementById("csrStartRotateBtn").style.display = "none";
+  const box = document.getElementById("csrRotateConfirmBox");
+  const btn = document.getElementById("csrStartRotateBtn");
+  if (box) {
+    box.classList?.remove("hidden");
+    box.style.display = "block";
+  }
+  if (btn) btn.style.display = "none";
 }
 
 function hideRotateClientSecretConfirm() {
@@ -874,6 +887,13 @@ function hideRotateClientSecretConfirm() {
   if (btn) btn.style.display = "inline-block";
 }
 
+function isRotatedSecretCloseBlocked() {
+  const boxEl = document.getElementById("csrRotatedSecretBox");
+  const checkEl = document.getElementById("csrSecretCopiedCheck");
+  const secretVisible = Boolean(boxEl && !boxEl.classList?.contains("hidden") && boxEl.style.display !== "none");
+  return secretVisible && !checkEl?.checked;
+}
+
 function clearRotatedClientSecret() {
   state.lastRotatedClientSecret = null;
   const valEl = document.getElementById("csrNewSecretValue");
@@ -881,6 +901,7 @@ function clearRotatedClientSecret() {
   const boxEl = document.getElementById("csrRotatedSecretBox");
   const checkEl = document.getElementById("csrSecretCopiedCheck");
   const closeBtn = document.getElementById("csrCloseBtn");
+  const headerCloseBtn = document.getElementById("csrHeaderCloseBtn");
   if (valEl) valEl.value = "";
   if (metaEl) metaEl.textContent = "";
   if (boxEl) {
@@ -889,19 +910,15 @@ function clearRotatedClientSecret() {
   }
   if (checkEl) checkEl.checked = false;
   if (closeBtn) closeBtn.disabled = false;
+  if (headerCloseBtn) headerCloseBtn.disabled = false;
 }
 
 function toggleCsrCloseGuard() {
-  const boxEl = document.getElementById("csrRotatedSecretBox");
-  const checkEl = document.getElementById("csrSecretCopiedCheck");
+  const blocked = isRotatedSecretCloseBlocked();
   const closeBtn = document.getElementById("csrCloseBtn");
-  if (!closeBtn) return;
-  const secretVisible = boxEl && !boxEl.classList?.contains("hidden") && boxEl.style.display !== "none";
-  if (secretVisible) {
-    closeBtn.disabled = !checkEl?.checked;
-  } else {
-    closeBtn.disabled = false;
-  }
+  const headerCloseBtn = document.getElementById("csrHeaderCloseBtn");
+  if (closeBtn) closeBtn.disabled = blocked;
+  if (headerCloseBtn) headerCloseBtn.disabled = blocked;
 }
 
 async function confirmRotateClientSecret() {
@@ -1343,6 +1360,7 @@ function insertHookTemplate() {
   const applyTemplate = () => {
     editor.value = tpl;
     state.hooks[state.activeHookStage] = tpl;
+    updateHookStageDots();
     setDirtyBarState("hooksDirtyBar", true);
     toast(`Inserted ${state.activeHookStage} starter template.`);
   };
@@ -3577,6 +3595,19 @@ async function retryRefreshAll() {
   }
 }
 
+function resetHooksFromSettings() {
+  const hooks = state.settings?.hooks || {};
+  const cloneRest = (cfg) => (cfg ? structuredClone(cfg) : null);
+  state.hooks = {
+    pre_auth: hooks.pre_auth || "",
+    post_auth: hooks.post_auth || "",
+    pre_token_issue: hooks.pre_token_issue || "",
+    pre_auth_rest: cloneRest(hooks.pre_auth_rest),
+    post_auth_rest: cloneRest(hooks.post_auth_rest),
+    pre_token_issue_rest: cloneRest(hooks.pre_token_issue_rest),
+  };
+}
+
 async function refreshAll() {
   if (state.refreshAbortController) {
     state.refreshAbortController.abort();
@@ -3675,14 +3706,7 @@ async function refreshAll() {
     ? (Array.isArray(scopesResp) ? scopesResp : [])
     : (Array.isArray(scopesResp?.global) ? scopesResp.global : []);
   if (state.settings) {
-    state.hooks = {
-      pre_auth: state.settings.hooks?.pre_auth || "",
-      post_auth: state.settings.hooks?.post_auth || "",
-      pre_token_issue: state.settings.hooks?.pre_token_issue || "",
-      pre_auth_rest: state.settings.hooks?.pre_auth_rest || null,
-      post_auth_rest: state.settings.hooks?.post_auth_rest || null,
-      pre_token_issue_rest: state.settings.hooks?.pre_token_issue_rest || null,
-    };
+    resetHooksFromSettings();
   }
 
   renderDashboard();
@@ -3701,6 +3725,7 @@ async function refreshAll() {
   renderContracts();
   renderExternalApis();
   selectHookStage(state.activeHookStage, false);
+  updateHookStageDots();
 
   if (reauthErr) {
     showError(reauthErr);
@@ -3720,6 +3745,14 @@ registerRefreshAll(refreshAll);
 
 registerModalCloseHook("clientModal", () => {
   clearGeneratedClientKey();
+});
+registerModalCloseGuard("clientSecretRotationModal", () => {
+  if (isRotatedSecretCloseBlocked()) {
+    toast("Confirm that you have copied the new client secret before closing.", true);
+    document.getElementById("csrSecretCopiedCheck")?.focus?.();
+    return false;
+  }
+  return true;
 });
 registerModalCloseHook("clientSecretRotationModal", () => {
   clearRotatedClientSecret();
@@ -3769,9 +3802,12 @@ function handleDelegatedClick(event) {
     case "switch-view":
       switchView(target.dataset.view);
       break;
-    case "select-policy-tab":
-      selectPolicyTab(target.dataset.policyTab);
+    case "select-policy-tab": {
+      const tab = target.dataset.policyTab;
+      selectPolicyTab(tab);
+      updateHashForView("policies", { param: tab });
       break;
+    }
     case "select-client-modal-tab":
       selectClientModalTab(target.dataset.clientTab);
       break;
@@ -3804,7 +3840,14 @@ function handleDelegatedClick(event) {
       clearUserSelection();
       break;
     case "discard-policy-section":
-      renderPolicy();
+      if (target.dataset.section === "hooks") {
+        resetHooksFromSettings();
+        selectHookStage(state.activeHookStage, false);
+        updateHookStageDots();
+        setDirtyBarState("hooksDirtyBar", false);
+      } else {
+        renderPolicy();
+      }
       toast("Discarded unsaved changes.");
       break;
     case "close-modal":
@@ -4461,7 +4504,10 @@ function setupDelegatedEventHandlers() {
   document.addEventListener("submit", handleDelegatedSubmit);
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("hashchange", () => {
-      applyHashRoute();
+      applyHashRoute({ fallbackToDashboard: true });
+    });
+    window.addEventListener("popstate", () => {
+      applyHashRoute({ fallbackToDashboard: true });
     });
   }
 }
@@ -4472,9 +4518,9 @@ function updateHookStageDots() {
     const dot = document.getElementById(`dot-${stage}`);
     if (!dot) continue;
     const rawHook = state.hooks?.[stage];
-    const script = typeof rawHook === "string" ? rawHook : (rawHook?.script || "");
+    const script = typeof rawHook === "string" ? rawHook : "";
     const hasScript = Boolean(script.trim());
-    const rawRest = state.restHooks?.[stage]?.url ?? rawHook?.rest_webhook?.url ?? "";
+    const rawRest = state.hooks?.[`${stage}_rest`]?.url ?? "";
     const hasRest = Boolean(String(rawRest).trim());
     dot.classList?.toggle("status-dot-active", hasScript || hasRest);
   }
@@ -4491,16 +4537,30 @@ function markDirtyBarForElement(el) {
     setDirtyBarState("hooksDirtyBar", true);
     if (el.id === "hookEditor") state.hooks[state.activeHookStage] = el.value;
     if (el.id === "restHookUrl") {
-      if (!state.restHooks[state.activeHookStage]) state.restHooks[state.activeHookStage] = {};
-      state.restHooks[state.activeHookStage].url = el.value.trim();
+      const restKey = `${state.activeHookStage}_rest`;
+      const trimmed = el.value.trim();
+      if (trimmed) {
+        state.hooks[restKey] = { ...(state.hooks[restKey] || {}), url: trimmed };
+      } else if (state.hooks[restKey]) {
+        state.hooks[restKey] = null;
+      }
     }
     updateHookStageDots();
   }
 }
 
-function applyHashRoute() {
+function applyHashRoute({ fallbackToDashboard = false } = {}) {
   const route = parseHashRoute();
-  if (!route) return;
+  if (!route) {
+    if (fallbackToDashboard) {
+      switchView("dashboard", { updateHash: false });
+    }
+    return;
+  }
+  if (!isViewAllowedInMode(route.view, state.consoleMode)) {
+    switchView("dashboard", { updateHash: true, replaceHash: true });
+    return;
+  }
   if (route.view === "user-detail" && route.param) {
     openUserDetail(route.param);
   } else if (route.view === "group-detail" && route.param) {

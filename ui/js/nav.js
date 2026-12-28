@@ -35,6 +35,12 @@ const VALID_VIEWS = new Set([
   "hooks",
 ]);
 
+const GLOBAL_ONLY_VIEWS = new Set(["tenants", "server-settings"]);
+
+export function isViewAllowedInMode(view, mode = state.consoleMode) {
+  return !(mode === "tenant" && GLOBAL_ONLY_VIEWS.has(view));
+}
+
 export function registerRefreshAll(fn) {
   refreshAllHandler = fn;
 }
@@ -87,8 +93,27 @@ function buildHashForView(name, param = null) {
   return `#/${name}`;
 }
 
+export function updateHashForView(name, { param = null, replace = false } = {}) {
+  if (typeof window === "undefined" || !window.location) return;
+  const nextHash = buildHashForView(name, param);
+  if (window.location.hash !== nextHash) {
+    if (!replace && typeof window.history?.pushState === "function") {
+      window.history.pushState(null, "", nextHash);
+    } else if (typeof window.history?.replaceState === "function") {
+      window.history.replaceState(null, "", nextHash);
+    } else {
+      window.location.hash = nextHash;
+    }
+  }
+}
+
 export function switchView(name, opts = {}) {
-  const { updateHash = true, param = null } = opts || {};
+  let { updateHash = true, replaceHash = false, param = null } = opts || {};
+  if (!isViewAllowedInMode(name, state.consoleMode)) {
+    name = "dashboard";
+    param = null;
+    replaceHash = true;
+  }
   state.activeView = name;
   document.querySelectorAll(".view").forEach((v) => {
     v.style.display = "none";
@@ -108,15 +133,8 @@ export function switchView(name, opts = {}) {
     else b.removeAttribute("aria-current");
   });
 
-  if (updateHash && typeof window !== "undefined" && window.location) {
-    const nextHash = buildHashForView(name, param);
-    if (window.location.hash !== nextHash) {
-      if (typeof window.history?.replaceState === "function") {
-        window.history.replaceState(null, "", nextHash);
-      } else {
-        window.location.hash = nextHash;
-      }
-    }
+  if (updateHash) {
+    updateHashForView(name, { param, replace: replaceHash });
   }
 
   closeMobileNavigation();

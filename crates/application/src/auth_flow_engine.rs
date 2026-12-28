@@ -295,6 +295,14 @@ impl AuthFlowEngine {
             )
             .await?;
 
+        let filtered_tags = crate::filter_to_defined_tags(
+            tenant.id,
+            self.users.as_ref(),
+            Some(self.federation.federation_repo()),
+            &input.required_tags,
+        )
+        .await?;
+
         let now = Utc::now();
         let mut flow_session = AuthFlowSession {
             id: Uuid::new_v4(),
@@ -307,7 +315,7 @@ impl AuthFlowEngine {
             completed_nodes: Vec::new(),
             amr: Vec::new(),
             acr: flow.acr_value.clone(),
-            required_tags: input.required_tags,
+            required_tags: filtered_tags,
             client_id: input.client_id,
             return_to: input.return_to,
             federation_idp_slug: None,

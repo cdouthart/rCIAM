@@ -178,17 +178,26 @@ impl FederationService {
         }
     }
 
+    pub(crate) fn federation_repo(&self) -> &dyn FederationRepository {
+        self.repo.as_ref()
+    }
+
     pub async fn list_enabled_idps_for_tags(
         &self,
         tenant_id: rciam_domain::values::ids::TenantId,
         required_tags: &std::collections::BTreeMap<String, String>,
     ) -> Result<Vec<IdentityProvider>, DomainError> {
+        let filtered = crate::filter_to_defined_tags(
+            tenant_id,
+            self.users.as_ref(),
+            Some(self.repo.as_ref()),
+            required_tags,
+        )
+        .await?;
         let idps = self.repo.list_idps(tenant_id).await?;
         Ok(idps
             .into_iter()
-            .filter(|i| {
-                i.enabled && rciam_domain::models::tags_match_required(&i.tags, required_tags)
-            })
+            .filter(|i| i.enabled && rciam_domain::models::tags_match_required(&i.tags, &filtered))
             .collect())
     }
 
@@ -226,10 +235,17 @@ impl FederationService {
         required_tags: &std::collections::BTreeMap<String, String>,
         flow_session_id: Option<Uuid>,
     ) -> Result<String, DomainError> {
+        let filtered = crate::filter_to_defined_tags(
+            tenant.id,
+            self.users.as_ref(),
+            Some(self.repo.as_ref()),
+            required_tags,
+        )
+        .await?;
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
             .await?;
-        if !rciam_domain::models::tags_match_required(&idp.tags, required_tags) {
+        if !rciam_domain::models::tags_match_required(&idp.tags, &filtered) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: format!(
@@ -415,10 +431,17 @@ impl FederationService {
         required_tags: &std::collections::BTreeMap<String, String>,
         flow_session_id: Option<Uuid>,
     ) -> Result<String, DomainError> {
+        let filtered = crate::filter_to_defined_tags(
+            tenant.id,
+            self.users.as_ref(),
+            Some(self.repo.as_ref()),
+            required_tags,
+        )
+        .await?;
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
             .await?;
-        if !rciam_domain::models::tags_match_required(&idp.tags, required_tags) {
+        if !rciam_domain::models::tags_match_required(&idp.tags, &filtered) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: format!(

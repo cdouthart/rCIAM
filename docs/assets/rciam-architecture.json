@@ -1,0 +1,758 @@
+{
+  "meta": {
+    "repository": {
+      "url": "https://github.com/cdouthart/rCIAM",
+      "revision": "282529d92bd4b133f8bd8d695e3d70647d8002bf"
+    },
+    "locale": "en",
+    "output": ".archify/architecture-iyD528/rciam-architecture.html",
+    "quality_profile": "showcase",
+    "title": "rCIAM System Architecture"
+  },
+  "components": [
+    {
+      "id": "ui",
+      "type": "frontend",
+      "icon": "globe",
+      "label": "Admin Console SPA",
+      "sublabel": "Browser UI served at /console",
+      "row": 1,
+      "col": 0,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 468,
+          "end_line": 488
+        },
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "detail": "Modular ES browser console in ui/ (index.html, app.js, styles.css), served by rciam-bff."
+    },
+    {
+      "id": "bff",
+      "type": "security",
+      "icon": "lock",
+      "label": "rciam-bff",
+      "sublabel": "OIDC BFF, CSRF & proxy",
+      "row": 0,
+      "col": 0,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 151,
+          "end_line": 180
+        },
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 468,
+          "end_line": 488
+        },
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 1391,
+          "end_line": 1413
+        }
+      ],
+      "detail": "Terminates browser OIDC auth, sets HttpOnly cookies, enforces CSRF middleware, stores sessions in Valkey (or bounded in-memory fallback), and proxies /bff/api/* and /t/* to rciam-server."
+    },
+    {
+      "id": "mcp",
+      "type": "backend",
+      "icon": "bot",
+      "label": "rciam-mcp",
+      "sublabel": "MCP server (stdio / HTTP :8090)",
+      "row": 2,
+      "col": 0,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 181,
+          "end_line": 196
+        },
+        {
+          "path": "apps/mcp/src/config.rs",
+          "line": 91,
+          "end_line": 120
+        },
+        {
+          "path": "apps/mcp/src/config.rs",
+          "line": 122,
+          "end_line": 144
+        }
+      ],
+      "detail": "Model Context Protocol server exposing read tools and optional --allow-writes mutating tools over the core REST API using rciam-client."
+    },
+    {
+      "id": "cli",
+      "type": "backend",
+      "icon": "terminal",
+      "tone": "amber",
+      "label": "rciam CLI",
+      "sublabel": "REST & OpenAPI CLI",
+      "row": 3,
+      "col": 0,
+      "sources": [
+        {
+          "path": "apps/cli/src/cli.rs",
+          "line": 2,
+          "end_line": 14
+        },
+        {
+          "path": "apps/cli/src/main.rs",
+          "line": 208,
+          "end_line": 220
+        },
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "detail": "Agent-friendly CLI binary over the core REST API with typed exit codes (0 ok, 1 API/transport, 2 usage, 3 auth 401/403, 4 not found)."
+    },
+    {
+      "id": "inbound",
+      "type": "backend",
+      "icon": "gateway",
+      "label": "adapters-inbound",
+      "sublabel": "Axum API & OpenAPI 3.1",
+      "row": 0,
+      "col": 1,
+      "sources": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "crates/adapters-inbound/src/router.rs",
+          "line": 2806,
+          "end_line": 2818
+        },
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "detail": "Source-of-truth HTTP layer: OAuth 2.0, OIDC, Admin API handlers, middleware, and utoipa OpenAPI 3.1 schema served at /openapi.json."
+    },
+    {
+      "id": "application",
+      "type": "backend",
+      "icon": "sync",
+      "label": "application",
+      "sublabel": "Use cases, grants & hooks",
+      "row": 0,
+      "col": 2,
+      "sources": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "crates/application/src/hooks.rs",
+          "line": 159,
+          "end_line": 181
+        },
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "detail": "Protocol orchestration, GrantRegistry handlers, auth flows, registration, hook execution (REST + QuickJS), and AsyncAuditPublisher."
+    },
+    {
+      "id": "server",
+      "type": "backend",
+      "icon": "server",
+      "label": "rciam-server",
+      "sublabel": "Composition root & workers",
+      "row": 2,
+      "col": 1,
+      "sources": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "apps/server/Cargo.toml",
+          "line": 8,
+          "end_line": 20
+        },
+        {
+          "path": "config/default.toml",
+          "line": 1,
+          "end_line": 30
+        }
+      ],
+      "detail": "Binary entrypoint (apps/server): figment layered config, DI wiring across all hexagonal crates, and background workers (audit consumer, jobs)."
+    },
+    {
+      "id": "domain",
+      "type": "security",
+      "icon": "key",
+      "label": "domain",
+      "sublabel": "Pure models, ports & errors",
+      "row": 1,
+      "col": 2,
+      "sources": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        },
+        {
+          "path": "Cargo.toml",
+          "line": 1,
+          "end_line": 30
+        }
+      ],
+      "detail": "Framework-independent Rust entities, typed IDs, domain errors, and async port traits. Zero HTTP or SQL dependencies."
+    },
+    {
+      "id": "outbound",
+      "type": "backend",
+      "icon": "bucket",
+      "label": "adapters-outbound",
+      "sublabel": "SQLx, SSRF HTTP, QuickJS",
+      "row": 2,
+      "col": 2,
+      "sources": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "crates/adapters-outbound/src/federation/mod.rs",
+          "line": 586,
+          "end_line": 586
+        },
+        {
+          "path": "crates/adapters-outbound/src/http_ssrf.rs",
+          "line": 239,
+          "end_line": 257
+        }
+      ],
+      "detail": "Concrete port implementations: PostgreSQL/SQLx repos, Valkey Streams audit & federation state, SMTP email, SsrfHttpClient, QuickJS engine, and RustCrypto keys."
+    },
+    {
+      "id": "client",
+      "type": "backend",
+      "icon": "tool",
+      "tone": "slate",
+      "label": "rciam-client",
+      "sublabel": "Shared HTTP client crate",
+      "row": 3,
+      "col": 1,
+      "sources": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        },
+        {
+          "path": "Cargo.toml",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "apps/mcp/src/server.rs",
+          "line": 789,
+          "end_line": 789
+        }
+      ],
+      "detail": "Shared HTTP API client and path/URL validators consumed by rciam-mcp and rciam CLI."
+    },
+    {
+      "id": "jwt",
+      "type": "security",
+      "icon": "lock",
+      "label": "rciam-jwt",
+      "sublabel": "JWS/JWK/JWE (classical + PQC)",
+      "row": 3,
+      "col": 2,
+      "sources": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        },
+        {
+          "path": "Cargo.toml",
+          "line": 1,
+          "end_line": 30
+        }
+      ],
+      "detail": "Pure-RustCrypto JWS/JWK/JWE signing and verification crate decoupled from server/domain so rciam-bff can verify tokens independently."
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "icon": "database",
+      "label": "PostgreSQL",
+      "sublabel": "Primary store & fed state",
+      "row": 1,
+      "col": 3,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        },
+        {
+          "path": "config/default.toml",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 76,
+          "end_line": 98
+        }
+      ],
+      "detail": "System of record for tenants, clients, keys, users, groups, sessions, tokens, MFA/passkeys, contracts, and default federation state backend."
+    },
+    {
+      "id": "valkey",
+      "type": "database",
+      "icon": "cache",
+      "label": "Valkey",
+      "sublabel": "Audit streams & sessions",
+      "row": 0,
+      "col": 3,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        },
+        {
+          "path": "config/default.toml",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 76,
+          "end_line": 98
+        }
+      ],
+      "detail": "Valkey Streams (rciam:audit:events), registration challenges, BFF session store, and optional versioned federation state backend."
+    },
+    {
+      "id": "smtp",
+      "type": "external",
+      "icon": "mail",
+      "label": "SMTP / Mailpit",
+      "sublabel": "Transactional email",
+      "row": 2,
+      "col": 3,
+      "sources": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        },
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 76,
+          "end_line": 98
+        }
+      ],
+      "detail": "Outbound email transport via lettre (SMTP) for MFA, verification, and password reset; Mailpit used in local compose."
+    },
+    {
+      "id": "ext_idp",
+      "type": "external",
+      "icon": "globe",
+      "label": "External IdPs & Hooks",
+      "sublabel": "OIDC/SAML, REST hooks, CIMD",
+      "row": 3,
+      "col": 3,
+      "sources": [
+        {
+          "path": "crates/adapters-outbound/src/federation/mod.rs",
+          "line": 586,
+          "end_line": 586
+        },
+        {
+          "path": "crates/adapters-outbound/src/scripting/mod.rs",
+          "line": 425,
+          "end_line": 425
+        },
+        {
+          "path": "crates/adapters-outbound/src/http_ssrf.rs",
+          "line": 239,
+          "end_line": 257
+        }
+      ],
+      "detail": "External targets fetched exclusively through SsrfHttpClient with private, loopback, and link-local IP pinning guards."
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Downstream consumers",
+      "wraps": [
+        "ui",
+        "bff",
+        "mcp",
+        "cli"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "rciam-server (hexagonal core)",
+      "wraps": [
+        "inbound",
+        "application",
+        "server",
+        "domain",
+        "outbound"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Data & audit infrastructure",
+      "wraps": [
+        "postgres",
+        "valkey"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "ui",
+      "to": "bff",
+      "label": "OIDC + session cookie",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 468,
+          "end_line": 488
+        }
+      ],
+      "id": "edge-898863a6a0c65eff68da"
+    },
+    {
+      "from": "bff",
+      "to": "inbound",
+      "label": "Proxy /bff/api & /t",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 151,
+          "end_line": 180
+        },
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 468,
+          "end_line": 488
+        }
+      ],
+      "id": "edge-1f989fa21fc9626fe6a8"
+    },
+    {
+      "from": "bff",
+      "to": "jwt",
+      "label": "Verify JWTs",
+      "variant": "security",
+      "citations": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "id": "edge-77d68689ce447394296d"
+    },
+    {
+      "from": "bff",
+      "to": "valkey",
+      "label": "Session store",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 151,
+          "end_line": 180
+        },
+        {
+          "path": "apps/bff/src/main.rs",
+          "line": 1391,
+          "end_line": 1413
+        }
+      ],
+      "id": "edge-78506a560aa6b1980078"
+    },
+    {
+      "from": "mcp",
+      "to": "client",
+      "label": "Uses client",
+      "citations": [
+        {
+          "path": "apps/mcp/src/server.rs",
+          "line": 789,
+          "end_line": 789
+        }
+      ],
+      "id": "edge-79daeca373ce57964926"
+    },
+    {
+      "from": "cli",
+      "to": "client",
+      "label": "Uses client",
+      "citations": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "id": "edge-fc687fb573c79278e16c"
+    },
+    {
+      "from": "client",
+      "to": "inbound",
+      "label": "REST + Bearer token",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "apps/cli/src/cli.rs",
+          "line": 2,
+          "end_line": 14
+        },
+        {
+          "path": "apps/mcp/src/server.rs",
+          "line": 789,
+          "end_line": 789
+        }
+      ],
+      "id": "edge-82827b5b3c5cc5ec5ab1"
+    },
+    {
+      "from": "server",
+      "to": "inbound",
+      "label": "Serves router",
+      "citations": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "apps/server/Cargo.toml",
+          "line": 8,
+          "end_line": 20
+        }
+      ],
+      "id": "edge-3ed0e0e86d11f444397b"
+    },
+    {
+      "from": "server",
+      "to": "outbound",
+      "label": "Wires adapters & workers",
+      "citations": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "apps/server/Cargo.toml",
+          "line": 8,
+          "end_line": 20
+        }
+      ],
+      "id": "edge-3332951ce1ec9211deaa"
+    },
+    {
+      "from": "inbound",
+      "to": "application",
+      "label": "Invoke use cases",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "crates/adapters-inbound/src/router.rs",
+          "line": 2806,
+          "end_line": 2818
+        }
+      ],
+      "id": "edge-afc1913ac19f84b7698d"
+    },
+    {
+      "from": "application",
+      "to": "domain",
+      "label": "Models & port traits",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "id": "edge-50bc850e121fc6dea2c3"
+    },
+    {
+      "from": "outbound",
+      "to": "domain",
+      "label": "Implements ports",
+      "citations": [
+        {
+          "path": "apps/server/src/main.rs",
+          "line": 1,
+          "end_line": 30
+        },
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "id": "edge-53dc5c24a0f991ce11ce"
+    },
+    {
+      "from": "outbound",
+      "to": "jwt",
+      "label": "Sign & verify JWS/JWE",
+      "variant": "security",
+      "citations": [
+        {
+          "path": "README.md",
+          "line": 211,
+          "end_line": 240
+        }
+      ],
+      "id": "edge-86d26d6415faa93a3c11"
+    },
+    {
+      "from": "outbound",
+      "to": "postgres",
+      "label": "SQLx queries",
+      "variant": "emphasis",
+      "citations": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        },
+        {
+          "path": "config/default.toml",
+          "line": 1,
+          "end_line": 30
+        }
+      ],
+      "id": "edge-fd1c886ba8ebe392375c"
+    },
+    {
+      "from": "outbound",
+      "to": "valkey",
+      "label": "Audit streams & state",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        },
+        {
+          "path": "config/default.toml",
+          "line": 1,
+          "end_line": 30
+        }
+      ],
+      "id": "edge-ad2d5f1234a955b3215b"
+    },
+    {
+      "from": "outbound",
+      "to": "smtp",
+      "label": "Send email",
+      "variant": "dashed",
+      "citations": [
+        {
+          "path": "docker-compose.cluster.yml",
+          "line": 31,
+          "end_line": 60
+        }
+      ],
+      "id": "edge-19c3d5055cfe7b221c24"
+    },
+    {
+      "from": "outbound",
+      "to": "ext_idp",
+      "label": "SSRF-guarded HTTPS",
+      "variant": "security",
+      "citations": [
+        {
+          "path": "crates/adapters-outbound/src/federation/mod.rs",
+          "line": 586,
+          "end_line": 586
+        },
+        {
+          "path": "crates/adapters-outbound/src/scripting/mod.rs",
+          "line": 425,
+          "end_line": 425
+        },
+        {
+          "path": "crates/adapters-outbound/src/http_ssrf.rs",
+          "line": 239,
+          "end_line": 257
+        }
+      ],
+      "id": "edge-11f41d62b250730fed35"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "API as Source of Truth",
+      "items": [
+        "adapters-inbound owns the HTTP contract and OpenAPI 3.1 schema served at /openapi.json.",
+        "Admin UI/BFF, rciam-mcp, and rciam CLI sit outside the server and consume the core HTTP API."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Hexagonal Isolation",
+      "items": [
+        "domain has zero HTTP or SQL dependencies; application orchestrates use cases against port traits.",
+        "Workspace forbids unsafe_code and denies unwrap/expect/panic via Cargo lints."
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Security Boundaries",
+      "items": [
+        "rciam-jwt isolates classical and post-quantum crypto so BFF verifies tokens without server deps.",
+        "All outbound federation, webhook, and QuickJS HTTP calls pass through SsrfHttpClient IP guards."
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "layout": {
+    "mode": "grid"
+  }
+}

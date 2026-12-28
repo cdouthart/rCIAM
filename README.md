@@ -30,7 +30,7 @@ rCIAM is an open-source, multi-tenant Customer Identity and Access Management pl
 - **Operations**
   - PostgreSQL persistence, background workers, cache invalidation, durable Valkey audit streams, structured audit logging, and Docker Compose for local development
 
-For a protocol reference and endpoint examples, see [OAuth and OIDC support](docs/oauth.md). The full admin workflow is documented in the [Admin Console user guide](docs/user-guide/README.md).
+For a protocol reference and endpoint examples, see [OAuth and OIDC support](docs/oauth.md). The full admin workflow is documented in the [Admin Console user guide](docs/user-guide/README.md). For Kubernetes deployment (local, tenant-isolated, and HA SaaS multi-tenant via Helm, Ingress, and OpenBao), see the [Kubernetes deployment guide](docs/kubernetes.md).
 
 ## Quick start
 
@@ -187,26 +187,11 @@ Official builds produce Linux binaries and multi-arch Linux container images:
 
 ## Architecture
 
-rCIAM uses Hexagonal Architecture with a Cargo workspace:
+rCIAM uses Hexagonal Architecture with a Cargo workspace. The core API (`adapters-inbound`, served by `rciam-server`) is the single source of truth; the Admin Console SPA/BFF, `rciam-mcp`, and `rciam` CLI are downstream HTTP consumers.
 
-```text
-HTTP clients and browsers
-        |
-        v
-adapters-inbound       Axum routes, handlers, DTOs, OpenAPI
-        |
-        v
-application            Authentication, grant, federation, and admin use cases
-        |
-        v
-domain                 Models, value types, errors, and port traits
-        ^
-        |
-adapters-outbound      PostgreSQL, crypto, federation, scripting, audit
-        |
-        v
-PostgreSQL + Valkey
-```
+![rCIAM System Architecture](docs/assets/rciam-architecture.svg)
+
+*Key boundaries:* `domain` has zero HTTP or SQL dependencies; `rciam-jwt` isolates classical and post-quantum crypto so `rciam-bff` verifies tokens without server dependencies; `rciam-client` shares HTTP validation across `rciam-mcp` and `rciam`; all outbound federation, webhook, and QuickJS HTTP calls pass through `SsrfHttpClient`. Editable diagram source: [docs/assets/rciam-architecture.json](docs/assets/rciam-architecture.json).
 
 Workspace members:
 

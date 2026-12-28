@@ -1159,8 +1159,30 @@ pub async fn device_page(
     TenantContext(tenant): TenantContext,
     State(device): State<DeviceAuthorizationService>,
     State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    OriginalUri(orig_uri): OriginalUri,
     Query(q): Query<DevicePageQuery>,
-) -> Result<Html<String>, AppError> {
+) -> Result<Response, AppError> {
+    let has_active_session = match jar
+        .get(SESSION_COOKIE_NAME)
+        .and_then(|c| Uuid::parse_str(c.value()).ok())
+    {
+        Some(sid_uuid) => {
+            let sid = SessionId::from_uuid(sid_uuid);
+            device.has_active_session(&tenant, sid).await?
+        }
+        None => false,
+    };
+    if !has_active_session {
+        return Ok(build_login_redirect(
+            tenant.slug.as_str(),
+            orig_uri.path(),
+            orig_uri.query(),
+            false,
+        )
+        .into_response());
+    }
+
     let user_code = q.user_code.unwrap_or_default();
     let scopes: Vec<String> = if user_code.trim().is_empty() {
         Vec::new()
@@ -1182,7 +1204,7 @@ pub async fn device_page(
             scopes => scopes,
         },
     )?;
-    Ok(Html(html))
+    Ok(Html(html).into_response())
 }
 
 #[derive(Debug, Deserialize)]

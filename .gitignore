@@ -46,3 +46,7 @@ Thumbs.db
 *.iml
 .direnv/
 
+# Generated Archify build & analysis artifacts (committed exports live in docs/assets/)
+.archify/
+
+config/oauth-test.yaml

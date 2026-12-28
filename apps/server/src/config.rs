@@ -71,6 +71,8 @@ where
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
+    #[serde(default = "default_true")]
+    pub run_migrations: bool,
 }
 
 impl std::fmt::Debug for DatabaseConfig {
@@ -873,6 +875,7 @@ max_connections = 10
             database: DatabaseConfig {
                 url: "postgres://user:supersecret_db_pw@db:5432/rciam".into(),
                 max_connections: 10,
+                run_migrations: true,
             },
             bootstrap: None,
             audit: AuditConfig {

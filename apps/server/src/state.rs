@@ -322,6 +322,7 @@ impl AppState {
         )
         .with_clients(client_repo.clone())
         .with_tenants(tenant_repo.clone())
+        .with_federation(fed_repo.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 

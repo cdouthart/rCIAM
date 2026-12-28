@@ -13,7 +13,9 @@ use crate::ConsoleMode;
 pub const DEFAULT_BFF_SESSION_TTL_SECS: u64 = 28_800; // 8 hours
 pub const DEFAULT_BFF_MAX_SESSIONS: usize = 10_000;
 const VALKEY_KEY_PREFIX: &str = "rciam:bff:sess:";
+const VALKEY_PKCE_PREFIX: &str = "rciam:bff:pkce:";
 const VALKEY_OP_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_MAX_PKCE_TRANSACTIONS: usize = 10_000;
 
 #[must_use]
 pub fn now_epoch_secs() -> u64 {
@@ -90,6 +92,97 @@ pub trait BffSessionStore: Send + Sync {
         refresh_token: Option<String>,
         scopes: Option<Vec<String>>,
     );
+    async fn health_check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Serializable OAuth/PKCE authorization transaction stored between `/bff/login` and `/bff/callback`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredPkceTx {
+    pub state: String,
+    pub verifier: String,
+    pub tenant: String,
+    pub mode: ConsoleMode,
+    pub return_to: String,
+    pub expires_at_epoch_secs: u64,
+}
+
+impl fmt::Debug for StoredPkceTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredPkceTx")
+            .field("state", &"[REDACTED]")
+            .field("verifier", &"[REDACTED]")
+            .field("tenant", &self.tenant)
+            .field("mode", &self.mode)
+            .field("return_to", &self.return_to)
+            .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .finish()
+    }
+}
+
+impl StoredPkceTx {
+    #[must_use]
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at_epoch_secs <= now
+    }
+}
+
+#[async_trait]
+pub trait BffPkceStore: Send + Sync {
+    async fn insert(&self, tx_id: Uuid, tx: StoredPkceTx);
+    async fn take(&self, tx_id: Uuid) -> Option<StoredPkceTx>;
+    #[cfg(test)]
+    async fn contains(&self, tx_id: Uuid) -> bool;
+}
+
+/// Bounded-capacity, TTL-enforcing in-memory PKCE transaction store.
+pub struct InMemoryBffPkceStore {
+    txs: RwLock<HashMap<Uuid, StoredPkceTx>>,
+    max_entries: usize,
+}
+
+impl InMemoryBffPkceStore {
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            txs: RwLock::new(HashMap::new()),
+            max_entries,
+        }
+    }
+}
+
+impl Default for InMemoryBffPkceStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_PKCE_TRANSACTIONS)
+    }
+}
+
+#[async_trait]
+impl BffPkceStore for InMemoryBffPkceStore {
+    async fn insert(&self, tx_id: Uuid, tx: StoredPkceTx) {
+        let now = now_epoch_secs();
+        let mut guard = self.txs.write().await;
+        guard.retain(|_, entry| !entry.is_expired(now));
+        if guard.len() >= self.max_entries
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at_epoch_secs)
+                .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(tx_id, tx);
+    }
+
+    async fn take(&self, tx_id: Uuid) -> Option<StoredPkceTx> {
+        self.txs.write().await.remove(&tx_id)
+    }
+
+    #[cfg(test)]
+    async fn contains(&self, tx_id: Uuid) -> bool {
+        self.txs.read().await.contains_key(&tx_id)
+    }
 }
 
 /// Bounded-capacity, TTL-enforcing in-memory session store.
@@ -360,6 +453,88 @@ impl BffSessionStore for ValkeyBffSessionStore {
             tracing::warn!(error = %e, sid = %sid, "failed to update BFF session in Valkey");
         }
     }
+
+    async fn health_check(&self) -> Result<(), String> {
+        let cmd = redis::cmd("PING");
+        let _: String = self.execute(&cmd).await?;
+        Ok(())
+    }
+}
+
+/// Valkey/Redis-backed single-use PKCE transaction store for stateless multi-replica BFF pods.
+#[derive(Clone)]
+pub struct ValkeyBffPkceStore {
+    conn: ValkeyConnection,
+}
+
+impl ValkeyBffPkceStore {
+    #[must_use]
+    pub fn from_session_store(sessions: &ValkeyBffSessionStore) -> Self {
+        Self {
+            conn: sessions.conn.clone(),
+        }
+    }
+
+    fn key(tx_id: Uuid) -> String {
+        format!("{VALKEY_PKCE_PREFIX}{tx_id}")
+    }
+
+    async fn execute<T: redis::FromRedisValue>(&self, cmd: &redis::Cmd) -> Result<T, String> {
+        let request = async {
+            match self.conn.clone() {
+                ValkeyConnection::Standalone(mut conn) => cmd.query_async(&mut conn).await,
+                ValkeyConnection::Cluster(mut conn) => cmd.query_async(&mut conn).await,
+            }
+        };
+        tokio::time::timeout(VALKEY_OP_TIMEOUT, request)
+            .await
+            .map_err(|_| "BFF Valkey PKCE command timed out".to_owned())?
+            .map_err(|e| format!("BFF Valkey PKCE command failed: {e}"))
+    }
+}
+
+#[async_trait]
+impl BffPkceStore for ValkeyBffPkceStore {
+    async fn insert(&self, tx_id: Uuid, tx: StoredPkceTx) {
+        let now = now_epoch_secs();
+        let ttl = tx.expires_at_epoch_secs.saturating_sub(now);
+        if ttl == 0 {
+            return;
+        }
+        let payload = match serde_json::to_string(&tx) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, tx_id = %tx_id, "failed to serialize BFF PKCE transaction");
+                return;
+            }
+        };
+        let mut cmd = redis::cmd("SET");
+        cmd.arg(Self::key(tx_id)).arg(payload).arg("EX").arg(ttl);
+        if let Err(e) = self.execute::<()>(&cmd).await {
+            tracing::warn!(error = %e, tx_id = %tx_id, "failed to store BFF PKCE transaction in Valkey");
+        }
+    }
+
+    async fn take(&self, tx_id: Uuid) -> Option<StoredPkceTx> {
+        let mut cmd = redis::cmd("GETDEL");
+        cmd.arg(Self::key(tx_id));
+        let raw: Option<String> = match self.execute(&cmd).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, tx_id = %tx_id, "failed to consume BFF PKCE transaction from Valkey");
+                return None;
+            }
+        };
+        let payload = raw?;
+        serde_json::from_str(&payload).ok()
+    }
+
+    #[cfg(test)]
+    async fn contains(&self, tx_id: Uuid) -> bool {
+        let mut cmd = redis::cmd("EXISTS");
+        cmd.arg(Self::key(tx_id));
+        self.execute::<i64>(&cmd).await.is_ok_and(|n| n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -486,5 +661,36 @@ mod tests {
             ValkeyBffSessionStore::key(sid),
             "rciam:bff:sess:00000000-0000-0000-0000-000000000000"
         );
+        assert_eq!(
+            ValkeyBffPkceStore::key(sid),
+            "rciam:bff:pkce:00000000-0000-0000-0000-000000000000"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_pkce_store_is_single_use_and_bounded() {
+        let store = InMemoryBffPkceStore::new(2);
+        let now = now_epoch_secs();
+        let make_tx = |exp| StoredPkceTx {
+            state: "st".into(),
+            verifier: "ver".into(),
+            tenant: "acme".into(),
+            mode: ConsoleMode::Tenant,
+            return_to: "/t/acme/console".into(),
+            expires_at_epoch_secs: exp,
+        };
+
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+        store.insert(id1, make_tx(now + 60)).await;
+        store.insert(id2, make_tx(now + 300)).await;
+        store.insert(id3, make_tx(now + 120)).await;
+        assert!(!store.contains(id1).await);
+        assert!(store.contains(id2).await);
+        assert!(store.contains(id3).await);
+
+        assert!(store.take(id2).await.is_some());
+        assert!(store.take(id2).await.is_none());
     }
 }

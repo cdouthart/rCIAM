@@ -1,0 +1,149 @@
+# Profile: Local Kubernetes (Docker Desktop, Podman, minikube, kind, k3s)
+# Zero external operators required. Includes lightweight Postgres, Valkey, Mailpit,
+# dev Secrets, and inline admin bootstrap manifest.
+#
+# Usage:
+#   helm upgrade --install rciam deploy/helm/rciam \
+#     -f deploy/helm/rciam/values-local.yaml \
+#     --namespace rciam --create-namespace
+
+secrets:
+  createDevSecrets: true
+  dev:
+    databaseUrl: "postgres://postgres:postgres@rciam-postgres:5432/rciam"
+    auditValkeyUrl: "redis://rciam-valkey:6379"
+    auditHmacSecret: "dev-audit-hmac-secret-change-in-prod"
+    masterKey: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    dpopNonceSecret: "local-dpop-nonce-secret-change-in-prod"
+    registrationHmacSecret: "local-registration-hmac-secret-change-in-prod"
+    bffClientSecret: "bff-dev-secret"
+    bffValkeyUrl: "redis://rciam-valkey:6379"
+
+openbao:
+  enabled: false
+
+server:
+  replicaCount: 1
+  image:
+    repository: rciam-server
+    tag: local
+    pullPolicy: IfNotPresent
+  config:
+    baseUrl: "http://localhost:8080"
+    globalAdminTenant: "admin"
+    logFormat: "text"
+    rustLog: "info,rciam_server=info"
+    database:
+      maxConnections: 20
+      runMigrations: true
+    federationState:
+      backend: "postgres"
+      valkeyCluster: false
+    email:
+      transport: "smtp"
+      fromAddress: "noreply@rciam.local"
+      fromName: "rCIAM"
+      smtp:
+        host: "rciam-mailpit"
+        port: 1025
+        tls: "none"
+        authEnabled: false
+    security:
+      allowLocalhostOutboundHttp: true
+    bootstrap:
+      enabled: true
+      dir: "/app/config/bootstrap.d"
+      manifestYaml: |
+        tenants:
+          - slug: admin
+            display_name: "rCIAM Admin Tenant"
+            issuer: "http://localhost:8080/t/admin"
+            enabled: true
+            clients:
+              - id: admin-confidential
+                name: "Dev Confidential Client"
+                secret: "dev-secret"
+                allowed_grants:
+                  - client_credentials
+                allowed_scopes: "read:users write:users rciam:admin"
+              - id: rciam-admin-bff
+                name: "rCIAM Management Console BFF"
+                secret: "bff-dev-secret"
+                redirect_uris:
+                  - "http://localhost:3000/bff/callback"
+                allowed_grants:
+                  - authorization_code
+                  - refresh_token
+                allowed_scopes: "openid profile email offline_access rciam:admin rciam:admin:global"
+                consent_required: false
+              - id: rciam-cli
+                name: "rCIAM CLI (Device Flow)"
+                kind: public
+                auth_method: none
+                allowed_grants:
+                  - "urn:ietf:params:oauth:grant-type:device_code"
+                  - refresh_token
+                allowed_scopes: "openid profile email offline_access rciam:admin rciam:admin:global"
+            groups:
+              - name: "global-admins"
+                description: "Global administrators with cross-tenant rciam:admin:global access"
+            users:
+              - email: "admin@example.com"
+                display_name: "Global Admin"
+                password: "password123"
+                email_verified: true
+                groups:
+                  - "global-admins"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+bff:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: rciam-bff
+    tag: local
+    pullPolicy: IfNotPresent
+  config:
+    publicUrl: "http://localhost:3000"
+    globalTenant: "admin"
+    allowDevSecret: true
+    valkeyEnabled: true
+
+mcp:
+  enabled: true
+  image:
+    repository: rciam-mcp
+    tag: local
+    pullPolicy: IfNotPresent
+  config:
+    publicUrl: "http://localhost:8090"
+    rciamPublicUrl: "http://localhost:8080"
+    allowedHosts: "localhost,localhost:8090,127.0.0.1,127.0.0.1:8090"
+    tenant: "admin"
+    allowWrites: false
+
+ingress:
+  enabled: false
+
+postgresql:
+  local:
+    enabled: true
+    storageSize: 2Gi
+  cnpg:
+    enabled: false
+
+valkey:
+  local:
+    enabled: true
+    storageSize: 512Mi
+  stateCluster:
+    enabled: false
+
+mailpit:
+  enabled: true

@@ -131,10 +131,44 @@ fn build_http_router(
         middleware::from_fn_with_state(auth_state, require_auth_header),
     );
 
+    let readyz_url = format!("{}/healthz", cfg.rciam_url.trim_end_matches('/'));
+    let readyz_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .context("failed to build MCP readiness HTTP client")?;
+
     Ok(Router::new()
         .route(
             "/healthz",
             get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/readyz",
+            get(move || {
+                let url = readyz_url.clone();
+                let http = readyz_http.clone();
+                async move {
+                    match http.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+                        }
+                        Ok(resp) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "status": "unavailable",
+                                "upstream_status": resp.status().as_u16()
+                            })),
+                        ),
+                        Err(_) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "status": "unavailable",
+                                "error": "upstream_unreachable"
+                            })),
+                        ),
+                    }
+                }
+            }),
         )
         .route(
             "/.well-known/oauth-protected-resource",

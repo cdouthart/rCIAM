@@ -1,0 +1,51 @@
+{{- if .Values.server.migrationJob.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rciam.fullname" . }}-migrate-{{ .Release.Revision }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.server.migrationJob.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.server.migrationJob.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "rciam.serverServiceAccountName" . }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args:
+            - --migrate-only
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: RCIAM_LOG_FORMAT
+              value: {{ .Values.server.config.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.server.config.rustLog | quote }}
+            - name: RCIAM_DATABASE__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rciam.serverSecretName" . }}
+                  key: {{ ternary "migration-database-url" "database-url" .Values.server.migrationJob.useSeparateDatabaseUrl }}
+          resources:
+            {{- toYaml .Values.server.migrationJob.resources | nindent 12 }}
+{{- end }}

@@ -300,6 +300,7 @@ const RESERVED_AUTH_PARAMS: &[&str] = &[
     "dpop_jkt",
     "return_to",
     "idp",
+    "user_code",
 ];
 
 pub fn extract_required_tags(

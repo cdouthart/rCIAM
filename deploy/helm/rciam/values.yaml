@@ -1,0 +1,515 @@
+# Default values for rCIAM Helm chart.
+# Override with one of the profile files:
+#   - values-local.yaml            (Docker Desktop, Podman, minikube, kind, k3s)
+#   - values-tenant-isolated.yaml  (Dedicated namespace per tenant, Option A: external managed DB/Valkey)
+#   - values-saas-multitenant.yaml (Shared HA multi-tenant SaaS with CNPG + OpenBao)
+
+nameOverride: ""
+fullnameOverride: ""
+
+commonLabels: {}
+commonAnnotations: {}
+
+# Optional Namespace creation (set false if Helm creates namespace with --create-namespace
+# or if GitOps / tenant onboarding manages the Namespace externally).
+namespace:
+  create: false
+  labels: {}
+  # For production / tenant-isolated deployments, enforce Pod Security Standards:
+  #   pod-security.kubernetes.io/enforce: restricted
+  #   pod-security.kubernetes.io/audit: restricted
+  #   pod-security.kubernetes.io/warn: restricted
+
+imagePullSecrets: []
+
+# Pod & Container security defaults compatible with Pod Security Standard `restricted`
+# (all rCIAM container images run as non-root UID/GID 65532:65532).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+  capabilities:
+    drop:
+      - ALL
+
+# ---------------------------------------------------------------------------
+# Secrets Management (OpenBao via External Secrets Operator, existingSecret,
+# or dev-only Helm-generated secrets for local environments)
+# ---------------------------------------------------------------------------
+secrets:
+  # Existing Kubernetes Secret name for rciam-server runtime secrets.
+  # Required when both openbao.enabled and createDevSecrets are false.
+  existingServerSecret: ""
+  # Existing Kubernetes Secret name for rciam-bff runtime secrets.
+  existingBffSecret: ""
+  # WARNING: Only set to true for isolated local development!
+  # Generates plaintext dev Secrets matching docker-compose.yml defaults.
+  createDevSecrets: false
+  dev:
+    databaseUrl: "postgres://postgres:postgres@rciam-postgres:5432/rciam"
+    auditValkeyUrl: "redis://rciam-valkey:6379"
+    auditHmacSecret: "dev-audit-hmac-secret-change-in-prod"
+    masterKey: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    dpopNonceSecret: "local-dpop-nonce-secret-change-in-prod"
+    registrationHmacSecret: "local-registration-hmac-secret-change-in-prod"
+    bffClientSecret: "bff-dev-secret"
+    bffValkeyUrl: "redis://rciam-valkey:6379"
+
+# OpenBao integration using External Secrets Operator (Vault-compatible KV v2 API).
+openbao:
+  enabled: false
+  # Create a namespace-scoped SecretStore pointing to OpenBao.
+  # Set to false if reusing an existing ClusterSecretStore.
+  createSecretStore: true
+  secretStoreRef:
+    kind: SecretStore
+    name: openbao-rciam
+  # Base URL of the OpenBao server (HTTPS strongly recommended in production).
+  server: "https://openbao.openbao.svc.cluster.local:8200"
+  # KV v2 mount path in OpenBao.
+  mountPath: "secret"
+  # API version of the KV engine ("v1" or "v2").
+  kvVersion: "v2"
+  # Kubernetes auth mount & role in OpenBao.
+  auth:
+    mountPath: "kubernetes"
+    role: "rciam"
+    serviceAccountName: ""
+  # Optional base64-encoded CA bundle for OpenBao TLS verification (leave empty if using public/system CA).
+  caBundle: ""
+  # Optional Secret name/key containing CA cert instead of inline caBundle.
+  caProvider: {}
+  # Refresh interval for ExternalSecret sync.
+  refreshInterval: "1h"
+  # KV v2 secret paths (relative to mountPath, without "data/").
+  paths:
+    server: "rciam/server"
+    bff: "rciam/bff"
+    smtp: "" # Optional separate path for SMTP credentials
+  # Key mappings inside the OpenBao KV secret -> Kubernetes Secret keys.
+  serverKeys:
+    databaseUrl: database-url
+    migrationDatabaseUrl: migration-database-url
+    auditValkeyUrl: audit-valkey-url
+    auditHmacSecret: audit-hmac-secret
+    masterKey: master-key
+    dpopNonceSecret: dpop-nonce-secret
+    registrationHmacSecret: registration-hmac-secret
+    stateValkeyUrl: state-valkey-url
+    smtpUsername: smtp-username
+    smtpPassword: smtp-password
+  bffKeys:
+    clientSecret: client-secret
+    valkeyUrl: valkey-url
+
+# ---------------------------------------------------------------------------
+# rciam-server (Core OAuth 2.0 / OIDC / Admin API)
+# ---------------------------------------------------------------------------
+server:
+  replicaCount: 1
+  image:
+    repository: rciam-server
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+  terminationGracePeriodSeconds: 45
+  preStopSleepSeconds: 5
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 8080
+    annotations: {}
+
+  config:
+    bindAddr: "0.0.0.0:8080"
+    # Externally reachable base URL (scheme://host[:port], no path).
+    baseUrl: ""
+    # Control-plane tenant slug permitted to issue `rciam:admin:global` tokens.
+    # Set to "" to disable control-plane pinning (common for single-tenant isolated deployments).
+    globalAdminTenant: "admin"
+    # Reverse-proxy IP/CIDR JSON array trusted to supply X-Forwarded-For / X-Real-Ip headers.
+    trustedProxies: []
+    # Logging format: "text" or "json" (recommended for Kubernetes log aggregation).
+    logFormat: "text"
+    rustLog: "info,rciam_server=info"
+    database:
+      maxConnections: 20
+      # When migrationJob.enabled=true, set this to false so runtime pods do not need DDL privileges.
+      runMigrations: true
+    federationState:
+      # "postgres" (default, safe for local/tenant-isolated) or "valkey" (requires 2-phase rollout + sync PG quorum).
+      backend: "postgres"
+      valkeyCluster: false
+    audit:
+      enabled: true
+      transport: "valkey_streams"
+      streamKey: "rciam:audit:events"
+      consumerGroup: "rciam-audit-log"
+      maxLen: 1000000
+      builtInConsumerEnabled: true
+    email:
+      transport: "logging" # "logging" | "smtp"
+      fromAddress: "noreply@rciam.local"
+      fromName: "rCIAM"
+      logSensitivePayloads: false
+      smtp:
+        host: ""
+        port: 587
+        tls: "start_tls" # "none" | "start_tls" | "tls"
+        authEnabled: false
+    security:
+      masterKeyId: "k1"
+      allowLocalhostOutboundHttp: false
+    bootstrap:
+      enabled: false
+      dir: "/app/config/bootstrap.d"
+      # Inline YAML manifest content mounted when bootstrap.enabled=true (e.g., local dev).
+      manifestYaml: ""
+
+  # Optional Helm pre-install/pre-upgrade hook running `rciam-server --migrate-only`.
+  migrationJob:
+    enabled: false
+    useSeparateDatabaseUrl: true
+    backoffLimit: 3
+    ttlSecondsAfterFinished: 300
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+  extraEnv: []
+  extraVolumeMounts: []
+  extraVolumes: []
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    failureThreshold: 30
+    periodSeconds: 5
+
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
+  autoscaling:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: null
+
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 2
+
+# ---------------------------------------------------------------------------
+# rciam-bff (Admin Console SPA + OIDC Backend-for-Frontend)
+# ---------------------------------------------------------------------------
+bff:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: rciam-bff
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+  terminationGracePeriodSeconds: 30
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 3000
+    annotations: {}
+
+  config:
+    bindAddr: "0.0.0.0:3000"
+    publicUrl: "http://localhost:3000"
+    # Optional override; defaults to http://<fullname>-server:<port>
+    rciamInternalUrl: ""
+    clientId: "rciam-admin-bff"
+    globalTenant: "admin"
+    uiDir: "/app/ui"
+    valkeyCluster: false
+    valkeyEnabled: true
+    allowDevSecret: false
+    rustLog: "info,rciam_bff=info"
+
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 1
+
+# ---------------------------------------------------------------------------
+# rciam-mcp (Model Context Protocol server — Streamable HTTP)
+# NOTE: rmcp's LocalSessionManager holds sessions in memory, so MCP stays at
+# 1 replica with strategy: Recreate until a shared session backend is added.
+# ---------------------------------------------------------------------------
+mcp:
+  enabled: false
+  image:
+    repository: rciam-mcp
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 8090
+    annotations: {}
+
+  config:
+    transport: "http"
+    bindAddr: "0.0.0.0:8090"
+    rciamUrl: ""
+    rciamPublicUrl: ""
+    publicUrl: "http://localhost:8090"
+    allowedHosts: "localhost,localhost:8090,127.0.0.1,127.0.0.1:8090"
+    tenant: "admin"
+    allowWrites: false
+    rustLog: "info,rciam_mcp=info"
+
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+
+# ---------------------------------------------------------------------------
+# Ingress (networking.k8s.io/v1)
+# ---------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  tls: []
+  #  - secretName: rciam-tls
+  #    hosts:
+  #      - auth.example.com
+  #      - admin.example.com
+  server:
+    enabled: true
+    host: "auth.example.com"
+    path: "/"
+    pathType: Prefix
+  bff:
+    enabled: true
+    host: "admin.example.com"
+    path: "/"
+    pathType: Prefix
+  mcp:
+    enabled: false
+    host: "mcp.example.com"
+    path: "/"
+    pathType: Prefix
+
+# ---------------------------------------------------------------------------
+# NetworkPolicy & Tenant Isolation Controls
+# ---------------------------------------------------------------------------
+networkPolicy:
+  enabled: false
+  # Namespace selector allowed to reach server/bff/mcp Ingress ports.
+  ingressNamespaceSelector:
+    matchLabels:
+      rciam.io/allow-ingress: "true"
+  # Optional explicit CIDRs for external managed Postgres/Valkey (Option A tenant-isolated).
+  externalPostgresCidrs: []
+  externalValkeyCidrs: []
+  externalSmtpPorts:
+    - 587
+    - 465
+  allowHttpsEgress: true
+  # Set to true when using in-cluster Mailpit (port 1025).
+  allowMailpitEgress: false
+
+resourceQuota:
+  enabled: false
+  hard:
+    requests.cpu: "4"
+    requests.memory: 4Gi
+    limits.cpu: "8"
+    limits.memory: 8Gi
+    persistentvolumeclaims: "4"
+    pods: "12"
+    services: "8"
+
+limitRange:
+  enabled: false
+  default:
+    cpu: 500m
+    memory: 512Mi
+  defaultRequest:
+    cpu: 100m
+    memory: 128Mi
+
+# ---------------------------------------------------------------------------
+# Data Plane Options
+# ---------------------------------------------------------------------------
+postgresql:
+  # Lightweight in-cluster StatefulSet (LOCAL DEV ONLY — zero operators).
+  local:
+    enabled: false
+    image: "postgres:16-alpine"
+    user: "postgres"
+    password: "postgres"
+    database: "rciam"
+    storageSize: "5Gi"
+    storageClassName: ""
+  # CloudNativePG HA Cluster (requires CloudNativePG operator 1.31+).
+  cnpg:
+    enabled: false
+    name: "rciam-db"
+    instances: 3
+    database: "rciam"
+    owner: "rciam"
+    storageSize: "20Gi"
+    storageClassName: ""
+    synchronous:
+      enabled: true
+      method: "any"
+      number: 1
+      dataDurability: "required"
+      failoverQuorum: true
+    enablePodAntiAffinity: true
+    topologyKey: "kubernetes.io/hostname"
+    # Optional Barman Cloud Plugin WAL archiving + scheduled backups.
+    backup:
+      enabled: false
+      destinationPath: ""
+      s3CredentialsSecret: "rciam-backup-credentials"
+      schedule: "0 0 2 * * *"
+      retentionPolicy: "30d"
+
+valkey:
+  # Lightweight in-cluster standalone StatefulSet (LOCAL DEV ONLY — zero operators).
+  local:
+    enabled: false
+    image: "valkey/valkey:8-alpine"
+    storageSize: "1Gi"
+    storageClassName: ""
+  # Hyperspike Valkey Operator Cluster for federation state (requires operator 0.5.4+ and cert-manager).
+  stateCluster:
+    enabled: false
+    name: "rciam-state"
+    nodes: 3
+    replicas: 1
+    tls: true
+    issuerRef:
+      name: "rciam-valkey-issuer"
+      kind: "Issuer"
+    maxMemory: "1gb"
+
+mailpit:
+  enabled: false
+  image: "axllent/mailpit:latest"
+  storageSize: "1Gi"

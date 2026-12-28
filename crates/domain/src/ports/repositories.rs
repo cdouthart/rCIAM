@@ -150,6 +150,14 @@ pub trait UserRepository: Send + Sync {
         email: &EmailAddress,
     ) -> Result<Option<User>, DomainError>;
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
+    /// Lists the distinct tag keys present on users in the tenant.
+    async fn list_tag_keys_for_tenant(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<std::collections::BTreeSet<String>, DomainError> {
+        let users = self.list_for_tenant(tenant_id).await?;
+        Ok(users.into_iter().flat_map(|u| u.tags.into_keys()).collect())
+    }
     /// Lists tenant users with pagination and optional case-insensitive search on email or display name.
     async fn list_for_tenant_paginated(
         &self,

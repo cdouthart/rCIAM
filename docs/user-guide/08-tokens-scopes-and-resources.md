@@ -1,30 +1,25 @@
-# 8. Tenant Settings, Scopes & Resources (RFC 8707)
+# 8. Security & Token Policy, Scopes & Protected Resources
 
-## Tenant Settings
+## Security & Token Policy
 
-Navigate to **Customization → Tenant Settings** to configure tenant-wide token, session, client secret rotation, and OAuth protocol guardrails.
+Navigate to **Auth & Security → Security & Token Policy** (`#/policies`) to configure tenant-wide token, session, client secret rotation, and OAuth protocol guardrails. The view is organized into five focused in-page tabs:
+
+1. **Tokens & Sessions** — Access/ID/Refresh Token TTLs, JWKS grace, Session Max TTL & Inactivity Timeout, PKCE/groups flags, Default Signing/Encryption Algorithms, and Default Token Contract.
+2. **Grants & Security** — Enabled OAuth 2.0 Grant Types, DPoP Proof-of-Possession (RFC 9449), and Pushed Authorization Requests (RFC 9126).
+3. **Token Exchange (OBO)** — RFC 8693 delegation guardrails, scope downscoping, impersonation, `actor_token`, depth/TTL caps, blocked scopes, and allowed audiences.
+4. **Secret Rotation** — Tenant-wide default rotation policy, grace period, fallback admin email, and fallback HMAC-signed webhook settings.
+5. **Custom Attributes** — Key-value JSON exposed as `ctx.tenant.attributes` in all lifecycle hooks.
 
 ![Tenant Settings](assets/08-token-policy.png)
 
-- **Token & Session Lifetimes**: Duration fields display and accept Unicode CLDR narrow format (e.g. `15m`, `12h`, `1d`, `7d`, `1m 30s`) as well as plain seconds. Covers Access Token TTL, ID Token TTL, Refresh Token TTL, Deactivated Key JWKS Grace, Session Max TTL (default `12h`), and optional Session Inactivity Timeout.
-- **Core Token Flags & Grants**: `Enforce PKCE (S256) for public clients`, `Include groups claim in Access Tokens`, `Include groups claim in ID Tokens`, and **Enabled OAuth 2.0 Grant Types**.
-- **Token Exchange & Agentic OBO Policy (RFC 8693)**: Toggle Token Exchange, Require Scope Downscoping, Allow Impersonation (no `act`), Require `actor_token`, Max Delegation Depth, Max Exchanged Token TTL, Blocked Scopes, and Allowed Target Audiences.
-- **Default Cryptographic Algorithms & Token Contract**: Configure the tenant defaults used when generating keys or issuing tokens without a resource/client override:
-  - **Default Signing Algorithm** (`default_signing_algorithm`): `EdDSA`, `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`.
-  - **Default Encryption Algorithm** (`default_encryption_algorithm`, optional): `None (signing only)` or post-quantum `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`.
-  - **Default Token Contract** (`default_token_contract`): `None (built-in claims)` or any global/tenant token contract.
-- **DPoP Proof-of-Possession Policy (RFC 9449)**: DPoP Enabled, Require DPoP for Public Clients, Require `DPoP-Nonce`, Proof Max Age, and Allowed DPoP Algorithms (including classical `ES256`, `ES384`, `EdDSA`, `RS256` and post-quantum `ML-DSA-*` algorithms).
-- **Pushed Authorization Requests (RFC 9126)**: PAR Enabled, Require PAR (reject unpushed `/authorize`), Request URI TTL.
-- **Client Secret Rotation Policy**: Tenant-wide defaults for confidential clients using `client_secret_basic` or `client_secret_post`, including default rotation interval (`manual`, `30_days`, `60_days`, `90_days`, `180_days`, or `365_days`), previous secret grace period (`0s`–`7d`), fallback admin email, fallback `https://` webhook URL, and fallback HMAC-SHA256 webhook signing secret (leave blank to preserve an existing secret, or check **Clear stored fallback signing secret** to remove it).
-- **Tenant Attributes (JSON)**: Custom key-value JSON exposed as `ctx.tenant.attributes` in all lifecycle hooks.
-
-Click **Save Tenant Settings** to review and apply changes in this view. *(Other policy sections—such as **DCR Policy**, **CIMD Policy**, **User Registration & Password Policy**, **Resource Policy**, and **Branding & Theme**—are saved independently on their respective pages.)*
+- Duration fields display and accept Unicode CLDR narrow format (e.g. `15m`, `12h`, `1d`, `7d`, `1m 30s`) as well as plain seconds.
+- Click **Review & Save** (or use the sticky unsaved-changes bar) to open a **diff-based review modal** showing only the settings that changed (`before → after`) across all five tabs before applying. *(Other policy sections—such as **DCR Policy**, **CIMD Policy**, **Self-Registration**, **Resource Policy**, and **Branding & Theme**—are saved independently on their respective pages.)*
 
 ---
 
-## Scope Management
+## Scopes & Contracts (Scopes Tab)
 
-Navigate to **Customization → Scope Management** to manage standard and custom scopes published in `scopes_supported`.
+Navigate to **Customization → Scopes & Contracts** (default **Scopes** tab) to manage standard and custom scopes published in `scopes_supported`.
 
 ![Scope Management](assets/08-scope-management.png)
 
@@ -33,9 +28,9 @@ Navigate to **Customization → Scope Management** to manage standard and custom
 
 ---
 
-## Resources (RFC 8707)
+## Protected Resources (RFC 8707)
 
-Navigate to **Customization → Resources (RFC 8707)** to register protected APIs/resource servers and configure tenant-level resource access defaults.
+Navigate to **Applications → Protected Resources** to register protected APIs/resource servers and configure tenant-level resource access defaults. Row actions use a sticky **Actions** column with a destructive **Delete** button styled in red.
 
 ![Tenant Resources List](assets/08-resources-list.png)
 

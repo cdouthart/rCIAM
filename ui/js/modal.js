@@ -3,11 +3,16 @@ import { withButtonLoading } from "/js/dom.js";
 import { modalStack } from "/js/state.js";
 
 const closeHooks = new Map();
+const closeGuards = new Map();
 let pendingConfirmCallback = null;
 let keydownRegistered = false;
 
 export function registerModalCloseHook(id, fn) {
   closeHooks.set(id, fn);
+}
+
+export function registerModalCloseGuard(id, fn) {
+  closeGuards.set(id, fn);
 }
 
 function syncAppShellInert() {
@@ -131,7 +136,9 @@ export function openModal(id) {
 
 export function closeModal(id) {
   const backdrop = document.getElementById(id);
-  if (!backdrop) return;
+  if (!backdrop) return false;
+  const guard = closeGuards.get(id);
+  if (guard && guard() === false) return false;
   backdrop.classList.remove("open");
 
   const hook = closeHooks.get(id);
@@ -152,6 +159,7 @@ export function closeModal(id) {
   if (opener && typeof opener.focus === "function") {
     opener.focus();
   }
+  return true;
 }
 
 export function confirmDestructiveAction({

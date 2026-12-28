@@ -1,9 +1,13 @@
 import { api, apiWithMeta, isAbortError, showError } from "/js/api.js";
 import {
+  clearFieldError,
   esc,
   formatTags,
   parseTags,
+  renderEmptyStateRow,
+  renderTableSkeleton,
   renderTagBadges,
+  setFieldError,
   toast,
   withButtonLoading,
 } from "/js/dom.js";
@@ -73,32 +77,67 @@ export async function usersNextPage() {
   }
 }
 
+export function updateUsersBulkBar() {
+  const bar = document.getElementById("usersBulkBar");
+  const countEl = document.getElementById("usersBulkCount");
+  const selectAllEl = document.getElementById("usersSelectAll");
+  const count = state.selectedUserIds.size;
+  if (bar) bar.classList?.toggle("hidden", count === 0);
+  if (countEl) countEl.textContent = `${count} selected`;
+  if (selectAllEl) {
+    const pageIds = (state.users || []).map((u) => u.id);
+    const allSelected = pageIds.length > 0 && pageIds.every((id) => state.selectedUserIds.has(id));
+    const someSelected = pageIds.some((id) => state.selectedUserIds.has(id));
+    selectAllEl.checked = allSelected;
+    selectAllEl.indeterminate = !allSelected && someSelected;
+  }
+}
+
+export function toggleSelectAllUsers(checked) {
+  for (const u of state.users || []) {
+    if (checked) state.selectedUserIds.add(u.id);
+    else state.selectedUserIds.delete(u.id);
+  }
+  renderUsers();
+}
+
+export function clearUserSelection() {
+  state.selectedUserIds.clear();
+  renderUsers();
+}
+
 export function renderUsers() {
   const tbody = document.getElementById("usersTable");
   if (tbody) {
     const rows = state.users || [];
-    tbody.innerHTML = rows.length
-      ? rows.map((u) => `
+    if (rows.length) {
+      tbody.innerHTML = rows.map((u) => {
+        const shortId = u.id && u.id.length > 12 ? `${u.id.slice(0, 8)}…` : (u.id || "-");
+        return `
         <tr>
           <td><input type="checkbox" aria-label="Select ${esc(u.email)}"
             ${state.selectedUserIds.has(u.id) ? "checked" : ""}
             data-action="toggle-selected-user" data-user-id="${esc(u.id)}" /></td>
           <td><button type="button" class="link-btn" data-action="open-user-detail" data-user-id="${esc(u.id)}">${esc(u.email)}</button></td>
           <td>${esc(u.display_name || "-")}</td>
-          <td>${(u.groups || []).map((g) => `<span class="badge badge-slate" style="margin-right:0.25rem;">${esc(g)}</span>`).join("") || "-"}</td>
+          <td>${(u.groups || []).map((g) => `<span class="badge badge-slate badge-ml">${esc(g)}</span>`).join("") || "-"}</td>
           <td>${renderTagBadges(u.tags)}</td>
           <td><span class="badge ${u.email_verified ? "badge-green" : "badge-amber"}">${u.email_verified ? "Verified" : "Pending"}</span></td>
           <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
-          <td><code>${esc(u.id)}</code></td>
-          <td>
+          <td><span class="copy-inline"><code title="${esc(u.id)}">${esc(shortId)}</code><button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(u.id)}" data-copy-label="User ID">Copy</button></span></td>
+          <td class="actions-col"><div class="btn-group">
             <button type="button" class="btn btn-secondary btn-sm" data-action="edit-user" data-user-id="${esc(u.id)}">Edit</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="open-user-groups" data-user-id="${esc(u.id)}">Groups</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="open-user-tags" data-user-id="${esc(u.id)}">Tags</button>
-          </td>
+          </div></td>
         </tr>
-      `).join("")
-      : `<tr><td colspan="9" class="subtitle" style="text-align:center;">No matching users found.</td></tr>`;
+      `;
+      }).join("");
+    } else {
+      renderEmptyStateRow("usersTable", 9, "No matching users", "Create a local user or adjust your search filter.", "open-user-modal", "+ Create User");
+    }
   }
+  updateUsersBulkBar();
 
   const infoEl = document.getElementById("usersPaginationInfo");
   const prevBtn = document.getElementById("usersPrevPageBtn");
@@ -152,6 +191,8 @@ export function renderUserDetail() {
   state.currentDetailUser = user;
   document.getElementById("udTitle").textContent = user.display_name || user.email;
   document.getElementById("udSubtitle").textContent = user.email;
+  const bcEl = document.getElementById("udBreadcrumbCurrent");
+  if (bcEl) bcEl.textContent = user.email;
   document.getElementById("udBadges").innerHTML = `
     <span class="badge ${user.email_verified ? "badge-green" : "badge-amber"}">${user.email_verified ? "Email Verified" : "Email Pending"}</span>
     <span class="badge ${user.enabled ? "badge-green" : "badge-slate"}">${user.enabled ? "Active" : "Disabled"}</span>
@@ -231,9 +272,13 @@ export async function removeCurrentUserFromGroup(groupId) {
 export function toggleSelectedUser(userId, selected) {
   if (selected) state.selectedUserIds.add(userId);
   else state.selectedUserIds.delete(userId);
+  updateUsersBulkBar();
 }
 
 export function openUserModal(userId = null) {
+  clearFieldError("uEmail", "uEmailError");
+  clearFieldError("uPass", "uPassError");
+  clearFieldError("uCustomAttributes", "uCustomAttrsError");
   const user = userId ? findUserLocally(userId) : null;
   state.editingUserId = user ? user.id : null;
   const titleEl = document.getElementById("userModalTitle");
@@ -280,9 +325,12 @@ export function openUserModal(userId = null) {
 }
 
 export async function submitUser(btn = null) {
+  clearFieldError("uEmail", "uEmailError");
+  clearFieldError("uPass", "uPassError");
+  clearFieldError("uCustomAttributes", "uCustomAttrsError");
   const email = document.getElementById("uEmail").value.trim();
   if (!email) {
-    toast("Email is required.", true);
+    setFieldError("uEmail", "uEmailError", "Email is required.");
     return;
   }
   let attributes = {};
@@ -291,12 +339,12 @@ export async function submitUser(btn = null) {
     try {
       const parsed = JSON.parse(customRaw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        toast("Custom attributes must be a JSON object.", true);
+        setFieldError("uCustomAttributes", "uCustomAttrsError", "Custom attributes must be a JSON object.");
         return;
       }
       attributes = { ...parsed };
-    } catch {
-      toast("Custom attributes JSON is invalid.", true);
+    } catch (error) {
+      setFieldError("uCustomAttributes", "uCustomAttrsError", `Custom attributes JSON is invalid: ${error.message}`);
       return;
     }
   }
@@ -404,7 +452,13 @@ export async function submitUserTags(btn = null) {
 }
 
 export function renderGroups() {
-  document.getElementById("groupsTable").innerHTML = state.groups.map((g) => {
+  const tbody = document.getElementById("groupsTable");
+  if (!tbody) return;
+  if (!state.groups.length) {
+    renderEmptyStateRow("groupsTable", 5, "No groups yet", "Create a group to organize users and include group claims in tokens.", "open-group-modal", "+ New Group");
+    return;
+  }
+  tbody.innerHTML = state.groups.map((g) => {
     const count = typeof g.member_count === "number"
       ? g.member_count
       : state.users.filter((u) => (u.group_ids || []).includes(g.id)).length;
@@ -413,11 +467,11 @@ export function renderGroups() {
       <td><button type="button" class="link-btn" data-action="open-group-detail" data-group-id="${esc(g.id)}">${esc(g.name)}</button></td>
       <td>${esc(g.description || "-")}</td>
       <td><span class="badge badge-blue">${count}</span></td>
-      <td><code>${esc(g.id)}</code></td>
-      <td style="white-space:nowrap;">
+      <td><span class="copy-inline"><code>${esc(g.id)}</code></span></td>
+      <td class="actions-col"><div class="btn-group">
         <button type="button" class="btn btn-secondary btn-sm" data-action="edit-group" data-group-id="${esc(g.id)}">Edit</button>
         <button type="button" class="btn btn-secondary btn-sm" data-action="open-group-detail" data-group-id="${esc(g.id)}">Details</button>
-      </td>
+      </div></td>
     </tr>
   `;
   }).join("");
@@ -471,6 +525,7 @@ export async function submitGroup(btn = null) {
 }
 
 export async function loadGroupMembers(groupId, signal = undefined) {
+  renderTableSkeleton("gdMembersTable", 5, 3);
   const resp = await api(`/groups/${encodeURIComponent(groupId)}/members`, { signal });
   state.currentGroupMembers = resp || { group_id: groupId, user_ids: [], users: [] };
   return state.currentGroupMembers;
@@ -529,6 +584,8 @@ export function renderGroupDetail() {
 
   document.getElementById("gdTitle").textContent = group.name;
   document.getElementById("gdSubtitle").textContent = group.description || "No description";
+  const gdBcEl = document.getElementById("gdBreadcrumbCurrent");
+  if (gdBcEl) gdBcEl.textContent = group.name;
   document.getElementById("gdMemberCountBadge").textContent = `${totalCount} member${totalCount === 1 ? "" : "s"}`;
   document.getElementById("gdMeta").innerHTML = `
     <dt>Group ID</dt><dd><code>${esc(group.id)}</code></dd>
@@ -538,15 +595,15 @@ export function renderGroupDetail() {
   `;
   document.getElementById("gdMembersTable").innerHTML = members.length
     ? members.map((u) => `
-      <tr>
+      <tr data-user-id="${esc(u.id)}">
         <td><button type="button" class="link-btn" data-action="open-user-detail" data-user-id="${esc(u.id)}">${esc(u.email)}</button></td>
         <td>${esc(u.display_name || "-")}</td>
         <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
         <td><code>${esc(u.id)}</code></td>
-        <td>
+        <td class="actions-col"><div class="btn-group">
           <button type="button" class="btn btn-secondary btn-sm" data-action="open-user-detail" data-user-id="${esc(u.id)}">View</button>
           <button type="button" class="btn btn-secondary btn-sm" data-action="remove-user-from-current-group" data-user-id="${esc(u.id)}">Remove</button>
-        </td>
+        </div></td>
       </tr>
     `).join("")
     : `<tr><td colspan="5" class="subtitle" style="text-align:center;">No users in this group yet.</td></tr>`;

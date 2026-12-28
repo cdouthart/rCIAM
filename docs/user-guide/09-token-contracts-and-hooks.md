@@ -1,8 +1,8 @@
-# 9. Token Contracts & JS Lifecycle Hooks
+# 9. Token Contracts & Lifecycle Hooks
 
 ## Token Contracts (Native Path + CEL)
 
-Navigate to **Customization → Token Contracts** to define declarative claim-mapping contracts for access and ID tokens. For contract schemas, inheritance rules, and claim-fulfillment flows across local users, federated IdPs, and external REST services, see [Token Contracts](../token-contracts.md).
+Navigate to **Customization → Scopes & Contracts → Token Contracts** (`#/scopes/contracts`) to define declarative claim-mapping contracts for access and ID tokens. For contract schemas, inheritance rules, and claim-fulfillment flows across local users, federated IdPs, and external REST services, see [Token Contracts](../token-contracts.md).
 
 ![Token Contracts](assets/09-token-contracts.png)
 
@@ -15,18 +15,19 @@ Click **+ New Tenant Contract** (or **+ New Global Contract** / **Edit**) to ope
 ![Token Contract Editor Modal](assets/09-contract-editor-modal.png)
 
 - **Slug**, **Display Name**, and optional **Extends Parent Contract**.
-- **Claim Rules**: Add rules using fast native `path` lookups or save-time type-checked `cel` expressions.
-- **Attribute Mapping Assistant**: Displays discovered attributes from the local user store and federated IdPs; click an attribute to add a rule or insert it into the focused source input.
-- **CEL Snippets**: One-click snippets for **Filter & Strip Group Prefix**, **Attribute with Fallback**, and **Check Scope**.
+- **Claim Rules (2-row labeled cards)**:
+  - *Top row:* **Claim Name**, **Target** (`access_token` / `id_token` / `both`), **Type**, optional **Required Scope**, and **Required** checkbox.
+  - *Bottom row:* **Source Kind** (`path` / `cel` / `static`), full-width monospace **Source Expression**, and remove icon button.
+- **Attribute Mapping Assistant (collapsible)**: Expand to browse discovered attributes from the local user store and federated IdPs; click an attribute to add a rule or insert it into the focused source input. Includes one-click **CEL Snippets** for **Filter & Strip Group Prefix**, **Attribute with Fallback**, and **Check Scope**.
 
 ### Dry-Run Testing
 Click **Test** on any listed contract to open the **Test Token Contract** modal, select a sample user, sample client, and scopes, edit the `AuthContext` JSON if needed, and click **Run Dry-Run Evaluation** to preview the resulting claims.
 
 ---
 
-## JS Lifecycle Hooks & External REST APIs
+## Lifecycle Hooks & External REST APIs
 
-Navigate to **Customization → JS Lifecycle Hooks** to configure external REST API connections, REST webhooks, and QuickJS JavaScript hooks.
+Navigate to **Customization → Lifecycle Hooks & APIs** to configure external REST API connections, REST webhooks, and QuickJS JavaScript hooks.
 
 ![JS Lifecycle Hooks and External REST APIs](assets/09-hooks-and-apis.png)
 
@@ -43,8 +44,8 @@ Click **+ Add API Connection** (or **Edit** on an existing connection) to config
   - `Internal client_credentials JWT` (Client ID/Subject, optional Audience, Scopes, Token TTL)
 
 ### Hook Stages (`pre_auth`, `post_auth`, `pre_token_issue`)
-Select a stage tab to configure:
+Each stage tab displays a **status dot** indicating whether a JavaScript hook or external REST webhook is configured for that stage. Select a stage tab to configure:
 1. **Optional External REST Webhook** (runs before the JS hook): Endpoint URL or relative path, External API Connection, Timeout (CLDR narrow duration like `5s` or `500ms`, or raw milliseconds), and `Fail open on network/5xx error`.
-2. **JavaScript Hook (QuickJS)**: Mutate `ctx.access_token_claims`, `ctx.id_token_claims`, `ctx.groups`, or set `ctx.denied_reason = "..."`. Use `Insert Starter Template` for scaffolding and `rciam.api.get/post` or `rciam.http.request` examples.
+2. **JavaScript Hook (QuickJS)**: Mutate `ctx.access_token_claims`, `ctx.id_token_claims`, `ctx.groups`, or set `ctx.denied_reason = "..."`. Click **Insert Starter Template** for scaffolding (if the editor already contains a script, a confirmation dialog protects against accidental overwrites).
 
-Click **Save All Hooks** to persist changes across all stages.
+Click **Save All Hooks** (or use the sticky unsaved-changes bar) to persist changes across all stages.

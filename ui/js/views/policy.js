@@ -162,8 +162,12 @@ export function renderPolicy() {
   csrSecretInput.placeholder = csr.default_webhook_has_secret
     ? "Configured (leave blank to keep existing)"
     : "Optional HMAC-SHA256 signing secret";
-  document.getElementById("polSecRotWebhookSecretBadge").style.display = csr.default_webhook_has_secret ? "inline-block" : "none";
-  document.getElementById("polSecRotClearSecretWrap").style.display = csr.default_webhook_has_secret ? "flex" : "none";
+  const secRotBadge = document.getElementById("polSecRotWebhookSecretBadge");
+  secRotBadge.classList?.toggle("hidden", !csr.default_webhook_has_secret);
+  secRotBadge.style.display = csr.default_webhook_has_secret ? "inline-block" : "none";
+  const secRotWrap = document.getElementById("polSecRotClearSecretWrap");
+  secRotWrap.classList?.toggle("hidden", !csr.default_webhook_has_secret);
+  secRotWrap.style.display = csr.default_webhook_has_secret ? "flex" : "none";
   document.getElementById("polSecRotClearSecret").checked = false;
 
   const resPolicy = state.settings.resource_policy || {};
@@ -212,6 +216,7 @@ export function renderPolicy() {
     : "secret-key";
   const regCapSecretBadge = document.getElementById("polRegCaptchaSecretKeyBadge");
   if (regCapSecretBadge) {
+    regCapSecretBadge.classList?.toggle("hidden", !regCapSecretConfigured);
     regCapSecretBadge.style.display = regCapSecretConfigured ? "inline-block" : "none";
   }
   const regBot = reg.bot_detection || {};
@@ -230,6 +235,15 @@ export function renderPolicy() {
   document.getElementById("polPwForbidden").value = (pw.forbidden_passwords || []).join(", ");
 
   document.getElementById("polTenantAttrs").value = JSON.stringify(state.settings.attributes || {}, null, 2);
+
+  syncDcrCheckboxGridsFromHidden();
+  syncPolicyConditionalDisclosure();
+  setDirtyBarState("dcrDirtyBar", false);
+  setDirtyBarState("cimdDirtyBar", false);
+  setDirtyBarState("registrationDirtyBar", false);
+  setDirtyBarState("policiesDirtyBar", false);
+  setDirtyBarState("brandingDirtyBar", false);
+  setDirtyBarState("hooksDirtyBar", false);
 
   renderBranding(state.settings.branding || {});
   renderScopes();
@@ -520,6 +534,127 @@ export async function cloneBaseSettings() {
   return structuredClone(settings);
 }
 
+export function selectPolicyTab(tab) {
+  const valid = new Set(["tokens", "grants", "obo", "rotation", "attributes"]);
+  const active = valid.has(tab) ? tab : "tokens";
+  document.querySelectorAll("#policySubTabs .sub-tab-btn").forEach((btn) => {
+    const isAct = btn.dataset.policyTab === active;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", isAct ? "true" : "false");
+  });
+  document.querySelectorAll("#view-policies .policy-tab-panel").forEach((panel) => {
+    const isAct = panel.dataset.policyPanel === active;
+    panel.classList.toggle("hidden", !isAct);
+  });
+}
+
+export function syncPolicyConditionalDisclosure() {
+  const dcrEnabled = Boolean(document.getElementById("polDcrEnabled")?.checked);
+  const dcrFs = document.getElementById("polDcrFieldset");
+  if (dcrFs) dcrFs.disabled = !dcrEnabled;
+
+  const cimdEnabled = Boolean(document.getElementById("polCimdEnabled")?.checked);
+  const cimdFs = document.getElementById("polCimdFieldset");
+  if (cimdFs) cimdFs.disabled = !cimdEnabled;
+
+  const regEnabled = Boolean(document.getElementById("polRegEnabled")?.checked);
+  const regFs = document.getElementById("polRegFieldset");
+  if (regFs) regFs.disabled = !regEnabled;
+
+  const capEnabled = Boolean(document.getElementById("polRegCaptchaEnabled")?.checked);
+  const capProvider = document.getElementById("polRegCaptchaProvider")?.value || "builtin";
+  const extWrap = document.getElementById("polRegExternalCaptchaKeys");
+  if (extWrap) {
+    const showExt = capEnabled && capProvider !== "builtin";
+    extWrap.classList.toggle("hidden", !showExt);
+  }
+}
+
+export function syncDcrCheckboxGridsFromHidden() {
+  const methodsRaw = (document.getElementById("polDcrAllowedAuthMethods")?.value || "").split(/\s+/).filter(Boolean);
+  const methodSet = new Set(methodsRaw);
+  document.querySelectorAll('#polDcrAuthMethodsGrid input[type="checkbox"]').forEach((cb) => {
+    cb.checked = methodSet.has(cb.value);
+  });
+  const grantsRaw = (document.getElementById("polDcrAllowedGrants")?.value || "").split(/\s+/).filter(Boolean);
+  const grantSet = new Set(grantsRaw);
+  document.querySelectorAll('#polDcrGrantsGrid input[type="checkbox"]').forEach((cb) => {
+    cb.checked = grantSet.has(cb.value);
+  });
+}
+
+export function syncDcrHiddenFromCheckboxGrids() {
+  const methodGrid = document.getElementById("polDcrAuthMethodsGrid");
+  const methodHidden = document.getElementById("polDcrAllowedAuthMethods");
+  if (methodGrid && methodHidden) {
+    const checked = Array.from(methodGrid.querySelectorAll("input:checked")).map((cb) => cb.value);
+    if (checked.length > 0 || methodGrid.querySelectorAll("input").length > 0) {
+      methodHidden.value = checked.join(" ");
+    }
+  }
+  const grantGrid = document.getElementById("polDcrGrantsGrid");
+  const grantHidden = document.getElementById("polDcrAllowedGrants");
+  if (grantGrid && grantHidden) {
+    const checked = Array.from(grantGrid.querySelectorAll("input:checked")).map((cb) => cb.value);
+    if (checked.length > 0 || grantGrid.querySelectorAll("input").length > 0) {
+      grantHidden.value = checked.join(" ");
+    }
+  }
+}
+
+export function setDirtyBarState(barId, isDirty) {
+  const bar = document.getElementById(barId);
+  if (!bar) return;
+  bar.classList?.toggle("open", Boolean(isDirty));
+}
+
+function parseHexForContrast(hex) {
+  if (!hex || typeof hex !== "string") return null;
+  let clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 3 || clean.length === 4) {
+    clean = clean.slice(0, 3).split("").map((c) => c + c).join("");
+  }
+  if (clean.length >= 6) clean = clean.slice(0, 6);
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  const v = Number.parseInt(clean, 16);
+  return { r: ((v >> 16) & 255) / 255, g: ((v >> 8) & 255) / 255, b: (v & 255) / 255 };
+}
+
+function relativeLuminance(rgb) {
+  const lin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b);
+}
+
+export function computeWcagContrastRatio(hexA, hexB) {
+  const a = parseHexForContrast(hexA);
+  const b = parseHexForContrast(hexB);
+  if (!a || !b) return null;
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+export function renderBrandingContrastReadout(palette) {
+  const box = document.getElementById("brandingContrastReadout");
+  if (!box) return;
+  const primary = (document.getElementById("brandPrimaryColorHex")?.value || "").trim() || palette.primary;
+  const surface = (document.getElementById("brandSurfaceColorHex")?.value || "").trim() || palette.surface;
+  const text = (document.getElementById("brandTextColorHex")?.value || "").trim() || palette.text;
+
+  const btnRatio = computeWcagContrastRatio("#ffffff", primary);
+  const bodyRatio = computeWcagContrastRatio(text, surface);
+
+  const chip = (label, ratio) => {
+    if (ratio == null) {
+      return `<div class="contrast-chip"><span>${esc(label)}</span><span class="badge badge-slate">N/A</span></div>`;
+    }
+    const cls = ratio >= 4.5 ? "badge-green" : ratio >= 3.0 ? "badge-amber" : "badge-red";
+    const grade = ratio >= 7.0 ? "AAA" : ratio >= 4.5 ? "AA" : ratio >= 3.0 ? "AA Large" : "Low";
+    return `<div class="contrast-chip"><span>${esc(label)}</span><span class="badge ${cls}">${ratio.toFixed(2)}:1 (${grade})</span></div>`;
+  };
+  box.innerHTML = chip("Button (#fff / Primary)", btnRatio) + chip("Body (Text / Surface)", bodyRatio);
+}
+
 export function openTokenPolicyReview() {
   const rawAttrs = (document.getElementById("polTenantAttrs").value || "").trim();
   if (rawAttrs) {
@@ -531,6 +666,7 @@ export function openTokenPolicyReview() {
           "polTenantAttrsError",
           "Tenant attributes must be a JSON object.",
         );
+        selectPolicyTab("attributes");
         return;
       }
     } catch (error) {
@@ -539,59 +675,105 @@ export function openTokenPolicyReview() {
         "polTenantAttrsError",
         `Invalid JSON: ${error.message}`,
       );
+      selectPolicyTab("attributes");
       return;
     }
   }
 
   const accessTtl = readDurationField("polAccessTtl", { min: 1, label: "Access Token TTL" });
-  if (!accessTtl.ok) return;
+  if (!accessTtl.ok) { selectPolicyTab("tokens"); return; }
   const idTtl = readDurationField("polIdTtl", { min: 1, label: "ID Token TTL" });
-  if (!idTtl.ok) return;
+  if (!idTtl.ok) { selectPolicyTab("tokens"); return; }
   const refreshTtl = readDurationField("polRefreshTtl", { min: 1, label: "Refresh Token TTL" });
-  if (!refreshTtl.ok) return;
+  if (!refreshTtl.ok) { selectPolicyTab("tokens"); return; }
   const keyGrace = readDurationField("polKeyGrace", { min: 0, label: "Deactivated Key JWKS Grace" });
-  if (!keyGrace.ok) return;
+  if (!keyGrace.ok) { selectPolicyTab("tokens"); return; }
   const sessionMaxTtl = readDurationField("polSessionMaxTtl", { min: 60, defaultValue: 43200, label: "Session Max TTL" });
-  if (!sessionMaxTtl.ok) return;
+  if (!sessionMaxTtl.ok) { selectPolicyTab("tokens"); return; }
   const sessionInactivity = readDurationField("polSessionInactivity", { min: 1, allowEmpty: true, label: "Session Inactivity Timeout" });
-  if (!sessionInactivity.ok) return;
+  if (!sessionInactivity.ok) { selectPolicyTab("tokens"); return; }
   const teMaxTtl = readDurationField("polTeMaxTtl", { min: 1, defaultValue: 300, label: "Max Exchanged Token TTL" });
-  if (!teMaxTtl.ok) return;
+  if (!teMaxTtl.ok) { selectPolicyTab("obo"); return; }
   const dpopMaxAge = readDurationField("polDpopMaxAge", { min: 5, defaultValue: 60, label: "DPoP Proof Max Age" });
-  if (!dpopMaxAge.ok) return;
+  if (!dpopMaxAge.ok) { selectPolicyTab("grants"); return; }
   const parTtl = readDurationField("polParTtl", { min: 10, defaultValue: 90, label: "PAR Request URI TTL" });
-  if (!parTtl.ok) return;
+  if (!parTtl.ok) { selectPolicyTab("grants"); return; }
   const secRotGrace = readDurationField("polSecRotGrace", { min: 0, max: 604800, defaultValue: 86400, label: "Client secret rotation grace period" });
-  if (!secRotGrace.ok) return;
+  if (!secRotGrace.ok) { selectPolicyTab("rotation"); return; }
   if (!validateWebhookSecretRequiresUrl("polSecRotWebhookUrl", "polSecRotWebhookSecret", "Fallback webhook URL")) {
+    selectPolicyTab("rotation");
     return;
   }
+
+  const prev = state.settings || {};
+  const prevTe = prev.token_exchange || {};
+  const prevDpop = prev.dpop || {};
+  const prevPar = prev.par || {};
+  const prevRot = prev.client_secret_rotation || {};
+  const fmtOptDur = (v) => (v != null ? formatDurationSecs(v) : "Disabled");
+  const fmtBool = (b, yes = "Enabled", no = "Disabled") => (b ? yes : no);
 
   const signingAlg = document.getElementById("polDefaultSigningAlg")?.value || "EdDSA";
   const encAlg = document.getElementById("polDefaultEncryptionAlg")?.value || "";
   const defaultContract = document.getElementById("polDefaultTokenContract")?.value || "";
-  const summary = [
-    ["Access token TTL", formatDurationSecs(accessTtl.value)],
-    ["ID token TTL", formatDurationSecs(idTtl.value)],
-    ["Refresh token TTL", formatDurationSecs(refreshTtl.value)],
-    ["Default signing algorithm", signingAlg],
-    ["Default encryption algorithm", encAlg || "None"],
-    ["Default token contract", defaultContract || "None (built-in claims)"],
-    ["Signing key JWKS grace", formatDurationSecs(keyGrace.value)],
-    ["Session max TTL", formatDurationSecs(sessionMaxTtl.value)],
-    ["Session inactivity timeout", sessionInactivity.value != null ? formatDurationSecs(sessionInactivity.value) : "Disabled"],
-    ["Client secret rotation policy", formatSecretRotationPolicy(document.getElementById("polSecRotPolicy").value)],
-    ["Client secret rotation grace", formatDurationSecs(secRotGrace.value)],
-    ["PKCE for public clients", document.getElementById("polRequirePkce").checked ? "Required" : "Not required"],
-    ["Groups in access tokens", document.getElementById("polGroupsAccess").checked ? "Included" : "Not included"],
-    ["Groups in ID tokens", document.getElementById("polGroupsId").checked ? "Included" : "Not included"],
+  const secRotPolicy = document.getElementById("polSecRotPolicy").value;
+  const secRotEmail = document.getElementById("polSecRotAdminEmail").value.trim();
+  const secRotWebhook = document.getElementById("polSecRotWebhookUrl").value.trim();
+  const secRotWebhookSecret = (document.getElementById("polSecRotWebhookSecret")?.value || "").trim();
+  const secRotClearSecret = Boolean(document.getElementById("polSecRotClearSecret")?.checked);
+  const prevSecretLabel = prevRot.default_webhook_has_secret ? "Configured" : "Not configured";
+  const nextSecretLabel = secRotClearSecret
+    ? "Cleared"
+    : (secRotWebhookSecret ? "Updated (redacted)" : prevSecretLabel);
+
+  const allFields = [
+    ["Access token TTL", formatDurationSecs(prev.access_token_ttl_secs ?? 900), formatDurationSecs(accessTtl.value)],
+    ["ID token TTL", formatDurationSecs(prev.id_token_ttl_secs ?? 900), formatDurationSecs(idTtl.value)],
+    ["Refresh token TTL", formatDurationSecs(prev.refresh_token_ttl_secs ?? 2592000), formatDurationSecs(refreshTtl.value)],
+    ["Signing key JWKS grace", formatDurationSecs(prev.signing_key_grace_secs ?? 86400), formatDurationSecs(keyGrace.value)],
+    ["Session max TTL", formatDurationSecs(prev.session_max_ttl_secs ?? 43200), formatDurationSecs(sessionMaxTtl.value)],
+    ["Session inactivity timeout", fmtOptDur(prev.session_inactivity_timeout_secs), fmtOptDur(sessionInactivity.value)],
+    ["PKCE for public clients", fmtBool(Boolean(prev.require_pkce_public_clients), "Required", "Not required"), fmtBool(document.getElementById("polRequirePkce").checked, "Required", "Not required")],
+    ["Groups in access tokens", fmtBool(prev.include_groups_in_access_token ?? true, "Included", "Not included"), fmtBool(document.getElementById("polGroupsAccess").checked, "Included", "Not included")],
+    ["Groups in ID tokens", fmtBool(prev.include_groups_in_id_token ?? true, "Included", "Not included"), fmtBool(document.getElementById("polGroupsId").checked, "Included", "Not included")],
+    ["Default signing algorithm", prev.default_signing_alg || "EdDSA", signingAlg],
+    ["Default encryption algorithm", prev.default_encryption_alg || "None", encAlg || "None"],
+    ["Default token contract", prev.default_token_contract || "None (built-in claims)", defaultContract || "None (built-in claims)"],
+    ["Enabled grants", [...(prev.allowed_grants || [])].sort().join(", "), [...getCheckedGrants("polGrantsGrid")].sort().join(", ")],
+    ["DPoP enabled", fmtBool(prevDpop.enabled ?? true), fmtBool(document.getElementById("polDpopEnabled").checked)],
+    ["DPoP required (public)", fmtBool(Boolean(prevDpop.require_dpop_for_public_clients), "Required", "Optional"), fmtBool(document.getElementById("polDpopRequirePublic").checked, "Required", "Optional")],
+    ["DPoP nonce required", fmtBool(Boolean(prevDpop.require_nonce), "Required", "Optional"), fmtBool(document.getElementById("polDpopRequireNonce").checked, "Required", "Optional")],
+    ["DPoP proof max age", formatDurationSecs(prevDpop.proof_max_age_secs ?? 60), formatDurationSecs(dpopMaxAge.value)],
+    ["PAR enabled", fmtBool(prevPar.enabled ?? true), fmtBool(document.getElementById("polParEnabled").checked)],
+    ["PAR required", fmtBool(Boolean(prevPar.require_pushed_authorization_requests), "Required", "Optional"), fmtBool(document.getElementById("polParRequire").checked, "Required", "Optional")],
+    ["PAR request URI TTL", formatDurationSecs(prevPar.request_uri_ttl_secs ?? 90), formatDurationSecs(parTtl.value)],
+    ["Token exchange enabled", fmtBool(prevTe.enabled ?? true), fmtBool(document.getElementById("polTeEnabled").checked)],
+    ["Require scope downscoping", fmtBool(prevTe.require_scope_downscoping ?? true, "Yes", "No"), fmtBool(document.getElementById("polTeDownscope").checked, "Yes", "No")],
+    ["Allow impersonation", fmtBool(Boolean(prevTe.allow_impersonation), "Yes", "No"), fmtBool(document.getElementById("polTeAllowImpersonation").checked, "Yes", "No")],
+    ["Require actor_token", fmtBool(Boolean(prevTe.require_actor_token), "Yes", "No"), fmtBool(document.getElementById("polTeRequireActorToken").checked, "Yes", "No")],
+    ["Max delegation depth", String(prevTe.max_delegation_depth ?? 3), String(document.getElementById("polTeMaxDepth").value || 3)],
+    ["Max exchanged token TTL", formatDurationSecs(prevTe.max_ttl_secs ?? 300), formatDurationSecs(teMaxTtl.value)],
+    ["Client secret rotation policy", formatSecretRotationPolicy(prevRot.policy || "manual"), formatSecretRotationPolicy(secRotPolicy)],
+    ["Client secret rotation grace", formatDurationSecs(prevRot.grace_period_secs ?? 86400), formatDurationSecs(secRotGrace.value)],
+    ["Fallback rotation email", prevRot.default_admin_email || "—", secRotEmail || "—"],
+    ["Fallback rotation webhook", prevRot.default_webhook_url || "—", secRotWebhook || "—"],
+    ["Fallback webhook signing secret", prevSecretLabel, nextSecretLabel],
+    ["Custom tenant attributes", JSON.stringify(prev.attributes || {}), rawAttrs ? JSON.stringify(JSON.parse(rawAttrs)) : "{}"],
   ];
-  document.getElementById("tokenPolicyReviewSummary").innerHTML =
-    '<dl class="review-list">' +
-    summary.map(([label, value]) =>
-      `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`,
-    ).join("") +
-    "</dl>";
+
+  const changed = allFields.filter(([, before, after]) => before !== after);
+  const summaryEl = document.getElementById("tokenPolicyReviewSummary");
+  if (!changed.length) {
+    summaryEl.innerHTML = `<div class="callout">No changes detected compared to the currently saved tenant settings. Applying will re-save the current policy.</div>`;
+  } else {
+    summaryEl.innerHTML =
+      `<p class="text-xs text-muted mt-0 mb-2">${changed.length} setting${changed.length === 1 ? "" : "s"} changed:</p>` +
+      '<dl class="review-list">' +
+      changed.map(([label, before, after]) =>
+        `<div><dt>${esc(label)}</dt><dd><span class="text-muted">${esc(before)}</span> &rarr; <strong>${esc(after)}</strong></dd></div>`,
+      ).join("") +
+      "</dl>";
+  }
   openModal("tokenPolicyReviewModal");
 }
 
@@ -608,6 +790,7 @@ export async function confirmTenantPolicyReview() {
 }
 
 export async function saveDcrPolicy(btn = null, successMessage = "DCR policy updated.") {
+  syncDcrHiddenFromCheckboxGrids();
   const swJwksRaw = document.getElementById("polDcrSoftwareJwks").value.trim();
   let swJwks = null;
   if (swJwksRaw) {
@@ -895,9 +1078,11 @@ export function showBrandingError(message) {
   if (!el) return;
   if (!message) {
     el.textContent = "";
+    el.classList?.add("hidden");
     el.style.display = "none";
   } else {
     el.textContent = message;
+    el.classList?.remove("hidden");
     el.style.display = "block";
   }
 }
@@ -1118,6 +1303,7 @@ export function updateBrandingPreview() {
     const raw = (document.getElementById(`brand${suffix}Hex`)?.value || "").trim();
     return raw && isValidHexColor(raw) ? raw : fallback;
   };
+  renderBrandingContrastReadout(palette);
 
   const primary = pickColor("PrimaryColor", palette.primary);
   const accent = pickColor("AccentColor", palette.accent);

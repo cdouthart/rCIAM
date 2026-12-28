@@ -145,6 +145,23 @@ export function summarizeFlowStages(stages) {
   return parts.join(" → ");
 }
 
+function renderStageChipsHtml(stages) {
+  if (!stages.length) {
+    return `<span class="text-muted text-xs">No stages configured.</span>`;
+  }
+  return `<div class="flow-stage-chips">` + stages.map((st, idx) => {
+    const req = st.requirement || "required";
+    const badgeCls = req === "disabled" ? "badge-slate" : req === "conditional" ? "badge-amber" : "badge-blue";
+    const stepLabels = (st.steps || [])
+      .filter((s) => (s.requirement || "required") !== "disabled")
+      .map((s) => AUTHENTICATOR_LABELS[s.kind] || s.kind)
+      .join(" / ");
+    const content = stepLabels ? `${st.name || `Stage ${idx + 1}`}: ${stepLabels}` : (st.name || `Stage ${idx + 1}`);
+    const arrow = idx < stages.length - 1 ? `<span class="flow-stage-arrow" aria-hidden="true">&rarr;</span>` : "";
+    return `<span class="badge ${badgeCls}">${esc(content)}</span>${arrow}`;
+  }).join("") + `</div>`;
+}
+
 export function renderAuthFlows() {
   const sel = document.getElementById("tenantDefaultFlowSelect");
   if (sel) {
@@ -168,6 +185,7 @@ export function renderAuthFlows() {
   listEl.innerHTML = state.authFlows.map((f) => {
     const stages = rootToStages(f.root);
     const summary = summarizeFlowStages(stages);
+    const stageChipsHtml = renderStageChipsHtml(stages);
     const typeBadge = f.is_builtin
       ? '<span class="badge badge-blue">Built-in</span>'
       : '<span class="badge badge-amber">Custom</span>';
@@ -176,13 +194,13 @@ export function renderAuthFlows() {
       : '<span class="badge badge-slate">Disabled</span>';
     const acrHtml = f.acr_value ? ` · ACR: <code>${esc(f.acr_value)}</code>` : "";
     const descHtml = f.description
-      ? `<div class="subtitle" style="margin-top:0.35rem;">${esc(f.description)}</div>`
+      ? `<div class="subtitle mt-1">${esc(f.description)}</div>`
       : "";
     const actions = f.is_builtin
       ? `<button type="button" class="btn btn-secondary btn-sm" data-action="clone-auth-flow" data-slug="${esc(f.slug)}">Clone &amp; Customize</button>`
-      : `<button type="button" class="btn btn-secondary btn-sm" data-action="edit-auth-flow" data-slug="${esc(f.slug)}">Edit</button>
+      : `<div class="btn-group"><button type="button" class="btn btn-secondary btn-sm" data-action="edit-auth-flow" data-slug="${esc(f.slug)}">Edit</button>
          <button type="button" class="btn btn-secondary btn-sm" data-action="clone-auth-flow" data-slug="${esc(f.slug)}">Clone</button>
-         <button type="button" class="btn btn-danger btn-sm" data-action="delete-auth-flow" data-slug="${esc(f.slug)}">Delete</button>`;
+         <button type="button" class="btn btn-danger btn-sm" data-action="delete-auth-flow" data-slug="${esc(f.slug)}">Delete</button></div>`;
 
     return `
       <div class="flow-card">
@@ -193,9 +211,9 @@ export function renderAuthFlows() {
               <div class="flow-card-meta"><code>${esc(f.slug)}</code>${acrHtml}</div>
               ${descHtml}
             </div>
-            <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">${typeBadge}${statusBadge}</div>
+            <div class="cell-badges">${typeBadge}${statusBadge}</div>
           </div>
-          <div class="flow-card-summary" style="margin-top:0.75rem;">${esc(summary)}</div>
+          <div class="flow-card-summary mt-3" title="${esc(summary)}">${stageChipsHtml}</div>
         </div>
         <div class="flow-card-actions">${actions}</div>
       </div>
@@ -231,10 +249,17 @@ export function makeDefaultStep(kind = "password") {
 }
 
 export function openAuthFlowModal(existing = null, cloneMode = false) {
+  const validationErrorEl = document.getElementById("afValidationError");
+  if (validationErrorEl) {
+    validationErrorEl.textContent = "";
+    validationErrorEl.classList?.add("hidden");
+  }
   state.editingAuthFlowSlug = existing && !cloneMode ? existing.slug : null;
   state.flowBuilderRawMode = false;
   document.getElementById("afRawToggleBtn").textContent = "Show Raw JSON";
+  document.getElementById("afVisualBuilder").classList?.remove("hidden");
   document.getElementById("afVisualBuilder").style.display = "block";
+  document.getElementById("afRawJsonSection").classList?.add("hidden");
   document.getElementById("afRawJsonSection").style.display = "none";
 
   document.getElementById("authFlowModalTitle").textContent = existing && !cloneMode
@@ -764,7 +789,9 @@ export function toggleAuthFlowRawJson() {
     rawEl.value = JSON.stringify(root, null, 2);
     state.flowBuilderRawMode = true;
     btn.textContent = "Show Visual Builder";
+    visual.classList?.add("hidden");
     visual.style.display = "none";
+    rawSec.classList?.remove("hidden");
     rawSec.style.display = "block";
   } else {
     try {
@@ -777,19 +804,34 @@ export function toggleAuthFlowRawJson() {
     }
     state.flowBuilderRawMode = false;
     btn.textContent = "Show Raw JSON";
+    visual.classList?.remove("hidden");
     visual.style.display = "block";
+    rawSec.classList?.add("hidden");
     rawSec.style.display = "none";
   }
 }
 
 export async function submitAuthFlow(btn = null) {
+  const validationErrorEl = document.getElementById("afValidationError");
+  const showFlowError = (msg) => {
+    if (validationErrorEl) {
+      validationErrorEl.textContent = msg;
+      validationErrorEl.classList?.remove("hidden");
+    } else {
+      toast(msg, true);
+    }
+  };
+  if (validationErrorEl) {
+    validationErrorEl.textContent = "";
+    validationErrorEl.classList?.add("hidden");
+  }
   const slug = document.getElementById("afSlug").value.trim();
   const displayName = document.getElementById("afDisplayName").value.trim();
   const description = (document.getElementById("afDescription")?.value || "").trim() || null;
   const acrValue = document.getElementById("afAcrValue").value.trim() || null;
   const enabled = document.getElementById("afEnabled").checked;
   if (!slug || !displayName) {
-    toast("Slug and Display Name are required.", true);
+    showFlowError("Slug and Display Name are required.");
     return;
   }
   let root;
@@ -797,10 +839,18 @@ export async function submitAuthFlow(btn = null) {
     try {
       root = JSON.parse(document.getElementById("afRawJson").value);
     } catch {
-      toast("Invalid FlowNode JSON.", true);
+      showFlowError("Invalid FlowNode JSON.");
       return;
     }
   } else {
+    const emptyStageIdx = (state.flowBuilderStages || []).findIndex(
+      (st) => (st.requirement || "required") !== "disabled" && !(st.steps || []).some((s) => (s.requirement || "required") !== "disabled"),
+    );
+    if (emptyStageIdx >= 0) {
+      const stageName = state.flowBuilderStages[emptyStageIdx]?.name || `Stage ${emptyStageIdx + 1}`;
+      showFlowError(`"${stageName}" has no active steps. Add a step or disable the stage before saving.`);
+      return;
+    }
     root = stagesToRoot(state.flowBuilderStages, displayName);
   }
 

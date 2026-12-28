@@ -129,6 +129,7 @@ export function showTenantAttributesError(fieldId, errorId, message) {
   }
   if (error) {
     error.textContent = message;
+    error.classList?.remove("hidden");
     error.style.display = "block";
   }
 }
@@ -139,6 +140,68 @@ export function clearTenantAttributesError(fieldId, errorId) {
   field?.removeAttribute("aria-invalid");
   if (error) {
     error.textContent = "";
+    error.classList?.add("hidden");
     error.style.display = "none";
   }
+}
+
+export function setFieldError(fieldId, errorId, message) {
+  const field = document.getElementById(fieldId);
+  const error = document.getElementById(errorId);
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    field.focus?.();
+  }
+  if (error) {
+    error.textContent = message;
+    error.classList?.remove("hidden");
+    error.style.display = "block";
+  }
+}
+
+export function clearFieldError(fieldId, errorId) {
+  const field = document.getElementById(fieldId);
+  const error = document.getElementById(errorId);
+  field?.removeAttribute?.("aria-invalid");
+  if (error) {
+    error.textContent = "";
+    error.classList?.add("hidden");
+    error.style.display = "none";
+  }
+}
+
+export function renderEmptyStateRow(tbodyId, colspan, title, description, ctaAction = null, ctaLabel = null) {
+  const tbody = document.getElementById(tbodyId);
+  if (!tbody) return;
+  const ctaHtml = ctaAction && ctaLabel
+    ? `<button type="button" class="btn btn-sm" data-action="${esc(ctaAction)}">${esc(ctaLabel)}</button>`
+    : "";
+  tbody.innerHTML = `<tr><td colspan="${colspan}"><div class="empty-state"><p class="empty-state-title">${esc(title)}</p><p class="empty-state-desc">${esc(description)}</p>${ctaHtml}</div></td></tr>`;
+}
+
+export function renderTableSkeleton(tbodyId, cols, rows = 4) {
+  const tbody = document.getElementById(tbodyId);
+  if (!tbody) return;
+  const widths = ["skeleton-bar-med", "skeleton-bar-long", "skeleton-bar-short"];
+  const trs = Array.from({ length: rows }, (_, r) => {
+    const tds = Array.from({ length: cols }, (_, c) => {
+      const w = widths[(r + c) % widths.length];
+      return `<td><span class="skeleton-bar ${w}"></span></td>`;
+    }).join("");
+    return `<tr class="skeleton-row">${tds}</tr>`;
+  }).join("");
+  tbody.innerHTML = trs;
+}
+
+export function formatRelativeTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const diffSec = Math.round((d.getTime() - Date.now()) / 1000);
+  const abs = Math.abs(diffSec);
+  const suffix = diffSec < 0 ? "ago" : "from now";
+  if (abs < 60) return diffSec < 0 ? "just now" : `in ${abs}s`;
+  if (abs < 3600) return `${Math.round(abs / 60)}m ${suffix}`;
+  if (abs < 86400) return `${Math.round(abs / 3600)}h ${suffix}`;
+  return `${Math.round(abs / 86400)}d ${suffix}`;
 }

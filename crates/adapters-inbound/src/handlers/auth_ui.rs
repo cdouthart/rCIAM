@@ -1016,10 +1016,12 @@ pub async fn logout(
 /// Self-service password change screen (`GET /account/password`).
 pub async fn password_page(
     TenantContext(tenant): TenantContext,
+    State(mfa): State<MfaService>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
 ) -> Result<Html<String>, AppError> {
-    let _ = extract_session_id(&jar)?;
+    let sid = extract_session_id(&jar)?;
+    mfa.require_active_session(&tenant, sid).await?;
     let html = templates.render_with_branding(
         tenant.slug.as_str(),
         &tenant.settings.branding,
@@ -1072,10 +1074,12 @@ pub async fn password_change(
 /// Account security screen (`GET /account/security`).
 pub async fn security_page(
     TenantContext(tenant): TenantContext,
+    State(mfa): State<MfaService>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
 ) -> Result<Html<String>, AppError> {
-    let _ = extract_session_id(&jar)?;
+    let sid = extract_session_id(&jar)?;
+    let totp_enrolled = mfa.is_totp_enrolled(&tenant, sid).await?;
     let html = templates.render_with_branding(
         tenant.slug.as_str(),
         &tenant.settings.branding,
@@ -1083,6 +1087,7 @@ pub async fn security_page(
         context! {
             tenant_slug => tenant.slug.as_str(),
             tenant_name => &tenant.display_name,
+            totp_enrolled => totp_enrolled,
         },
     )?;
     Ok(Html(html))
@@ -1132,6 +1137,7 @@ pub async fn totp_confirm(
             tenant_slug => tenant.slug.as_str(),
             tenant_name => &tenant.display_name,
             message => "TOTP authenticator enrolled.",
+            totp_enrolled => true,
         },
     )?;
     Ok(Html(html))

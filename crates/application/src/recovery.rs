@@ -131,6 +131,38 @@ impl AccountRecoveryService {
             .flatten();
 
         let Some((user, store_slug)) = found else {
+            // Read-only fallback for unmaterialized external users with a self-service reset URL.
+            if let Some((ext_user, store)) = self
+                .user_stores
+                .lookup_external_readonly(tenant, trimmed, &[])
+                .await
+                .ok()
+                .flatten()
+                && let PasswordResetCapability::SelfServiceRedirect { url } =
+                    self.user_stores.password_reset_capability(&store)
+                && let Some(raw_email) = ext_user.email.as_deref()
+                && let Ok(email) = EmailAddress::parse(raw_email)
+            {
+                let _ = self
+                    .email_sender
+                    .send_password_reset_email(
+                        &email,
+                        &tenant.display_name,
+                        &url,
+                        RESET_TOKEN_TTL_MINS,
+                    )
+                    .await;
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                    None,
+                    AuditDetails::PasswordResetRequested {
+                        user_id: None,
+                        store_slug: Some(store.slug),
+                    },
+                ));
+                return Ok(());
+            }
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Success,
                 TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -230,9 +262,10 @@ impl AccountRecoveryService {
 
         let token_hash = sha256_hex(trimmed_token);
         let now = Utc::now();
-        let consumed = self
+        // Validate token before calling the external store so transient failures do not burn it.
+        let active = self
             .reset_tokens
-            .consume(tenant.id, &token_hash, now)
+            .find_active_by_hash(tenant.id, &token_hash, now)
             .await?
             .ok_or_else(|| {
                 DomainError::Validation("password reset token is invalid or expired".into())
@@ -240,7 +273,7 @@ impl AccountRecoveryService {
 
         let user = self
             .users
-            .find_by_id(tenant.id, consumed.user_id)
+            .find_by_id(tenant.id, active.user_id)
             .await?
             .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
 
@@ -263,18 +296,20 @@ impl AccountRecoveryService {
             LOCAL_USER_STORE_SLUG.to_owned()
         };
 
+        // Atomically consume the token only after the password update has succeeded.
+        self.reset_tokens
+            .consume(tenant.id, &token_hash, now)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Validation("password reset token is invalid or expired".into())
+            })?;
+
         // Revoke all active sessions and refresh token families for the user.
-        if let Ok(active_sessions) = self.sessions.list_active_for_tenant(tenant.id).await {
-            for s in active_sessions {
-                if s.user_id == Some(user.id) {
-                    let _ = self.sessions.revoke(tenant.id, s.id).await;
-                    let _ = self
-                        .tokens
-                        .revoke_refresh_token_families_by_session(tenant.id, s.id)
-                        .await;
-                }
-            }
-        }
+        let _ = self.sessions.revoke_all_for_user(tenant.id, user.id).await;
+        let _ = self
+            .tokens
+            .revoke_refresh_token_families_by_user(tenant.id, user.id)
+            .await;
 
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -299,20 +334,37 @@ impl AccountRecoveryService {
             return Ok(());
         };
 
-        let found = self.users.find_by_email(tenant.id, &email).await?.or(self
+        let local_user = self.users.find_by_email(tenant.id, &email).await?;
+        let (matched, username_opt) = if let Some(user) = local_user {
+            (
+                true,
+                Some(
+                    user.username
+                        .unwrap_or_else(|| user.email.as_str().to_owned()),
+                ),
+            )
+        } else if let Some((ext_user, _)) = self
             .user_stores
-            .lookup_identifier(tenant, email.as_str(), &[])
+            .lookup_external_readonly(tenant, email.as_str(), &[])
             .await
             .ok()
             .flatten()
-            .map(|(u, _)| u));
+        {
+            (
+                true,
+                ext_user
+                    .username
+                    .or(ext_user.email)
+                    .or_else(|| Some(email.as_str().to_owned())),
+            )
+        } else {
+            (false, None)
+        };
 
-        let matched = found.is_some();
-        if let Some(user) = found {
-            let username_display = user.username.as_deref().unwrap_or(user.email.as_str());
+        if let Some(username_display) = username_opt {
             let _ = self
                 .email_sender
-                .send_username_reminder_email(&user.email, &tenant.display_name, username_display)
+                .send_username_reminder_email(&email, &tenant.display_name, &username_display)
                 .await;
         }
 

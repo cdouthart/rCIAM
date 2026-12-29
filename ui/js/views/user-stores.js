@@ -38,6 +38,7 @@ export function renderUserStoresTable(stores) {
         <td>${esc(String(s.priority))}</td>
         <td><span class="badge ${s.enabled ? "badge-green" : "badge-gray"}">${s.enabled ? "Enabled" : "Disabled"}</span></td>
         <td class="actions-cell">
+          <button type="button" class="btn btn-sm btn-secondary" data-action="edit-user-store" data-slug="${esc(s.slug)}">Edit</button>
           <button type="button" class="btn btn-sm btn-secondary" data-action="test-user-store" data-slug="${esc(s.slug)}">Test</button>
           <button type="button" class="btn btn-sm btn-danger" data-action="delete-user-store" data-slug="${esc(s.slug)}">Delete</button>
         </td>
@@ -46,9 +47,75 @@ export function renderUserStoresTable(stores) {
     .join("");
 }
 
+export function editUserStoreBySlug(slug) {
+  const store = (state.userStores || []).find((s) => s.slug === slug);
+  if (!store) return;
+
+  const editingEl = document.getElementById("usEditingSlug");
+  const titleEl = document.getElementById("userStoreFormTitle");
+  const submitBtn = document.getElementById("usSubmitBtn");
+  const cancelBtn = document.getElementById("usCancelEditBtn");
+  const slugEl = document.getElementById("usSlug");
+
+  if (editingEl) editingEl.value = store.slug;
+  if (titleEl) titleEl.textContent = `Edit User Store: ${store.slug}`;
+  if (submitBtn) submitBtn.textContent = "Update User Store";
+  if (cancelBtn) cancelBtn.style.display = "inline-block";
+  if (slugEl) {
+    slugEl.value = store.slug;
+    slugEl.disabled = true;
+  }
+
+  document.getElementById("usDisplayName").value = store.display_name || "";
+  document.getElementById("usKind").value = store.kind || "ldap";
+  document.getElementById("usPriority").value = String(store.priority ?? 100);
+  document.getElementById("usEnabled").checked = Boolean(store.enabled);
+  document.getElementById("usAllowEmailLinking").checked = Boolean(store.allow_email_linking);
+
+  // Leave secret fields blank on edit so existing encrypted secrets are preserved.
+  document.getElementById("usLdapBindPassword").value = "";
+  document.getElementById("usPgUrl").value = "";
+
+  if (store.ldap) {
+    document.getElementById("usLdapUrl").value = store.ldap.url || "";
+    document.getElementById("usLdapTlsMode").value = store.ldap.tls_mode || "none";
+    document.getElementById("usLdapBindDn").value = store.ldap.bind_dn || "";
+    document.getElementById("usLdapUserBase").value = store.ldap.user_search_base || "";
+    document.getElementById("usLdapUserFilter").value = store.ldap.user_search_filter || "(|(uid={0})(mail={0}))";
+    document.getElementById("usLdapMemberOf").value = store.ldap.member_of_attribute || "memberOf";
+    document.getElementById("usLdapResetMode").value = store.ldap.password_reset_mode || "disabled";
+    document.getElementById("usSelfServiceUrl").value = store.ldap.self_service_reset_url || "";
+  }
+  if (store.external_postgres) {
+    document.getElementById("usPgLookup").value = store.external_postgres.lookup_query || "";
+    document.getElementById("usPgGroups").value = store.external_postgres.groups_query || "";
+    document.getElementById("usPgUpdate").value = store.external_postgres.password_update_query || "";
+    document.getElementById("usPgHashAlg").value = store.external_postgres.hash_algorithm || "auto";
+  }
+
+  document.getElementById("newUserStoreForm")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+export function cancelEditUserStore() {
+  const form = document.getElementById("newUserStoreForm");
+  if (form) form.reset();
+  const editingEl = document.getElementById("usEditingSlug");
+  const titleEl = document.getElementById("userStoreFormTitle");
+  const submitBtn = document.getElementById("usSubmitBtn");
+  const cancelBtn = document.getElementById("usCancelEditBtn");
+  const slugEl = document.getElementById("usSlug");
+
+  if (editingEl) editingEl.value = "";
+  if (titleEl) titleEl.textContent = "Add User Store";
+  if (submitBtn) submitBtn.textContent = "Create User Store";
+  if (cancelBtn) cancelBtn.style.display = "none";
+  if (slugEl) slugEl.disabled = false;
+}
+
 export async function testUserStoreBySlug(slug) {
   const out = document.getElementById("userStoreTestOutput");
-  const identifier = window.prompt(`Optional username/email to test lookup in "${slug}":`, "") || null;
+  const idInput = document.getElementById("userStoreTestIdentifier");
+  const identifier = idInput && idInput.value.trim() ? idInput.value.trim() : null;
   try {
     const res = await apiFetch(tenantAdminUrl(`/${encodeURIComponent(slug)}/test`), {
       method: "POST",
@@ -77,14 +144,19 @@ export async function deleteUserStoreBySlug(slug) {
     return;
   }
   await apiFetch(tenantAdminUrl(`/${encodeURIComponent(slug)}`), { method: "DELETE" });
+  const editingEl = document.getElementById("usEditingSlug");
+  if (editingEl && editingEl.value === slug) {
+    cancelEditUserStore();
+  }
   await loadUserStores();
 }
 
 export async function submitNewUserStore(event) {
   event.preventDefault();
+  const editingSlug = (document.getElementById("usEditingSlug")?.value || "").trim();
   const kind = document.getElementById("usKind").value;
   const payload = {
-    slug: document.getElementById("usSlug").value.trim(),
+    slug: editingSlug || document.getElementById("usSlug").value.trim(),
     display_name: document.getElementById("usDisplayName").value.trim(),
     kind,
     priority: Number(document.getElementById("usPriority").value || 100),
@@ -112,7 +184,14 @@ export async function submitNewUserStore(event) {
       hash_algorithm: document.getElementById("usPgHashAlg").value,
     };
   }
-  await apiFetch(tenantAdminUrl(), { method: "POST", body: JSON.stringify(payload) });
-  event.target.reset();
+  if (editingSlug) {
+    await apiFetch(tenantAdminUrl(`/${encodeURIComponent(editingSlug)}`), {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  } else {
+    await apiFetch(tenantAdminUrl(), { method: "POST", body: JSON.stringify(payload) });
+  }
+  cancelEditUserStore();
   await loadUserStores();
 }

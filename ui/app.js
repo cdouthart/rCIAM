@@ -102,7 +102,9 @@ import {
   updateStepRequirement,
 } from "/js/views/auth-flows.js";
 import {
+  cancelEditUserStore,
   deleteUserStoreBySlug,
+  editUserStoreBySlug,
   loadUserStores,
   submitNewUserStore,
   testUserStoreBySlug,
@@ -3819,6 +3821,12 @@ function handleDelegatedClick(event) {
       if (target.dataset.view === "user-stores") {
         loadUserStores();
       }
+      break;
+    case "edit-user-store":
+      editUserStoreBySlug(target.dataset.slug);
+      break;
+    case "cancel-edit-user-store":
+      cancelEditUserStore();
       break;
     case "test-user-store":
       testUserStoreBySlug(target.dataset.slug);

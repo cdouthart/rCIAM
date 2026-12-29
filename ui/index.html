@@ -859,6 +859,10 @@
           </div>
           <div id="userStoreTestOutput" style="display:none;margin-bottom:1rem;"></div>
           <div class="card" style="margin-bottom:1rem;">
+            <div style="margin-bottom:0.75rem;display:flex;gap:0.5rem;align-items:center;">
+              <label for="userStoreTestIdentifier" style="margin:0;white-space:nowrap;">Test identifier (optional):</label>
+              <input id="userStoreTestIdentifier" type="text" placeholder="jdoe or jdoe@example.com" style="max-width:280px;" />
+            </div>
             <table class="data-table">
               <thead>
                 <tr>
@@ -874,8 +878,9 @@
             </table>
           </div>
           <div class="card">
-            <h3>Add User Store</h3>
+            <h3 id="userStoreFormTitle">Add User Store</h3>
             <form id="newUserStoreForm">
+              <input type="hidden" id="usEditingSlug" value="" />
               <div class="form-grid">
                 <label>Slug <input id="usSlug" required placeholder="corp-ldap" /></label>
                 <label>Display Name <input id="usDisplayName" required placeholder="Corporate LDAP" /></label>
@@ -934,8 +939,9 @@
                   <label>Password Update Query <input id="usPgUpdate" placeholder="UPDATE ext_users SET password_hash = $2 WHERE id::text = $1" /></label>
                 </div>
               </fieldset>
-              <div style="margin-top:0.75rem;">
-                <button type="submit" class="btn btn-primary">Create User Store</button>
+              <div style="margin-top:0.75rem;display:flex;gap:0.5rem;">
+                <button type="submit" id="usSubmitBtn" class="btn btn-primary">Create User Store</button>
+                <button type="button" id="usCancelEditBtn" class="btn btn-secondary" data-action="cancel-edit-user-store" style="display:none;">Cancel</button>
               </div>
             </form>
           </div>

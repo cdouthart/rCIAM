@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash as Argon2PasswordHash;
 use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use scrypt::password_hash::rand_core::OsRng;
 use scrypt::password_hash::{
     PasswordHash as V5PasswordHash, PasswordHasher as V5PasswordHasher,
@@ -12,6 +15,8 @@ use scrypt::password_hash::{
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
+use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::user_store::{
@@ -124,13 +129,34 @@ pub fn hash_external_password(
     }
 }
 
+type PoolCache = Arc<RwLock<HashMap<(Uuid, DateTime<Utc>), PgPool>>>;
+
 #[derive(Clone, Default)]
-pub struct ExternalPostgresUserStore;
+pub struct ExternalPostgresUserStore {
+    pools: PoolCache,
+}
 
 impl ExternalPostgresUserStore {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    async fn get_or_open_pool(&self, store: &UserStore) -> Result<PgPool, DomainError> {
+        let key = (store.id, store.updated_at);
+        {
+            let guard = self.pools.read().await;
+            if let Some(pool) = guard.get(&key) {
+                return Ok(pool.clone());
+            }
+        }
+        let cfg = pg_config(store)?;
+        let pool = self.open_pool(cfg).await?;
+        let mut guard = self.pools.write().await;
+        // Evict any stale pool entries for the same store_id from earlier updates.
+        guard.retain(|(id, _), _| *id != store.id);
+        guard.insert(key, pool.clone());
+        Ok(pool)
     }
 
     async fn open_pool(
@@ -221,9 +247,8 @@ impl UserStoreProvider for ExternalPostgresUserStore {
         password: &SecretString,
     ) -> Result<Option<AuthenticatedStoreUser>, DomainError> {
         let cfg = pg_config(store)?;
-        let pool = self.open_pool(cfg).await?;
+        let pool = self.get_or_open_pool(store).await?;
         let fetched = self.fetch_user_and_hash(&pool, cfg, identifier).await;
-        pool.close().await;
 
         let Some((user, Some(hash))) = fetched? else {
             return Ok(None);
@@ -247,9 +272,8 @@ impl UserStoreProvider for ExternalPostgresUserStore {
         identifier: &str,
     ) -> Result<Option<AuthenticatedStoreUser>, DomainError> {
         let cfg = pg_config(store)?;
-        let pool = self.open_pool(cfg).await?;
+        let pool = self.get_or_open_pool(store).await?;
         let fetched = self.fetch_user_and_hash(&pool, cfg, identifier).await;
-        pool.close().await;
         Ok(fetched?.map(|(user, _)| user))
     }
 
@@ -299,13 +323,12 @@ impl UserStoreProvider for ExternalPostgresUserStore {
             .await
             .map_err(|e| DomainError::Internal(format!("password hash task failed: {e}")))??;
 
-        let pool = self.open_pool(cfg).await?;
+        let pool = self.get_or_open_pool(store).await?;
         let res = sqlx::query(update_query)
             .bind(external_id)
             .bind(&new_hash)
             .execute(&pool)
             .await;
-        pool.close().await;
 
         let done = res.map_err(|e| {
             DomainError::Internal(format!("external postgres password update failed: {e}"))

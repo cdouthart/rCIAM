@@ -1,19 +1,22 @@
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::{Form, Json};
 use axum_extra::extract::CookieJar;
+use minijinja::context;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use url::Url;
 use utoipa::ToSchema;
 
 use rciam_application::{AccountRecoveryService, MfaService};
-use rciam_domain::error::DomainError;
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::values::ids::SessionId;
 
 use crate::error::AppError;
 use crate::extractors::TenantContext;
 use crate::handlers::auth_ui::SESSION_COOKIE_NAME;
-use rciam_domain::values::ids::SessionId;
+use crate::templates::TemplateEngine;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct PasswordResetRequestBody {
@@ -49,73 +52,105 @@ pub struct ConfirmQuery {
     pub token: Option<String>,
 }
 
-fn render_simple_page(title: &str, heading: &str, body_html: &str) -> Html<String> {
-    Html(format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{title}</title>
-  <style>
-    body {{ font-family: system-ui, sans-serif; background: #f1f5f9; color: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
-    .card {{ background: #fff; padding: 2rem; border-radius: 12px; box-shadow: 0 10px 25px rgba(15,23,42,0.08); width: 100%; max-width: 420px; }}
-    h1 {{ margin-top: 0; font-size: 1.4rem; }}
-    label {{ display: block; font-size: 0.9rem; font-weight: 500; margin-bottom: 0.35rem; }}
-    input {{ width: 100%; box-sizing: border-box; padding: 0.65rem 0.75rem; border: 1px solid #cbd5e1; border-radius: 8px; margin-bottom: 1rem; font-size: 1rem; }}
-    button {{ width: 100%; padding: 0.7rem; background: #2563eb; color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; }}
-    .msg {{ padding: 0.75rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.9rem; background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }}
-    .err {{ padding: 0.75rem; border-radius: 8px; margin-bottom: 1rem; font-size: 0.9rem; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }}
-    a {{ color: #2563eb; text-decoration: none; font-size: 0.9rem; }}
-    .links {{ margin-top: 1rem; text-align: center; }}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1>{heading}</h1>
-    {body_html}
-  </div>
-</body>
-</html>"#
-    ))
+fn origin_matches_issuer(raw_origin_or_referer: &str, issuer: &str) -> bool {
+    let Ok(expected) = Url::parse(issuer) else {
+        return false;
+    };
+    let Ok(actual) = Url::parse(raw_origin_or_referer) else {
+        return false;
+    };
+    expected.scheme() == actual.scheme()
+        && expected.host_str() == actual.host_str()
+        && expected.port_or_known_default() == actual.port_or_known_default()
+}
+
+fn enforce_same_origin(headers: &HeaderMap, issuer: &str) -> Result<(), AppError> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !sfs.eq_ignore_ascii_case("same-origin")
+        && !sfs.eq_ignore_ascii_case("none")
+    {
+        return Err(AppError::from(DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "cross-site request rejected".into(),
+        }));
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !origin_matches_issuer(origin, issuer) {
+            return Err(AppError::from(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "cross-origin request rejected".into(),
+            }));
+        }
+        return Ok(());
+    }
+    if let Some(referer) = headers.get("referer").and_then(|v| v.to_str().ok())
+        && !origin_matches_issuer(referer, issuer)
+    {
+        return Err(AppError::from(DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "cross-origin request rejected".into(),
+        }));
+    }
+    Ok(())
+}
+
+fn safe_reset_error_message(err: &DomainError) -> &'static str {
+    match err {
+        DomainError::Validation(msg) if msg.contains("at least") => {
+            "Password must be at least 8 characters."
+        }
+        DomainError::Validation(_) | DomainError::NotFound(_) => {
+            "The password reset link is invalid or has expired."
+        }
+        _ => "Unable to reset password right now. Please try again later.",
+    }
 }
 
 /// Renders the password reset request page.
-pub async fn password_reset_page(TenantContext(tenant): TenantContext) -> Html<String> {
+pub async fn password_reset_page(
+    TenantContext(tenant): TenantContext,
+    State(templates): State<TemplateEngine>,
+) -> Result<Html<String>, AppError> {
     let base = tenant.issuer.as_str().trim_end_matches('/');
-    render_simple_page(
-        &format!("Reset Password — {}", tenant.display_name),
-        "Reset your password",
-        &format!(
-            r#"<p>Enter your username or email address and we will send reset instructions if an account matches.</p>
-<form method="post" action="{base}/auth/password-reset/form">
-  <label for="identifier">Username or Email</label>
-  <input id="identifier" name="identifier" type="text" required autocomplete="username" />
-  <button type="submit">Send reset link</button>
-</form>
-<div class="links"><a href="{base}/auth/login">Back to sign in</a></div>"#
-        ),
-    )
+    let html = templates.render_with_branding(
+        tenant.slug.as_str(),
+        &tenant.settings.branding,
+        "password_reset.html",
+        context! {
+            title => format!("Reset Password — {}", tenant.display_name),
+            tenant_name => &tenant.display_name,
+            tenant_slug => tenant.slug.as_str(),
+            issuer_base => base,
+            submitted => false,
+        },
+    )?;
+    Ok(Html(html))
 }
 
 /// Handles the HTML password reset request form.
 pub async fn password_reset_form(
     TenantContext(tenant): TenantContext,
     State(recovery): State<AccountRecoveryService>,
+    State(templates): State<TemplateEngine>,
     Form(input): Form<PasswordResetRequestBody>,
-) -> Html<String> {
+) -> Result<Html<String>, AppError> {
     let _ = recovery
         .request_password_reset(&tenant, &input.identifier)
         .await;
     let base = tenant.issuer.as_str().trim_end_matches('/');
-    render_simple_page(
-        &format!("Reset Password — {}", tenant.display_name),
-        "Check your email",
-        &format!(
-            r#"<div class="msg">If an account matches that identifier, password reset instructions have been sent.</div>
-<div class="links"><a href="{base}/auth/login">Back to sign in</a></div>"#
-        ),
-    )
+    let html = templates.render_with_branding(
+        tenant.slug.as_str(),
+        &tenant.settings.branding,
+        "password_reset.html",
+        context! {
+            title => format!("Reset Password — {}", tenant.display_name),
+            tenant_name => &tenant.display_name,
+            tenant_slug => tenant.slug.as_str(),
+            issuer_base => base,
+            submitted => true,
+        },
+    )?;
+    Ok(Html(html))
 }
 
 /// Enumeration-safe API endpoint to request a password reset email.
@@ -146,59 +181,75 @@ pub async fn password_reset_api(
 /// Renders the password reset confirmation page.
 pub async fn password_reset_confirm_page(
     TenantContext(tenant): TenantContext,
+    State(templates): State<TemplateEngine>,
     Query(query): Query<ConfirmQuery>,
-) -> Html<String> {
+) -> Result<Html<String>, AppError> {
     let base = tenant.issuer.as_str().trim_end_matches('/');
     let token = query.token.unwrap_or_default();
-    let escaped_token = token
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    render_simple_page(
-        &format!("Choose New Password — {}", tenant.display_name),
-        "Choose a new password",
-        &format!(
-            r#"<form method="post" action="{base}/auth/password-reset/confirm/form">
-  <input type="hidden" name="token" value="{escaped_token}" />
-  <label for="new_password">New Password (min 8 characters)</label>
-  <input id="new_password" name="new_password" type="password" minlength="8" required autocomplete="new-password" />
-  <button type="submit">Reset password</button>
-</form>
-<div class="links"><a href="{base}/auth/login">Back to sign in</a></div>"#
-        ),
-    )
+    let html = templates.render_with_branding(
+        tenant.slug.as_str(),
+        &tenant.settings.branding,
+        "password_reset_confirm.html",
+        context! {
+            title => format!("Choose New Password — {}", tenant.display_name),
+            tenant_name => &tenant.display_name,
+            tenant_slug => tenant.slug.as_str(),
+            issuer_base => base,
+            token => token,
+            completed => false,
+        },
+    )?;
+    Ok(Html(html))
 }
 
 /// Handles the HTML password reset confirmation form.
 pub async fn password_reset_confirm_form(
     TenantContext(tenant): TenantContext,
     State(recovery): State<AccountRecoveryService>,
+    State(templates): State<TemplateEngine>,
     Form(input): Form<PasswordResetConfirmBody>,
-) -> Html<String> {
+) -> Result<Html<String>, AppError> {
     let base = tenant.issuer.as_str().trim_end_matches('/');
     let pw = SecretString::from(input.new_password);
-    match recovery
+    let html = match recovery
         .complete_password_reset(&tenant, &input.token, &pw)
         .await
     {
-        Ok(()) => render_simple_page(
-            &format!("Password Updated — {}", tenant.display_name),
-            "Password updated",
-            &format!(
-                r#"<div class="msg">Your password has been updated. Existing sessions were signed out.</div>
-<div class="links"><a href="{base}/auth/login">Sign in with your new password</a></div>"#
-            ),
-        ),
-        Err(err) => render_simple_page(
-            &format!("Reset Failed — {}", tenant.display_name),
-            "Could not reset password",
-            &format!(
-                r#"<div class="err">{err}</div>
-<div class="links"><a href="{base}/auth/password-reset">Request a new reset link</a></div>"#
-            ),
-        ),
-    }
+        Ok(()) => templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "password_reset_confirm.html",
+            context! {
+                title => format!("Password Updated — {}", tenant.display_name),
+                tenant_name => &tenant.display_name,
+                tenant_slug => tenant.slug.as_str(),
+                issuer_base => base,
+                completed => true,
+            },
+        )?,
+        Err(err) => {
+            tracing::warn!(
+                tenant = tenant.slug.as_str(),
+                error = %err,
+                "password reset confirmation failed"
+            );
+            templates.render_with_branding(
+                tenant.slug.as_str(),
+                &tenant.settings.branding,
+                "password_reset_confirm.html",
+                context! {
+                    title => format!("Reset Failed — {}", tenant.display_name),
+                    tenant_name => &tenant.display_name,
+                    tenant_slug => tenant.slug.as_str(),
+                    issuer_base => base,
+                    token => input.token,
+                    completed => false,
+                    error => safe_reset_error_message(&err),
+                },
+            )?
+        }
+    };
+    Ok(Html(html))
 }
 
 /// API endpoint to complete a password reset with a single-use token.
@@ -226,41 +277,50 @@ pub async fn password_reset_confirm_api(
 }
 
 /// Renders the forgot-username request page.
-pub async fn forgot_username_page(TenantContext(tenant): TenantContext) -> Html<String> {
+pub async fn forgot_username_page(
+    TenantContext(tenant): TenantContext,
+    State(templates): State<TemplateEngine>,
+) -> Result<Html<String>, AppError> {
     let base = tenant.issuer.as_str().trim_end_matches('/');
-    render_simple_page(
-        &format!("Forgot Username — {}", tenant.display_name),
-        "Forgot your username?",
-        &format!(
-            r#"<p>Enter the email address associated with your account and we will send your login username.</p>
-<form method="post" action="{base}/auth/forgot-username/form">
-  <label for="email">Email address</label>
-  <input id="email" name="email" type="email" required autocomplete="email" />
-  <button type="submit">Send reminder</button>
-</form>
-<div class="links"><a href="{base}/auth/login">Back to sign in</a></div>"#
-        ),
-    )
+    let html = templates.render_with_branding(
+        tenant.slug.as_str(),
+        &tenant.settings.branding,
+        "forgot_username.html",
+        context! {
+            title => format!("Forgot Username — {}", tenant.display_name),
+            tenant_name => &tenant.display_name,
+            tenant_slug => tenant.slug.as_str(),
+            issuer_base => base,
+            submitted => false,
+        },
+    )?;
+    Ok(Html(html))
 }
 
 /// Handles the HTML forgot-username form.
 pub async fn forgot_username_form(
     TenantContext(tenant): TenantContext,
     State(recovery): State<AccountRecoveryService>,
+    State(templates): State<TemplateEngine>,
     Form(input): Form<ForgotUsernameBody>,
-) -> Html<String> {
+) -> Result<Html<String>, AppError> {
     let _ = recovery
         .request_username_reminder(&tenant, &input.email)
         .await;
     let base = tenant.issuer.as_str().trim_end_matches('/');
-    render_simple_page(
-        &format!("Forgot Username — {}", tenant.display_name),
-        "Check your email",
-        &format!(
-            r#"<div class="msg">If an account matches that email address, your username reminder has been sent.</div>
-<div class="links"><a href="{base}/auth/login">Back to sign in</a></div>"#
-        ),
-    )
+    let html = templates.render_with_branding(
+        tenant.slug.as_str(),
+        &tenant.settings.branding,
+        "forgot_username.html",
+        context! {
+            title => format!("Forgot Username — {}", tenant.display_name),
+            tenant_name => &tenant.display_name,
+            tenant_slug => tenant.slug.as_str(),
+            issuer_base => base,
+            submitted => true,
+        },
+    )?;
+    Ok(Html(html))
 }
 
 /// Enumeration-safe API endpoint to request a username reminder email.
@@ -299,8 +359,10 @@ pub async fn regenerate_recovery_codes(
     TenantContext(tenant): TenantContext,
     State(mfa): State<MfaService>,
     State(recovery): State<AccountRecoveryService>,
+    headers: HeaderMap,
     jar: CookieJar,
 ) -> Result<impl IntoResponse, AppError> {
+    enforce_same_origin(&headers, tenant.issuer.as_str())?;
     let sid = jar
         .get(SESSION_COOKIE_NAME)
         .and_then(|c| uuid::Uuid::parse_str(c.value()).ok())

@@ -74,3 +74,26 @@ Navigate to **Directory → Active Sessions** to monitor and control live local 
 - **Relative Timestamps & Copyable IDs**: Last Activity, Expires At, and Idle Expires show relative times (with exact timestamps on hover), and each truncated session ID includes a **Copy** button.
 - **Search & Refresh**: Filter by user email, display name, or session ID, or click **Refresh**.
 - **Extend / Revoke**: Choose an extension duration (`+30m`, `+1h`, `+4h`, `+12h`) and click **Extend** on a session row, or click **Revoke** to terminate the session and invalidate its linked refresh tokens.
+
+---
+
+## Pluggable User Stores (LDAP & External PostgreSQL)
+
+Navigate to **Auth & Security → User Stores** to configure external directories and databases alongside the built-in `local` Postgres user store:
+
+- **LDAP / Active Directory / FreeIPA / LLDAP**: Configure URL (`ldap://` or `ldaps://`), TLS mode (`none`, `start_tls`, `ldaps`—scheme must match TLS mode), service bind DN/password, user search base/filter (must contain `{0}`), group resolution attribute (`memberOf` or `isMemberOf`), and password reset mode (`disabled`, `rfc3062`, `user_password_modify`, or `self_service_url`).
+- **External PostgreSQL**: Configure a read/write Postgres connection URL, parameterized lookup query (`$1` = login identifier), optional groups query (`$1` = `external_id`), optional password update query (`$1` = `external_id`, `$2` = `new_password_hash`), and password hashing algorithm (`auto`, `argon2`, `bcrypt`, `scrypt`, `pbkdf2`).
+- **Secrets**: Bind passwords and external Postgres connection URLs are write-only, encrypted at rest, and redacted in API responses. When editing an existing store, leave secret fields blank to keep the existing stored credentials.
+- **Test Connectivity**: Enter an optional username or email in **Test identifier** and click **Test** on any store row to verify binding, lookup, latency, and group resolution.
+- **Group Provenance & JIT Provisioning**: Users authenticating against an external store are materialized in rCIAM **only after password verification succeeds**. Store-managed group memberships are synced non-destructively so manually assigned local memberships are preserved.
+- **CLI & MCP Parity**: Manage stores with `rciam user-stores list|get|create|update|test|delete` (see `docs/cli.md`). Read-only inspection and connectivity testing are exposed in `rciam-mcp` as `list_user_stores`, `get_user_store`, and `test_user_store` (see `docs/mcp.md`).
+
+---
+
+## Account Recovery
+
+Hosted authentication pages provide enumeration-safe self-service recovery and backup MFA access:
+
+- **Forgot Password** (`/t/{tenant_slug}/auth/password-reset`): Sends a single-use, 30-minute SHA-256-hashed reset link for local and writable external stores, or a configured self-service redirect URL. Completing a reset validates the token before updating the external store (so transient failures do not burn the token), atomically consumes the token after success, and revokes all active sessions and refresh token families for the user.
+- **Forgot Username** (`/t/{tenant_slug}/auth/forgot-username`): Sends a reminder email containing the user's login username without disclosing whether the address exists.
+- **MFA Recovery Codes** (`/t/{tenant_slug}/auth/account/recovery-codes/regenerate`): Signed-in users can regenerate 10 single-use recovery codes (shown once, hashed at rest with SHA-256) protected by same-origin CSRF checks, and submit a recovery code by selecting **Recovery Code** on the MFA verification prompt.

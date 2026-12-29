@@ -87,6 +87,15 @@ impl LdapUserStore {
     }
 
     async fn connect(&self, cfg: &LdapUserStoreConfig) -> Result<Ldap, DomainError> {
+        if cfg
+            .ca_cert_pem
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(DomainError::Validation(
+                "custom ca_cert_pem is not yet supported for LDAP TLS connections".into(),
+            ));
+        }
         let timeout = Duration::from_secs(cfg.connect_timeout_secs.clamp(1, 60));
         let mut settings = LdapConnSettings::new().set_conn_timeout(timeout);
         if cfg.tls_mode == LdapTlsMode::StartTls {
@@ -229,6 +238,15 @@ impl LdapUserStore {
             .success()
             .map_err(|e| DomainError::Internal(format!("ldap user search failed: {e}")))?;
 
+        if rs.len() > 1 {
+            tracing::warn!(
+                match_count = rs.len(),
+                "ambiguous LDAP user search matched multiple entries"
+            );
+            return Err(DomainError::Validation(
+                "ambiguous LDAP user search: multiple entries matched identifier".into(),
+            ));
+        }
         let Some(raw_entry) = rs.into_iter().next() else {
             return Ok(None);
         };
@@ -303,6 +321,10 @@ impl UserStoreProvider for LdapUserStore {
         let Some((user_dn, user)) = found else {
             return Ok(None);
         };
+        if user_dn.trim().is_empty() {
+            tracing::warn!("refusing LDAP user bind with empty DN");
+            return Ok(None);
+        }
 
         // Verify credentials by binding as the resolved user DN on a fresh connection.
         let mut user_ldap = self.connect(cfg).await?;

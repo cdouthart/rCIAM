@@ -49,4 +49,8 @@ Thumbs.db
 # Generated Archify build & analysis artifacts (committed exports live in docs/assets/)
 .archify/
 
+# Local agent configs and scratch files
+.claude/settings.local.json
+scratch/
+
 config/oauth-test.yaml

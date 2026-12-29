@@ -530,7 +530,7 @@ impl AuthFlowEngine {
 
         match submission {
             StepSubmission::IdentifierLogin { identifier } => {
-                let (user, matched_store) = if let Some(ref store_svc) = self.user_stores {
+                let db_found = if let Some(ref store_svc) = self.user_stores {
                     store_svc
                         .lookup_identifier(tenant, &identifier, &target_config.user_store_slugs)
                         .await
@@ -550,31 +550,51 @@ impl AuthFlowEngine {
                             .map_err(StepExecutionError::Other)?
                             .map(|u| (u, "local".to_owned())),
                     }
-                }
-                .ok_or_else(|| {
-                    StepExecutionError::Other(DomainError::OAuth {
-                        code: OAuthErrorCode::AccessDenied,
-                        description: "user not found".into(),
-                    })
-                })?;
-                if !self
-                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
-                    .await
-                    .map_err(StepExecutionError::Other)?
+                };
+                if let Some((user, matched_store)) = db_found {
+                    if !self
+                        .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                        .await
+                        .map_err(StepExecutionError::Other)?
+                    {
+                        return Err(StepExecutionError::Other(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "user not found".into(),
+                        }));
+                    }
+                    ensure_user_eligible(&user, &flow_session.required_tags)
+                        .map_err(StepExecutionError::Other)?;
+                    flow_session.user_id = Some(user.id);
+                    flow_session.user_store_slug = Some(matched_store.clone());
+                    flow_session.custom_data.insert(
+                        "user_store".into(),
+                        serde_json::Value::String(matched_store),
+                    );
+                } else if let Some(ref store_svc) = self.user_stores
+                    && let Some((_, store)) = store_svc
+                        .lookup_external_readonly(
+                            tenant,
+                            &identifier,
+                            &target_config.user_store_slugs,
+                        )
+                        .await
+                        .map_err(StepExecutionError::Other)?
                 {
+                    // Defer JIT user creation and group sync until password verification succeeds.
+                    flow_session.user_store_slug = Some(store.slug.clone());
+                    flow_session
+                        .custom_data
+                        .insert("user_store".into(), serde_json::Value::String(store.slug));
+                    flow_session.custom_data.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(identifier),
+                    );
+                } else {
                     return Err(StepExecutionError::Other(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
                     }));
                 }
-                ensure_user_eligible(&user, &flow_session.required_tags)
-                    .map_err(StepExecutionError::Other)?;
-                flow_session.user_id = Some(user.id);
-                flow_session.user_store_slug = Some(matched_store.clone());
-                flow_session.custom_data.insert(
-                    "user_store".into(),
-                    serde_json::Value::String(matched_store),
-                );
             }
             StepSubmission::PasswordLogin {
                 identifier,

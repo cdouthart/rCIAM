@@ -651,7 +651,7 @@ pub async fn login_form(
     jar: CookieJar,
     Form(form): Form<LoginFormInput>,
 ) -> Result<Response, AppError> {
-    let email = EmailAddress::parse(form.email)?;
+    let identifier = form.email.trim().to_owned();
     let required_tags = extract_required_tags(form.return_to.as_deref(), &BTreeMap::new());
     let return_to = safe_return_to(
         form.return_to.as_deref(),
@@ -702,10 +702,10 @@ pub async fn login_form(
     };
 
     let submission = if form.step_kind.as_deref() == Some("identifier") || form.password.is_none() {
-        StepSubmission::Identifier { email }
+        StepSubmission::IdentifierLogin { identifier }
     } else {
-        StepSubmission::Password {
-            email,
+        StepSubmission::PasswordLogin {
+            identifier,
             password: SecretString::from(form.password.unwrap_or_default()),
         }
     };
@@ -784,6 +784,7 @@ pub async fn mfa_verify_form(
             "email_otp" => StepSubmission::EmailOtp {
                 code: Some(form.code),
             },
+            "recovery_code" => StepSubmission::RecoveryCode { code: form.code },
             _ => StepSubmission::Totp { code: form.code },
         };
         let outcome = engine

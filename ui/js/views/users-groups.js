@@ -200,6 +200,8 @@ export function renderUserDetail() {
   document.getElementById("udCoreFields").innerHTML = `
     <dt>User ID</dt><dd><code>${esc(user.id)}</code></dd>
     <dt>Email</dt><dd>${esc(user.email)}</dd>
+    <dt>Username</dt><dd>${esc(user.username || "—")}</dd>
+    <dt>User Store</dt><dd>${user.user_store_id ? `<span class="badge badge-blue">External (${esc(user.external_id || user.user_store_id)})</span>` : `<span class="badge badge-gray">Local</span>`}</dd>
     <dt>Email Verified</dt><dd>${user.email_verified ? "Yes" : "No"}</dd>
     <dt>Display Name (name)</dt><dd>${esc(user.display_name || "—")}</dd>
     <dt>Account Enabled</dt><dd>${user.enabled ? "Yes" : "No"}</dd>

@@ -53,6 +53,7 @@
         <div class="nav-section">Auth &amp; Security</div>
         <button type="button" class="nav-item" data-view="auth-flows" data-action="switch-view">Authentication Flows</button>
         <button type="button" class="nav-item" data-view="idps" data-action="switch-view">Identity Providers</button>
+        <button type="button" class="nav-item" data-view="user-stores" data-action="switch-view">User Stores</button>
         <button type="button" class="nav-item" data-view="keys" data-action="switch-view">Signing Keys</button>
         <button type="button" class="nav-item" data-view="policies" data-action="switch-view">Security &amp; Token Policy</button>
 
@@ -849,6 +850,101 @@
         </section>
 
         <!-- Identity Providers -->
+        <section id="view-user-stores" class="view" style="display:none;">
+          <div class="view-header">
+            <div>
+              <h2>User Stores</h2>
+              <p class="text-muted">Configure LDAP directories and external PostgreSQL user stores for tenant logins, group sync, and password reset.</p>
+            </div>
+          </div>
+          <div id="userStoreTestOutput" style="display:none;margin-bottom:1rem;"></div>
+          <div class="card" style="margin-bottom:1rem;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Slug</th>
+                  <th>Display Name</th>
+                  <th>Kind</th>
+                  <th>Priority</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="userStoresTableBody"></tbody>
+            </table>
+          </div>
+          <div class="card">
+            <h3>Add User Store</h3>
+            <form id="newUserStoreForm">
+              <div class="form-grid">
+                <label>Slug <input id="usSlug" required placeholder="corp-ldap" /></label>
+                <label>Display Name <input id="usDisplayName" required placeholder="Corporate LDAP" /></label>
+                <label>Kind
+                  <select id="usKind">
+                    <option value="ldap">LDAP</option>
+                    <option value="external_postgres">External PostgreSQL</option>
+                  </select>
+                </label>
+                <label>Priority <input id="usPriority" type="number" value="100" /></label>
+                <label><input id="usEnabled" type="checkbox" checked /> Enabled</label>
+                <label><input id="usAllowEmailLinking" type="checkbox" /> Allow email linking to local users</label>
+              </div>
+              <fieldset style="margin-top:0.75rem;">
+                <legend>LDAP Settings</legend>
+                <div class="form-grid">
+                  <label>LDAP URL <input id="usLdapUrl" placeholder="ldap://lldap:3890" /></label>
+                  <label>TLS Mode
+                    <select id="usLdapTlsMode">
+                      <option value="none">None</option>
+                      <option value="start_tls">StartTLS</option>
+                      <option value="ldaps">LDAPS</option>
+                    </select>
+                  </label>
+                  <label>Bind DN <input id="usLdapBindDn" placeholder="uid=admin,ou=people,dc=rciam,dc=local" /></label>
+                  <label>Bind Password <input id="usLdapBindPassword" type="password" /></label>
+                  <label>User Search Base <input id="usLdapUserBase" placeholder="ou=people,dc=rciam,dc=local" /></label>
+                  <label>User Search Filter <input id="usLdapUserFilter" value="(|(uid={0})(mail={0}))" /></label>
+                  <label>Group Attribute <input id="usLdapMemberOf" value="memberOf" placeholder="memberOf or isMemberOf" /></label>
+                  <label>Password Reset Mode
+                    <select id="usLdapResetMode">
+                      <option value="disabled">Disabled</option>
+                      <option value="rfc3062">RFC 3062 Extended Op</option>
+                      <option value="user_password_modify">userPassword Modify</option>
+                      <option value="lldap_graphql">LLDAP GraphQL API</option>
+                      <option value="self_service_url">Self-Service URL</option>
+                    </select>
+                  </label>
+                  <label>LLDAP HTTP URL <input id="usLldapUrl" placeholder="http://lldap:17170" /></label>
+                  <label>LLDAP Admin User <input id="usLldapAdmin" placeholder="admin" /></label>
+                  <label>LLDAP Admin Password <input id="usLldapPass" type="password" /></label>
+                  <label>Self-Service Reset URL <input id="usSelfServiceUrl" placeholder="https://..." /></label>
+                </div>
+              </fieldset>
+              <fieldset style="margin-top:0.75rem;">
+                <legend>External PostgreSQL Settings</legend>
+                <div class="form-grid">
+                  <label>Connection URL <input id="usPgUrl" type="password" placeholder="postgres://..." /></label>
+                  <label>Hash Algorithm
+                    <select id="usPgHashAlg">
+                      <option value="auto">Auto</option>
+                      <option value="argon2">Argon2</option>
+                      <option value="bcrypt">bcrypt</option>
+                      <option value="scrypt">scrypt</option>
+                      <option value="pbkdf2">PBKDF2</option>
+                    </select>
+                  </label>
+                  <label>Lookup Query <input id="usPgLookup" placeholder="SELECT id::text AS external_id, username, email, display_name, password_hash, enabled FROM ext_users WHERE username = $1 OR email = $1" /></label>
+                  <label>Groups Query <input id="usPgGroups" placeholder="SELECT group_name FROM ext_user_groups WHERE user_id = $1" /></label>
+                  <label>Password Update Query <input id="usPgUpdate" placeholder="UPDATE ext_users SET password_hash = $2 WHERE id::text = $1" /></label>
+                </div>
+              </fieldset>
+              <div style="margin-top:0.75rem;">
+                <button type="submit" class="btn btn-primary">Create User Store</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
         <section id="view-idps" class="view" style="display:none;">
           <div class="view-header">
             <h2>External Identity Providers</h2>

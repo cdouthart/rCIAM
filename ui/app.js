@@ -102,6 +102,12 @@ import {
   updateStepRequirement,
 } from "/js/views/auth-flows.js";
 import {
+  deleteUserStoreBySlug,
+  loadUserStores,
+  submitNewUserStore,
+  testUserStoreBySlug,
+} from "/js/views/user-stores.js";
+import {
   addCustomScope,
   addGlobalScope,
   clearAllBrandColors,
@@ -3550,6 +3556,15 @@ window.addEventListener("unhandledrejection", (event) => {
   }
 });
 
+document.addEventListener("DOMContentLoaded", () => {
+  const form = document.getElementById("newUserStoreForm");
+  if (form) {
+    form.addEventListener("submit", (e) => {
+      submitNewUserStore(e).catch((err) => showError(err));
+    });
+  }
+});
+
 async function switchActiveTenant(slug) {
   if (state.consoleMode !== "global" || !slug) return;
   state.tenant = slug;
@@ -3801,6 +3816,15 @@ function handleDelegatedClick(event) {
       break;
     case "switch-view":
       switchView(target.dataset.view);
+      if (target.dataset.view === "user-stores") {
+        loadUserStores();
+      }
+      break;
+    case "test-user-store":
+      testUserStoreBySlug(target.dataset.slug);
+      break;
+    case "delete-user-store":
+      deleteUserStoreBySlug(target.dataset.slug);
       break;
     case "select-policy-tab": {
       const tab = target.dataset.policyTab;

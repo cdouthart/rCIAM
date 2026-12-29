@@ -36,6 +36,42 @@ services:
     environment:
       MP_DATABASE: /data/mailpit.db
 
+  lldap:
+    image: lldap/lldap:stable
+    container_name: rciam-lldap
+    environment:
+      LLDAP_JWT_SECRET: "rciam-dev-lldap-jwt-secret-change-in-prod"
+      LLDAP_KEY_SEED: "rciam-dev-lldap-key-seed-change-in-prod"
+      LLDAP_LDAP_BASE_DN: "dc=rciam,dc=local"
+      LLDAP_LDAP_USER_PASS: "adminpass"
+      LLDAP_LDAP_USER_EMAIL: "admin@rciam.local"
+      LLDAP_VERBOSE: "false"
+    ports:
+      - "3890:3890"
+      - "17170:17170"
+    volumes:
+      - rciam_lldap_data:/data
+    healthcheck:
+      test: ["CMD", "/app/lldap", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  lldap-seed:
+    image: alpine:3.20
+    container_name: rciam-lldap-seed
+    depends_on:
+      lldap:
+        condition: service_healthy
+    environment:
+      LLDAP_URL: "http://lldap:17170"
+      LLDAP_ADMIN_USER: "admin"
+      LLDAP_ADMIN_PASS: "adminpass"
+    volumes:
+      - ./config/lldap-seed.sh:/lldap-seed.sh:ro,Z
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache curl jq >/dev/null && sh /lldap-seed.sh"]
+    restart: "no"
+
   rciam:
     image: ${RCIAM_SERVER_IMAGE:-rciam-server:local}
     build:
@@ -117,3 +153,4 @@ volumes:
   rciam_pg_data:
   rciam_valkey_data:
   rciam_mailpit_data:
+  rciam_lldap_data:

@@ -602,3 +602,16 @@ done
 - **`error: refusing to ... without --yes`**: Re-run with `--dry-run` to preview or add `--yes` to confirm.
 - **Exit code `3` (`HTTP 401` / `403`)**: Run `rciam auth status` to verify which `token_source` (`flag`, `env`, `profile`, `none`) is active and whether your token has the required scope (e.g., `rciam:admin:global` for `tenant list`, `tenant global-settings`, and global contract operations).
 - **Exit code `2` on `rciam api`**: Pass a relative path starting with `/` (e.g., `/t/admin/admin/clients`), not a full `https://...` URL.
+
+### User Stores (`rciam user-stores`)
+
+Manage pluggable per-tenant user stores (LDAP directories and external PostgreSQL databases). Secrets (`bind_password`, `lldap_admin_password`, `connection_url`) are write-only and redacted in GET/LIST responses.
+
+```bash
+rciam user-stores list
+rciam user-stores get corp-ldap
+rciam user-stores create -f ldap-store.json
+rciam user-stores update corp-ldap -f ldap-store.json
+rciam user-stores test corp-ldap --identifier jdoe
+rciam user-stores delete corp-ldap --yes
+```

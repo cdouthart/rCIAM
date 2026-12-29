@@ -730,11 +730,13 @@ impl MfaService {
                     .await?
                     .is_some()
             }
+            MfaMethod::RecoveryCode => false,
         };
 
         let factor = match method {
             MfaMethod::Totp => MfaFactor::Totp,
             MfaMethod::EmailOtp => MfaFactor::EmailOtp,
+            MfaMethod::RecoveryCode => MfaFactor::RecoveryCode,
         };
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
 

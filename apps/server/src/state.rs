@@ -11,24 +11,26 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
     PostgresAuthFlowRepository, PostgresAuthFlowSessionRepository,
 };
 use rciam_adapters_outbound::{
-    CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher,
-    HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender,
-    PostgresCacheInvalidator, PostgresClientRepository, PostgresConsentRepository,
-    PostgresEmailVerificationRepository, PostgresFederationRepository,
+    CompositeUserStoreProvider, CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver,
+    HttpClientJwksFetcher, HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher,
+    LoggingEmailSender, PostgresCacheInvalidator, PostgresClientRepository,
+    PostgresConsentRepository, PostgresEmailVerificationRepository, PostgresFederationRepository,
     PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
-    PostgresMfaRepository, PostgresResourceRepository, PostgresSessionRepository,
-    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
-    PostgresUserRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
+    PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresPasswordResetRepository,
+    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
+    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
+    PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
     WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
-    AdminService, AuthFlowEngine, AuthService, AuthorizationCodeGrantHandler,
-    BaseUrlTenantRepository, ClientCredentialsGrantHandler, ClientSecretRotationService,
-    DeviceAuthorizationService, DeviceCodeGrantHandler, DynamicClientRegistrationService,
-    FederationService, GrantRegistry, HookPipeline, JwtBearerGrantHandler, KeyManagerService,
-    MfaService, RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
-    TenantService, TokenContractService, TokenExchangeGrantHandler, TokenService,
+    AccountRecoveryService, AdminService, AuthFlowEngine, AuthService,
+    AuthorizationCodeGrantHandler, BaseUrlTenantRepository, ClientCredentialsGrantHandler,
+    ClientSecretRotationService, DeviceAuthorizationService, DeviceCodeGrantHandler,
+    DynamicClientRegistrationService, FederationService, GrantRegistry, HookPipeline,
+    JwtBearerGrantHandler, KeyManagerService, MfaService, RefreshTokenGrantHandler,
+    RegistrationService, Saml2BearerGrantHandler, TenantService, TokenContractService,
+    TokenExchangeGrantHandler, TokenService, UserStoreService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::mfa::EmailSender;
@@ -54,6 +56,8 @@ pub struct AppState {
     pub dcr_service: DynamicClientRegistrationService,
     pub registration_service: RegistrationService,
     pub token_contract_service: TokenContractService,
+    pub user_store_service: UserStoreService,
+    pub recovery_service: AccountRecoveryService,
     pub templates: TemplateEngine,
     #[from_ref(skip)]
     hooks: HookPipeline,
@@ -175,8 +179,9 @@ impl AppState {
         let token_repo = Arc::new(PostgresTokenRepository::new(pool.clone()));
         let mfa_repo =
             Arc::new(PostgresMfaRepository::new(pool.clone()).with_cipher(secret_cipher.clone()));
-        let fed_repo =
-            Arc::new(PostgresFederationRepository::new(pool.clone()).with_cipher(secret_cipher));
+        let fed_repo = Arc::new(
+            PostgresFederationRepository::new(pool.clone()).with_cipher(secret_cipher.clone()),
+        );
         let consent_repo = Arc::new(PostgresConsentRepository::new(pool.clone()));
         let email_verification_repo =
             Arc::new(PostgresEmailVerificationRepository::new(pool.clone()));
@@ -368,6 +373,31 @@ impl AppState {
             federation_service = federation_service.with_state_store(store, write_valkey_state);
         }
 
+        let user_store_repo = Arc::new(
+            PostgresUserStoreRepository::new(pool.clone()).with_cipher(secret_cipher.clone()),
+        );
+        let password_reset_repo = Arc::new(PostgresPasswordResetRepository::new(pool.clone()));
+        let recovery_code_repo = Arc::new(PostgresMfaRecoveryCodeRepository::new(pool.clone()));
+        let user_store_provider = Arc::new(CompositeUserStoreProvider::new());
+        let user_store_service = UserStoreService::new(
+            user_store_repo,
+            user_repo.clone(),
+            user_store_provider,
+            crypto.clone(),
+        )
+        .with_audit_publisher(audit_publisher.clone());
+        let recovery_service = AccountRecoveryService::new(
+            user_repo.clone(),
+            password_reset_repo,
+            recovery_code_repo,
+            user_store_service.clone(),
+            session_repo.clone(),
+            token_repo.clone(),
+            email_sender.clone(),
+            crypto.clone(),
+        )
+        .with_audit_publisher(audit_publisher.clone());
+
         let auth_flow_engine = AuthFlowEngine::new(
             auth_flow_repo.clone(),
             auth_flow_session_repo,
@@ -384,6 +414,8 @@ impl AppState {
             crypto.clone(),
             hooks.clone(),
         )
+        .with_user_store_service(user_store_service.clone())
+        .with_recovery_service(recovery_service.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher);
 
@@ -452,6 +484,8 @@ impl AppState {
             dcr_service,
             registration_service,
             token_contract_service,
+            user_store_service,
+            recovery_service,
             templates: TemplateEngine::default(),
             hooks,
         }

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::cli::{
     ApiArgs, AuthCommand, AuthFlowCommand, Cli, ClientCommand, Command, ContractCommand,
     DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, ResourceCommand, ScopeCommand,
-    SessionCommand, TenantCommand, UserCommand,
+    SessionCommand, TenantCommand, UserCommand, UserStoreCommand,
 };
 use crate::config::{ResolvedConfig, require_tenant, resolve_config};
 use crate::io::{
@@ -520,6 +520,40 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let s = validate_slug("auth_flow_slug", &slug).map_err(CliError::usage)?;
                 let url = tenant_url(&cfg, &client, &["admin", "auth-flows", s])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+        },
+        Command::UserStores { command } => match command {
+            UserStoreCommand::List => {
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            UserStoreCommand::Get { slug } => {
+                let s = validate_slug("user_store_slug", &slug).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores", s])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            UserStoreCommand::Create { input } => {
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            UserStoreCommand::Update { slug, input } => {
+                let s = validate_slug("user_store_slug", &slug).map_err(CliError::usage)?;
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores", s])?;
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+            UserStoreCommand::Delete { slug, yes } => {
+                require_yes(yes, "delete user store")?;
+                let s = validate_slug("user_store_slug", &slug).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores", s])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            UserStoreCommand::Test { slug, identifier } => {
+                let s = validate_slug("user_store_slug", &slug).map_err(CliError::usage)?;
+                let body = json!({ "identifier": identifier });
+                let url = tenant_url(&cfg, &client, &["admin", "user-stores", s, "test"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
             }
         },
         Command::Idp { command } => match command {

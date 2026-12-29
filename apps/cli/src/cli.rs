@@ -121,6 +121,12 @@ pub enum Command {
         command: AuthFlowCommand,
     },
 
+    /// Manage pluggable user stores (LDAP, external PostgreSQL)
+    UserStores {
+        #[command(subcommand)]
+        command: UserStoreCommand,
+    },
+
     /// Inspect and discover upstream identity providers
     Idp {
         #[command(subcommand)]
@@ -407,6 +413,41 @@ pub enum IdpCommand {
     StartDryRun { slug: String },
     /// Inspect an IdP dry-run diagnostic session
     DryRun { slug: String, dry_run_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UserStoreCommand {
+    /// List configured tenant user stores (secrets redacted)
+    List,
+    /// Get a single user store by slug (secrets redacted)
+    Get { slug: String },
+    /// Create a user store from a JSON payload file or stdin (`-`)
+    Create {
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Update a user store from a JSON payload file or stdin (`-`)
+    Update {
+        slug: String,
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Delete a user store by slug (requires `--yes`)
+    Delete {
+        slug: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Test connectivity, bind/auth, and optional user/group lookup
+    Test {
+        slug: String,
+        /// Optional username or email to test lookup & group resolution
+        #[arg(long)]
+        identifier: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

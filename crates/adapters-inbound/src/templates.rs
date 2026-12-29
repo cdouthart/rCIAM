@@ -768,8 +768,8 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 {% if show_password is not defined or show_password %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/login/form">
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" required autocomplete="username webauthn" placeholder="you@example.com" />
+  <label for="email">Username or Email</label>
+  <input id="email" name="email" type="text" required autocomplete="username webauthn" placeholder="jdoe or you@example.com" />
   <label for="password">Password</label>
   <div class="rciam-pw-wrap">
     <input id="password" name="password" type="password" required autocomplete="current-password" />
@@ -778,6 +778,11 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
     </button>
   </div>
   <button type="submit">Sign In</button>
+  <p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+    <a href="/t/{{ tenant_slug }}/auth/password-reset" class="rciam-link">Forgot password?</a>
+    &middot;
+    <a href="/t/{{ tenant_slug }}/auth/forgot-username" class="rciam-link">Forgot username?</a>
+  </p>
 </form>
 {% endif %}
 {% if show_passkey is not defined or show_passkey %}
@@ -989,7 +994,7 @@ const IDENTIFIER_HTML: &str = r#"{% extends "base.html" %}
   <input type="hidden" name="node_id" value="{{ node_id | default('') }}" />
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
   <label for="email">Email</label>
-  <input id="email" name="email" type="email" required autofocus autocomplete="username" placeholder="you@example.com" />
+  <input id="email" name="email" type="text" required autofocus autocomplete="username" placeholder="jdoe or you@example.com" />
   <button type="submit">Continue</button>
 </form>
 {% endblock %}

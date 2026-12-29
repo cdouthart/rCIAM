@@ -16,11 +16,13 @@ pub mod grants;
 pub mod hooks;
 pub mod keys;
 pub mod mfa;
+pub mod recovery;
 pub mod registration;
 pub mod resources;
 pub mod secret_rotation;
 pub mod session;
 pub mod tenant;
+pub mod user_stores;
 
 pub use admin::{AdminService, AdminSessionInfo, GlobalSettingsView, SERVER_BASE_URL_SETTING_KEY};
 pub use auth_flow::{
@@ -103,6 +105,7 @@ pub async fn filter_to_defined_tags_with_idps(
 }
 pub use keys::{JwksDocument, KeyManagerService};
 pub use mfa::{LoginOutcome, MfaService};
+pub use recovery::AccountRecoveryService;
 pub use registration::{
     RegisterOutcome, RegisterUserInput, RegistrationChallenge, RegistrationService,
 };
@@ -114,3 +117,4 @@ pub use secret_rotation::{
 };
 pub use session::{new_session, revoke_session_and_tokens, validate_and_touch_session};
 pub use tenant::{BaseUrlTenantRepository, TenantService};
+pub use user_stores::UserStoreService;

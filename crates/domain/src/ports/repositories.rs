@@ -25,7 +25,10 @@ use crate::models::token::{
     AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
 };
 use crate::models::token_contract::TokenContract;
-use crate::models::user::{EmailVerificationToken, Group, User};
+use crate::models::user::{
+    EmailVerificationToken, Group, MfaRecoveryCode, PasswordResetToken, User,
+};
+use crate::models::user_store::UserStore;
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
 use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
@@ -149,6 +152,37 @@ pub trait UserRepository: Send + Sync {
         tenant_id: TenantId,
         email: &EmailAddress,
     ) -> Result<Option<User>, DomainError>;
+    /// Finds a user by case-insensitive username within `tenant_id`.
+    async fn find_by_username(
+        &self,
+        _tenant_id: TenantId,
+        _username: &str,
+    ) -> Result<Option<User>, DomainError> {
+        Ok(None)
+    }
+    /// Finds a user by login identifier (case-insensitive username or email) within `tenant_id`.
+    async fn find_by_identifier(
+        &self,
+        tenant_id: TenantId,
+        identifier: &str,
+    ) -> Result<Option<User>, DomainError> {
+        if let Some(u) = self.find_by_username(tenant_id, identifier).await? {
+            return Ok(Some(u));
+        }
+        if let Ok(email) = EmailAddress::parse(identifier) {
+            return self.find_by_email(tenant_id, &email).await;
+        }
+        Ok(None)
+    }
+    /// Finds a user linked to `(user_store_id, external_id)` within `tenant_id`.
+    async fn find_by_external_id(
+        &self,
+        _tenant_id: TenantId,
+        _user_store_id: Uuid,
+        _external_id: &str,
+    ) -> Result<Option<User>, DomainError> {
+        Ok(None)
+    }
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError>;
     /// Lists the distinct tag keys present on users in the tenant.
     async fn list_tag_keys_for_tenant(
@@ -258,6 +292,18 @@ pub trait UserRepository: Send + Sync {
         group_id: GroupId,
         user_ids: &[UserId],
     ) -> Result<(), DomainError>;
+    /// Synchronizes store-managed group memberships for `user_id`.
+    /// Creates missing tenant groups by name, inserts memberships with `source_store_id = store_id`,
+    /// and removes stale memberships ONLY where `source_store_id = store_id` (preserving manual local rows).
+    async fn sync_store_groups(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _store_id: Uuid,
+        _group_names: &[String],
+    ) -> Result<Vec<Group>, DomainError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Outbound persistence port for single-use email verification tokens.
@@ -789,4 +835,68 @@ pub trait AuthFlowSessionRepository: Send + Sync {
     }
     async fn delete(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
     async fn cleanup_expired(&self, before: DateTime<Utc>) -> Result<u64, DomainError>;
+}
+
+/// Outbound persistence port for tenant-scoped pluggable user stores.
+#[async_trait]
+pub trait UserStoreRepository: Send + Sync {
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<UserStore>, DomainError>;
+    async fn find_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<UserStore>, DomainError>;
+    async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<UserStore>, DomainError>;
+    async fn upsert(&self, store: &UserStore) -> Result<(), DomainError>;
+    async fn delete(&self, tenant_id: TenantId, slug: &str) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for single-use password reset tokens.
+#[async_trait]
+pub trait PasswordResetRepository: Send + Sync {
+    async fn save(&self, token: &PasswordResetToken) -> Result<(), DomainError>;
+    async fn find_active_by_hash(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PasswordResetToken>, DomainError>;
+    async fn consume(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PasswordResetToken>, DomainError>;
+    async fn invalidate_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError>;
+}
+
+/// Outbound persistence port for single-use hashed MFA recovery codes.
+#[async_trait]
+pub trait MfaRecoveryCodeRepository: Send + Sync {
+    async fn replace_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        codes: &[MfaRecoveryCode],
+    ) -> Result<(), DomainError>;
+    async fn count_unused(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<usize, DomainError>;
+    async fn consume(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
 }

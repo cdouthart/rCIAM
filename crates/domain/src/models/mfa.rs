@@ -11,6 +11,7 @@ use crate::values::ids::{TenantId, UserId};
 pub enum MfaMethod {
     Totp,
     EmailOtp,
+    RecoveryCode,
 }
 
 /// User TOTP authenticator enrollment.

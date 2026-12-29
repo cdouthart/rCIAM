@@ -183,3 +183,6 @@ Every administrative route in `crates/adapters-inbound/src/router.rs` not listed
 | `POST /t/{tenant_slug}/admin/auth-flows` | Creates custom authentication decision trees (MFA, passkey, IdP, and step-up routing); misconfiguration can weaken authentication requirements. |
 | `PUT /t/{tenant_slug}/admin/auth-flows/{slug}` | Modifies live authentication flow graphs (e.g., removing MFA or step-up branches), risking authentication bypass or tenant lockout. |
 | `DELETE /t/{tenant_slug}/admin/auth-flows/{slug}` | Destructive deletion of a custom authentication flow that clients or tenant defaults may reference. |
+| `POST /t/{tenant_slug}/admin/user-stores` | Creates external user stores carrying sensitive credentials (`bind_password`, `lldap_admin_password`, external Postgres `connection_url`) and raw SQL queries (read-only inspection and connectivity testing remain exposed via `list_user_stores`, `get_user_store`, and `test_user_store`). |
+| `PUT /t/{tenant_slug}/admin/user-stores/{slug}` | Updates external user store credentials, LDAP filters, or SQL queries, risking credential leakage or authentication bypass. |
+| `DELETE /t/{tenant_slug}/admin/user-stores/{slug}` | Destructive deletion of a user store; cascades removal of synced group memberships and breaks logins for bound users. |

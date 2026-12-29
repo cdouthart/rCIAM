@@ -35,6 +35,8 @@ use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 use crate::cel::{compile_cel, eval_cel};
 use crate::federation::{FederationCallbackResult, FederationService};
 use crate::hooks::HookPipeline;
+use crate::recovery::AccountRecoveryService;
+use crate::user_stores::UserStoreService;
 
 pub const BUILTIN_BROWSER_DEFAULT: &str = "browser-default";
 pub const BUILTIN_LOCAL_MFA_REQUIRED: &str = "local-mfa-required";
@@ -104,9 +106,19 @@ pub enum StepSubmission {
     Identifier {
         email: EmailAddress,
     },
+    IdentifierLogin {
+        identifier: String,
+    },
     Password {
         email: EmailAddress,
         password: SecretString,
+    },
+    PasswordLogin {
+        identifier: String,
+        password: SecretString,
+    },
+    RecoveryCode {
+        code: String,
     },
     Passkey {
         ceremony_id: Uuid,
@@ -149,6 +161,8 @@ pub struct AuthFlowEngine {
     hooks: HookPipeline,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
+    user_stores: Option<UserStoreService>,
+    recovery: Option<AccountRecoveryService>,
 }
 
 impl AuthFlowEngine {
@@ -187,7 +201,21 @@ impl AuthFlowEngine {
             hooks,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
+            user_stores: None,
+            recovery: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_user_store_service(mut self, user_stores: UserStoreService) -> Self {
+        self.user_stores = Some(user_stores);
+        self
+    }
+
+    #[must_use]
+    pub fn with_recovery_service(mut self, recovery: AccountRecoveryService) -> Self {
+        self.recovery = Some(recovery);
+        self
     }
 
     #[must_use]
@@ -333,6 +361,7 @@ impl AuthFlowEngine {
             federation_idp_slug: None,
             federation_session_index: None,
             federation_raw_id_token: None,
+            user_store_slug: None,
             custom_data: serde_json::Map::new(),
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),
@@ -500,6 +529,187 @@ impl AuthFlowEngine {
         let mut completed = true;
 
         match submission {
+            StepSubmission::IdentifierLogin { identifier } => {
+                let (user, matched_store) = if let Some(ref store_svc) = self.user_stores {
+                    store_svc
+                        .lookup_identifier(tenant, &identifier, &target_config.user_store_slugs)
+                        .await
+                        .map_err(StepExecutionError::Other)?
+                } else {
+                    match EmailAddress::parse(&identifier) {
+                        Ok(email) => self
+                            .users
+                            .find_by_email(tenant.id, &email)
+                            .await
+                            .map_err(StepExecutionError::Other)?
+                            .map(|u| (u, "local".to_owned())),
+                        Err(_) => self
+                            .users
+                            .find_by_identifier(tenant.id, &identifier)
+                            .await
+                            .map_err(StepExecutionError::Other)?
+                            .map(|u| (u, "local".to_owned())),
+                    }
+                }
+                .ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    })
+                })?;
+                if !self
+                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                {
+                    return Err(StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "user not found".into(),
+                    }));
+                }
+                ensure_user_eligible(&user, &flow_session.required_tags)
+                    .map_err(StepExecutionError::Other)?;
+                flow_session.user_id = Some(user.id);
+                flow_session.user_store_slug = Some(matched_store.clone());
+                flow_session.custom_data.insert(
+                    "user_store".into(),
+                    serde_json::Value::String(matched_store),
+                );
+            }
+            StepSubmission::PasswordLogin {
+                identifier,
+                password,
+            } => {
+                let auth_result = if let Some(ref store_svc) = self.user_stores {
+                    store_svc
+                        .authenticate_identifier(
+                            tenant,
+                            &identifier,
+                            &password,
+                            &target_config.user_store_slugs,
+                        )
+                        .await
+                        .map_err(StepExecutionError::Other)?
+                } else {
+                    let found = self
+                        .users
+                        .find_by_identifier(tenant.id, &identifier)
+                        .await
+                        .map_err(StepExecutionError::Other)?;
+                    match found {
+                        Some(u) if u.enabled => {
+                            if let Some(ref hash) = u.password_hash
+                                && self
+                                    .hasher
+                                    .verify_secret(&password, hash)
+                                    .await
+                                    .map_err(StepExecutionError::Other)?
+                            {
+                                Some((u, "local".to_owned()))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((user, matched_store)) = auth_result else {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        None,
+                        AuditDetails::LoginFailure {
+                            user_id: None,
+                            principal_hash: Some(self.pii_hasher.hash_principal(&identifier)),
+                            reason_code: "invalid_credentials".into(),
+                            method: LoginMethod::Password,
+                        },
+                    ));
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        None,
+                        AuditDetails::AuthFlowStepFailed {
+                            flow_id: flow_session.id,
+                            step_id: target_id.to_owned(),
+                            reason_code: "invalid_credentials".into(),
+                        },
+                    ));
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid username/email or password".into(),
+                    }));
+                };
+                if !self
+                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                    .await
+                    .map_err(StepExecutionError::Other)?
+                {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid username/email or password".into(),
+                    }));
+                }
+                if let Err(err) = ensure_user_eligible(&user, &flow_session.required_tags) {
+                    return Err(StepExecutionError::VerificationFailed(err));
+                }
+                if !user.email_verified && matched_store == "local" {
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "email address must be verified before signing in".into(),
+                    }));
+                }
+                flow_session.user_id = Some(user.id);
+                flow_session.user_store_slug = Some(matched_store.clone());
+                flow_session.custom_data.insert(
+                    "user_store".into(),
+                    serde_json::Value::String(matched_store),
+                );
+                flow_session.record_amr("pwd");
+            }
+            StepSubmission::RecoveryCode { code } => {
+                let user_id = flow_session.user_id.ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "primary authentication required before recovery code".into(),
+                    })
+                })?;
+                let recovery = self.recovery.as_ref().ok_or_else(|| {
+                    StepExecutionError::Other(DomainError::Internal(
+                        "recovery service not configured".into(),
+                    ))
+                })?;
+                let ok = recovery
+                    .consume_recovery_code(tenant, user_id, &code)
+                    .await
+                    .map_err(StepExecutionError::Other)?;
+                if !ok {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Failure,
+                        tenant_ref.clone(),
+                        Some(ActorRef::user(user_id)),
+                        AuditDetails::MfaChallengeFailure {
+                            user_id,
+                            factor: MfaFactor::RecoveryCode,
+                            reason_code: "invalid_recovery_code".into(),
+                        },
+                    ));
+                    return Err(StepExecutionError::VerificationFailed(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "invalid or already used recovery code".into(),
+                    }));
+                }
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    tenant_ref.clone(),
+                    Some(ActorRef::user(user_id)),
+                    AuditDetails::MfaChallengeSuccess {
+                        user_id,
+                        factor: MfaFactor::RecoveryCode,
+                    },
+                ));
+                flow_session.record_amr("mfa");
+            }
             StepSubmission::Identifier { email } => {
                 let user = self
                     .users
@@ -1504,6 +1714,9 @@ impl AuthFlowEngine {
             FlowCondition::AuthMethodIs { method } => {
                 Ok(flow_session.amr.iter().any(|m| m == method))
             }
+            FlowCondition::UserStoreIs { slug } => {
+                Ok(flow_session.user_store_slug.as_deref() == Some(slug.as_str()))
+            }
             FlowCondition::TagMatches { key, value } => {
                 if let Some(uid) = flow_session.user_id
                     && let Some(user) = self.users.find_by_id(tenant.id, uid).await?
@@ -1728,15 +1941,45 @@ fn select_frontier_node<'a>(
     // select among active nodes of the matching authenticator kind. Otherwise a
     // cheap submission (e.g. `Identifier`) could be used to mark an expensive
     // node (e.g. `Password` or an MFA step) as completed.
+    if matches!(submission, StepSubmission::RecoveryCode { .. }) {
+        if let Some(id) = node_id {
+            let node = frontier.iter().find(|n| n.id == id).ok_or_else(|| {
+                DomainError::Validation(format!("flow step '{id}' is not active"))
+            })?;
+            if !matches!(
+                node.kind,
+                AuthenticatorKind::Totp | AuthenticatorKind::EmailOtp
+            ) {
+                return Err(DomainError::Validation(format!(
+                    "flow step '{id}' does not accept a recovery code"
+                )));
+            }
+            return Ok(node);
+        }
+        return frontier
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.kind,
+                    AuthenticatorKind::Totp | AuthenticatorKind::EmailOtp
+                )
+            })
+            .ok_or_else(|| DomainError::Validation("no active MFA step for recovery code".into()));
+    }
     let expected_kind = match submission {
-        StepSubmission::Identifier { .. } => AuthenticatorKind::Identifier,
-        StepSubmission::Password { .. } => AuthenticatorKind::Password,
+        StepSubmission::Identifier { .. } | StepSubmission::IdentifierLogin { .. } => {
+            AuthenticatorKind::Identifier
+        }
+        StepSubmission::Password { .. } | StepSubmission::PasswordLogin { .. } => {
+            AuthenticatorKind::Password
+        }
         StepSubmission::Passkey { .. } => AuthenticatorKind::Passkey,
         StepSubmission::IdentityProvider { .. } => AuthenticatorKind::IdentityProvider,
         StepSubmission::Totp { .. } => AuthenticatorKind::Totp,
         StepSubmission::EmailOtp { .. } => AuthenticatorKind::EmailOtp,
         StepSubmission::MfaEnrollment(_) => AuthenticatorKind::MfaEnrollment,
         StepSubmission::CustomScript { .. } => AuthenticatorKind::CustomScript,
+        StepSubmission::RecoveryCode { .. } => AuthenticatorKind::Totp,
     };
     if let Some(id) = node_id {
         let node = frontier
@@ -3138,6 +3381,7 @@ mod tests {
             federation_idp_slug: None,
             federation_session_index: None,
             federation_raw_id_token: None,
+            user_store_slug: None,
             custom_data: serde_json::Map::new(),
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),

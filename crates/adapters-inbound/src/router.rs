@@ -11,9 +11,9 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use rciam_application::{
-    AdminService, AuthFlowEngine, AuthService, DeviceAuthorizationService,
+    AccountRecoveryService, AdminService, AuthFlowEngine, AuthService, DeviceAuthorizationService,
     DynamicClientRegistrationService, FederationService, KeyManagerService, MfaService,
-    RegistrationService, TenantService, TokenService,
+    RegistrationService, TenantService, TokenService, UserStoreService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
@@ -49,7 +49,8 @@ use crate::handlers::registration::{
     RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
 };
 use crate::handlers::{
-    admin, auth_flow, auth_ui, discovery, federation, health, jwks, oauth, registration,
+    admin, auth_flow, auth_ui, discovery, federation, health, jwks, oauth, recovery, registration,
+    user_stores,
 };
 use crate::templates::TemplateEngine;
 
@@ -159,6 +160,16 @@ impl Modify for SecurityAddon {
         admin::get_auth_flow,
         admin::update_auth_flow,
         admin::delete_auth_flow,
+        user_stores::list_user_stores,
+        user_stores::create_user_store,
+        user_stores::get_user_store,
+        user_stores::update_user_store,
+        user_stores::delete_user_store,
+        user_stores::test_user_store,
+        recovery::password_reset_api,
+        recovery::password_reset_confirm_api,
+        recovery::forgot_username_api,
+        recovery::regenerate_recovery_codes,
     ),
     components(schemas(
         HealthResponse,
@@ -230,7 +241,21 @@ impl Modify for SecurityAddon {
         TestTokenContractRequest,
         TestTokenContractResponse,
         admin::ResourceDto,
-        admin::UpsertResourceRequest
+        admin::UpsertResourceRequest,
+        user_stores::AttributeMappingRuleDto,
+        user_stores::LdapUserStoreConfigDto,
+        user_stores::LdapUserStoreConfigInput,
+        user_stores::ExternalPostgresUserStoreConfigDto,
+        user_stores::ExternalPostgresUserStoreConfigInput,
+        user_stores::UserStoreDto,
+        user_stores::UpsertUserStoreRequest,
+        user_stores::TestUserStoreRequest,
+        user_stores::UserStoreTestResponseDto,
+        recovery::PasswordResetRequestBody,
+        recovery::PasswordResetConfirmBody,
+        recovery::ForgotUsernameBody,
+        recovery::GenericAckResponse,
+        recovery::RecoveryCodesResponse
     ))
 )]
 pub struct ApiDoc;
@@ -277,6 +302,8 @@ where
     AdminService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
     RegistrationService: FromRef<S>,
+    UserStoreService: FromRef<S>,
+    AccountRecoveryService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
     build_router_with_options(state, RouterOptions::default())
@@ -297,6 +324,8 @@ where
     AdminService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
     RegistrationService: FromRef<S>,
+    UserStoreService: FromRef<S>,
+    AccountRecoveryService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
     let trusted_proxies: Arc<[String]> = options.trusted_proxies.into();
@@ -343,6 +372,34 @@ where
         .route(
             "/auth/verify-email/resend",
             post(registration::resend_verification_form),
+        )
+        .route(
+            "/auth/password-reset",
+            get(recovery::password_reset_page).post(recovery::password_reset_api),
+        )
+        .route(
+            "/auth/password-reset/form",
+            post(recovery::password_reset_form),
+        )
+        .route(
+            "/auth/password-reset/confirm",
+            get(recovery::password_reset_confirm_page).post(recovery::password_reset_confirm_api),
+        )
+        .route(
+            "/auth/password-reset/confirm/form",
+            post(recovery::password_reset_confirm_form),
+        )
+        .route(
+            "/auth/forgot-username",
+            get(recovery::forgot_username_page).post(recovery::forgot_username_api),
+        )
+        .route(
+            "/auth/forgot-username/form",
+            post(recovery::forgot_username_form),
+        )
+        .route(
+            "/auth/account/recovery-codes/regenerate",
+            post(recovery::regenerate_recovery_codes),
         )
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/par", post(oauth::par))
@@ -420,6 +477,34 @@ where
         .route(
             "/t/{tenant_slug}/auth/verify-email/resend",
             post(registration::resend_verification_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/password-reset",
+            get(recovery::password_reset_page).post(recovery::password_reset_api),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/password-reset/form",
+            post(recovery::password_reset_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/password-reset/confirm",
+            get(recovery::password_reset_confirm_page).post(recovery::password_reset_confirm_api),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/password-reset/confirm/form",
+            post(recovery::password_reset_confirm_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/forgot-username",
+            get(recovery::forgot_username_page).post(recovery::forgot_username_api),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/forgot-username/form",
+            post(recovery::forgot_username_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/account/recovery-codes/regenerate",
+            post(recovery::regenerate_recovery_codes),
         )
         .route("/t/{tenant_slug}/oauth/token", post(oauth::token))
         .route("/t/{tenant_slug}/oauth/par", post(oauth::par))
@@ -589,6 +674,20 @@ where
         .route(
             "/admin/idps/{idp_slug}/dry-run/{dry_run_id}",
             get(admin::get_idp_dry_run),
+        )
+        .route(
+            "/admin/user-stores",
+            get(user_stores::list_user_stores).post(user_stores::create_user_store),
+        )
+        .route(
+            "/admin/user-stores/{slug}",
+            get(user_stores::get_user_store)
+                .put(user_stores::update_user_store)
+                .delete(user_stores::delete_user_store),
+        )
+        .route(
+            "/admin/user-stores/{slug}/test",
+            post(user_stores::test_user_store),
         )
         .route(
             "/admin/hooks",
@@ -810,6 +909,20 @@ where
         .route(
             "/t/{tenant_slug}/admin/idps/{idp_slug}/dry-run/{dry_run_id}",
             get(admin::get_idp_dry_run),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/user-stores",
+            get(user_stores::list_user_stores).post(user_stores::create_user_store),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/user-stores/{slug}",
+            get(user_stores::get_user_store)
+                .put(user_stores::update_user_store)
+                .delete(user_stores::delete_user_store),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/user-stores/{slug}/test",
+            post(user_stores::test_user_store),
         )
         .route(
             "/t/{tenant_slug}/admin/hooks",

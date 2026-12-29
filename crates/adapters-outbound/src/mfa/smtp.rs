@@ -226,6 +226,53 @@ impl EmailSender for SmtpEmailSender {
         );
         Ok(())
     }
+
+    async fn send_password_reset_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        reset_url: &str,
+        expires_in_minutes: i64,
+    ) -> Result<(), DomainError> {
+        let subject = format!("Reset your {tenant_name} password");
+        let body = format!(
+            "Hello,\n\n\
+             A password reset was requested for your {tenant_name} account.\n\n\
+             Use the link below within {expires_in_minutes} minutes to set a new password:\n\
+             {reset_url}\n\n\
+             If you did not request this, you can safely ignore this email.\n"
+        );
+        self.send_plain_text(to, subject, body).await?;
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            "dispatched password reset email via SMTP"
+        );
+        Ok(())
+    }
+
+    async fn send_username_reminder_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        username: &str,
+    ) -> Result<(), DomainError> {
+        let subject = format!("Your {tenant_name} username reminder");
+        let body = format!(
+            "Hello,\n\n\
+             Here is your login identifier for {tenant_name}:\n\n\
+               Username: {username}\n\
+               Email: {to}\n\n\
+             If you did not request this reminder, you can safely ignore this email.\n"
+        );
+        self.send_plain_text(to, subject, body).await?;
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            "dispatched username reminder email via SMTP"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

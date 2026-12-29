@@ -107,6 +107,7 @@ import {
   editUserStoreBySlug,
   loadUserStores,
   submitNewUserStore,
+  syncUserStoreKindSections,
   testUserStoreBySlug,
 } from "/js/views/user-stores.js";
 import {
@@ -3564,6 +3565,11 @@ document.addEventListener("DOMContentLoaded", () => {
     form.addEventListener("submit", (e) => {
       submitNewUserStore(e).catch((err) => showError(err));
     });
+  }
+  const kindSelect = document.getElementById("usKind");
+  if (kindSelect) {
+    kindSelect.addEventListener("change", syncUserStoreKindSections);
+    syncUserStoreKindSections();
   }
 });
 

@@ -882,50 +882,89 @@
             <form id="newUserStoreForm">
               <input type="hidden" id="usEditingSlug" value="" />
               <div class="form-grid">
-                <label>Slug <input id="usSlug" required placeholder="corp-ldap" /></label>
-                <label>Display Name <input id="usDisplayName" required placeholder="Corporate LDAP" /></label>
-                <label>Kind
+                <div>
+                  <label for="usSlug">Slug</label>
+                  <input id="usSlug" type="text" required placeholder="corp-ldap" />
+                </div>
+                <div>
+                  <label for="usDisplayName">Display Name</label>
+                  <input id="usDisplayName" type="text" required placeholder="Corporate LDAP" />
+                </div>
+                <div>
+                  <label for="usKind">Kind</label>
                   <select id="usKind">
                     <option value="ldap">LDAP</option>
                     <option value="external_postgres">External PostgreSQL</option>
                   </select>
-                </label>
-                <label>Priority <input id="usPriority" type="number" value="100" /></label>
-                <label><input id="usEnabled" type="checkbox" checked /> Enabled</label>
-                <label><input id="usAllowEmailLinking" type="checkbox" /> Allow email linking to local users</label>
+                </div>
+                <div>
+                  <label for="usPriority">Priority</label>
+                  <input id="usPriority" type="number" value="100" />
+                </div>
+                <div style="grid-column: 1 / -1; display:flex; gap:1.5rem; flex-wrap:wrap; margin-top:0.25rem;">
+                  <label class="checkbox-item" for="usEnabled"><input id="usEnabled" type="checkbox" checked /> <span>Enabled</span></label>
+                  <label class="checkbox-item" for="usAllowEmailLinking"><input id="usAllowEmailLinking" type="checkbox" /> <span>Allow email linking to local users</span></label>
+                </div>
               </div>
-              <fieldset style="margin-top:0.75rem;">
-                <legend>LDAP Settings</legend>
+              <div id="usLdapSection" style="border-top: 1px solid var(--border); padding-top: 1rem; margin-top: 1rem;">
+                <h4 style="margin: 0 0 0.75rem;">LDAP Settings</h4>
                 <div class="form-grid">
-                  <label>LDAP URL <input id="usLdapUrl" placeholder="ldap://lldap:3890" /></label>
-                  <label>TLS Mode
+                  <div>
+                    <label for="usLdapUrl">LDAP URL</label>
+                    <input id="usLdapUrl" type="text" placeholder="ldap://lldap:3890" />
+                  </div>
+                  <div>
+                    <label for="usLdapTlsMode">TLS Mode</label>
                     <select id="usLdapTlsMode">
                       <option value="none">None</option>
                       <option value="start_tls">StartTLS</option>
                       <option value="ldaps">LDAPS</option>
                     </select>
-                  </label>
-                  <label>Bind DN <input id="usLdapBindDn" placeholder="uid=admin,ou=people,dc=rciam,dc=local" /></label>
-                  <label>Bind Password <input id="usLdapBindPassword" type="password" /></label>
-                  <label>User Search Base <input id="usLdapUserBase" placeholder="ou=people,dc=rciam,dc=local" /></label>
-                  <label>User Search Filter <input id="usLdapUserFilter" value="(|(uid={0})(mail={0}))" /></label>
-                  <label>Group Attribute <input id="usLdapMemberOf" value="memberOf" placeholder="memberOf or isMemberOf" /></label>
-                  <label>Password Reset Mode
+                  </div>
+                  <div>
+                    <label for="usLdapBindDn">Bind DN</label>
+                    <input id="usLdapBindDn" type="text" placeholder="uid=admin,ou=people,dc=rciam,dc=local" />
+                  </div>
+                  <div>
+                    <label for="usLdapBindPassword">Bind Password</label>
+                    <input id="usLdapBindPassword" type="password" placeholder="Leave blank on edit to keep existing" />
+                  </div>
+                  <div>
+                    <label for="usLdapUserBase">User Search Base</label>
+                    <input id="usLdapUserBase" type="text" placeholder="ou=people,dc=rciam,dc=local" />
+                  </div>
+                  <div>
+                    <label for="usLdapUserFilter">User Search Filter</label>
+                    <input id="usLdapUserFilter" type="text" value="(|(uid={0})(mail={0}))" />
+                  </div>
+                  <div>
+                    <label for="usLdapMemberOf">Group Attribute</label>
+                    <input id="usLdapMemberOf" type="text" value="memberOf" placeholder="memberOf or isMemberOf" />
+                  </div>
+                  <div>
+                    <label for="usLdapResetMode">Password Reset Mode</label>
                     <select id="usLdapResetMode">
                       <option value="disabled">Disabled</option>
                       <option value="rfc3062">RFC 3062 Extended Op</option>
                       <option value="user_password_modify">userPassword Modify</option>
                       <option value="self_service_url">Self-Service URL</option>
                     </select>
-                  </label>
-                  <label>Self-Service Reset URL <input id="usSelfServiceUrl" placeholder="https://..." /></label>
+                  </div>
+                  <div style="grid-column: 1 / -1;">
+                    <label for="usSelfServiceUrl">Self-Service Reset URL</label>
+                    <input id="usSelfServiceUrl" type="url" placeholder="https://..." />
+                  </div>
                 </div>
-              </fieldset>
-              <fieldset style="margin-top:0.75rem;">
-                <legend>External PostgreSQL Settings</legend>
+              </div>
+              <div id="usPgSection" style="display:none; border-top: 1px solid var(--border); padding-top: 1rem; margin-top: 1rem;">
+                <h4 style="margin: 0 0 0.75rem;">External PostgreSQL Settings</h4>
                 <div class="form-grid">
-                  <label>Connection URL <input id="usPgUrl" type="password" placeholder="postgres://..." /></label>
-                  <label>Hash Algorithm
+                  <div>
+                    <label for="usPgUrl">Connection URL</label>
+                    <input id="usPgUrl" type="password" placeholder="postgres://..." />
+                  </div>
+                  <div>
+                    <label for="usPgHashAlg">Hash Algorithm</label>
                     <select id="usPgHashAlg">
                       <option value="auto">Auto</option>
                       <option value="argon2">Argon2</option>
@@ -933,13 +972,22 @@
                       <option value="scrypt">scrypt</option>
                       <option value="pbkdf2">PBKDF2</option>
                     </select>
-                  </label>
-                  <label>Lookup Query <input id="usPgLookup" placeholder="SELECT id::text AS external_id, username, email, display_name, password_hash, enabled FROM ext_users WHERE username = $1 OR email = $1" /></label>
-                  <label>Groups Query <input id="usPgGroups" placeholder="SELECT group_name FROM ext_user_groups WHERE user_id = $1" /></label>
-                  <label>Password Update Query <input id="usPgUpdate" placeholder="UPDATE ext_users SET password_hash = $2 WHERE id::text = $1" /></label>
+                  </div>
+                  <div style="grid-column: 1 / -1;">
+                    <label for="usPgLookup">Lookup Query</label>
+                    <textarea id="usPgLookup" rows="2" placeholder="SELECT id::text AS external_id, username, email, display_name, password_hash, enabled FROM ext_users WHERE username = $1 OR email = $1"></textarea>
+                  </div>
+                  <div style="grid-column: 1 / -1;">
+                    <label for="usPgGroups">Groups Query</label>
+                    <textarea id="usPgGroups" rows="2" placeholder="SELECT group_name FROM ext_user_groups WHERE user_id = $1"></textarea>
+                  </div>
+                  <div style="grid-column: 1 / -1;">
+                    <label for="usPgUpdate">Password Update Query</label>
+                    <textarea id="usPgUpdate" rows="2" placeholder="UPDATE ext_users SET password_hash = $2 WHERE id::text = $1"></textarea>
+                  </div>
                 </div>
-              </fieldset>
-              <div style="margin-top:0.75rem;display:flex;gap:0.5rem;">
+              </div>
+              <div style="margin-top:1rem;display:flex;gap:0.5rem;">
                 <button type="submit" id="usSubmitBtn" class="btn btn-primary">Create User Store</button>
                 <button type="button" id="usCancelEditBtn" class="btn btn-secondary" data-action="cancel-edit-user-store" style="display:none;">Cancel</button>
               </div>

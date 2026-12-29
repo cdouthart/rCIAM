@@ -1,18 +1,13 @@
-import { apiFetch } from "/js/api.js";
+import { api } from "/js/api.js";
 import { esc } from "/js/dom.js";
 import { state } from "/js/state.js";
-
-function tenantAdminUrl(path = "") {
-  const slug = encodeURIComponent(state.tenant || state.currentTenant || "default");
-  return `/t/${slug}/admin/user-stores${path}`;
-}
 
 export async function loadUserStores() {
   const tbody = document.getElementById("userStoresTableBody");
   if (!tbody) return;
   tbody.innerHTML = '<tr><td colspan="6" class="text-muted">Loading user stores...</td></tr>';
   try {
-    const stores = await apiFetch(tenantAdminUrl());
+    const stores = await api("/user-stores");
     state.userStores = Array.isArray(stores) ? stores : [];
     renderUserStoresTable(state.userStores);
   } catch (err) {
@@ -45,6 +40,14 @@ export function renderUserStoresTable(stores) {
       </tr>`
     )
     .join("");
+}
+
+export function syncUserStoreKindSections() {
+  const kind = document.getElementById("usKind")?.value || "ldap";
+  const ldapSection = document.getElementById("usLdapSection");
+  const pgSection = document.getElementById("usPgSection");
+  if (ldapSection) ldapSection.style.display = kind === "ldap" ? "" : "none";
+  if (pgSection) pgSection.style.display = kind === "external_postgres" ? "" : "none";
 }
 
 export function editUserStoreBySlug(slug) {
@@ -93,6 +96,7 @@ export function editUserStoreBySlug(slug) {
     document.getElementById("usPgHashAlg").value = store.external_postgres.hash_algorithm || "auto";
   }
 
+  syncUserStoreKindSections();
   document.getElementById("newUserStoreForm")?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
@@ -110,6 +114,7 @@ export function cancelEditUserStore() {
   if (submitBtn) submitBtn.textContent = "Create User Store";
   if (cancelBtn) cancelBtn.style.display = "none";
   if (slugEl) slugEl.disabled = false;
+  syncUserStoreKindSections();
 }
 
 export async function testUserStoreBySlug(slug) {
@@ -117,7 +122,7 @@ export async function testUserStoreBySlug(slug) {
   const idInput = document.getElementById("userStoreTestIdentifier");
   const identifier = idInput && idInput.value.trim() ? idInput.value.trim() : null;
   try {
-    const res = await apiFetch(tenantAdminUrl(`/${encodeURIComponent(slug)}/test`), {
+    const res = await api(`/user-stores/${encodeURIComponent(slug)}/test`, {
       method: "POST",
       body: JSON.stringify({ identifier }),
     });
@@ -143,7 +148,7 @@ export async function deleteUserStoreBySlug(slug) {
   if (!window.confirm(`Delete user store "${slug}"? Synced group memberships from this store will be removed.`)) {
     return;
   }
-  await apiFetch(tenantAdminUrl(`/${encodeURIComponent(slug)}`), { method: "DELETE" });
+  await api(`/user-stores/${encodeURIComponent(slug)}`, { method: "DELETE" });
   const editingEl = document.getElementById("usEditingSlug");
   if (editingEl && editingEl.value === slug) {
     cancelEditUserStore();
@@ -185,12 +190,12 @@ export async function submitNewUserStore(event) {
     };
   }
   if (editingSlug) {
-    await apiFetch(tenantAdminUrl(`/${encodeURIComponent(editingSlug)}`), {
+    await api(`/user-stores/${encodeURIComponent(editingSlug)}`, {
       method: "PUT",
       body: JSON.stringify(payload),
     });
   } else {
-    await apiFetch(tenantAdminUrl(), { method: "POST", body: JSON.stringify(payload) });
+    await api("/user-stores", { method: "POST", body: JSON.stringify(payload) });
   }
   cancelEditUserStore();
   await loadUserStores();

@@ -41,24 +41,32 @@ Designed for zero-operator local clusters (**Docker Desktop**, **Podman**, **min
 
 ### Build & Load Local Images
 
+The Helm chart (`values-local.yaml`) is provider-agnostic. The `Makefile` image-loading and reload targets support `K8S_PROVIDER=none|kind|minikube|kiri|k3s|custom` (plus optional `K8S_CONTEXT=<ctx>`):
+
 ```bash
-# Build all three images locally (add DOCKER=podman for Podman)
+# Build all three images locally (add DOCKER=podman or DOCKER="docker --context kiri")
 make docker-build
 
 # Load images into your cluster if it does not share the host daemon:
+# kiri:
+make k8s-local-load DOCKER="docker --context kiri" K8S_PROVIDER=kiri
+make k8s-local-up K8S_CONTEXT=kiri
+make k8s-local-reload-server DOCKER="docker --context kiri" K8S_PROVIDER=kiri K8S_CONTEXT=kiri
+
 # kind (Podman Desktop / Docker):
-DOCKER=podman make kind-load KIND_CLUSTER=<your-cluster-name>
-# Or build + load + deploy in one command:
-DOCKER=podman make kind-up KIND_CLUSTER=<your-cluster-name>
-# Fast single-service rebuild + reload + restart:
-DOCKER=podman make kind-reload-server KIND_CLUSTER=<your-cluster-name>
+make k8s-local-load DOCKER=podman K8S_PROVIDER=kind KIND_CLUSTER=<your-cluster-name>
+# (Existing kind-* aliases still work, e.g. DOCKER=podman make kind-up KIND_CLUSTER=<name>)
 
 # minikube:
-minikube image load rciam-server:local
-minikube image load rciam-bff:local
-minikube image load rciam-mcp:local
+make k8s-local-load K8S_PROVIDER=minikube MINIKUBE_PROFILE=minikube
 
-# Docker Desktop Kubernetes:
+# k3s:
+make k8s-local-load K8S_PROVIDER=k3s
+
+# Any other provider:
+make k8s-local-load K8S_PROVIDER=custom IMAGE_LOAD_CMD='<your-loader-cmd>'
+
+# Docker Desktop Kubernetes (default K8S_PROVIDER=none):
 # Images built with the matching daemon are already available locally.
 ```
 

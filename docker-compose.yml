@@ -72,6 +72,20 @@ services:
     entrypoint: ["/bin/sh", "-c", "apk add --no-cache curl jq >/dev/null && sh /lldap-seed.sh"]
     restart: "no"
 
+  lldap-set-passwords:
+    image: lldap/lldap:stable
+    container_name: rciam-lldap-set-passwords
+    depends_on:
+      lldap-seed:
+        condition: service_completed_successfully
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        /app/lldap_set_password --base-url http://lldap:17170 --admin-username admin --admin-password adminpass --username jdoe --password 'TestPassword123!'
+        /app/lldap_set_password --base-url http://lldap:17170 --admin-username admin --admin-password adminpass --username asmith --password 'TestPassword123!'
+    restart: "no"
+
   rciam:
     image: ${RCIAM_SERVER_IMAGE:-rciam-server:local}
     build:

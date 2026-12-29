@@ -101,9 +101,6 @@ export async function submitNewUserStore(event) {
       user_search_filter: document.getElementById("usLdapUserFilter").value.trim() || "(|(uid={0})(mail={0}))",
       member_of_attribute: document.getElementById("usLdapMemberOf").value.trim() || "memberOf",
       password_reset_mode: document.getElementById("usLdapResetMode").value,
-      lldap_http_url: document.getElementById("usLldapUrl").value.trim() || null,
-      lldap_admin_user: document.getElementById("usLldapAdmin").value.trim() || null,
-      lldap_admin_password: document.getElementById("usLldapPass").value || null,
       self_service_reset_url: document.getElementById("usSelfServiceUrl").value.trim() || null,
     };
   } else if (kind === "external_postgres") {

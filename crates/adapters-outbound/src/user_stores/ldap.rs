@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use ldap3::exop::PasswordModify;
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Mod, Scope, SearchEntry};
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::user_store::{
@@ -78,25 +77,13 @@ fn all_attrs(entry: &SearchEntry, attr_name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-#[derive(Clone)]
-pub struct LdapUserStore {
-    http: reqwest::Client,
-}
-
-impl Default for LdapUserStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Clone, Default)]
+pub struct LdapUserStore;
 
 impl LdapUserStore {
     #[must_use]
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+        Self
     }
 
     async fn connect(&self, cfg: &LdapUserStoreConfig) -> Result<Ldap, DomainError> {
@@ -263,12 +250,14 @@ impl LdapUserStore {
             if vals.len() == 1 {
                 attributes.insert(
                     rule.target_attribute.clone(),
-                    Value::String(vals[0].clone()),
+                    serde_json::Value::String(vals[0].clone()),
                 );
             } else if vals.len() > 1 {
                 attributes.insert(
                     rule.target_attribute.clone(),
-                    Value::Array(vals.into_iter().map(Value::String).collect()),
+                    serde_json::Value::Array(
+                        vals.into_iter().map(serde_json::Value::String).collect(),
+                    ),
                 );
             }
         }
@@ -289,103 +278,6 @@ impl LdapUserStore {
                 groups,
             },
         )))
-    }
-
-    async fn reset_password_lldap_graphql(
-        &self,
-        cfg: &LdapUserStoreConfig,
-        username: &str,
-        new_password: &SecretString,
-    ) -> Result<(), DomainError> {
-        let base_url = cfg
-            .lldap_http_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DomainError::Validation("lldap_http_url is required for lldap_graphql reset".into())
-            })?
-            .trim_end_matches('/');
-        let admin_user = cfg
-            .lldap_admin_user
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("admin");
-        let admin_pass = cfg
-            .lldap_admin_password
-            .as_ref()
-            .map(|s| s.expose_secret())
-            .unwrap_or("");
-
-        // Authenticate to LLDAP simple login to obtain bearer JWT.
-        let login_url = format!("{base_url}/auth/simple/login");
-        let login_resp = self
-            .http
-            .post(&login_url)
-            .json(&serde_json::json!({
-                "username": admin_user,
-                "password": admin_pass,
-            }))
-            .send()
-            .await
-            .map_err(|e| DomainError::Internal(format!("lldap login request failed: {e}")))?;
-
-        if !login_resp.status().is_success() {
-            return Err(DomainError::Internal(format!(
-                "lldap admin login failed with HTTP {}",
-                login_resp.status()
-            )));
-        }
-
-        let login_body: Value = login_resp
-            .json()
-            .await
-            .map_err(|e| DomainError::Internal(format!("lldap login json parse failed: {e}")))?;
-        let token = login_body
-            .get("token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DomainError::Internal("lldap login response missing token".into()))?;
-
-        // Call LLDAP password reset/update endpoint (supported in LLDAP REST/GraphQL).
-        let reset_url = format!("{base_url}/api/graphql");
-        let query = r#"mutation SetUserPassword($id: String!, $password: String!) {
-            updateUser(user: { id: $id }) { ok }
-            changePassword(userId: $id, newPassword: $password) { ok }
-        }"#;
-        let gql_resp = self
-            .http
-            .post(&reset_url)
-            .bearer_auth(token)
-            .json(&serde_json::json!({
-                "query": query,
-                "variables": {
-                    "id": username,
-                    "password": new_password.expose_secret(),
-                }
-            }))
-            .send()
-            .await
-            .map_err(|e| DomainError::Internal(format!("lldap password reset failed: {e}")))?;
-
-        if !gql_resp.status().is_success() {
-            return Err(DomainError::Internal(format!(
-                "lldap password reset failed with HTTP {}",
-                gql_resp.status()
-            )));
-        }
-
-        let body: Value = gql_resp
-            .json()
-            .await
-            .map_err(|e| DomainError::Internal(format!("lldap graphql json parse failed: {e}")))?;
-        if let Some(errors) = body.get("errors").and_then(Value::as_array)
-            && !errors.is_empty()
-        {
-            return Err(DomainError::Internal(format!(
-                "lldap password reset graphql error: {}",
-                Value::Array(errors.clone())
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -447,9 +339,9 @@ impl UserStoreProvider for LdapUserStore {
         };
         match cfg.password_reset_mode {
             LdapPasswordResetMode::Disabled => PasswordResetCapability::Unsupported,
-            LdapPasswordResetMode::Rfc3062
-            | LdapPasswordResetMode::UserPasswordModify
-            | LdapPasswordResetMode::LldapGraphql => PasswordResetCapability::Writable,
+            LdapPasswordResetMode::Rfc3062 | LdapPasswordResetMode::UserPasswordModify => {
+                PasswordResetCapability::Writable
+            }
             LdapPasswordResetMode::SelfServiceUrl => cfg
                 .self_service_reset_url
                 .clone()
@@ -476,10 +368,6 @@ impl UserStoreProvider for LdapUserStore {
             LdapPasswordResetMode::SelfServiceUrl => Err(DomainError::Validation(
                 "password reset for this LDAP user store uses an external self-service URL".into(),
             )),
-            LdapPasswordResetMode::LldapGraphql => {
-                self.reset_password_lldap_graphql(cfg, lookup_key, new_password)
-                    .await
-            }
             LdapPasswordResetMode::Rfc3062 => {
                 let mut ldap = self.service_bind(cfg).await?;
                 let found = self

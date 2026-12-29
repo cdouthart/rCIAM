@@ -67,9 +67,6 @@ pub struct LdapUserStoreConfigDto {
     pub group_name_attribute: String,
     pub extract_cn_from_dn: bool,
     pub password_reset_mode: String,
-    pub lldap_http_url: Option<String>,
-    pub lldap_admin_user: Option<String>,
-    pub has_lldap_admin_password: bool,
     pub self_service_reset_url: Option<String>,
 }
 
@@ -115,12 +112,6 @@ pub struct LdapUserStoreConfigInput {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub password_reset_mode: Option<LdapPasswordResetMode>,
-    #[serde(default)]
-    pub lldap_http_url: Option<String>,
-    #[serde(default)]
-    pub lldap_admin_user: Option<String>,
-    #[serde(default)]
-    pub lldap_admin_password: Option<String>,
     #[serde(default)]
     pub self_service_reset_url: Option<String>,
 }
@@ -261,9 +252,6 @@ fn store_to_dto(s: UserStore) -> UserStoreDto {
             group_name_attribute: cfg.group_name_attribute,
             extract_cn_from_dn: cfg.extract_cn_from_dn,
             password_reset_mode: enum_str(&cfg.password_reset_mode),
-            lldap_http_url: cfg.lldap_http_url,
-            lldap_admin_user: cfg.lldap_admin_user,
-            has_lldap_admin_password: cfg.lldap_admin_password.is_some(),
             self_service_reset_url: cfg.self_service_reset_url,
         }),
         external_postgres: s
@@ -333,12 +321,6 @@ fn input_to_store(
             .unwrap_or_else(|| "cn".into()),
         extract_cn_from_dn: cfg.extract_cn_from_dn.unwrap_or(true),
         password_reset_mode: cfg.password_reset_mode.unwrap_or_default(),
-        lldap_http_url: cfg.lldap_http_url.filter(|s| !s.trim().is_empty()),
-        lldap_admin_user: cfg.lldap_admin_user.filter(|s| !s.trim().is_empty()),
-        lldap_admin_password: cfg
-            .lldap_admin_password
-            .filter(|s| !s.is_empty())
-            .map(SecretString::from),
         self_service_reset_url: cfg.self_service_reset_url.filter(|s| !s.trim().is_empty()),
     });
 

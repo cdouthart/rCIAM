@@ -605,7 +605,7 @@ done
 
 ### User Stores (`rciam user-stores`)
 
-Manage pluggable per-tenant user stores (LDAP directories and external PostgreSQL databases). Secrets (`bind_password`, `lldap_admin_password`, `connection_url`) are write-only and redacted in GET/LIST responses.
+Manage pluggable per-tenant user stores (LDAP directories and external PostgreSQL databases). Secrets (`bind_password`, `connection_url`) are write-only and redacted in GET/LIST responses.
 
 ```bash
 rciam user-stores list

@@ -50,10 +50,8 @@ describe("Pluggable User Stores (LDAP & External Postgres) and Account Recovery"
           user_search_filter: "(|(uid={0})(mail={0}))",
           member_of_attribute: "memberOf",
           extract_cn_from_dn: true,
-          password_reset_mode: "lldap_graphql",
-          lldap_http_url: LLDAP_HTTP_URL,
-          lldap_admin_user: "admin",
-          lldap_admin_password: "adminpass",
+          password_reset_mode: "self_service_url",
+          self_service_reset_url: `${LLDAP_HTTP_URL}/reset-password/step1`,
         },
       }),
     });
@@ -67,6 +65,27 @@ describe("Pluggable User Stores (LDAP & External Postgres) and Account Recovery"
     });
     assert.equal(testRes.status, 200);
     assert.equal(testRes.json.success, true);
+    assert.ok(testRes.json.sample_user, "expected sample_user for jdoe");
+    assert.ok(testRes.json.sample_user.groups.includes("engineering"));
+    assert.ok(testRes.json.sample_user.groups.includes("ldap-admins"));
+
+    // Verify live LDAP username/password authentication via AuthFlow API
+    const startRes = await api("/auth/flow/start", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    assert.equal(startRes.status, 200);
+    const flowId = startRes.json.prompt.flow_session_id;
+    const stepRes = await api(`/auth/flow/${flowId}/step`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "password",
+        identifier: "jdoe",
+        password: "TestPassword123!",
+      }),
+    });
+    assert.equal(stepRes.status, 200);
+    assert.equal(stepRes.json.status, "completed");
 
     const delRes = await api(`/admin/user-stores/${slug}`, { method: "DELETE" });
     assert.equal(delRes.status, 204);

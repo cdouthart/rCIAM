@@ -1138,8 +1138,159 @@ mod tests {
         admin: AdminService,
         dcr: DynamicClientRegistrationService,
         registration: RegistrationService,
+        user_store_service: UserStoreService,
+        recovery_service: AccountRecoveryService,
         templates: TemplateEngine,
     }
+
+    struct NoopUserStoreRepo;
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::UserStoreRepository for NoopUserStoreRepo {
+        async fn find_by_id(
+            &self,
+            _tenant_id: TenantId,
+            _id: Uuid,
+        ) -> Result<Option<rciam_domain::models::user_store::UserStore>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_slug(
+            &self,
+            _tenant_id: TenantId,
+            _slug: &str,
+        ) -> Result<Option<rciam_domain::models::user_store::UserStore>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(
+            &self,
+            _tenant_id: TenantId,
+        ) -> Result<Vec<rciam_domain::models::user_store::UserStore>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn upsert(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn delete(&self, _tenant_id: TenantId, _slug: &str) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct NoopPasswordResetRepo;
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::PasswordResetRepository for NoopPasswordResetRepo {
+        async fn save(
+            &self,
+            _token: &rciam_domain::models::user::PasswordResetToken,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_by_hash(
+            &self,
+            _tenant_id: TenantId,
+            _token_hash: &str,
+            _now: UtcDateTime,
+        ) -> Result<Option<rciam_domain::models::user::PasswordResetToken>, DomainError> {
+            Ok(None)
+        }
+        async fn consume(
+            &self,
+            _tenant_id: TenantId,
+            _token_hash: &str,
+            _now: UtcDateTime,
+        ) -> Result<Option<rciam_domain::models::user::PasswordResetToken>, DomainError> {
+            Ok(None)
+        }
+        async fn invalidate_for_user(
+            &self,
+            _tenant_id: TenantId,
+            _user_id: UserId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct NoopRecoveryCodeRepo;
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::MfaRecoveryCodeRepository for NoopRecoveryCodeRepo {
+        async fn replace_for_user(
+            &self,
+            _tenant_id: TenantId,
+            _user_id: UserId,
+            _codes: &[rciam_domain::models::user::MfaRecoveryCode],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn count_unused(
+            &self,
+            _tenant_id: TenantId,
+            _user_id: UserId,
+        ) -> Result<usize, DomainError> {
+            Ok(0)
+        }
+        async fn consume(
+            &self,
+            _tenant_id: TenantId,
+            _user_id: UserId,
+            _code_hash: &str,
+            _now: UtcDateTime,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct NoopUserStoreProvider;
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::user_store::UserStoreProvider for NoopUserStoreProvider {
+        async fn authenticate(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+            _identifier: &str,
+            _password: &secrecy::SecretString,
+        ) -> Result<Option<rciam_domain::models::user_store::AuthenticatedStoreUser>, DomainError>
+        {
+            Ok(None)
+        }
+        async fn lookup_user(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+            _identifier: &str,
+        ) -> Result<Option<rciam_domain::models::user_store::AuthenticatedStoreUser>, DomainError>
+        {
+            Ok(None)
+        }
+        fn password_reset_capability(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+        ) -> rciam_domain::models::user_store::PasswordResetCapability {
+            rciam_domain::models::user_store::PasswordResetCapability::Unsupported
+        }
+        async fn reset_password(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+            _external_id: &str,
+            _username: Option<&str>,
+            _new_password: &secrecy::SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn test_connection(
+            &self,
+            _store: &rciam_domain::models::user_store::UserStore,
+            _test_identifier: Option<&str>,
+        ) -> Result<rciam_domain::models::user_store::UserStoreTestResult, DomainError> {
+            Ok(rciam_domain::models::user_store::UserStoreTestResult {
+                success: true,
+                latency_ms: 0,
+                message: "noop".into(),
+                sample_user: None,
+                resolved_dn: None,
+            })
+        }
+    }
+
+    type UtcDateTime = chrono::DateTime<chrono::Utc>;
 
     struct InMemoryTenantRepo(RwLock<Vec<Tenant>>);
 
@@ -2901,6 +3052,9 @@ mod tests {
             tenant_id: tenant.id,
             email: EmailAddress::parse("alice@example.com").unwrap(),
             email_verified: true,
+            username: None,
+            user_store_id: None,
+            external_id: None,
             display_name: Some("Alice".into()),
             password_hash: Some(pw_hash),
             attributes: serde_json::Map::new(),
@@ -3099,11 +3253,11 @@ mod tests {
         .with_global_admin_tenant(tenant.slug.clone())
         .with_token_contracts(contract_repo, contract_service)
         .with_resources(resource_repo.clone())
-        .with_session_repos(session_repo, token_repo)
+        .with_session_repos(session_repo.clone(), token_repo.clone())
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo);
         let registration = RegistrationService::new(
-            user_repo,
+            user_repo.clone(),
             Arc::new(InMemoryEmailVerificationRepo::default()),
             crypto.clone(),
             email_sender.clone(),
@@ -3119,6 +3273,22 @@ mod tests {
         )
         .with_resources(resource_repo);
 
+        let user_store_service = UserStoreService::new(
+            Arc::new(NoopUserStoreRepo),
+            user_repo.clone(),
+            Arc::new(NoopUserStoreProvider),
+            crypto.clone(),
+        );
+        let recovery_service = AccountRecoveryService::new(
+            user_repo.clone(),
+            Arc::new(NoopPasswordResetRepo),
+            Arc::new(NoopRecoveryCodeRepo),
+            user_store_service.clone(),
+            session_repo.clone(),
+            token_repo.clone(),
+            email_sender.clone(),
+            crypto.clone(),
+        );
         let state = TestState {
             tenants,
             keys,
@@ -3131,6 +3301,8 @@ mod tests {
             admin,
             dcr,
             registration,
+            user_store_service,
+            recovery_service,
             templates: TemplateEngine::new(None),
         };
         (state, tenant, crypto, client_repo, email_sender)
@@ -11413,6 +11585,9 @@ tenants:
             tenant_id: tenant.id,
             email: EmailAddress::parse("alice@example.com").unwrap(),
             email_verified: true,
+            username: None,
+            user_store_id: None,
+            external_id: None,
             display_name: Some("Alice".into()),
             password_hash: Some(pw_hash.clone()),
             attributes: serde_json::Map::new(),
@@ -11428,6 +11603,9 @@ tenants:
             tenant_id: other_tenant.id,
             email: EmailAddress::parse("bob@other.example").unwrap(),
             email_verified: true,
+            username: None,
+            user_store_id: None,
+            external_id: None,
             display_name: Some("Bob".into()),
             password_hash: Some(pw_hash),
             attributes: serde_json::Map::new(),
@@ -11607,6 +11785,22 @@ tenants:
         )
         .with_resources(resource_repo);
 
+        let user_store_service = UserStoreService::new(
+            Arc::new(NoopUserStoreRepo),
+            user_repo.clone(),
+            Arc::new(NoopUserStoreProvider),
+            crypto.clone(),
+        );
+        let recovery_service = AccountRecoveryService::new(
+            user_repo.clone(),
+            Arc::new(NoopPasswordResetRepo),
+            Arc::new(NoopRecoveryCodeRepo),
+            user_store_service.clone(),
+            session_repo.clone(),
+            token_repo.clone(),
+            Arc::new(rciam_adapters_outbound::LoggingEmailSender::new()),
+            crypto.clone(),
+        );
         let app = build_router(TestState {
             tenants,
             keys: keys.clone(),
@@ -11619,6 +11813,8 @@ tenants:
             admin: admin.clone(),
             dcr,
             registration,
+            user_store_service,
+            recovery_service,
             templates: TemplateEngine::new(None),
         });
 
@@ -13096,6 +13292,9 @@ tenants:
                 tenant_id: https_tenant.id,
                 email: EmailAddress::parse("alice@example.com").unwrap(),
                 email_verified: true,
+                username: None,
+                user_store_id: None,
+                external_id: None,
                 display_name: Some("Alice".into()),
                 password_hash: Some(pw_hash),
                 attributes: serde_json::Map::new(),

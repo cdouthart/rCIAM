@@ -249,13 +249,10 @@ impl UserStoreService {
         store.updated_at = Utc::now();
 
         // Preserve existing encrypted secrets when secret fields are omitted in the update payload.
-        if let (Some(new_ldap), Some(old_ldap)) = (store.ldap.as_mut(), existing.ldap.as_ref()) {
-            if new_ldap.bind_password.is_none() {
-                new_ldap.bind_password = old_ldap.bind_password.clone();
-            }
-            if new_ldap.lldap_admin_password.is_none() {
-                new_ldap.lldap_admin_password = old_ldap.lldap_admin_password.clone();
-            }
+        if let (Some(new_ldap), Some(old_ldap)) = (store.ldap.as_mut(), existing.ldap.as_ref())
+            && new_ldap.bind_password.is_none()
+        {
+            new_ldap.bind_password = old_ldap.bind_password.clone();
         }
         if let (Some(new_pg), Some(old_pg)) = (
             store.external_postgres.as_mut(),

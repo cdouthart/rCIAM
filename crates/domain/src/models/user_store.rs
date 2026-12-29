@@ -56,8 +56,6 @@ pub enum LdapPasswordResetMode {
     Rfc3062,
     /// LDAP Modify Replace on the `userPassword` attribute.
     UserPasswordModify,
-    /// LLDAP HTTP/GraphQL admin API password change adapter.
-    LldapGraphql,
     /// Redirect users to an external self-service password reset URL.
     SelfServiceUrl,
 }
@@ -139,12 +137,6 @@ pub struct LdapUserStoreConfig {
     pub extract_cn_from_dn: bool,
     #[serde(default)]
     pub password_reset_mode: LdapPasswordResetMode,
-    #[serde(default)]
-    pub lldap_http_url: Option<String>,
-    #[serde(default)]
-    pub lldap_admin_user: Option<String>,
-    #[serde(default, skip_serializing)]
-    pub lldap_admin_password: Option<SecretString>,
     #[serde(default)]
     pub self_service_reset_url: Option<String>,
 }

@@ -21,8 +21,6 @@ struct UserStoreSecretsPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ldap_bind_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ldap_lldap_admin_password: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     external_postgres_connection_url: Option<String>,
 }
 
@@ -95,8 +93,6 @@ impl PostgresUserStoreRepository {
                 let mut cfg: LdapUserStoreConfig = serde_json::from_value(row.config_json)
                     .map_err(|e| DomainError::Internal(format!("deserialize ldap config: {e}")))?;
                 cfg.bind_password = secrets.ldap_bind_password.map(SecretString::from);
-                cfg.lldap_admin_password =
-                    secrets.ldap_lldap_admin_password.map(SecretString::from);
                 ldap = Some(cfg);
             }
             UserStoreKind::ExternalPostgres => {
@@ -142,10 +138,6 @@ impl PostgresUserStoreRepository {
                     .bind_password
                     .as_ref()
                     .map(|s| s.expose_secret().to_owned());
-                secrets.ldap_lldap_admin_password = cfg
-                    .lldap_admin_password
-                    .as_ref()
-                    .map(|s| s.expose_secret().to_owned());
                 serde_json::to_value(cfg)
                     .map_err(|e| DomainError::Internal(format!("serialize ldap config: {e}")))?
             }
@@ -166,7 +158,6 @@ impl PostgresUserStoreRepository {
         };
 
         let has_secrets = secrets.ldap_bind_password.is_some()
-            || secrets.ldap_lldap_admin_password.is_some()
             || secrets.external_postgres_connection_url.is_some();
 
         let secrets_encrypted = if has_secrets {

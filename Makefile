@@ -78,6 +78,8 @@ endif
 	compose-up compose-down compose-down-v compose-logs \
 	cluster-up cluster-up-d cluster-down cluster-down-v cluster-logs cluster-ps \
 	helm-lint helm-template k8s-local-up k8s-local-down \
+	k8s-local-load k8s-local-load-server k8s-local-load-bff k8s-local-load-mcp \
+	k8s-local-reload-server k8s-local-reload-bff k8s-local-reload-mcp \
 	kind-load kind-load-server kind-load-bff kind-load-mcp \
 	kind-up kind-down kind-reload-server kind-reload-bff kind-reload-mcp \
 	clean
@@ -88,7 +90,9 @@ help: ## Show this help message
 		/^[a-zA-Z0-9_.-]+:.*?##/ { printf "  \033[36m%-24s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@printf "\nVariables:\n"
-	@printf "  %-24s %s\n" "DOCKER" "$(DOCKER) (override with DOCKER=podman)"
+	@printf "  %-24s %s\n" "DOCKER" "$(DOCKER) (override with DOCKER=podman or DOCKER=\"docker --context kiri\")"
+	@printf "  %-24s %s\n" "K8S_PROVIDER" "$(K8S_PROVIDER) (none | kind | minikube | kiri | k3s | custom)"
+	@printf "  %-24s %s\n" "K8S_CONTEXT" "$(or $(K8S_CONTEXT),(current kubeconfig context))"
 	@printf "  %-24s %s\n" "CLUSTER_COMPOSE_FILE" "$(CLUSTER_COMPOSE_FILE)"
 	@printf "  %-24s %s\n" "CROSS_TOOL" "$(CROSS_TOOL) (resolved: $(CROSS_CMD))"
 	@printf "  %-24s %s\n" "CROSS_TARGETS" "$(CROSS_TARGETS)"
@@ -297,10 +301,21 @@ cluster-ps: ## Show status of local 2-node cluster services
 HELM              ?= helm
 HELM_CHART        ?= deploy/helm/rciam
 K8S_NS            ?= rciam
+# Local image loader: none | kind | minikube | kiri | k3s | custom
+# For custom, set IMAGE_LOAD_CMD (the image reference is passed as the final argument).
+K8S_PROVIDER      ?= none
+K8S_CONTEXT       ?=
 KIND              ?= kind
 KIND_CLUSTER      ?= kind
+MINIKUBE          ?= minikube
+MINIKUBE_PROFILE  ?= minikube
+KIRI_CONTAINER    ?= kiri-k8s
+K3S               ?= k3s
+IMAGE_LOAD_CMD    ?=
 KUBECTL           ?= kubectl
-IMAGE_REPO_PREFIX ?= $(if $(filter podman,$(notdir $(DOCKER))),localhost/,)
+IMAGE_REPO_PREFIX ?= $(if $(filter podman,$(notdir $(firstword $(DOCKER)))),localhost/,)
+HELM_CONTEXT_ARGS := $(if $(K8S_CONTEXT),--kube-context $(K8S_CONTEXT),)
+KUBECTL_ARGS      := $(if $(K8S_CONTEXT),--context $(K8S_CONTEXT),)
 HELM_IMAGE_ARGS   := \
 	--set server.image.repository=$(IMAGE_REPO_PREFIX)rciam-server \
 	--set bff.image.repository=$(IMAGE_REPO_PREFIX)rciam-bff \
@@ -317,44 +332,88 @@ helm-template: ## Render Helm templates for local, tenant-isolated, and saas-mul
 	$(HELM) template rciam $(HELM_CHART) -f $(HELM_CHART)/values-saas-multitenant.yaml -n rciam-prod > /dev/null
 	@echo "All Helm profiles rendered successfully."
 
-k8s-local-up: ## Deploy rCIAM to local Kubernetes (Docker Desktop, Podman, minikube, kind)
-	$(HELM) upgrade --install rciam $(HELM_CHART) -f $(HELM_CHART)/values-local.yaml --namespace $(K8S_NS) --create-namespace $(HELM_IMAGE_ARGS)
+k8s-local-up: ## Deploy rCIAM to local Kubernetes (set K8S_CONTEXT if needed)
+	$(HELM) upgrade --install rciam $(HELM_CHART) -f $(HELM_CHART)/values-local.yaml --namespace $(K8S_NS) --create-namespace $(HELM_CONTEXT_ARGS) $(HELM_IMAGE_ARGS)
 
 k8s-local-down: ## Remove local Kubernetes rCIAM Helm release
-	$(HELM) uninstall rciam --namespace $(K8S_NS)
+	$(HELM) uninstall rciam --namespace $(K8S_NS) $(HELM_CONTEXT_ARGS)
 
-define kind_load_image
+define k8s_load_image
 	@set -eu; \
-	tmp="$$(mktemp -t $(1).XXXXXX.tar)"; \
-	trap 'rm -f "$$tmp"' EXIT; \
-	echo "==> Loading $(IMAGE_REPO_PREFIX)$(1):$(IMAGE_TAG) into kind cluster '$(KIND_CLUSTER)'"; \
-	$(DOCKER) save -o "$$tmp" "$(IMAGE_REPO_PREFIX)$(1):$(IMAGE_TAG)"; \
-	$(KIND) load image-archive "$$tmp" --name "$(KIND_CLUSTER)"
+	img="$(IMAGE_REPO_PREFIX)$(1):$(IMAGE_TAG)"; \
+	case "$(K8S_PROVIDER)" in \
+		none) \
+			echo "==> K8S_PROVIDER=none: skipping image load for $$img (using shared host daemon)" ;; \
+		kind) \
+			tmp="$$(mktemp -t $(1).XXXXXX.tar)"; \
+			trap 'rm -f "$$tmp"' EXIT; \
+			echo "==> Loading $$img into kind cluster '$(KIND_CLUSTER)'"; \
+			$(DOCKER) save -o "$$tmp" "$$img"; \
+			$(KIND) load image-archive "$$tmp" --name "$(KIND_CLUSTER)" ;; \
+		minikube) \
+			echo "==> Loading $$img into minikube profile '$(MINIKUBE_PROFILE)'"; \
+			$(MINIKUBE) -p "$(MINIKUBE_PROFILE)" image load "$$img" ;; \
+		kiri) \
+			echo "==> Loading $$img into kiri k8s container '$(KIRI_CONTAINER)'"; \
+			$(DOCKER) save "$$img" | $(DOCKER) exec -i "$(KIRI_CONTAINER)" ctr -n k8s.io images import - ;; \
+		k3s) \
+			echo "==> Loading $$img into k3s containerd"; \
+			$(DOCKER) save "$$img" | $(K3S) ctr -n k8s.io images import - ;; \
+		custom) \
+			test -n "$(IMAGE_LOAD_CMD)" || { echo "Error: IMAGE_LOAD_CMD is required when K8S_PROVIDER=custom" >&2; exit 1; }; \
+			echo "==> Loading $$img with custom IMAGE_LOAD_CMD"; \
+			$(IMAGE_LOAD_CMD) "$$img" ;; \
+		*) \
+			echo "Error: invalid K8S_PROVIDER='$(K8S_PROVIDER)'. Expected: none, kind, minikube, kiri, k3s, or custom" >&2; \
+			exit 1 ;; \
+	esac
 endef
 
-kind-load-server: ## Load rciam-server image into kind (override KIND_CLUSTER=<name>)
-	$(call kind_load_image,rciam-server)
+k8s-local-load-server: ## Load rciam-server image using K8S_PROVIDER
+	$(call k8s_load_image,rciam-server)
 
-kind-load-bff: ## Load rciam-bff image into kind (override KIND_CLUSTER=<name>)
-	$(call kind_load_image,rciam-bff)
+k8s-local-load-bff: ## Load rciam-bff image using K8S_PROVIDER
+	$(call k8s_load_image,rciam-bff)
 
-kind-load-mcp: ## Load rciam-mcp image into kind (override KIND_CLUSTER=<name>)
-	$(call kind_load_image,rciam-mcp)
+k8s-local-load-mcp: ## Load rciam-mcp image using K8S_PROVIDER
+	$(call k8s_load_image,rciam-mcp)
 
-kind-load: kind-load-server kind-load-bff kind-load-mcp ## Load all local images into kind (override KIND_CLUSTER=<name>)
+k8s-local-load: k8s-local-load-server k8s-local-load-bff k8s-local-load-mcp ## Load all local images using K8S_PROVIDER
+
+k8s-local-reload-server: docker-build-server k8s-local-load-server ## Rebuild, load, and restart rciam-server
+	$(KUBECTL) $(KUBECTL_ARGS) -n $(K8S_NS) rollout restart deployment/rciam-server
+
+k8s-local-reload-bff: docker-build-bff k8s-local-load-bff ## Rebuild, load, and restart rciam-bff
+	$(KUBECTL) $(KUBECTL_ARGS) -n $(K8S_NS) rollout restart deployment/rciam-bff
+
+k8s-local-reload-mcp: docker-build-mcp k8s-local-load-mcp ## Rebuild, load, and restart rciam-mcp
+	$(KUBECTL) $(KUBECTL_ARGS) -n $(K8S_NS) rollout restart deployment/rciam-mcp
+
+# Backwards-compatible kind shortcuts
+kind-load-server: ## Load rciam-server image into kind (alias for K8S_PROVIDER=kind)
+	$(MAKE) k8s-local-load-server K8S_PROVIDER=kind
+
+kind-load-bff: ## Load rciam-bff image into kind (alias for K8S_PROVIDER=kind)
+	$(MAKE) k8s-local-load-bff K8S_PROVIDER=kind
+
+kind-load-mcp: ## Load rciam-mcp image into kind (alias for K8S_PROVIDER=kind)
+	$(MAKE) k8s-local-load-mcp K8S_PROVIDER=kind
+
+kind-load: ## Load all local images into kind (alias for K8S_PROVIDER=kind)
+	$(MAKE) k8s-local-load K8S_PROVIDER=kind
 
 kind-up: docker-build kind-load k8s-local-up ## Build, load into kind, and deploy rCIAM via Helm
 
 kind-down: k8s-local-down ## Remove rCIAM Helm release from kind
 
-kind-reload-server: docker-build-server kind-load-server ## Rebuild, load, and restart rciam-server in kind
-	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-server
+kind-reload-server: ## Rebuild, load, and restart rciam-server in kind
+	$(MAKE) k8s-local-reload-server K8S_PROVIDER=kind
 
-kind-reload-bff: docker-build-bff kind-load-bff ## Rebuild, load, and restart rciam-bff in kind
-	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-bff
+kind-reload-bff: ## Rebuild, load, and restart rciam-bff in kind
+	$(MAKE) k8s-local-reload-bff K8S_PROVIDER=kind
 
-kind-reload-mcp: docker-build-mcp kind-load-mcp ## Rebuild, load, and restart rciam-mcp in kind
-	$(KUBECTL) -n $(K8S_NS) rollout restart deployment/rciam-mcp
+kind-reload-mcp: ## Rebuild, load, and restart rciam-mcp in kind
+	$(MAKE) k8s-local-reload-mcp K8S_PROVIDER=kind
 
 ##@ Cleanup
 

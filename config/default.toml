@@ -69,4 +69,22 @@ master_key_id = "k1"
 # Opt-in flag allowing loopback outbound HTTP (localhost / 127.0.0.1 / ::1) for local dev/tests.
 # Env override: RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP
 allow_localhost_outbound_http = false
+# Optional override URL for HIBP Pwned Passwords k-anonymity range API.
+# Env override: RCIAM_SECURITY__HIBP_API_BASE_URL
+# hibp_api_base_url = "https://api.pwnedpasswords.com/range/"
+
+[rate_limit]
+# Maximum HTTP requests per client IP and normalized route bucket per window.
+# Env override: RCIAM_RATE_LIMIT__MAX_REQUESTS
+max_requests = 120
+# Sliding-window duration in seconds.
+# Env override: RCIAM_RATE_LIMIT__WINDOW_SECS
+window_secs = 60
+# Optional dedicated Valkey URL for distributed sliding-window HTTP rate limiting.
+# Falls back to federation_state.valkey_url when unset.
+# Env override: RCIAM_RATE_LIMIT__VALKEY_URL
+# valkey_url = "redis://127.0.0.1:6379"
+# Enable Valkey Cluster mode for rate_limit.valkey_url.
+# Env override: RCIAM_RATE_LIMIT__VALKEY_CLUSTER
+valkey_cluster = false
 

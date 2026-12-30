@@ -1,4 +1,7 @@
+pub mod hibp;
 pub mod jwt;
+
+pub use self::hibp::HibpKAnonymityChecker;
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};

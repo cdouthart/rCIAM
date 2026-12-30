@@ -152,6 +152,7 @@ impl Modify for SecurityAddon {
         admin::create_user,
         admin::get_user,
         admin::update_user,
+        admin::unlock_user,
         admin::list_sessions,
         admin::revoke_session,
         admin::extend_session,
@@ -365,6 +366,7 @@ pub struct RouterOptions {
     pub trusted_proxies: Vec<String>,
     pub rate_limit_max_requests: u32,
     pub rate_limit_window: Duration,
+    pub rate_limit_store: Option<Arc<dyn rciam_domain::ports::repositories::RateLimitStore>>,
 }
 
 impl Default for RouterOptions {
@@ -375,6 +377,7 @@ impl Default for RouterOptions {
             trusted_proxies: Vec::new(),
             rate_limit_max_requests: 120,
             rate_limit_window: Duration::from_secs(60),
+            rate_limit_store: None,
         }
     }
 }
@@ -434,6 +437,9 @@ where
         options.rate_limit_window,
     )
     .with_trusted_proxies(trusted_proxies.iter().cloned());
+    if let Some(store) = options.rate_limit_store {
+        rate_limiter = rate_limiter.with_store(store);
+    }
     if let (Some(audit), Some(pii_hasher)) = (options.audit_publisher, options.pii_hasher) {
         rate_limiter = rate_limiter.with_audit(audit, pii_hasher);
     }
@@ -845,6 +851,7 @@ where
             "/admin/users/{user_id}",
             get(admin::get_user).put(admin::update_user),
         )
+        .route("/admin/users/{user_id}/unlock", post(admin::unlock_user))
         .route(
             "/admin/users/{user_id}/groups",
             axum::routing::put(admin::set_user_groups),
@@ -1133,6 +1140,10 @@ where
         .route(
             "/t/{tenant_slug}/admin/users/{user_id}",
             get(admin::get_user).put(admin::update_user),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/unlock",
+            post(admin::unlock_user),
         )
         .route(
             "/t/{tenant_slug}/admin/users/{user_id}/groups",
@@ -2370,6 +2381,79 @@ mod tests {
             }
             Ok(())
         }
+        async fn record_failed_login(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            policy: &rciam_domain::models::tenant::LockoutPolicy,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<rciam_domain::models::user::FailedLoginResult, DomainError> {
+            let mut users = self.users.write().await;
+            let Some(u) = users
+                .iter_mut()
+                .find(|u| u.tenant_id == tenant_id && u.id == user_id)
+            else {
+                return Ok(rciam_domain::models::user::FailedLoginResult {
+                    failed_login_attempts: 0,
+                    locked_until: None,
+                    newly_locked: false,
+                });
+            };
+            let reset_cutoff = now
+                - chrono::Duration::seconds(
+                    i64::try_from(policy.reset_window_secs).unwrap_or(i64::MAX),
+                );
+            let next_attempts = match u.last_failed_login_at {
+                Some(last) if last >= reset_cutoff => u.failed_login_attempts.saturating_add(1),
+                _ => 1,
+            };
+            let prev_locked_until = u.locked_until;
+            u.failed_login_attempts = next_attempts;
+            u.last_failed_login_at = Some(now);
+            if let Some(dur) = policy.lockout_duration_for_attempt(next_attempts) {
+                let candidate = now + dur;
+                u.locked_until = Some(match u.locked_until {
+                    Some(existing) if existing > candidate => existing,
+                    _ => candidate,
+                });
+            }
+            let newly_locked = u.locked_until.is_some_and(|until| until > now)
+                && !prev_locked_until.is_some_and(|prev| prev > now);
+            Ok(rciam_domain::models::user::FailedLoginResult {
+                failed_login_attempts: next_attempts,
+                locked_until: u.locked_until,
+                newly_locked,
+            })
+        }
+        async fn reset_failed_logins(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<(), DomainError> {
+            for u in self.users.write().await.iter_mut() {
+                if u.tenant_id == tenant_id && u.id == user_id {
+                    u.failed_login_attempts = 0;
+                    u.last_failed_login_at = None;
+                    u.locked_until = None;
+                }
+            }
+            Ok(())
+        }
+        async fn unlock_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Option<User>, DomainError> {
+            for u in self.users.write().await.iter_mut() {
+                if u.tenant_id == tenant_id && u.id == user_id {
+                    u.failed_login_attempts = 0;
+                    u.last_failed_login_at = None;
+                    u.locked_until = None;
+                    return Ok(Some(u.clone()));
+                }
+            }
+            Ok(None)
+        }
         async fn list_groups_for_user(
             &self,
             tenant_id: TenantId,
@@ -3589,6 +3673,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: std::collections::BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -12182,6 +12269,9 @@ tenants:
             attributes: serde_json::Map::new(),
             tags: std::collections::BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -12200,6 +12290,9 @@ tenants:
             attributes: serde_json::Map::new(),
             tags: std::collections::BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -12290,6 +12383,7 @@ tenants:
         let tenant_repo_dyn: Arc<dyn TenantRepository> = Arc::new(base_url_repo.clone());
         let tenants = TenantService::new(tenant_repo_dyn.clone());
 
+        let audit = Arc::new(CapturingAudit::default());
         let totp_adapter = Arc::new(TotpAdapter::new());
         let passkey_provider: Arc<dyn rciam_domain::ports::mfa::PasskeyProvider> =
             Arc::new(StubPasskeyProvider);
@@ -12306,7 +12400,8 @@ tenants:
         )
         .with_clients(client_repo.clone())
         .with_tenants(tenant_repo_dyn.clone())
-        .with_federation(fed_repo.clone());
+        .with_federation(fed_repo.clone())
+        .with_audit_publisher(audit.clone());
 
         let oidc_fed_client = Arc::new(HttpOidcFederationClient::new().with_allow_localhost(true));
         let federation = FederationService::new(
@@ -12336,7 +12431,6 @@ tenants:
             hooks,
         );
 
-        let audit = Arc::new(CapturingAudit::default());
         let admin = AdminService::new(
             tenant_repo_dyn.clone(),
             client_repo.clone(),
@@ -13938,6 +14032,9 @@ tenants:
                 attributes: serde_json::Map::new(),
                 tags: std::collections::BTreeMap::new(),
                 enabled: true,
+                failed_login_attempts: 0,
+                last_failed_login_at: None,
+                locked_until: None,
                 created_at: now,
                 updated_at: now,
             })
@@ -14534,6 +14631,7 @@ tenants:
             trusted_proxies: vec!["10.0.0.0/8".into()],
             rate_limit_max_requests: 1,
             rate_limit_window: std::time::Duration::from_secs(60),
+            rate_limit_store: None,
         })
         .await;
 
@@ -16430,5 +16528,291 @@ tenants:
         )
         .unwrap();
         assert!(confirm_html.contains("Signed out"));
+    }
+
+    #[tokio::test]
+    async fn persistent_account_lockout_blocks_valid_password_until_admin_unlock() {
+        let env = setup_security_harness().await;
+
+        // Configure tight lockout policy on dev tenant.
+        let mut settings = env.tenant.settings.clone();
+        settings.lockout_policy = rciam_domain::models::tenant::LockoutPolicy {
+            enabled: true,
+            max_failed_attempts: 3,
+            base_lockout_secs: 300,
+            max_lockout_secs: 900,
+            exponential_backoff: true,
+            reset_window_secs: 300,
+        };
+        let mut updated_tenant = env.tenant.clone();
+        updated_tenant.settings = settings;
+        env.tenants_repo.upsert(&updated_tenant).await.unwrap();
+
+        let signing_key = env.keys.ensure_active_key(env.tenant.id).await.unwrap();
+        let now_ts = Utc::now().timestamp();
+        let admin_token = env
+            .crypto
+            .sign_jwt(
+                &signing_key,
+                &serde_json::json!({
+                    "iss": env.tenant.issuer.as_str(),
+                    "sub": "admin-tester",
+                    "aud": env.tenant.issuer.as_str(),
+                    "tenant_id": env.tenant.id.as_uuid().to_string(),
+                    "tenant_slug": env.tenant.slug.as_str(),
+                    "scope": "openid rciam:admin",
+                    "iat": now_ts,
+                    "exp": now_ts + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 3 separate failed login requests trigger persistent DB lockout.
+        for _ in 0..3 {
+            let res = env
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/t/dev/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "email": "alice@example.com",
+                                "password": "WrongPassword123!"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 4th login WITH THE CORRECT PASSWORD must be rejected as locked.
+        let locked_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "alice@example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_res.status(), StatusCode::FORBIDDEN);
+        let locked_body = String::from_utf8(
+            axum::body::to_bytes(locked_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(locked_body.contains("locked"));
+
+        // Admin API reports locked=true and failed_login_attempts=3.
+        let get_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/dev/admin/users/{}", env.user.id.as_uuid()))
+                    .header("authorization", format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let user_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(user_json["locked"], true);
+        assert_eq!(user_json["failed_login_attempts"], 3);
+        assert!(user_json["locked_until"].is_string());
+
+        // Admin unlock clears lockout and emits Account.Unlocked.
+        let unlock_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/t/dev/admin/users/{}/unlock",
+                        env.user.id.as_uuid()
+                    ))
+                    .header("authorization", format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlock_res.status(), StatusCode::OK);
+        let unlocked_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(unlock_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unlocked_json["locked"], false);
+        assert_eq!(unlocked_json["failed_login_attempts"], 0);
+        assert!(unlocked_json["locked_until"].is_null());
+
+        // Login with valid password succeeds again after unlock.
+        let ok_res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "alice@example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        // Inspect captured audit events for Account.Locked and Account.Unlocked.
+        let events = env.audit.0.lock().unwrap();
+        let saw_locked = events
+            .iter()
+            .any(|ev| ev.event_type == rciam_domain::models::audit::AuditEventType::AccountLocked);
+        let saw_unlocked = events.iter().any(|ev| {
+            ev.event_type == rciam_domain::models::audit::AuditEventType::AccountUnlocked
+        });
+        assert!(saw_locked, "expected Account.Locked audit event");
+        assert!(saw_unlocked, "expected Account.Unlocked audit event");
+    }
+
+    #[tokio::test]
+    async fn breached_password_policy_enforces_block_warn_and_fail_closed() {
+        use rciam_domain::models::audit::{AuditEventType, AuditOutcome};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode_flag = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=ok with breach, 1=500
+        let mode_clone = mode_flag.clone();
+        // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
+        let suffix = "1E4C9B93F3F0682250B6CF8331B7EE68FD8".to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = if mode_clone.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom".to_owned()
+                } else {
+                    let body = format!("{suffix}:42\r\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let checker = Arc::new(
+            rciam_adapters_outbound::HibpKAnonymityChecker::new()
+                .with_base_url(format!("http://{addr}/range/"))
+                .with_allow_localhost(true),
+        );
+
+        let env = setup_security_harness().await;
+        let (publisher, mut rx) = rciam_application::audit::AsyncAuditPublisher::new(
+            32,
+            Arc::new(rciam_application::audit::HmacPiiHasher::ephemeral()),
+        );
+        let publisher: Arc<dyn AuditPublisher> = Arc::new(publisher);
+
+        let mut tenant = env.tenant.clone();
+        tenant.settings.breached_password_policy =
+            rciam_domain::models::tenant::BreachedPasswordPolicy {
+                enabled: true,
+                mode: rciam_domain::models::tenant::BreachedPasswordMode::Block,
+                timeout_ms: 2000,
+                fail_open: false,
+            };
+
+        let breached_pw = SecretString::from("password".to_owned());
+
+        // Block mode rejects breached password and emits Password.BreachDetected (Denied).
+        let err = rciam_application::threat_protection::enforce_breached_password_policy(
+            &tenant,
+            &breached_pw,
+            checker.as_ref(),
+            publisher.as_ref(),
+            None,
+            None,
+            Some("new@example.com"),
+            "registration",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+        let ev1 = rx.recv().await.unwrap();
+        assert_eq!(ev1.event_type, AuditEventType::PasswordBreachDetected);
+        assert_eq!(ev1.outcome, AuditOutcome::Denied);
+
+        // Warn mode allows breached password and still emits Password.BreachDetected.
+        tenant.settings.breached_password_policy.mode =
+            rciam_domain::models::tenant::BreachedPasswordMode::Warn;
+        rciam_application::threat_protection::enforce_breached_password_policy(
+            &tenant,
+            &breached_pw,
+            checker.as_ref(),
+            publisher.as_ref(),
+            None,
+            None,
+            Some("new@example.com"),
+            "password_change",
+        )
+        .await
+        .unwrap();
+        let ev2 = rx.recv().await.unwrap();
+        assert_eq!(ev2.event_type, AuditEventType::PasswordBreachDetected);
+        assert_eq!(ev2.outcome, AuditOutcome::Success);
+
+        // Fail-closed rejects when HIBP returns 500 for an uncached password prefix.
+        mode_flag.store(1, std::sync::atomic::Ordering::SeqCst);
+        let uncached_pw = SecretString::from("TotallyDifferent!88".to_owned());
+        let err_unavail = rciam_application::threat_protection::enforce_breached_password_policy(
+            &tenant,
+            &uncached_pw,
+            checker.as_ref(),
+            publisher.as_ref(),
+            None,
+            None,
+            Some("new@example.com"),
+            "password_reset",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_unavail, DomainError::Validation(_)));
     }
 }

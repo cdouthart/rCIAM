@@ -220,7 +220,15 @@ Migration `0012_unified_authenticators_and_audit.sql` unifies TOTP, passkeys, ro
 
 ---
 
-## 8. Key Files Reference
+## 8. Persistent Account Lockout, Distributed HTTP Rate Limiting & Breached-Password Screening
+
+- **Persistent Per-User Account Lockout (`migrations/0014_lockout_and_threat_protection.sql`):** Failure tracking lives on `users` (`failed_login_attempts`, `last_failed_login_at`, `locked_until`) rather than ephemeral flow sessions so parallel login attempts cannot bypass lockout counters. `PostgresUserRepository::record_failed_login` executes an atomic `FOR UPDATE` CTE enforcing `TenantSettings.lockout_policy` (reset window, threshold, exponential backoff capped at `max_lockout_secs`), and `update_user` intentionally excludes lockout columns so concurrent admin edits cannot clobber active counters. Enforced across `AuthService::login`, `MfaService::login_with_mfa_check_and_tags`, `AuthFlowEngine` (`Password` and `PasswordLogin` steps), and `UserStoreService::authenticate_identifier`. Emits `Account.Locked` and `Account.Unlocked` audit events; admins can inspect lockout state in `UserSummaryDto` and clear it via `POST /t/{tenant_slug}/admin/users/{user_id}/unlock` (also cleared automatically on successful password reset).
+- **Distributed Sliding-Window HTTP Rate Limiting (`ValkeyRateLimitStore`):** Implements `RateLimitStore` using an atomic two-bucket Lua sliding-window script for both standalone Valkey and Valkey Cluster. Both window keys share the sanitized hash tag `rciam:http_rl:{<tenant>:<bucket>:<key>}:<win>` (preventing `CROSSSLOT` errors in cluster mode), and route buckets strip `/t/{slug}` prefixes and collapse UUID path segments to `:id`. Transient Valkey errors log a warning and fall back to the bounded local `InMemoryRateLimitStore`. Configured via `[rate_limit]` (`RCIAM_RATE_LIMIT__*`), falling back to `federation_state.valkey_url`.
+- **HIBP k-Anonymity Breached-Password Screening (`HibpKAnonymityChecker`):** Screens candidate passwords on self-registration (before `find_by_email` to preserve anti-enumeration), password change, and password reset (before consuming the reset token). Sends only the 5-character uppercase SHA-1 hex prefix with `Add-Padding: true` via `SsrfHttpClient`, ignores zero-count padding entries, caches prefix responses in memory, logs only the prefix on errors, supports `block` vs `warn` modes and `fail_open` vs fail-closed behavior via `TenantSettings.breached_password_policy`, and emits `Password.BreachDetected` audit events.
+
+---
+
+## 9. Key Files Reference
 
 - `crates/domain/src/models/security.rs` — `SecurityPolicy`, `TenantIsolation`, `PrincipalClaims`, `RequestContext`, `TENANT_ADMIN_POLICY`, `GLOBAL_ADMIN_POLICY`
 - `crates/application/src/admin.rs` — `AdminService::authorize_with_dpop` and downstream `RequestContext` usage (`list_clients`, `upsert_client`)

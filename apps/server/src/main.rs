@@ -163,11 +163,32 @@ async fn main() -> anyhow::Result<()> {
             SecretCipher::noop()
         }
     };
+    let rate_limit_valkey_url = cfg
+        .rate_limit
+        .valkey_url
+        .as_deref()
+        .or(cfg.federation_state.valkey_url.as_deref());
+    let rate_limit_valkey_cluster =
+        cfg.rate_limit.valkey_cluster || cfg.federation_state.valkey_cluster;
+    let rate_limit_store: Option<Arc<dyn rciam_domain::ports::repositories::RateLimitStore>> =
+        match rate_limit_valkey_url {
+            Some(url) => Some(Arc::new(
+                rciam_adapters_outbound::ValkeyRateLimitStore::connect(
+                    url,
+                    rate_limit_valkey_cluster,
+                )
+                .await
+                .context("failed to initialize Valkey HTTP rate limit store")?,
+            )),
+            None => None,
+        };
     let router_options = RouterOptions {
         audit_publisher: Some(audit_publisher.clone()),
         pii_hasher: Some(pii_hasher.clone()),
         trusted_proxies: cfg.server.trusted_proxies.clone(),
-        ..RouterOptions::default()
+        rate_limit_max_requests: cfg.rate_limit.max_requests,
+        rate_limit_window: std::time::Duration::from_secs(cfg.rate_limit.window_secs.max(1)),
+        rate_limit_store,
     };
     let otp_rate_limit_store: Option<
         Arc<dyn rciam_domain::ports::repositories::OtpRateLimitStore>,
@@ -194,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
         otp_rate_limit_store,
         secret_cipher.clone(),
         cfg.security.allow_localhost_outbound_http,
+        cfg.security.hibp_api_base_url.as_deref(),
     );
     state
         .admin_service

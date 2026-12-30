@@ -15,7 +15,9 @@ use rciam_domain::models::mfa::{
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::{SessionPolicy, Tenant};
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
-use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
+use rciam_domain::ports::crypto::{
+    NoopPasswordBreachChecker, PasswordBreachChecker, SecretHasher, TokenSigner,
+};
 use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
 use rciam_domain::ports::repositories::{
     ClientRepository, MfaRepository, PasskeyRepository, SessionRepository, TenantRepository,
@@ -50,6 +52,7 @@ pub struct MfaService {
     hasher: Arc<dyn SecretHasher>,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
+    breach_checker: Arc<dyn PasswordBreachChecker>,
 }
 
 impl MfaService {
@@ -81,7 +84,14 @@ impl MfaService {
             hasher,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
+            breach_checker: Arc::new(NoopPasswordBreachChecker),
         }
+    }
+
+    #[must_use]
+    pub fn with_breach_checker(mut self, checker: Arc<dyn PasswordBreachChecker>) -> Self {
+        self.breach_checker = checker;
+        self
     }
 
     #[must_use]
@@ -226,7 +236,16 @@ impl MfaService {
             });
         };
 
+        crate::threat_protection::check_account_locked(tenant, &user, self.audit.as_ref())?;
+
         if !self.hasher.verify_secret(password, stored_hash).await? {
+            let _ = crate::threat_protection::record_failed_password_attempt(
+                tenant,
+                user.id,
+                self.users.as_ref(),
+                self.audit.as_ref(),
+            )
+            .await?;
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Failure,
                 tenant_ref,
@@ -243,6 +262,13 @@ impl MfaService {
                 description: "invalid email or password".into(),
             });
         }
+
+        crate::threat_protection::clear_failed_password_attempts(
+            tenant,
+            user.id,
+            self.users.as_ref(),
+        )
+        .await?;
 
         if !user.email_verified {
             self.audit.publish(AuditEventDraft::new(
@@ -434,6 +460,18 @@ impl MfaService {
         if !violations.is_empty() {
             return Err(DomainError::Validation(violations.join("; ")));
         }
+
+        crate::threat_protection::enforce_breached_password_policy(
+            tenant,
+            new_password,
+            self.breach_checker.as_ref(),
+            self.audit.as_ref(),
+            Some(self.pii_hasher.as_ref()),
+            Some(user.id),
+            Some(user.email.as_str()),
+            "password_change",
+        )
+        .await?;
 
         let new_hash = self.hasher.hash_secret(new_password).await?;
         self.users
@@ -1910,6 +1948,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         }

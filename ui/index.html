@@ -687,6 +687,53 @@
             <label for="polPwForbidden">Forbidden Passwords (comma-separated)</label>
             <input id="polPwForbidden" type="text" placeholder="Password123!, Welcome1!" />
 
+            <hr class="my-4" />
+            <h4 class="mt-0 mb-1">Account Lockout Policy</h4>
+            <p class="text-muted text-xs mt-0">Persistent per-user lockout applied atomically across replicas after consecutive failed password attempts.</p>
+            <div class="checkbox-grid mb-3">
+              <label class="checkbox-item"><input id="polLockoutEnabled" type="checkbox" checked /> <span>Enable Account Lockout</span></label>
+              <label class="checkbox-item"><input id="polLockoutExponential" type="checkbox" checked /> <span>Exponential Backoff</span></label>
+            </div>
+            <div class="form-grid">
+              <div>
+                <label for="polLockoutMaxAttempts">Max Failed Attempts</label>
+                <input id="polLockoutMaxAttempts" type="number" min="1" max="1000" value="5" />
+              </div>
+              <div>
+                <label for="polLockoutBaseSecs">Base Lockout (secs)</label>
+                <input id="polLockoutBaseSecs" type="number" min="1" max="86400" value="300" />
+              </div>
+              <div>
+                <label for="polLockoutMaxSecs">Max Lockout (secs)</label>
+                <input id="polLockoutMaxSecs" type="number" min="1" max="604800" value="3600" />
+              </div>
+              <div>
+                <label for="polLockoutResetWindowSecs">Failure Reset Window (secs)</label>
+                <input id="polLockoutResetWindowSecs" type="number" min="1" max="604800" value="900" />
+              </div>
+            </div>
+
+            <hr class="my-4" />
+            <h4 class="mt-0 mb-1">Breached-Password Screening (HIBP)</h4>
+            <p class="text-muted text-xs mt-0">Checks new passwords via k-anonymity (5-char SHA-1 prefix only) on registration, password change, and password reset.</p>
+            <div class="checkbox-grid mb-3">
+              <label class="checkbox-item"><input id="polBreachEnabled" type="checkbox" /> <span>Enable HIBP Screening</span></label>
+              <label class="checkbox-item"><input id="polBreachFailOpen" type="checkbox" checked /> <span>Fail Open When Unavailable</span></label>
+            </div>
+            <div class="form-grid">
+              <div>
+                <label for="polBreachMode">Enforcement Mode</label>
+                <select id="polBreachMode">
+                  <option value="block">Block breached passwords</option>
+                  <option value="warn">Warn (audit only)</option>
+                </select>
+              </div>
+              <div>
+                <label for="polBreachTimeoutMs">Timeout (ms)</label>
+                <input id="polBreachTimeoutMs" type="number" min="100" max="15000" value="2000" />
+              </div>
+            </div>
+
             <div class="mt-5">
               <button type="button" class="btn" data-action="save-registration-policy">Save Registration Policy</button>
             </div>

@@ -123,9 +123,10 @@ export function renderUsers() {
           <td>${(u.groups || []).map((g) => `<span class="badge badge-slate badge-ml">${esc(g)}</span>`).join("") || "-"}</td>
           <td>${renderTagBadges(u.tags)}</td>
           <td><span class="badge ${u.email_verified ? "badge-green" : "badge-amber"}">${u.email_verified ? "Verified" : "Pending"}</span></td>
-          <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span></td>
+          <td><span class="badge ${u.enabled ? "badge-green" : "badge-slate"}">${u.enabled ? "Active" : "Disabled"}</span>${u.locked ? ` <span class="badge badge-red">Locked</span>` : ""}</td>
           <td><span class="copy-inline"><code title="${esc(u.id)}">${esc(shortId)}</code><button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(u.id)}" data-copy-label="User ID">Copy</button></span></td>
           <td class="actions-col"><div class="btn-group">
+            ${u.locked ? `<button type="button" class="btn btn-sm" data-action="unlock-user" data-user-id="${esc(u.id)}">Unlock</button>` : ""}
             <button type="button" class="btn btn-secondary btn-sm" data-action="edit-user" data-user-id="${esc(u.id)}">Edit</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="open-user-groups" data-user-id="${esc(u.id)}">Groups</button>
             <button type="button" class="btn btn-secondary btn-sm" data-action="open-user-tags" data-user-id="${esc(u.id)}">Tags</button>
@@ -184,6 +185,27 @@ export function openCurrentUserGroups() {
   if (state.selectedDetailUserId) openUserGroupsModal(state.selectedDetailUserId);
 }
 
+export async function unlockUser(userId, btn = null) {
+  if (!userId) return;
+  try {
+    const updated = await withButtonLoading(btn, () =>
+      api(`/users/${encodeURIComponent(userId)}/unlock`, { method: "POST" }),
+    );
+    toast("User account unlocked.");
+    if (Array.isArray(state.users)) {
+      const idx = state.users.findIndex((u) => u.id === userId);
+      if (idx >= 0) state.users[idx] = updated;
+    }
+    if (state.selectedDetailUserId === userId) {
+      state.currentDetailUser = updated;
+      renderUserDetail();
+    }
+    renderUsers();
+  } catch (err) {
+    showError(err);
+  }
+}
+
 export function renderUserDetail() {
   if (!state.selectedDetailUserId) return;
   const user = findUserLocally(state.selectedDetailUserId);
@@ -196,7 +218,12 @@ export function renderUserDetail() {
   document.getElementById("udBadges").innerHTML = `
     <span class="badge ${user.email_verified ? "badge-green" : "badge-amber"}">${user.email_verified ? "Email Verified" : "Email Pending"}</span>
     <span class="badge ${user.enabled ? "badge-green" : "badge-slate"}">${user.enabled ? "Active" : "Disabled"}</span>
+    ${user.locked ? `<span class="badge badge-red">Locked</span>` : ""}
   `;
+  const lockoutActiveText = user.locked
+    ? `Locked until ${esc(user.locked_until || "—")}`
+    : "Unlocked";
+  const showUnlock = Boolean(user.locked || (user.failed_login_attempts || 0) > 0);
   document.getElementById("udCoreFields").innerHTML = `
     <dt>User ID</dt><dd><code>${esc(user.id)}</code></dd>
     <dt>Email</dt><dd>${esc(user.email)}</dd>
@@ -205,6 +232,9 @@ export function renderUserDetail() {
     <dt>Email Verified</dt><dd>${user.email_verified ? "Yes" : "No"}</dd>
     <dt>Display Name (name)</dt><dd>${esc(user.display_name || "—")}</dd>
     <dt>Account Enabled</dt><dd>${user.enabled ? "Yes" : "No"}</dd>
+    <dt>Lockout Status</dt><dd>${lockoutActiveText}${showUnlock ? ` <button type="button" class="btn btn-sm" style="margin-left:0.5rem;" data-action="unlock-user" data-user-id="${esc(user.id)}">Unlock Account</button>` : ""}</dd>
+    <dt>Failed Login Attempts</dt><dd>${esc(String(user.failed_login_attempts || 0))}</dd>
+    <dt>Last Failed Login</dt><dd>${esc(user.last_failed_login_at || "—")}</dd>
   `;
   const attrs = user.attributes && typeof user.attributes === "object" ? user.attributes : {};
   document.getElementById("udProfileAttrs").innerHTML = OIDC_PROFILE_ATTRIBUTE_KEYS

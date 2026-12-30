@@ -18,7 +18,7 @@ pub use audit::{
 };
 pub use captcha::HttpCaptchaVerifier;
 pub use cimd::HttpCimdResolver;
-pub use crypto::{CryptoProvider, HttpClientJwksFetcher};
+pub use crypto::{CryptoProvider, HibpKAnonymityChecker, HttpClientJwksFetcher};
 pub use federation::state::ValkeyFederationStateRepository;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
 pub use mfa::{
@@ -33,8 +33,9 @@ pub use postgres::authenticator_repo::PostgresAuthenticatorRepository;
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
     AAD_EMAIL_JOB_CODE, PostgresCacheInvalidator, PostgresEmailJobDispatcher,
-    ValkeyOtpRateLimitStore, claim_next_job, claim_next_job_of_types, cleanup_expired_records,
-    enqueue_job, mark_job_done, retry_or_fail_job, with_secret_rotation_lock,
+    ValkeyOtpRateLimitStore, ValkeyRateLimitStore, claim_next_job, claim_next_job_of_types,
+    cleanup_expired_records, enqueue_job, mark_job_done, retry_or_fail_job,
+    with_secret_rotation_lock,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;
 pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;

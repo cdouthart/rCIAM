@@ -21,6 +21,52 @@ pub struct AppConfig {
     pub federation_state: FederationStateConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    /// Maximum HTTP requests allowed per client IP and normalized path bucket per window.
+    /// Env override: `RCIAM_RATE_LIMIT__MAX_REQUESTS`.
+    pub max_requests: u32,
+    /// Sliding-window duration in seconds.
+    /// Env override: `RCIAM_RATE_LIMIT__WINDOW_SECS`.
+    pub window_secs: u64,
+    /// Optional dedicated Valkey URL for distributed HTTP rate limiting.
+    /// Falls back to `federation_state.valkey_url` when unset.
+    /// Env override: `RCIAM_RATE_LIMIT__VALKEY_URL`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub valkey_url: Option<String>,
+    /// Enable Valkey Cluster mode for `rate_limit.valkey_url`.
+    /// Env override: `RCIAM_RATE_LIMIT__VALKEY_CLUSTER`.
+    pub valkey_cluster: bool,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_requests: 120,
+            window_secs: 60,
+            valkey_url: None,
+            valkey_cluster: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for RateLimitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimitConfig")
+            .field("max_requests", &self.max_requests)
+            .field("window_secs", &self.window_secs)
+            .field(
+                "valkey_url",
+                &self.valkey_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("valkey_cluster", &self.valkey_cluster)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -304,6 +350,11 @@ pub struct SecurityConfig {
     /// Env override: `RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP`.
     #[serde(default)]
     pub allow_localhost_outbound_http: bool,
+    /// Optional override URL for the HIBP Pwned Passwords k-anonymity range API.
+    /// Defaults to `https://api.pwnedpasswords.com/range/`.
+    /// Env override: `RCIAM_SECURITY__HIBP_API_BASE_URL`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub hibp_api_base_url: Option<String>,
 }
 
 fn default_master_key_id() -> String {
@@ -320,6 +371,7 @@ impl Default for SecurityConfig {
             registration_hmac_secret: None,
             email_otp_hmac_secret: None,
             allow_localhost_outbound_http: false,
+            hibp_api_base_url: None,
         }
     }
 }
@@ -370,6 +422,7 @@ impl std::fmt::Debug for SecurityConfig {
                 "allow_localhost_outbound_http",
                 &self.allow_localhost_outbound_http,
             )
+            .field("hibp_api_base_url", &self.hibp_api_base_url)
             .finish()
     }
 }
@@ -916,7 +969,9 @@ max_connections = 10
                 retired_master_keys: std::collections::BTreeMap::new(),
                 registration_hmac_secret: Some("supersecret_reg_hmac".into()),
                 allow_localhost_outbound_http: false,
+                hibp_api_base_url: None,
             },
+            rate_limit: RateLimitConfig::default(),
         };
         let dbg = format!("{cfg:?}");
         for secret in [

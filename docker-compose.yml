@@ -107,6 +107,7 @@ services:
       RCIAM_DATABASE__MAX_CONNECTIONS: "30"
       RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/local/bootstrap.d"
       RCIAM_AUDIT__VALKEY__URL: "redis://valkey:6379"
+      RCIAM_RATE_LIMIT__VALKEY_URL: "redis://valkey:6379"
       RCIAM_EMAIL__TRANSPORT: "smtp"
       RCIAM_EMAIL__FROM_ADDRESS: "noreply@rciam.local"
       RCIAM_EMAIL__FROM_NAME: "rCIAM"

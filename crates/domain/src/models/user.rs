@@ -7,6 +7,14 @@ use crate::models::TagMap;
 use crate::values::ids::{GroupId, TenantId, UserId};
 use crate::values::web::EmailAddress;
 
+/// Outcome of atomically recording a failed password login attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedLoginResult {
+    pub failed_login_attempts: u32,
+    pub locked_until: Option<DateTime<Utc>>,
+    pub newly_locked: bool,
+}
+
 /// Tenant-scoped local or store-linked identity.
 #[derive(Debug, Clone)]
 pub struct User {
@@ -22,8 +30,19 @@ pub struct User {
     pub attributes: serde_json::Map<String, serde_json::Value>,
     pub tags: TagMap,
     pub enabled: bool,
+    pub failed_login_attempts: u32,
+    pub last_failed_login_at: Option<DateTime<Utc>>,
+    pub locked_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl User {
+    /// Returns `true` when the user account is actively locked at `now`.
+    #[must_use]
+    pub fn is_locked_at(&self, now: DateTime<Utc>) -> bool {
+        self.locked_until.is_some_and(|until| until > now)
+    }
 }
 
 /// Tenant-scoped user group.

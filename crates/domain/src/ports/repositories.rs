@@ -23,13 +23,13 @@ use crate::models::mfa::{
 };
 use crate::models::resource::Resource;
 use crate::models::session::{Session, SessionClientParticipant};
-use crate::models::tenant::{ScopeDefinition, SessionPolicy, Tenant};
+use crate::models::tenant::{LockoutPolicy, ScopeDefinition, SessionPolicy, Tenant};
 use crate::models::token::{
     AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
 };
 use crate::models::token_contract::TokenContract;
 use crate::models::user::{
-    EmailVerificationToken, Group, MfaRecoveryCode, PasswordResetToken, User,
+    EmailVerificationToken, FailedLoginResult, Group, MfaRecoveryCode, PasswordResetToken, User,
 };
 use crate::models::user_store::UserStore;
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
@@ -238,6 +238,37 @@ pub trait UserRepository: Send + Sync {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<(), DomainError>;
+    /// Atomically records a failed password attempt and applies lockout when policy threshold is met.
+    async fn record_failed_login(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _policy: &LockoutPolicy,
+        _now: DateTime<Utc>,
+    ) -> Result<FailedLoginResult, DomainError> {
+        Ok(FailedLoginResult {
+            failed_login_attempts: 0,
+            locked_until: None,
+            newly_locked: false,
+        })
+    }
+    /// Clears persisted failed password attempts and lockout timestamps after a valid login or reset.
+    async fn reset_failed_logins(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+    /// Unlocks a user account and resets failure counters, returning the updated user if found.
+    async fn unlock_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<User>, DomainError> {
+        self.reset_failed_logins(tenant_id, user_id).await?;
+        self.find_by_id(tenant_id, user_id).await
+    }
     async fn list_groups_for_user(
         &self,
         tenant_id: TenantId,
@@ -1184,6 +1215,27 @@ pub trait AuthenticatorRepository: Send + Sync {
     ) -> Result<(), DomainError> {
         Ok(())
     }
+}
+
+/// Decision returned by a distributed or local HTTP [`RateLimitStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    pub retry_after_secs: u64,
+    pub remaining: u32,
+}
+
+/// Distributed sliding-window HTTP rate limiter store (e.g., Valkey standalone/cluster or in-memory).
+#[async_trait]
+pub trait RateLimitStore: Send + Sync {
+    async fn check_and_record(
+        &self,
+        tenant_scope: &str,
+        bucket: &str,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<RateLimitDecision, DomainError>;
 }
 
 /// Atomic multi-dimensional rate limiter for Email OTP and abuse controls.

@@ -73,55 +73,72 @@ async fn start_mock_server() -> (String, Arc<MockState>) {
         deleted_sessions: AtomicUsize::new(0),
     });
 
-    let app = Router::new()
-        .route("/openapi.json", get(mock_openapi))
-        .route(
-            "/t/{tenant}/.well-known/openid-configuration",
-            get(mock_discovery),
-        )
-        .route(
-            "/t/{tenant}/.well-known/oauth-authorization-server",
-            get(mock_discovery),
-        )
-        .route("/t/{tenant}/.well-known/jwks.json", get(mock_jwks))
-        .route("/t/{tenant}/oauth/device/code", post(mock_device_auth))
-        .route("/t/{tenant}/oauth/token", post(mock_token))
-        .route("/t/{tenant}/admin/tenants", get(mock_tenants))
-        .route(
-            "/t/{tenant}/admin/tenant/settings",
-            get(mock_get_tenant_settings).put(mock_put_tenant_settings),
-        )
-        .route("/t/{tenant}/admin/clients", get(mock_clients))
-        .route("/t/{tenant}/admin/users", get(mock_users))
-        .route(
-            "/t/{tenant}/admin/contracts/{slug}/test",
-            post(mock_contract_test),
-        )
-        .route(
-            "/t/{tenant}/admin/global-contracts/{slug}",
-            delete(mock_delete_global_contract),
-        )
-        .route(
-            "/t/{tenant}/admin/sessions/{session_id}",
-            delete(mock_delete_session),
-        )
-        .route(
-            "/t/{tenant}/admin/sessions/{session_id}/extend",
-            post(mock_extend_session),
-        )
-        .route(
-            "/t/{tenant}/admin/idps/oidc/discover",
-            post(mock_idp_discover),
-        )
-        .route(
-            "/t/{tenant}/admin/idps/{slug}/dry-run",
-            post(mock_idp_start_dry_run),
-        )
-        .route("/t/{tenant}/admin/settings", put(mock_put_global_settings))
-        .route("/status/{code}", get(mock_status))
-        .route("/echo", post(mock_echo))
-        .route("/plain", get(mock_plain))
-        .with_state(state.clone());
+    let app =
+        Router::new()
+            .route("/openapi.json", get(mock_openapi))
+            .route(
+                "/t/{tenant}/.well-known/openid-configuration",
+                get(mock_discovery),
+            )
+            .route(
+                "/t/{tenant}/.well-known/oauth-authorization-server",
+                get(mock_discovery),
+            )
+            .route("/t/{tenant}/.well-known/jwks.json", get(mock_jwks))
+            .route("/t/{tenant}/oauth/device/code", post(mock_device_auth))
+            .route("/t/{tenant}/oauth/token", post(mock_token))
+            .route("/t/{tenant}/admin/tenants", get(mock_tenants))
+            .route(
+                "/t/{tenant}/admin/tenant/settings",
+                get(mock_get_tenant_settings).put(mock_put_tenant_settings),
+            )
+            .route("/t/{tenant}/admin/clients", get(mock_clients))
+            .route("/t/{tenant}/admin/users", get(mock_users))
+            .route(
+                "/t/{tenant}/admin/users/{user_id}/unlock",
+                post(
+                    |axum::extract::Path((tenant, user_id)): axum::extract::Path<(
+                        String,
+                        String,
+                    )>| async move {
+                        axum::Json(serde_json::json!({
+                            "tenant": tenant,
+                            "id": user_id,
+                            "locked": false,
+                            "failed_login_attempts": 0
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/t/{tenant}/admin/contracts/{slug}/test",
+                post(mock_contract_test),
+            )
+            .route(
+                "/t/{tenant}/admin/global-contracts/{slug}",
+                delete(mock_delete_global_contract),
+            )
+            .route(
+                "/t/{tenant}/admin/sessions/{session_id}",
+                delete(mock_delete_session),
+            )
+            .route(
+                "/t/{tenant}/admin/sessions/{session_id}/extend",
+                post(mock_extend_session),
+            )
+            .route(
+                "/t/{tenant}/admin/idps/oidc/discover",
+                post(mock_idp_discover),
+            )
+            .route(
+                "/t/{tenant}/admin/idps/{slug}/dry-run",
+                post(mock_idp_start_dry_run),
+            )
+            .route("/t/{tenant}/admin/settings", put(mock_put_global_settings))
+            .route("/status/{code}", get(mock_status))
+            .route("/echo", post(mock_echo))
+            .route("/plain", get(mock_plain))
+            .with_state(state.clone());
 
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve mock app");
@@ -801,4 +818,56 @@ async fn exit_codes_destructive_guards_and_validation() {
     let mut dry_login_cmd = rciam_bin();
     dry_login_cmd.args(["--dry-run", "auth", "login", "--token-stdin"]);
     assert_eq!(run_cmd(dry_login_cmd).await.status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn user_unlock_supports_dry_run_validates_uuid_and_posts_unlock() {
+    let (base_url, _state) = start_mock_server().await;
+    let uid = "11111111-2222-3333-4444-555555555555";
+
+    let mut bad_cmd = rciam_bin();
+    bad_cmd.args([
+        "--url", &base_url, "--tenant", "admin", "user", "unlock", "bad-id",
+    ]);
+    assert_eq!(run_cmd(bad_cmd).await.status.code(), Some(2));
+
+    let mut dry_cmd = rciam_bin();
+    dry_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--dry-run",
+        "user",
+        "unlock",
+        uid,
+    ]);
+    let dry_out = run_cmd(dry_cmd).await;
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["method"], "POST");
+    assert!(
+        dry_json["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/t/admin/admin/users/{uid}/unlock"))
+    );
+
+    let mut ok_cmd = rciam_bin();
+    ok_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "good-token",
+        "user",
+        "unlock",
+        uid,
+    ]);
+    let ok_out = run_cmd(ok_cmd).await;
+    assert_eq!(ok_out.status.code(), Some(0));
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["locked"], false);
+    assert_eq!(ok_json["id"], uid);
 }

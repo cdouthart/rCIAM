@@ -1,0 +1,149 @@
+use std::time::Duration;
+
+use chrono::Utc;
+use secrecy::SecretString;
+
+use rciam_domain::error::{DomainError, OAuthErrorCode};
+use rciam_domain::models::audit::{
+    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, LoginMethod, TenantRef,
+};
+use rciam_domain::models::tenant::{BreachedPasswordMode, Tenant};
+use rciam_domain::models::user::{FailedLoginResult, User};
+use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
+use rciam_domain::ports::crypto::{BreachCheckResult, PasswordBreachChecker};
+use rciam_domain::ports::repositories::UserRepository;
+use rciam_domain::values::ids::UserId;
+
+/// Returns `Err(AccessDenied)` if `tenant.settings.lockout_policy.enabled` and `user`
+/// is currently locked, emitting a `Login.Failure` audit event with `reason_code = "account_locked"`.
+pub fn check_account_locked(
+    tenant: &Tenant,
+    user: &User,
+    audit: &dyn AuditPublisher,
+) -> Result<(), DomainError> {
+    if !tenant.settings.lockout_policy.enabled {
+        return Ok(());
+    }
+    let now = Utc::now();
+    if user.is_locked_at(now) {
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        audit.publish(AuditEventDraft::new(
+            AuditOutcome::Denied,
+            tenant_ref,
+            Some(ActorRef::user(user.id)),
+            AuditDetails::LoginFailure {
+                user_id: Some(user.id),
+                principal_hash: None,
+                reason_code: "account_locked".into(),
+                method: LoginMethod::Password,
+            },
+        ));
+        return Err(DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "account is temporarily locked due to too many failed login attempts"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Atomically records a failed password attempt and emits `Account.Locked` if the attempt
+/// transitioned the account into a locked state.
+pub async fn record_failed_password_attempt(
+    tenant: &Tenant,
+    user_id: UserId,
+    users: &dyn UserRepository,
+    audit: &dyn AuditPublisher,
+) -> Result<FailedLoginResult, DomainError> {
+    let now = Utc::now();
+    let result = users
+        .record_failed_login(tenant.id, user_id, &tenant.settings.lockout_policy, now)
+        .await?;
+    if result.newly_locked
+        && let Some(locked_until) = result.locked_until
+    {
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        audit.publish(AuditEventDraft::new(
+            AuditOutcome::Denied,
+            tenant_ref,
+            Some(ActorRef::user(user_id)),
+            AuditDetails::AccountLocked {
+                user_id,
+                failed_attempts: result.failed_login_attempts,
+                locked_until,
+            },
+        ));
+    }
+    Ok(result)
+}
+
+/// Clears persisted failed login counters after a successful password authentication.
+pub async fn clear_failed_password_attempts(
+    tenant: &Tenant,
+    user_id: UserId,
+    users: &dyn UserRepository,
+) -> Result<(), DomainError> {
+    users.reset_failed_logins(tenant.id, user_id).await
+}
+
+/// Evaluates `password` against `tenant.settings.breached_password_policy` using `checker`.
+#[allow(clippy::too_many_arguments)]
+pub async fn enforce_breached_password_policy(
+    tenant: &Tenant,
+    password: &SecretString,
+    checker: &dyn PasswordBreachChecker,
+    audit: &dyn AuditPublisher,
+    pii_hasher: Option<&dyn PiiHasher>,
+    user_id: Option<UserId>,
+    principal_hint: Option<&str>,
+    flow: &str,
+) -> Result<(), DomainError> {
+    let policy = &tenant.settings.breached_password_policy;
+    if !policy.enabled {
+        return Ok(());
+    }
+    let timeout = Duration::from_millis(policy.timeout_ms.clamp(100, 15_000));
+    match checker.check_password(password, timeout).await {
+        BreachCheckResult::NotBreached => Ok(()),
+        BreachCheckResult::Breached { count } => {
+            let (outcome, mode_str) = match policy.mode {
+                BreachedPasswordMode::Block => (AuditOutcome::Denied, "block"),
+                BreachedPasswordMode::Warn => (AuditOutcome::Success, "warn"),
+            };
+            let principal_hash = principal_hint
+                .and_then(|hint| pii_hasher.map(|hasher| hasher.hash_principal(hint)));
+            let actor = user_id.map(ActorRef::user);
+            let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+            audit.publish(AuditEventDraft::new(
+                outcome,
+                tenant_ref,
+                actor,
+                AuditDetails::PasswordBreachDetected {
+                    user_id,
+                    principal_hash,
+                    flow: flow.to_owned(),
+                    mode: mode_str.to_owned(),
+                    breach_count: count,
+                },
+            ));
+            if policy.mode == BreachedPasswordMode::Block {
+                Err(DomainError::Validation(
+                    "Password has appeared in a known data breach; please choose a different password"
+                        .into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        BreachCheckResult::Unavailable => {
+            if policy.fail_open {
+                Ok(())
+            } else {
+                Err(DomainError::Validation(
+                    "Password breach verification service is temporarily unavailable; please try again"
+                        .into(),
+                ))
+            }
+        }
+    }
+}

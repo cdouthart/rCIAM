@@ -230,3 +230,36 @@ pub trait ClientJwksFetcher: Send + Sync {
         force_refresh: bool,
     ) -> Result<serde_json::Value, DomainError>;
 }
+
+/// Outcome of checking a candidate password against a breached-password corpus (e.g., HIBP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachCheckResult {
+    NotBreached,
+    Breached { count: u64 },
+    Unavailable,
+}
+
+/// Outbound port for privacy-preserving breached-password screening (k-anonymity).
+#[async_trait]
+pub trait PasswordBreachChecker: Send + Sync {
+    async fn check_password(
+        &self,
+        password: &SecretString,
+        timeout: std::time::Duration,
+    ) -> BreachCheckResult;
+}
+
+/// Default no-op breached-password checker used when external screening is not configured.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopPasswordBreachChecker;
+
+#[async_trait]
+impl PasswordBreachChecker for NoopPasswordBreachChecker {
+    async fn check_password(
+        &self,
+        _password: &SecretString,
+        _timeout: std::time::Duration,
+    ) -> BreachCheckResult {
+        BreachCheckResult::NotBreached
+    }
+}

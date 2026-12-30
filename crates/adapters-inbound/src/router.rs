@@ -16109,6 +16109,12 @@ tenants:
 
     #[tokio::test]
     async fn oidc_op_single_logout_end_to_end_and_security_guards() {
+        for session_required in [true, false] {
+            check_oidc_op_single_logout(session_required).await;
+        }
+    }
+
+    async fn check_oidc_op_single_logout(session_required: bool) {
         let (mut state, tenant, crypto, client_repo, _emails) =
             setup_test_state_with_email_capture().await;
         let spy = Arc::new(SpyBackchannelLogoutDispatcher::default());
@@ -16149,9 +16155,9 @@ tenants:
         spa.post_logout_redirect_uris =
             vec![RedirectUri::parse("http://localhost:3000/signed-out").unwrap()];
         spa.backchannel_logout_uri = Some("https://rp.example.com/backchannel-logout".into());
-        spa.backchannel_logout_session_required = true;
+        spa.backchannel_logout_session_required = session_required;
         spa.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel-logout".into());
-        spa.frontchannel_logout_session_required = true;
+        spa.frontchannel_logout_session_required = session_required;
         client_repo.upsert(&spa).await.unwrap();
 
         // Log in as alice@example.com and obtain a session cookie.

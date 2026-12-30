@@ -714,7 +714,6 @@ impl AuthService {
                         client.id.as_str(),
                         session_id,
                         now_ts,
-                        client.backchannel_logout_session_required,
                     );
                     match self
                         .signer
@@ -768,12 +767,9 @@ impl AuthService {
 
             if let Some(fc_uri) = client.frontchannel_logout_uri.as_deref() {
                 had_rp_fanout = true;
-                if let Some(url) = build_frontchannel_url(
-                    fc_uri,
-                    tenant.issuer.as_str(),
-                    session_id,
-                    client.frontchannel_logout_session_required,
-                ) {
+                if let Some(url) =
+                    build_frontchannel_url(fc_uri, tenant.issuer.as_str(), session_id)
+                {
                     frontchannel_urls.push(url);
                 }
             }
@@ -1662,30 +1658,12 @@ fn set_query_param(url: &mut url::Url, key: &str, value: &str) {
     }
 }
 
-fn remove_query_param(url: &mut url::Url, key: &str) {
-    let retained = url
-        .query_pairs()
-        .filter(|(existing_key, _)| existing_key.as_ref() != key)
-        .map(|(existing_key, existing_value)| {
-            (existing_key.into_owned(), existing_value.into_owned())
-        })
-        .collect::<Vec<_>>();
-    url.set_query(None);
-    {
-        let mut pairs = url.query_pairs_mut();
-        for (existing_key, existing_value) in retained {
-            pairs.append_pair(&existing_key, &existing_value);
-        }
-    }
-}
-
 fn build_backchannel_logout_claims(
     issuer: &str,
     subject: &str,
     audience: &str,
     session_id: SessionId,
     issued_at: i64,
-    session_required: bool,
 ) -> serde_json::Value {
     let mut claims = serde_json::Map::new();
     claims.insert("iss".into(), serde_json::json!(issuer));
@@ -1697,12 +1675,10 @@ fn build_backchannel_logout_claims(
         serde_json::json!(issued_at.saturating_add(120)),
     );
     claims.insert("jti".into(), serde_json::json!(Uuid::new_v4().to_string()));
-    if session_required {
-        claims.insert(
-            "sid".into(),
-            serde_json::json!(session_id.as_uuid().to_string()),
-        );
-    }
+    claims.insert(
+        "sid".into(),
+        serde_json::json!(session_id.as_uuid().to_string()),
+    );
     claims.insert(
         "events".into(),
         serde_json::json!({
@@ -1712,19 +1688,10 @@ fn build_backchannel_logout_claims(
     serde_json::Value::Object(claims)
 }
 
-fn build_frontchannel_url(
-    base_uri: &str,
-    issuer: &str,
-    session_id: SessionId,
-    session_required: bool,
-) -> Option<String> {
+fn build_frontchannel_url(base_uri: &str, issuer: &str, session_id: SessionId) -> Option<String> {
     let mut url = url::Url::parse(base_uri).ok()?;
     set_query_param(&mut url, "iss", issuer);
-    if session_required {
-        set_query_param(&mut url, "sid", &session_id.as_uuid().to_string());
-    } else {
-        remove_query_param(&mut url, "sid");
-    }
+    set_query_param(&mut url, "sid", &session_id.as_uuid().to_string());
     Some(url.into())
 }
 
@@ -1732,7 +1699,7 @@ fn build_frontchannel_url(
 #[allow(clippy::unwrap_used)]
 mod tests {
     #[test]
-    fn logout_helpers_honor_session_required_flags() {
+    fn logout_helpers_identify_the_session() {
         let session_id =
             SessionId::from_uuid(Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap());
 
@@ -1742,25 +1709,13 @@ mod tests {
             "client-1",
             session_id,
             1_700_000_000,
-            true,
         );
         assert_eq!(with_sid["sid"], session_id.as_uuid().to_string());
-
-        let without_sid = build_backchannel_logout_claims(
-            "https://issuer.example.com",
-            "subject-1",
-            "client-1",
-            session_id,
-            1_700_000_000,
-            false,
-        );
-        assert!(without_sid.get("sid").is_none());
 
         let with_frontchannel_sid = build_frontchannel_url(
             "https://rp.example.com/logout?foo=1&sid=old&iss=evil",
             "https://issuer.example.com",
             session_id,
-            true,
         )
         .unwrap();
         let parsed = url::Url::parse(&with_frontchannel_sid).unwrap();
@@ -1770,15 +1725,11 @@ mod tests {
             session_id.as_uuid().to_string()
         );
 
-        let without_frontchannel_sid = build_frontchannel_url(
-            "https://rp.example.com/logout?foo=1&sid=old",
-            "https://issuer.example.com",
-            session_id,
-            false,
-        )
-        .unwrap();
-        let parsed = url::Url::parse(&without_frontchannel_sid).unwrap();
-        assert!(parsed.query_pairs().all(|(k, _)| k != "sid"));
+        assert_eq!(parsed.query_pairs().filter(|(k, _)| k == "iss").count(), 1);
+        assert_eq!(
+            parsed.query_pairs().find(|(k, _)| k == "iss").unwrap().1,
+            "https://issuer.example.com"
+        );
     }
 
     #[test]

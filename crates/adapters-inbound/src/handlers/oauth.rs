@@ -1865,7 +1865,6 @@ pub async fn register_client(
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct LogoutParams {
     pub id_token_hint: Option<String>,
-    pub logout_hint: Option<String>,
     pub client_id: Option<String>,
     pub post_logout_redirect_uri: Option<String>,
     pub state: Option<String>,
@@ -1880,7 +1879,6 @@ pub struct LogoutParams {
     params(
         ("tenant_slug" = String, Path, description = "Tenant slug"),
         ("id_token_hint" = Option<String>, Query, description = "Previously issued ID token"),
-        ("logout_hint" = Option<String>, Query, description = "Optional user identifier hint"),
         ("client_id" = Option<String>, Query, description = "OAuth 2.0 client identifier"),
         ("post_logout_redirect_uri" = Option<String>, Query, description = "Registered post-logout redirect URI"),
         ("state" = Option<String>, Query, description = "Opaque value echoed to post_logout_redirect_uri"),
@@ -1954,7 +1952,6 @@ async fn end_session_inner(
             &tenant,
             rciam_application::RpInitiatedLogoutInput {
                 id_token_hint: params.id_token_hint,
-                logout_hint: params.logout_hint,
                 client_id: params.client_id,
                 post_logout_redirect_uri: params.post_logout_redirect_uri,
                 state: params.state,

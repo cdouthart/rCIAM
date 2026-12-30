@@ -181,9 +181,16 @@ impl BackchannelLogoutDispatcher for HttpBackchannelLogoutDispatcher {
             .map_err(DomainError::from)?;
 
         if !resp.status.is_success() {
+            let response_detail = String::from_utf8_lossy(&resp.body);
+            let detail = response_detail.trim();
             return Err(DomainError::Internal(format!(
-                "backchannel logout endpoint returned HTTP {}",
-                resp.status.as_u16()
+                "backchannel logout endpoint returned HTTP {}{}",
+                resp.status.as_u16(),
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
             )));
         }
         Ok(())

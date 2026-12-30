@@ -587,11 +587,11 @@ rCIAM implements OP-side **RP-Initiated Logout 1.0**, **Back-Channel Logout 1.0*
 
 - **Discovery metadata:** `end_session_endpoint` (`/t/{tenant_slug}/oauth/logout`), `backchannel_logout_supported: true`, `backchannel_logout_session_supported: true`, `frontchannel_logout_supported: true`, `frontchannel_logout_session_supported: true`.
 - **Client configuration:** Each OAuth/OIDC client can configure `post_logout_redirect_uris`, `backchannel_logout_uri`, `backchannel_logout_session_required`, `frontchannel_logout_uri`, and `frontchannel_logout_session_required` via the Admin API, Admin Console, bootstrap YAML, or RFC 7591 DCR.
-- **Endpoint:** `GET` or `POST /t/{tenant_slug}/oauth/logout` (accepts `id_token_hint`, `logout_hint`, `client_id`, `post_logout_redirect_uri`, `state`, `ui_locales`).
+- **Endpoint:** `GET` or `POST /t/{tenant_slug}/oauth/logout` (accepts `id_token_hint`, `client_id`, `post_logout_redirect_uri`, `state`, `ui_locales`).
   - Expired `id_token_hint` JWTs remain accepted when signed by an active or retiring tenant key with matching `iss`.
   - `post_logout_redirect_uri` must exactly match a registered entry for the resolved client; otherwise HTTP `400 invalid_request` is returned.
-  - Participating clients with `backchannel_logout_uri` receive a form-encoded `logout_token` JWT (`typ: "logout+jwt"`, `iss`, `sub`, `aud`, `iat`, `exp`, `jti`, `sid`, and `events["http://schemas.openid.net/event/backchannel-logout"]`, with no `nonce`) over SSRF-pinned HTTP with redirects disabled.
-  - Participating clients with `frontchannel_logout_uri` are invoked via hidden iframes carrying `iss` and `sid` query parameters before redirecting to `post_logout_redirect_uri`.
+  - Participating clients with `backchannel_logout_uri` receive a form-encoded `logout_token` JWT (`typ: "logout+jwt"`, `iss`, `sub`, `aud`, `iat`, `exp`, `jti`, and `events["http://schemas.openid.net/event/backchannel-logout"]`, with no `nonce`) over SSRF-pinned HTTP with redirects disabled. The `sid` claim is included only when `backchannel_logout_session_required` is true.
+  - Participating clients with `frontchannel_logout_uri` are invoked via hidden iframes carrying `iss` and, when `frontchannel_logout_session_required` is true, `sid` before redirecting to `post_logout_redirect_uri`.
 
 ---
 

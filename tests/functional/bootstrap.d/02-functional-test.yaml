@@ -224,6 +224,8 @@ tenants:
           authorization_endpoint: "http://127.0.0.1:8080/t/ft-idp/oauth/authorize"
           token_endpoint: "http://127.0.0.1:8080/t/ft-idp/oauth/token"
           jwks_uri: "http://127.0.0.1:8080/t/ft-idp/.well-known/jwks.json"
+          frontchannel_logout_supported: true
+          backchannel_logout_supported: true
           scopes: "openid profile email"
         attribute_mapping:
           - source_claim: "department"

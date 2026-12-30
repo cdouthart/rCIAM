@@ -175,7 +175,7 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
   after(async () => {
     if (originalSpClient && adminSession?.page) {
       await switchAdminTenant(adminSession.page, TENANTS.idp);
-      await bffApi(adminSession.page, "/clients", {
+      await bffApi(adminSession.page, `/t/${TENANTS.idp}/admin/clients`, {
         method: "POST",
         body: JSON.stringify(originalSpClient),
       });
@@ -200,7 +200,7 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
   });
 
   it("configures client logout URIs via Admin API and validates invalid URIs", async () => {
-    const badRes = await bffApi(adminSession.page, "/clients", {
+    const badRes = await bffApi(adminSession.page, `/t/${TENANTS.primary}/admin/clients`, {
       method: "POST",
       body: JSON.stringify({
         id: "ft-slo-bad",
@@ -217,7 +217,7 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
     });
     assert.equal(badRes.status, 400);
 
-    const createRes = await bffApi(adminSession.page, "/clients", {
+    const createRes = await bffApi(adminSession.page, `/t/${TENANTS.primary}/admin/clients`, {
       method: "POST",
       body: JSON.stringify({
         id: SLO_CLIENT_ID,
@@ -238,7 +238,7 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
     });
     assert.equal(createRes.status, 201);
 
-    const listRes = await bffApi(adminSession.page, "/clients");
+    const listRes = await bffApi(adminSession.page, `/t/${TENANTS.primary}/admin/clients`);
     assert.equal(listRes.status, 200);
     const saved = listRes.json.find((c) => c.id === SLO_CLIENT_ID);
     assert.ok(saved, "expected ft-slo-spa in client list");
@@ -283,7 +283,10 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
         issuer: ISSUERS.primary,
         audience: SLO_CLIENT_ID,
       });
-      assert.ok(idPayload.sid, "expected sid claim in id_token");
+      assert.ok(
+        idPayload.payload.sid,
+        `expected sid claim in id_token; payload=${JSON.stringify(idPayload.payload)}`,
+      );
 
       const logoutState = randomToken();
       const logoutUrl = new URL(tenantUrl(TENANTS.primary, "/oauth/logout"));
@@ -298,7 +301,7 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
       assert.equal(sloServer.signedOutHits[0].state, logoutState);
       assert.equal(sloServer.frontchannelHits.length, 1);
       assert.equal(sloServer.frontchannelHits[0].iss, ISSUERS.primary);
-      assert.equal(sloServer.frontchannelHits[0].sid, idPayload.sid);
+      assert.equal(sloServer.frontchannelHits[0].sid, idPayload.payload.sid);
 
       // OP session must be revoked (prompt=none returns login_required).
       sloServer.reset();
@@ -370,14 +373,14 @@ describe("08 - OP-Side OIDC Single Logout (RP-Initiated, Front-Channel, Back-Cha
   it("propagates cross-tenant Back-Channel Logout from ft-idp OP to ft-primary RP", async () => {
     // Enable backchannel_logout_uri on ft-idp's ft-sp-client pointing to ft-primary.
     await switchAdminTenant(adminSession.page, TENANTS.idp);
-    const listRes = await bffApi(adminSession.page, "/clients");
+    const listRes = await bffApi(adminSession.page, `/t/${TENANTS.idp}/admin/clients`);
     assert.equal(listRes.status, 200);
     const spClient = listRes.json.find((c) => c.id === "ft-sp-client");
     assert.ok(spClient, "expected ft-sp-client in ft-idp tenant");
     originalSpClient = structuredClone(spClient);
 
     const bclUri = `${RCIAM_BASE_URL}/t/${TENANTS.primary}/federation/oidc/ft-upstream-oidc/backchannel-logout`;
-    const updateRes = await bffApi(adminSession.page, "/clients", {
+    const updateRes = await bffApi(adminSession.page, `/t/${TENANTS.idp}/admin/clients`, {
       method: "POST",
       body: JSON.stringify({
         ...spClient,

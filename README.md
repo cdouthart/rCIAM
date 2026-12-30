@@ -15,8 +15,9 @@ rCIAM is an open-source, multi-tenant Customer Identity and Access Management pl
   - Authorization Code with PKCE, Pushed Authorization Requests, Client Credentials, Device Authorization, Refresh Token, Token Exchange, JWT Bearer, and SAML 2.0 Bearer grants
   - Discovery, JWKS, ID tokens, UserInfo, introspection, revocation, DPoP, and resource indicators
 - **Identity**
-  - Tenant-scoped users, groups, sessions, registration, password reset, TOTP, email OTP, and WebAuthn passkeys
-  - Configurable server-side authentication flows
+  - Tenant-scoped users, groups, sessions, registration, password reset, forgot username, TOTP, email OTP, WebAuthn passkeys, and single-use MFA recovery codes
+  - Pluggable user stores (LDAP directories and external PostgreSQL databases alongside built-in local Postgres) with JIT provisioning and `memberOf` / `isMemberOf` group sync
+  - Configurable server-side authentication flows (including per-store scoping and `user_store_is` conditions)
   - OIDC and SAML 2.0 federation with transient federated sessions, attribute mapping, and live `upstream_claims` propagation
 - **Multi-tenancy**
   - Separate issuer URLs, clients, users, keys, sessions, and OAuth configuration per tenant
@@ -34,14 +35,14 @@ For a protocol reference and endpoint examples, see [OAuth and OIDC support](doc
 
 ## Quick start
 
-The fastest way to run rCIAM locally is Docker Compose (or Podman Compose). Compose starts PostgreSQL, Valkey, Mailpit, the server, the management console, and the MCP server.
+The fastest way to run rCIAM locally is Docker Compose (or Podman Compose). Compose starts PostgreSQL, Valkey, Mailpit, LLDAP (pre-seeded LDAP test directory), the server, the management console, and the MCP server.
 
 > Native binary builds target Linux only (`x86_64` and `aarch64`). On macOS, Windows, and other non-Linux platforms, run rCIAM using containers with Docker or Podman.
 
 Prerequisites:
 
 - Docker with Docker Compose, or Podman with Podman Compose
-- Ports `3000`, `5432`, `6379`, `8025`, `8080`, `8090`, and `1025` available
+- Ports `3000`, `3890`, `5432`, `6379`, `8025`, `8080`, `8090`, `1025`, and `17170` available
 
 ```bash
 docker compose up --build
@@ -56,6 +57,7 @@ Open:
 - [OpenAPI 3.1](http://localhost:8080/openapi.json)
 - [Development tenant discovery](http://localhost:8080/t/admin/.well-known/openid-configuration)
 - [Mailpit](http://localhost:8025)
+- [LLDAP Web UI](http://localhost:17170) (LDAP endpoint on `localhost:3890`)
 
 The development bootstrap creates a local tenant and example users and clients. Its credentials are for local development only. Do not expose or reuse this stack and do not use the example secrets outside an isolated development environment.
 
@@ -244,6 +246,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 ## Documentation and support
 
 - [OAuth 2.0 and OIDC implementation guide](docs/oauth.md)
+- [Pluggable user stores and account recovery](docs/user-stores.md)
 - [Token contracts and claim fulfillment](docs/token-contracts.md)
 - [Admin Console user guide](docs/user-guide/README.md)
 - [Architecture and security notes](docs/security.md)

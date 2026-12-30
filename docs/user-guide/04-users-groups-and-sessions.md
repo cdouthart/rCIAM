@@ -2,7 +2,7 @@
 
 ## Users
 
-Navigate to **Directory → Users** to view and manage local user accounts in the active tenant. *(Federated logins create transient server-side sessions carrying `upstream_idp_slug`, mapped attributes, and live `upstream_claims` for token contracts and hooks—they do not create local `users` rows.)*
+Navigate to **Directory → Users** to view and manage local user accounts (and JIT-provisioned accounts linked to external user stores) in the active tenant. Users authenticated via an external user store appear with their **Username** and a **User Store** badge. *(By contrast, OIDC/SAML federated logins create transient server-side sessions carrying `upstream_idp_slug`, mapped attributes, and live `upstream_claims` for token contracts and hooks—they do not create `users` rows.)*
 
 ### Search, Bulk Selection & Pagination
 - Use **Search email or name...** to run server-side filtering across the tenant's local users.
@@ -26,7 +26,7 @@ On any user row, click **Groups** or **Tags** to update group memberships or key
 
 ## Groups
 
-Navigate to **Directory → Groups** to view tenant groups and click **+ New Group** to create a group with a **Group Name** and optional **Description**.
+Navigate to **Directory → Groups** to view tenant groups and click **+ New Group** to create a group with a **Group Name** and optional **Description**. Group memberships synced from an external user store are source-tracked (`source_store_id`), so manually assigned local memberships are preserved on subsequent logins.
 
 ### Editing a Group
 On any group row, click **Edit** to open the **Create / Edit Group** modal and rename the group or update its description without affecting existing memberships.
@@ -79,14 +79,16 @@ Navigate to **Directory → Active Sessions** to monitor and control live local 
 
 ## Pluggable User Stores (LDAP & External PostgreSQL)
 
-Navigate to **Auth & Security → User Stores** to configure external directories and databases alongside the built-in `local` Postgres user store:
+Navigate to **Auth & Security → User Stores** to configure external directories and databases alongside the built-in `local` Postgres user store.
 
-- **LDAP / Active Directory / FreeIPA / LLDAP**: Configure URL (`ldap://` or `ldaps://`), TLS mode (`none`, `start_tls`, `ldaps`—scheme must match TLS mode), service bind DN/password, user search base/filter (must contain `{0}`), group resolution attribute (`memberOf` or `isMemberOf`), and password reset mode (`disabled`, `rfc3062`, `user_password_modify`, or `self_service_url`).
-- **External PostgreSQL**: Configure a read/write Postgres connection URL, parameterized lookup query (`$1` = login identifier), optional groups query (`$1` = `external_id`), optional password update query (`$1` = `external_id`, `$2` = `new_password_hash`), and password hashing algorithm (`auto`, `argon2`, `bcrypt`, `scrypt`, `pbkdf2`).
+- **Stores Table & Connectivity Test**: Each row shows **Slug**, **Display Name**, **Kind**, **Priority**, **Status**, and actions (**Test**, **Edit**, **Delete**). Enter an optional username or email in **Test identifier (optional)** and click **Test** on any store row to verify binding, lookup, latency, and group resolution.
+- **Add / Edit User Store Form**: Configure **Slug**, **Display Name**, **Kind** (`LDAP` or `External PostgreSQL`), **Priority** (lower numbers are tried first), **Enabled**, and **Allow email linking to local users**. Changing **Kind** switches between:
+  - **LDAP Settings**: Configure **LDAP URL** (`ldap://` or `ldaps://`), **TLS Mode** (`None`, `StartTLS`, `LDAPS`—scheme must match TLS mode), **Bind DN**, **Bind Password**, **User Search Base**, **User Search Filter** (must contain `{0}`), **Group Attribute** (`memberOf` or `isMemberOf`), **Password Reset Mode** (`Disabled`, `RFC 3062 Extended Op`, `userPassword Modify`, or `Self-Service URL`), and optional **Self-Service Reset URL**.
+  - **External PostgreSQL Settings**: Configure **Connection URL**, **Hash Algorithm** (`Auto`, `Argon2`, `Bcrypt`, `Scrypt`, `PBKDF2`), parameterized lookup query (`$1` = login identifier), optional groups query (`$1` = `external_id`), and optional password update query (`$1` = `external_id`, `$2` = `new_password_hash`).
 - **Secrets**: Bind passwords and external Postgres connection URLs are write-only, encrypted at rest, and redacted in API responses. When editing an existing store, leave secret fields blank to keep the existing stored credentials.
-- **Test Connectivity**: Enter an optional username or email in **Test identifier** and click **Test** on any store row to verify binding, lookup, latency, and group resolution.
 - **Group Provenance & JIT Provisioning**: Users authenticating against an external store are materialized in rCIAM **only after password verification succeeds**. Store-managed group memberships are synced non-destructively so manually assigned local memberships are preserved.
-- **CLI & MCP Parity**: Manage stores with `rciam user-stores list|get|create|update|test|delete` (see `docs/cli.md`). Read-only inspection and connectivity testing are exposed in `rciam-mcp` as `list_user_stores`, `get_user_store`, and `test_user_store` (see `docs/mcp.md`).
+- **Using in Authentication Flows**: Restrict `Password` or `Identifier` steps with **User Store Slugs** (`user_store_slugs`) or gate downstream MFA stages with `User store slug matches` (`user_store_is`). See [Authentication Flows → Using User Stores in Authentication Flows](06-authentication-flows.md#using-user-stores-in-authentication-flows) and [Pluggable User Stores Guide](../user-stores.md) for full JSON examples.
+- **CLI & MCP Parity**: Manage stores with `rciam user-stores list|get|create|update|test|delete` (see [CLI Guide](../cli.md#user-stores-rciam-user-stores)). Read-only inspection and connectivity testing are exposed in `rciam-mcp` as `list_user_stores`, `get_user_store`, and `test_user_store` (see [MCP Guide](../mcp.md)).
 
 ---
 

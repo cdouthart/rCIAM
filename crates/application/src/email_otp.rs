@@ -963,12 +963,14 @@ mod tests {
         };
         let mfa = Arc::new(TestMfa::default());
         let mail = Arc::new(CapturingEmail::default());
+        let mut hmac_secret = [0_u8; 32];
+        getrandom::fill(&mut hmac_secret).unwrap();
         let svc = EmailOtpService::new(
             Arc::new(TestUsers(user.clone())),
             mfa.clone(),
             mail.clone(),
             Arc::new(InMemoryOtpRateLimitStore::new()),
-            [7_u8; 32],
+            hmac_secret,
         );
         (tenant, user, svc, mfa, mail)
     }
@@ -985,12 +987,14 @@ mod tests {
         assert!(generate_numeric_otp(5).is_err());
         assert!(generate_numeric_otp(9).is_err());
 
+        let mut hmac_secret = [0_u8; 32];
+        getrandom::fill(&mut hmac_secret).unwrap();
         let t1 = TenantId::new();
         let t2 = TenantId::new();
         let u1 = UserId::new();
         let tx = Uuid::new_v4();
         let base = compute_otp_hmac(
-            b"secret",
+            &hmac_secret,
             t1,
             u1,
             EmailOtpPurpose::LoginOtp,
@@ -1002,7 +1006,7 @@ mod tests {
         assert_ne!(
             base,
             compute_otp_hmac(
-                b"secret",
+                &hmac_secret,
                 t2,
                 u1,
                 EmailOtpPurpose::LoginOtp,
@@ -1014,7 +1018,7 @@ mod tests {
         assert_ne!(
             base,
             compute_otp_hmac(
-                b"secret",
+                &hmac_secret,
                 t1,
                 u1,
                 EmailOtpPurpose::EmailVerification,

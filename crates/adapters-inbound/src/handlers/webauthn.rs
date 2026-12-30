@@ -14,20 +14,20 @@ use crate::handlers::auth_ui::{build_session_cookie, is_https_issuer};
 
 const WEBAUTHN_TX_COOKIE: &str = "rciam_webauthn_tx";
 
-fn build_tx_cookie(value: String, secure: bool) -> Cookie<'static> {
+fn build_tx_cookie(value: String) -> Cookie<'static> {
     Cookie::build((WEBAUTHN_TX_COOKIE, value))
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(secure)
+        .secure(true)
         .path("/")
         .build()
 }
 
-fn clear_tx_cookie(secure: bool) -> Cookie<'static> {
+fn clear_tx_cookie() -> Cookie<'static> {
     let mut c = Cookie::build((WEBAUTHN_TX_COOKIE, String::new()))
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(secure)
+        .secure(true)
         .path("/")
         .build();
     c.make_removal();
@@ -97,7 +97,7 @@ pub async fn authenticate_options(
     let (challenge_id, options) = webauthn
         .start_discoverable_authentication(&tenant, Some(binding_hash))
         .await?;
-    let jar = jar.add(build_tx_cookie(tx_token, is_https_issuer(&tenant)));
+    let jar = jar.add(build_tx_cookie(tx_token));
     Ok((
         jar,
         Json(WebAuthnAuthOptionsResponse {
@@ -139,7 +139,7 @@ pub async fn authenticate_verify(
 
     let https = is_https_issuer(&tenant);
     let jar = jar
-        .add(clear_tx_cookie(https))
+        .add(clear_tx_cookie())
         .add(build_session_cookie(session.id, https));
     Ok((
         jar,
@@ -173,5 +173,14 @@ mod tests {
         let req_dbg = format!("{req:?}");
         assert!(req_dbg.contains("[REDACTED]"));
         assert!(!req_dbg.contains("super-secret-assertion-sig"));
+    }
+
+    #[test]
+    fn tx_cookies_always_set_secure_http_only_and_same_site_lax() {
+        for cookie in [build_tx_cookie("tx-token".into()), clear_tx_cookie()] {
+            assert_eq!(cookie.secure(), Some(true));
+            assert_eq!(cookie.http_only(), Some(true));
+            assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+        }
     }
 }

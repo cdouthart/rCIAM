@@ -479,7 +479,7 @@ describe("03 - Interactive Local Login, Self-Registration & MFA (Headless Browse
       assert.equal(id.payload.acr, "urn:rciam:ft:email-otp");
       assert.ok(Array.isArray(id.payload.amr));
       assert.ok(id.payload.amr.includes("pwd"));
-      assert.ok(id.payload.amr.includes("otp"));
+      assert.ok(id.payload.amr.includes("otp_email"));
     } finally {
       await session.close();
     }

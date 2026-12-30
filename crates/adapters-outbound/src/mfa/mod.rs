@@ -2,6 +2,7 @@ pub mod mds;
 pub mod smtp;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 pub use mds::{FidoMdsEntry, FidoMdsPolicyVerifier};
 use secrecy::{ExposeSecret, SecretString};
@@ -22,6 +23,67 @@ use rciam_domain::ports::mfa::{
 };
 use rciam_domain::values::ids::UserId;
 use rciam_domain::values::web::EmailAddress;
+
+const MAX_WEBAUTHN_CRED_ID_BYTES: usize = 1024;
+const MAX_WEBAUTHN_USER_HANDLE_BYTES: usize = 64;
+
+fn decode_webauthn_bytes(
+    value: &serde_json::Value,
+    field_name: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, DomainError> {
+    match value {
+        serde_json::Value::String(s) => {
+            let max_encoded_len = (max_decoded_bytes * 4).div_ceil(3) + 4;
+            if s.len() > max_encoded_len {
+                return Err(DomainError::Validation(format!(
+                    "invalid passkey assertion: {field_name} exceeds maximum length"
+                )));
+            }
+            let decoded = if s.ends_with('=') {
+                base64::engine::general_purpose::URL_SAFE
+                    .decode(s)
+                    .or_else(|_| base64::engine::general_purpose::STANDARD.decode(s))
+            } else {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(s)
+                    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
+            }
+            .map_err(|e| {
+                DomainError::Validation(format!(
+                    "invalid passkey assertion: invalid base64 for {field_name}: {e}"
+                ))
+            })?;
+            if decoded.len() > max_decoded_bytes {
+                return Err(DomainError::Validation(format!(
+                    "invalid passkey assertion: {field_name} exceeds maximum length"
+                )));
+            }
+            Ok(decoded)
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.len() > max_decoded_bytes {
+                return Err(DomainError::Validation(format!(
+                    "invalid passkey assertion: {field_name} exceeds maximum length"
+                )));
+            }
+            arr.iter()
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            DomainError::Validation(format!(
+                                "invalid passkey assertion: invalid byte in {field_name}"
+                            ))
+                        })
+                })
+                .collect()
+        }
+        _ => Err(DomainError::Validation(format!(
+            "invalid passkey assertion: {field_name} must be a base64 string or byte array"
+        ))),
+    }
+}
 
 /// RFC 6238 TOTP adapter powered by `totp-rs`.
 #[derive(Clone, Default)]
@@ -641,15 +703,35 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
         &self,
         response: &serde_json::Value,
     ) -> Result<(uuid::Uuid, Vec<u8>), DomainError> {
-        let auth_cred: PublicKeyCredential = serde_json::from_value(response.clone())
-            .map_err(|e| DomainError::Validation(format!("invalid passkey assertion: {e}")))?;
-        let user_uuid = auth_cred
-            .get_user_unique_id()
-            .and_then(|b| uuid::Uuid::from_slice(b).ok())
+        let obj = response.as_object().ok_or_else(|| {
+            DomainError::Validation("invalid passkey assertion: expected object".into())
+        })?;
+        let raw_id_val = obj.get("rawId").ok_or_else(|| {
+            DomainError::Validation("invalid passkey assertion: missing rawId".into())
+        })?;
+        let cred_id = decode_webauthn_bytes(raw_id_val, "rawId", MAX_WEBAUTHN_CRED_ID_BYTES)?;
+        if cred_id.is_empty() {
+            return Err(DomainError::Validation(
+                "invalid passkey assertion: empty rawId".into(),
+            ));
+        }
+
+        let user_handle_val = obj
+            .get("response")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|r| r.get("userHandle"))
+            .filter(|v| !v.is_null())
             .ok_or_else(|| {
                 DomainError::Validation("assertion missing valid opaque user handle".into())
             })?;
-        let cred_id = auth_cred.get_credential_id().to_vec();
+        let user_handle_bytes = decode_webauthn_bytes(
+            user_handle_val,
+            "response.userHandle",
+            MAX_WEBAUTHN_USER_HANDLE_BYTES,
+        )?;
+        let user_uuid = uuid::Uuid::from_slice(&user_handle_bytes).map_err(|_| {
+            DomainError::Validation("assertion missing valid opaque user handle".into())
+        })?;
         Ok((user_uuid, cred_id))
     }
 
@@ -851,5 +933,91 @@ mod tests {
         let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(logs.contains("839201"));
         assert!(logs.contains("secret-tok-123"));
+    }
+
+    #[test]
+    fn identify_discoverable_credential_accepts_valid_encodings_and_rejects_invalid_inputs() {
+        let provider = WebAuthnPasskeyProvider::new();
+        let user_uuid = uuid::Uuid::new_v4();
+        let cred_id = vec![0x01, 0xab, 0xcd, 0xef, 0x42];
+
+        let unpadded = serde_json::json!({
+            "rawId": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&cred_id),
+            "response": {
+                "userHandle": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(user_uuid.as_bytes()),
+            }
+        });
+        assert_eq!(
+            provider
+                .identify_discoverable_credential(&unpadded)
+                .unwrap(),
+            (user_uuid, cred_id.clone())
+        );
+
+        let padded = serde_json::json!({
+            "rawId": base64::engine::general_purpose::URL_SAFE.encode(&cred_id),
+            "response": {
+                "userHandle": base64::engine::general_purpose::URL_SAFE.encode(user_uuid.as_bytes()),
+            }
+        });
+        assert_eq!(
+            provider.identify_discoverable_credential(&padded).unwrap(),
+            (user_uuid, cred_id.clone())
+        );
+
+        let byte_array = serde_json::json!({
+            "rawId": &cred_id,
+            "response": {
+                "userHandle": user_uuid.as_bytes().to_vec(),
+            }
+        });
+        assert_eq!(
+            provider
+                .identify_discoverable_credential(&byte_array)
+                .unwrap(),
+            (user_uuid, cred_id.clone())
+        );
+
+        let missing_handle = serde_json::json!({
+            "rawId": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&cred_id),
+            "response": {}
+        });
+        assert!(matches!(
+            provider.identify_discoverable_credential(&missing_handle),
+            Err(DomainError::Validation(_))
+        ));
+
+        let wrong_len_handle = serde_json::json!({
+            "rawId": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&cred_id),
+            "response": {
+                "userHandle": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1_u8, 2, 3]),
+            }
+        });
+        assert!(matches!(
+            provider.identify_discoverable_credential(&wrong_len_handle),
+            Err(DomainError::Validation(_))
+        ));
+
+        let empty_raw_id = serde_json::json!({
+            "rawId": "",
+            "response": {
+                "userHandle": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(user_uuid.as_bytes()),
+            }
+        });
+        assert!(matches!(
+            provider.identify_discoverable_credential(&empty_raw_id),
+            Err(DomainError::Validation(_))
+        ));
+
+        let oversized_raw_id = serde_json::json!({
+            "rawId": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![7_u8; MAX_WEBAUTHN_CRED_ID_BYTES + 1]),
+            "response": {
+                "userHandle": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(user_uuid.as_bytes()),
+            }
+        });
+        assert!(matches!(
+            provider.identify_discoverable_credential(&oversized_raw_id),
+            Err(DomainError::Validation(_))
+        ));
     }
 }

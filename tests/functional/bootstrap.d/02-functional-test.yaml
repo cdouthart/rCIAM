@@ -69,6 +69,9 @@ tenants:
           block_suspicious_user_agents: false
         default_groups:
           - ft-members
+      authenticators:
+        email_otp:
+          enabled: true
     groups:
       - name: ft-admins
         description: "Functional test administrators"

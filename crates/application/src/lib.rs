@@ -1,6 +1,7 @@
 //! Application layer: use cases, discovery builders, and flow orchestration.
 
 pub mod admin;
+pub mod admin_authenticators;
 pub mod audit;
 pub mod auth_flow;
 pub mod auth_flow_engine;
@@ -11,6 +12,7 @@ pub mod client_auth;
 pub mod contracts;
 pub mod dcr;
 pub mod discovery;
+pub mod email_otp;
 pub mod federation;
 pub mod grants;
 pub mod hooks;
@@ -20,11 +22,17 @@ pub mod recovery;
 pub mod registration;
 pub mod resources;
 pub mod secret_rotation;
+pub mod self_service;
 pub mod session;
 pub mod tenant;
 pub mod user_stores;
+pub mod webauthn;
 
 pub use admin::{AdminService, AdminSessionInfo, GlobalSettingsView, SERVER_BASE_URL_SETTING_KEY};
+pub use admin_authenticators::{
+    AdminAuthenticatorService, AdminAuthenticatorSummary, AdminRevokeOutcome, BulkActionKind,
+    BulkExecuteItem, BulkExecuteOutcome, BulkPreviewOutcome, MAX_BULK_AUTHENTICATOR_USERS,
+};
 pub use auth_flow::{
     AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt, PushAuthRequestInput,
     PushAuthRequestOutcome,
@@ -46,6 +54,10 @@ pub use discovery::{
     DiscoveryDocument, build_oidc_discovery, build_oidc_discovery_with_acr_values,
     build_oidc_discovery_with_global_scopes,
 };
+pub use email_otp::{
+    EmailOtpService, InMemoryOtpRateLimitStore, compute_otp_hmac, constant_time_eq,
+    generate_numeric_otp,
+};
 pub use federation::{
     FederationCallbackOutcome, FederationCallbackResult, FederationService, OidcCallbackInput,
 };
@@ -60,6 +72,12 @@ pub use grants::refresh_token::RefreshTokenGrantHandler;
 pub use grants::token_exchange::TokenExchangeGrantHandler;
 pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, TokenService};
 pub use hooks::HookPipeline;
+pub use self_service::{
+    AuthenticatorSummary, RemoveAuthenticatorOutcome, SelfServiceAuthenticatorService,
+};
+pub use webauthn::{
+    WebAuthnService, hash_browser_binding, is_counter_regression, resolve_rp_config,
+};
 
 /// Filters `required_tags` to only keys defined on at least one user or identity provider
 /// in the tenant. Parameters whose key is not defined on any user or IdP are ignored.

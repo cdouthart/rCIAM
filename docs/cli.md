@@ -424,6 +424,9 @@ rciam user list --limit 25 --offset 50 --search alice
 
 # Get a single user by UUID
 rciam user get 00000000-0000-0000-0000-000000000001
+
+# List metadata-only authenticators enrolled by a user
+rciam user authenticators 00000000-0000-0000-0000-000000000001
 ```
 
 ### Groups (`rciam group`)
@@ -688,7 +691,7 @@ done
 - **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, and `user-stores delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
 - **No secret leakage in status/debug & atomic `0600` credentials**: `rciam auth status` never prints raw access/refresh tokens, `Debug` implementations redact bearer tokens, and `config.json` is written atomically via a `0600` temporary file inside a `0700` directory. On shared hosts, prefer `RCIAM_TOKEN` or `rciam auth login --token-stdin` over `--token <TOKEN>`.
 - **Path, redirect & origin validation**: `rciam-client` disables automatic HTTP redirect following, validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin URLs and `..` path traversal.
-- **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands.
+- **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands. For user authenticators, `rciam user authenticators <user_id>` provides read-only metadata listing, while mutating actions (`suspend`, `reactivate`, `revoke`, `revoke-all`, `require-reenrollment`, `email-otp/change`, `enrollment-invitations`, and `bulk/{preview,execute}`) and audit endpoints (`GET .../admin/audit/{events,events/export,verify-chain}`) are accessed via `rciam api`.
 - **When to use `rciam` vs `rciam-mcp`**:
   - Use **`rciam` (CLI)** for shell-capable coding agents, CI/CD pipelines, scripting with `jq`, lower context overhead (on-demand `--help` / `rciam schema`), and full API access via `rciam api`.
   - Use **`rciam-mcp`** ([docs/mcp.md](mcp.md)) for protocol-native IDE/desktop MCP clients that benefit from strict tool allowlists, `--allow-writes` gating, and RFC 9728 OAuth discovery.

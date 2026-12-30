@@ -117,6 +117,11 @@ impl MfaService {
         self
     }
 
+    #[must_use]
+    pub fn sessions_repo(&self) -> &dyn SessionRepository {
+        self.sessions.as_ref()
+    }
+
     /// Verifies email/password and either issues a session or an `MfaPendingSession` if TOTP is enrolled.
     pub async fn login_with_mfa_check(
         &self,
@@ -615,7 +620,9 @@ impl MfaService {
             ));
         }
 
-        self.mfa_repo.mark_totp_verified(enrollment.id).await?;
+        self.mfa_repo
+            .mark_totp_verified(tenant_id, enrollment.id)
+            .await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
             TenantRef::by_id(tenant_id),
@@ -634,6 +641,12 @@ impl MfaService {
         tenant: &Tenant,
         user_id: UserId,
     ) -> Result<(), DomainError> {
+        if !tenant.settings.authenticators.email_otp.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email OTP sign-in is disabled for this tenant".into(),
+            });
+        }
         let user = self
             .users
             .find_by_id(tenant.id, user_id)
@@ -655,8 +668,18 @@ impl MfaService {
             id: Uuid::new_v4(),
             tenant_id: tenant.id,
             user_id: user.id,
+            purpose: rciam_domain::models::mfa::EmailOtpPurpose::LoginOtp,
+            destination_email: Some(user.email.as_str().to_ascii_lowercase()),
+            login_tx_id: None,
             code_hash,
-            expires_at: now + Duration::minutes(10),
+            attempt_count: 0,
+            max_attempts: tenant
+                .settings
+                .authenticators
+                .email_otp
+                .max_attempts_per_code,
+            invalidated_at: None,
+            expires_at: now + Duration::minutes(5),
             consumed_at: None,
             created_at: now,
         };
@@ -724,6 +747,12 @@ impl MfaService {
                 }
             }
             MfaMethod::EmailOtp => {
+                if !tenant.settings.authenticators.email_otp.enabled {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "email OTP sign-in is disabled for this tenant".into(),
+                    });
+                }
                 let code_hash = self.signer.sha256_hex(code.trim());
                 self.mfa_repo
                     .consume_email_otp(tenant_id, pending.user_id, &code_hash)
@@ -783,8 +812,24 @@ impl MfaService {
             });
         }
 
-        let session =
-            crate::session::new_session(tenant, pending.user_id, vec!["pwd".into(), "otp".into()]);
+        let (amr, acr, factor_key) = match method {
+            MfaMethod::Totp => (
+                vec!["pwd".into(), "otp".into(), "mfa".into()],
+                Some("urn:rciam:aal2".into()),
+                Some("aal2"),
+            ),
+            MfaMethod::EmailOtp => (
+                vec!["pwd".into(), "otp_email".into()],
+                Some("urn:rciam:aal1".into()),
+                None,
+            ),
+            MfaMethod::RecoveryCode => (vec!["pwd".into(), "mfa".into()], None, None),
+        };
+        let mut session = crate::session::new_session(tenant, pending.user_id, amr);
+        session.acr = acr;
+        if let Some(key) = factor_key {
+            session.factor_auth_times.insert(key.into(), Utc::now());
+        }
         self.sessions.create(&session).await?;
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -1502,7 +1547,11 @@ mod tests {
                 .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
                 .cloned())
         }
-        async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(
+            &self,
+            _tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<(), DomainError> {
             if let Some(t) = self.totp.lock().unwrap().as_mut().filter(|t| t.id == id) {
                 t.verified = true;
             }

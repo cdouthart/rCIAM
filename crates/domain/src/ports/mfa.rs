@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::IpAddr;
 
 use async_trait::async_trait;
@@ -5,6 +6,7 @@ use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 
 use crate::error::DomainError;
+use crate::models::mfa::{EmailOtpPurpose, WebAuthnAuthOutcome, WebAuthnRegistrationOutcome};
 use crate::models::tenant::CaptchaPolicy;
 use crate::values::ids::UserId;
 use crate::values::web::EmailAddress;
@@ -43,6 +45,30 @@ pub trait TotpProvider: Send + Sync {
     }
 }
 
+/// Structured context for rendering tenant-branded, localized Email OTP messages.
+///
+/// The raw `code` is redacted in `Debug` output so it is never emitted to structured logs.
+#[derive(Clone)]
+pub struct EmailOtpTemplateContext {
+    pub tenant_name: String,
+    pub purpose: EmailOtpPurpose,
+    pub code: String,
+    pub expires_in_minutes: u64,
+    pub locale: Option<String>,
+}
+
+impl fmt::Debug for EmailOtpTemplateContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailOtpTemplateContext")
+            .field("tenant_name", &self.tenant_name)
+            .field("purpose", &self.purpose)
+            .field("code", &"[REDACTED]")
+            .field("expires_in_minutes", &self.expires_in_minutes)
+            .field("locale", &self.locale)
+            .finish()
+    }
+}
+
 /// Outbound port for sending transactional emails (e.g., Email OTP, email verification).
 #[async_trait]
 pub trait EmailSender: Send + Sync {
@@ -52,6 +78,27 @@ pub trait EmailSender: Send + Sync {
         tenant_name: &str,
         code: &str,
     ) -> Result<(), DomainError>;
+
+    /// Sends a tenant-branded, localized Email OTP stating purpose, expiry, and
+    /// what to do if unrequested (never includes a login link).
+    async fn send_email_otp_templated(
+        &self,
+        to: &EmailAddress,
+        ctx: &EmailOtpTemplateContext,
+    ) -> Result<(), DomainError> {
+        self.send_otp(to, &ctx.tenant_name, &ctx.code).await
+    }
+
+    /// Sends a security notification email (e.g., factor change, sign-in notice).
+    async fn send_security_notice(
+        &self,
+        _to: &EmailAddress,
+        _tenant_name: &str,
+        _subject: &str,
+        _body: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 
     async fn send_verification_email(
         &self,
@@ -172,5 +219,76 @@ pub trait PasskeyProvider: Send + Sync {
         self.finish_authentication(rp_id, rp_origin, response, state)
             .await?;
         Ok(None)
+    }
+
+    /// Starts a WebAuthn Level 3 registration ceremony (passkey or roaming security key)
+    /// with explicit `rp_name`, multi-origin allowlist, opaque `user_handle_uuid`, and full exclude list.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_registration_l3(
+        &self,
+        _rp_id: &str,
+        _rp_name: &str,
+        _allowed_origins: &[String],
+        _user_handle_uuid: uuid::Uuid,
+        _username: &str,
+        _display_name: &str,
+        _exclude_passkeys: Vec<serde_json::Value>,
+        _is_security_key: bool,
+    ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+        Err(DomainError::Internal(
+            "WebAuthn Level 3 registration is not supported by this provider".into(),
+        ))
+    }
+
+    /// Finishes a WebAuthn Level 3 registration ceremony and extracts backup/attestation metadata.
+    async fn finish_registration_l3(
+        &self,
+        _rp_id: &str,
+        _rp_name: &str,
+        _allowed_origins: &[String],
+        _response: serde_json::Value,
+        _state: serde_json::Value,
+        _is_security_key: bool,
+    ) -> Result<WebAuthnRegistrationOutcome, DomainError> {
+        Err(DomainError::Internal(
+            "WebAuthn Level 3 registration is not supported by this provider".into(),
+        ))
+    }
+
+    /// Starts a discoverable (passwordless / conditional UI autofill) WebAuthn L3 authentication ceremony.
+    async fn start_discoverable_authentication_l3(
+        &self,
+        _rp_id: &str,
+        _rp_name: &str,
+        _allowed_origins: &[String],
+    ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+        Err(DomainError::Internal(
+            "WebAuthn Level 3 discoverable authentication is not supported by this provider".into(),
+        ))
+    }
+
+    /// Extracts `(user_handle_uuid, credential_id)` from a discoverable WebAuthn assertion response.
+    fn identify_discoverable_credential(
+        &self,
+        _response: &serde_json::Value,
+    ) -> Result<(uuid::Uuid, Vec<u8>), DomainError> {
+        Err(DomainError::Internal(
+            "WebAuthn Level 3 discoverable identification is not supported by this provider".into(),
+        ))
+    }
+
+    /// Finishes a discoverable WebAuthn L3 authentication assertion and returns verified flags + counter.
+    async fn finish_discoverable_authentication_l3(
+        &self,
+        _rp_id: &str,
+        _rp_name: &str,
+        _allowed_origins: &[String],
+        _response: serde_json::Value,
+        _state: serde_json::Value,
+        _passkeys: Vec<serde_json::Value>,
+    ) -> Result<WebAuthnAuthOutcome, DomainError> {
+        Err(DomainError::Internal(
+            "WebAuthn Level 3 discoverable authentication is not supported by this provider".into(),
+        ))
     }
 }

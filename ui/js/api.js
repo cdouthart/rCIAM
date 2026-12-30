@@ -102,10 +102,12 @@ export async function parseApiError(res) {
   }
   const code = json?.error || null;
   const message = json?.error_description || json?.message || json?.error || txt || `HTTP ${res.status}`;
+  const lowerMsg = String(message).toLowerCase();
   const isExpiredForbidden =
     res.status === 403 &&
     code === "access_denied" &&
-    String(message).toLowerCase().includes("expired");
+    !lowerMsg.includes("step-up") &&
+    lowerMsg.includes("expired");
   const reauthRequired =
     res.status === 401 || json?.reauth_required === true || isExpiredForbidden;
   return new ApiError(message, {

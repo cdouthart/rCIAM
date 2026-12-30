@@ -18,8 +18,8 @@ use rciam_domain::models::federation::{
 use rciam_domain::models::resource::{ClientResourcePolicy, TenantResourcePolicy};
 use rciam_domain::models::security::RequestContext;
 use rciam_domain::models::tenant::{
-    CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, PasswordPolicy, ScopeDefinition,
-    SelfRegistrationPolicy, Tenant, TenantSettings, TokenExchangePolicy,
+    AuthenticatorPolicy, CimdPolicy, DpopPolicy, DynamicClientRegistrationPolicy, PasswordPolicy,
+    ScopeDefinition, SelfRegistrationPolicy, Tenant, TenantSettings, TokenExchangePolicy,
 };
 use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
 use rciam_domain::models::user::User;
@@ -122,6 +122,8 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_policy: Option<rciam_domain::models::tenant::SessionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticators: Option<AuthenticatorPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_rotation:
         Option<rciam_domain::models::tenant::ClientSecretRotationTenantPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +178,7 @@ impl BootstrapTenantSettings {
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
             session_policy: self.session_policy.unwrap_or(base.session_policy),
+            authenticators: self.authenticators.unwrap_or(base.authenticators),
             client_secret_rotation: self
                 .client_secret_rotation
                 .unwrap_or(base.client_secret_rotation),
@@ -212,6 +215,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
             session_policy: Some(s.session_policy),
+            authenticators: Some(s.authenticators),
             client_secret_rotation: Some(s.client_secret_rotation),
             default_token_contract: s.default_token_contract,
             attributes: Some(s.attributes),
@@ -2072,6 +2076,28 @@ mod tests {
                 .self_registration
                 .captcha
                 .secret_key_configured
+        );
+    }
+
+    #[test]
+    fn bootstrap_tenant_settings_parses_merges_and_preserves_authenticators() {
+        let json = r#"{
+            "authenticators": {
+                "email_otp": {
+                    "enabled": true
+                }
+            }
+        }"#;
+        let parsed: BootstrapTenantSettings = serde_json::from_str(json).unwrap();
+        let merged = parsed.into_tenant_settings(TenantSettings::default());
+        assert!(merged.authenticators.email_otp.enabled);
+
+        let exported = BootstrapTenantSettings::from(merged);
+        assert!(
+            exported
+                .authenticators
+                .as_ref()
+                .is_some_and(|a| a.email_otp.enabled)
         );
     }
 }

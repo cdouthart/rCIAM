@@ -6,6 +6,53 @@ use crate::models::tenant::Tenant;
 /// Administrative scope granting cross-tenant global management access.
 pub const GLOBAL_ADMIN_SCOPE: &str = "rciam:admin:global";
 
+/// Granular permission constants for authenticator and audit management.
+pub const PERM_AUTHENTICATORS_READ: &str = "authenticators:read";
+pub const PERM_AUTHENTICATORS_WRITE: &str = "authenticators:write";
+pub const PERM_AUTHENTICATORS_REVOKE: &str = "authenticators:revoke";
+pub const PERM_AUTHENTICATORS_RECOVER: &str = "authenticators:recover";
+pub const PERM_AUTHENTICATORS_MANAGE_PRIVILEGED: &str = "authenticators:manage_privileged";
+pub const PERM_AUDIT_READ: &str = "audit:read";
+
+/// 3-tier administrative privilege hierarchy used to prevent lateral or upward
+/// manipulation of equal/higher-privileged accounts during authenticator management.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrivilegeTier {
+    StandardUser = 0,
+    TenantAdmin = 1,
+    GlobalAdmin = 2,
+}
+
+impl PrivilegeTier {
+    /// Checks whether an admin at `actor_tier` may manage a target user at `target_tier`.
+    ///
+    /// - Admins cannot use the admin path to weaken or mutate their own account (`is_self`).
+    /// - Managing an equal or higher privilege tier requires `has_manage_privileged_perm`.
+    pub fn can_manage(
+        actor_tier: Self,
+        target_tier: Self,
+        has_manage_privileged_perm: bool,
+        is_self: bool,
+    ) -> Result<(), DomainError> {
+        if is_self {
+            return Err(access_denied(
+                "admins cannot modify or weaken their own authenticators via the admin API",
+            ));
+        }
+        if actor_tier < target_tier {
+            return Err(access_denied(
+                "insufficient privilege to manage a higher privileged user",
+            ));
+        }
+        if actor_tier == target_tier && !has_manage_privileged_perm {
+            return Err(access_denied(
+                "insufficient privilege to manage an equal privileged user without authenticators:manage_privileged",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// OAuth 2.0 / OIDC / rCIAM security-critical JWT claims that may never be
 /// overridden by JS/REST hooks or token contracts.
 pub const RESERVED_JWT_CLAIMS: &[&str] = &[
@@ -379,5 +426,54 @@ mod tests {
             "permissions": ["users:read"]
         }));
         assert!(policy.evaluate(&global_bypass, "t-1", "acme").is_ok());
+    }
+
+    #[test]
+    fn privilege_tier_blocks_self_weakening_and_equal_or_higher_targets() {
+        assert!(
+            PrivilegeTier::can_manage(
+                PrivilegeTier::TenantAdmin,
+                PrivilegeTier::StandardUser,
+                false,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            PrivilegeTier::can_manage(
+                PrivilegeTier::TenantAdmin,
+                PrivilegeTier::StandardUser,
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            PrivilegeTier::can_manage(
+                PrivilegeTier::TenantAdmin,
+                PrivilegeTier::TenantAdmin,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            PrivilegeTier::can_manage(
+                PrivilegeTier::TenantAdmin,
+                PrivilegeTier::TenantAdmin,
+                true,
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            PrivilegeTier::can_manage(
+                PrivilegeTier::GlobalAdmin,
+                PrivilegeTier::TenantAdmin,
+                false,
+                false
+            )
+            .is_ok()
+        );
     }
 }

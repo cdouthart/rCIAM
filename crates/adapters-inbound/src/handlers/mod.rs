@@ -1,11 +1,15 @@
 pub mod admin;
+pub mod admin_authenticators;
 pub mod auth_flow;
 pub mod auth_ui;
 pub mod discovery;
+pub mod email_otp;
 pub mod federation;
 pub mod health;
 pub mod jwks;
 pub mod oauth;
 pub mod recovery;
 pub mod registration;
+pub mod self_service;
 pub mod user_stores;
+pub mod webauthn;

@@ -250,7 +250,7 @@ pub(crate) fn extract_flow_session_id(jar: &CookieJar) -> Option<Uuid> {
     fid
 }
 
-fn extract_session_id(jar: &CookieJar) -> Result<SessionId, AppError> {
+pub(crate) fn extract_session_id(jar: &CookieJar) -> Result<SessionId, AppError> {
     let raw = jar
         .get(SESSION_COOKIE_NAME)
         .map(|c| c.value().to_owned())

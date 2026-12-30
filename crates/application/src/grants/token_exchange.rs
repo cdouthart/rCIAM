@@ -706,6 +706,7 @@ mod tests {
             user_id: Some(UserId::new()),
             amr: vec!["pwd".into()],
             acr: None,
+            factor_auth_times: std::collections::BTreeMap::new(),
             upstream_idp_slug: None,
             upstream_sid: None,
             upstream_subject: None,

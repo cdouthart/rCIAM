@@ -14,6 +14,9 @@ Welcome to the **rCIAM Admin Console** user guide. This guide covers every admin
 8. [Security & Token Policy, Scopes & Protected Resources](08-tokens-scopes-and-resources.md) — Tabbed Security & Token Policy with diff-based review, global/tenant scopes, and RFC 8707 resource servers.
 9. [Token Contracts & Lifecycle Hooks](09-token-contracts-and-hooks.md) — Native `path` & CEL token contracts, 2-row rule cards, dry-run testing, external REST API connections, and QuickJS lifecycle hooks.
 
+### Operations & Security References
+- [Authenticator Operations Runbook](../authenticator-runbook.md) — Metrics/alerts, incident playbooks, RP ID guidance, migration rollback, staged tenant rollout, and WebAuthn manual test matrix.
+
 ---
 
 ## Console Modes & Entry Routes

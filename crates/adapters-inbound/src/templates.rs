@@ -815,41 +815,99 @@ function showPasskeyError(msg) {
   txt.textContent = msg;
   box.style.display = msg ? 'flex' : 'none';
 }
-async function signInWithPasskey() {
-  showPasskeyError('');
-  const emailEl = document.getElementById('email');
-  const email = emailEl ? emailEl.value.trim() : '';
-  if (!email) {
-    showPasskeyError('Enter your email first to use a passkey.');
-    if (emailEl) emailEl.focus();
+function b64uToBuf(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const bin = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+function bufToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function normalizeGetOptions(opts) {
+  const pk = opts.publicKey ? { ...opts.publicKey } : { ...opts };
+  if (typeof pk.challenge === 'string') pk.challenge = b64uToBuf(pk.challenge);
+  if (Array.isArray(pk.allowCredentials)) {
+    pk.allowCredentials = pk.allowCredentials.map(c => ({
+      ...c,
+      id: typeof c.id === 'string' ? b64uToBuf(c.id) : c.id,
+    }));
+  }
+  return pk;
+}
+function serializeAssertion(cred) {
+  return {
+    id: cred.id,
+    rawId: bufToB64u(cred.rawId),
+    type: cred.type,
+    authenticatorAttachment: cred.authenticatorAttachment || undefined,
+    response: {
+      authenticatorData: bufToB64u(cred.response.authenticatorData),
+      clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+      signature: bufToB64u(cred.response.signature),
+      userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null,
+    },
+    extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+  };
+}
+let passkeyAbort = null;
+async function signInWithPasskey(conditional) {
+  if (!window.PublicKeyCredential) {
+    if (!conditional) showPasskeyError('Passkeys are not supported in this browser.');
     return;
   }
+  if (!conditional) showPasskeyError('');
   const btn = document.getElementById('passkeyBtn');
   const origLabel = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
+  if (!conditional && btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
   try {
-    const flowSessionId = '{{ flow_session_id | default("") }}';
-    const startPayload = flowSessionId ? { email, flow_session_id: flowSessionId } : { email };
-    const start = await fetch('/t/{{ tenant_slug }}/auth/passkey/start', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(startPayload)
+    if (passkeyAbort) passkeyAbort.abort();
+    passkeyAbort = new AbortController();
+    const start = await fetch('/t/{{ tenant_slug }}/auth/webauthn/authenticate/options', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}
     });
-    if (!start.ok) { showPasskeyError('Passkey login unavailable.'); return; }
-    const { ceremony_id, options } = await start.json();
-    const cred = await navigator.credentials.get(options);
-    if (!cred) { showPasskeyError('Passkey sign-in was cancelled.'); return; }
-    const fin = await fetch('/t/{{ tenant_slug }}/auth/passkey/finish', {
+    if (!start.ok) {
+      if (!conditional) showPasskeyError('Passkey sign-in is unavailable. Try your password instead.');
+      return;
+    }
+    const { challenge_id, options } = await start.json();
+    const req = { publicKey: normalizeGetOptions(options), signal: passkeyAbort.signal };
+    if (conditional) req.mediation = 'conditional';
+    const cred = await navigator.credentials.get(req);
+    if (!cred) {
+      if (!conditional) showPasskeyError('Passkey sign-in was cancelled.');
+      return;
+    }
+    const fin = await fetch('/t/{{ tenant_slug }}/auth/webauthn/authenticate/verify', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ ceremony_id, response: cred })
+      body: JSON.stringify({ challenge_id, response: serializeAssertion(cred) })
     });
     if (fin.ok) { window.location.href = '{{ return_to | default("/t/" ~ tenant_slug ~ "/account/security") }}'; }
-    else { showPasskeyError('Passkey verification failed. Please try again.'); }
+    else if (!conditional) { showPasskeyError('Passkey verification failed. Please try again or use your password.'); }
   } catch (err) {
-    showPasskeyError('Passkey sign-in was cancelled or failed.');
+    if (conditional || (err && err.name === 'AbortError')) return;
+    if (err && err.name === 'NotAllowedError') showPasskeyError('Passkey sign-in was cancelled or timed out.');
+    else showPasskeyError('Passkey sign-in failed. Please try another method.');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = origLabel; }
+    if (!conditional && btn) { btn.disabled = false; btn.textContent = origLabel; }
   }
 }
+// Feature-detect conditional mediation (passkey autofill).
+if (window.PublicKeyCredential && PublicKeyCredential.isConditionalMediationAvailable) {
+  PublicKeyCredential.isConditionalMediationAvailable().then(ok => {
+    if (ok) signInWithPasskey(true);
+  }).catch(() => {});
+}
+// Helper for WebAuthn Signal API (drops revoked passkeys in supporting password managers).
+window.rciamSignalUnknownCredential = async function(rpId, credentialId) {
+  if (window.PublicKeyCredential && PublicKeyCredential.signalUnknownCredential) {
+    try { await PublicKeyCredential.signalUnknownCredential({ rpId, credentialId }); } catch (_) {}
+  }
+};
 </script>
 {% endblock %}
 "#;
@@ -878,11 +936,11 @@ const MFA_HTML: &str = r#"{% extends "base.html" %}
   <label for="method">Verification Method</label>
   {% set active_method = method | default('totp') %}
   <select id="method" name="method">
-    <option value="{{ active_method }}" selected>{% if active_method == 'totp' %}Authenticator App (TOTP){% elif active_method == 'email_otp' %}Email Verification Code{% else %}{{ active_method }}{% endif %}</option>
+    <option value="{{ active_method }}" selected>{% if active_method == 'totp' %}Authenticator App (TOTP){% elif active_method == 'email_otp' %}Email Verification Code (lower assurance, not phishing-resistant){% else %}{{ active_method }}{% endif %}</option>
     <option value="recovery_code">Recovery Code</option>
   </select>
   <label for="code">Verification or Recovery Code</label>
-  <input id="code" name="code" type="text" autocomplete="one-time-code" required autofocus placeholder="000000 or XXXX-XXXX" />
+  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus placeholder="00000000 or XXXX-XXXX" />
   <button type="submit">Verify</button>
 </form>
 {% endblock %}
@@ -1127,6 +1185,132 @@ const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
 <p class="rciam-text-center">
   <a href="/t/{{ tenant_slug }}/account/password" class="rciam-link">Change Password</a>
 </p>
+<section aria-labelledby="devices-heading" style="margin-top:1.25rem;">
+  <h2 id="devices-heading" style="font-size:1rem;margin:0 0 0.5rem;">Your Security Devices</h2>
+  <div id="passkey-nudge" class="info" role="status" style="display:none;margin-bottom:0.75rem;">
+    <span>Add a passkey for faster, phishing-resistant sign-in.</span>
+  </div>
+  <div id="device-status" role="status" aria-live="polite" style="font-size:0.85rem;margin-bottom:0.5rem;"></div>
+  <ul id="device-list" style="list-style:none;padding:0;margin:0 0 0.75rem;display:flex;flex-direction:column;gap:0.5rem;"></ul>
+  <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+    <button type="button" class="secondary" onclick="rciamEnrollWebAuthn(false)">Add Passkey</button>
+    <button type="button" class="secondary" onclick="rciamEnrollWebAuthn(true)">Add Security Key</button>
+  </div>
+</section>
+<script>
+(function() {
+  const base = '/t/{{ tenant_slug }}/account/authenticators';
+  const statusEl = document.getElementById('device-status');
+  const listEl = document.getElementById('device-list');
+  const nudgeEl = document.getElementById('passkey-nudge');
+  function setMsg(msg) { if (statusEl) statusEl.textContent = msg || ''; }
+  function b64uToBuf(s) {
+    const pad = '='.repeat((4 - (s.length % 4)) % 4);
+    const bin = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+  function bufToB64u(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  async function loadDevices() {
+    if (!listEl) return;
+    try {
+      const res = await fetch(base);
+      if (!res.ok) return;
+      const items = await res.json();
+      const hasPasskey = items.some(i => i.status === 'active' && (i.kind === 'passkey' || i.kind === 'security_key'));
+      if (nudgeEl && !hasPasskey && window.PublicKeyCredential) nudgeEl.style.display = 'flex';
+      listEl.innerHTML = '';
+      for (const item of items) {
+        const li = document.createElement('li');
+        li.className = 'rciam-panel';
+        li.style.cssText = 'display:flex;flex-direction:column;gap:0.35rem;';
+        const syncTag = item.synced === true ? 'Synced' : (item.device_bound === true ? 'Device-bound' : '');
+        const meta = [item.kind, item.status, syncTag].filter(Boolean).join(' · ');
+        const title = document.createElement('div');
+        title.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;';
+        const strong = document.createElement('strong');
+        strong.textContent = item.name;
+        const badge = document.createElement('span');
+        badge.style.cssText = 'font-size:0.75rem;color:var(--rciam-muted);';
+        badge.textContent = meta;
+        title.append(strong, badge);
+        li.appendChild(title);
+        if (item.status !== 'revoked') {
+          const actions = document.createElement('div');
+          actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:0.4rem;';
+          const renameBtn = document.createElement('button');
+          renameBtn.type = 'button'; renameBtn.className = 'secondary btn-inline'; renameBtn.textContent = 'Rename';
+          renameBtn.onclick = async () => {
+            const name = prompt('New name for authenticator:', item.name);
+            if (!name) return;
+            const r = await fetch(base + '/' + item.id, { method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name }) });
+            setMsg(r.ok ? 'Authenticator renamed.' : 'Could not rename authenticator.');
+            if (r.ok) loadDevices();
+          };
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button'; removeBtn.className = 'secondary btn-inline'; removeBtn.textContent = 'Remove';
+          removeBtn.onclick = async () => {
+            if (!confirm('Remove "' + item.name + '"?')) return;
+            const r = await fetch(base + '/' + item.id, { method: 'DELETE' });
+            if (r.ok) {
+              const out = await r.json();
+              if (out.credential_id_b64u && out.rp_id && window.PublicKeyCredential && PublicKeyCredential.signalUnknownCredential) {
+                try { await PublicKeyCredential.signalUnknownCredential({ rpId: out.rp_id, credentialId: out.credential_id_b64u }); } catch (_) {}
+              }
+              setMsg('Authenticator removed.'); loadDevices();
+            } else { setMsg('Cannot remove authenticator (step-up or last-factor rule).'); }
+          };
+          const lostBtn = document.createElement('button');
+          lostBtn.type = 'button'; lostBtn.className = 'secondary btn-inline'; lostBtn.textContent = 'Lost Device';
+          lostBtn.onclick = async () => {
+            if (!confirm('Revoke "' + item.name + '" and sign out all sessions?')) return;
+            const r = await fetch(base + '/' + item.id + '?revoke_sessions=true&reason=lost_device', { method: 'DELETE' });
+            setMsg(r.ok ? 'Device revoked and all sessions signed out.' : 'Action blocked by policy.');
+            if (r.ok) loadDevices();
+          };
+          actions.append(renameBtn, removeBtn, lostBtn);
+          li.appendChild(actions);
+        }
+        listEl.appendChild(li);
+      }
+    } catch (_) {}
+  }
+  window.rciamEnrollWebAuthn = async function(securityKey) {
+    if (!window.PublicKeyCredential) { setMsg('Passkeys are not supported in this browser.'); return; }
+    try {
+      const start = await fetch(base + '/webauthn/options', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ security_key: securityKey })
+      });
+      if (!start.ok) { setMsg('Enrollment unavailable or recent sign-in required.'); return; }
+      const { challenge_id, options } = await start.json();
+      const pk = options.publicKey ? { ...options.publicKey } : { ...options };
+      if (typeof pk.challenge === 'string') pk.challenge = b64uToBuf(pk.challenge);
+      if (pk.user && typeof pk.user.id === 'string') pk.user = { ...pk.user, id: b64uToBuf(pk.user.id) };
+      if (Array.isArray(pk.excludeCredentials)) pk.excludeCredentials = pk.excludeCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
+      const cred = await navigator.credentials.create({ publicKey: pk });
+      const payload = {
+        id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type,
+        response: { attestationObject: bufToB64u(cred.response.attestationObject), clientDataJSON: bufToB64u(cred.response.clientDataJSON) },
+        extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
+      };
+      const fin = await fetch(base + '/webauthn/verify', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ challenge_id, security_key: securityKey, name: securityKey ? 'Security Key' : 'Passkey', response: payload })
+      });
+      setMsg(fin.ok ? 'Device added.' : 'Enrollment failed.');
+      if (fin.ok) loadDevices();
+    } catch (e) { setMsg('Enrollment cancelled or failed.'); }
+  };
+  loadDevices();
+})();
+</script>
 {% endblock %}
 "#;
 

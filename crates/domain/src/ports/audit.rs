@@ -5,7 +5,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::error::DomainError;
-use crate::models::audit::{AuditEvent, AuditEventDraft};
+use crate::models::audit::{
+    AuditChainVerification, AuditEvent, AuditEventDraft, AuditQueryFilter, StoredAuditEvent,
+};
+use crate::values::ids::TenantId;
 
 /// Boxed future that resolves when a consumer should begin graceful shutdown.
 pub type ShutdownSignal = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -52,4 +55,24 @@ pub trait AuditTransportConsumer: Send + Sync {
 pub trait PiiHasher: Send + Sync {
     /// Produces a deterministic, non-reversible token for `value`.
     fn hash_principal(&self, value: &str) -> String;
+}
+
+/// Persistent, append-only, per-tenant hash-chained audit event store.
+#[async_trait]
+pub trait AuditEventRepository: Send + Sync {
+    /// Appends an `AuditEvent` to the tenant's hash chain atomically and returns the stored row.
+    async fn append_chained(&self, event: &AuditEvent) -> Result<StoredAuditEvent, DomainError>;
+
+    /// Queries persisted audit events scoped strictly to `tenant_id`.
+    async fn query(
+        &self,
+        tenant_id: TenantId,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<StoredAuditEvent>, DomainError>;
+
+    /// Recomputes and verifies the SHA-256 hash chain for `tenant_id`.
+    async fn verify_chain(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<AuditChainVerification, DomainError>;
 }

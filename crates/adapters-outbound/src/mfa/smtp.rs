@@ -7,7 +7,137 @@ use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executo
 use secrecy::{ExposeSecret, SecretString};
 
 use rciam_domain::error::DomainError;
-use rciam_domain::ports::mfa::EmailSender;
+use rciam_domain::models::mfa::EmailOtpPurpose;
+use rciam_domain::ports::mfa::{EmailOtpTemplateContext, EmailSender};
+
+/// Renders a tenant-branded, localized plain-text Email OTP message.
+/// Never includes a login link; always states purpose, expiry, and unrequested guidance.
+#[must_use]
+pub fn render_email_otp_message(ctx: &EmailOtpTemplateContext) -> (String, String) {
+    let locale = ctx
+        .locale
+        .as_deref()
+        .unwrap_or("en")
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let tenant = &ctx.tenant_name;
+    let code = &ctx.code;
+    let mins = ctx.expires_in_minutes;
+
+    match (locale.as_str(), ctx.purpose) {
+        ("es", EmailOtpPurpose::EmailVerification) => (
+            format!("{tenant}: Verifica tu correo electrónico"),
+            format!(
+                "Tu código de verificación de correo para {tenant} es: {code}\n\n\
+                 Este código caduca en {mins} minutos.\n\
+                 Si no solicitaste este código, puedes ignorar este mensaje con seguridad.\n"
+            ),
+        ),
+        ("es", EmailOtpPurpose::EmailChange) => (
+            format!("{tenant}: Confirma tu nuevo correo electrónico"),
+            format!(
+                "Tu código para confirmar el cambio de correo en {tenant} es: {code}\n\n\
+                 Este código caduca en {mins} minutos.\n\
+                 Si no solicitaste este cambio, protege tu cuenta inmediatamente.\n"
+            ),
+        ),
+        ("es", EmailOtpPurpose::Recovery) => (
+            format!("{tenant}: Código de recuperación de cuenta"),
+            format!(
+                "Tu código de recuperación de cuenta para {tenant} es: {code}\n\n\
+                 Este código caduca en {mins} minutos.\n\
+                 Si no solicitaste la recuperación de tu cuenta, ignora este mensaje y revisa la seguridad de tu cuenta.\n"
+            ),
+        ),
+        ("es", _) => (
+            format!("{tenant}: Tu código de acceso de un solo uso"),
+            format!(
+                "Tu código de un solo uso para {tenant} es: {code}\n\n\
+                 Nota de seguridad: el código por correo electrónico es de menor garantía y no es resistente al phishing.\n\
+                 Este código caduca en {mins} minutos.\n\
+                 Si no solicitaste este código, ignora este mensaje.\n"
+            ),
+        ),
+        ("fr", EmailOtpPurpose::EmailVerification) => (
+            format!("{tenant} : Vérifiez votre adresse e-mail"),
+            format!(
+                "Votre code de vérification d'adresse e-mail pour {tenant} est : {code}\n\n\
+                 Ce code expire dans {mins} minutes.\n\
+                 Si vous n'êtes pas à l'origine de cette demande, vous pouvez ignorer cet e-mail.\n"
+            ),
+        ),
+        ("fr", EmailOtpPurpose::EmailChange) => (
+            format!("{tenant} : Confirmez votre nouvelle adresse e-mail"),
+            format!(
+                "Votre code pour confirmer le changement d'e-mail sur {tenant} est : {code}\n\n\
+                 Ce code expire dans {mins} minutes.\n\
+                 Si vous n'avez pas demandé ce changement, sécurisez votre compte immédiatement.\n"
+            ),
+        ),
+        ("fr", EmailOtpPurpose::Recovery) => (
+            format!("{tenant} : Code de récupération de compte"),
+            format!(
+                "Votre code de récupération de compte pour {tenant} est : {code}\n\n\
+                 Ce code expire dans {mins} minutes.\n\
+                 Si vous n'avez pas demandé la récupération de votre compte, ignorez cet e-mail et vérifiez la sécurité de votre compte.\n"
+            ),
+        ),
+        ("fr", _) => (
+            format!("{tenant} : Votre code à usage unique"),
+            format!(
+                "Votre code à usage unique pour {tenant} est : {code}\n\n\
+                 Note de sécurité : le code par e-mail offre un niveau d'assurance inférieur et ne résiste pas au phishing.\n\
+                 Ce code expire dans {mins} minutes.\n\
+                 Si vous n'avez pas demandé ce code, ignorez cet e-mail.\n"
+            ),
+        ),
+        (_, EmailOtpPurpose::EmailVerification) => (
+            format!("{tenant}: Verify your email address"),
+            format!(
+                "Your email verification code for {tenant} is: {code}\n\n\
+                 This code expires in {mins} minutes.\n\
+                 If you did not request this verification, you can safely ignore this email.\n"
+            ),
+        ),
+        (_, EmailOtpPurpose::EmailChange) => (
+            format!("{tenant}: Confirm your new email address"),
+            format!(
+                "Your code to confirm your new email address for {tenant} is: {code}\n\n\
+                 This code expires in {mins} minutes.\n\
+                 If you did not request this change, please secure your account and notify support immediately.\n"
+            ),
+        ),
+        (_, EmailOtpPurpose::Recovery) => (
+            format!("{tenant}: Account recovery code"),
+            format!(
+                "Your account recovery code for {tenant} is: {code}\n\n\
+                 This code expires in {mins} minutes.\n\
+                 If you did not request account recovery, ignore this email and review your account security.\n"
+            ),
+        ),
+        (_, EmailOtpPurpose::LoginOtp) => (
+            format!("{tenant}: Your one-time sign-in code"),
+            format!(
+                "Your one-time sign-in code for {tenant} is: {code}\n\n\
+                 Security notice: Email OTP provides lower assurance and is not phishing-resistant.\n\
+                 This code expires in {mins} minutes.\n\
+                 If you did not request this code, you can safely ignore this email.\n"
+            ),
+        ),
+    }
+}
+fn mask_email_for_log(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) => {
+            let prefix: String = local.chars().take(1).collect();
+            format!("{prefix}***@{domain}")
+        }
+        None => "***".to_owned(),
+    }
+}
+
 use rciam_domain::values::web::EmailAddress;
 
 /// TLS mode for outbound SMTP connections.
@@ -119,16 +249,45 @@ impl EmailSender for SmtpEmailSender {
         tenant_name: &str,
         code: &str,
     ) -> Result<(), DomainError> {
-        let subject = format!("{tenant_name}: Your verification code");
-        let body = format!(
-            "Your {tenant_name} verification code is: {code}\n\n\
-             This code expires in 10 minutes. If you did not request this code, you can safely ignore this email.\n"
-        );
+        let ctx = EmailOtpTemplateContext {
+            tenant_name: tenant_name.to_owned(),
+            purpose: EmailOtpPurpose::LoginOtp,
+            code: code.to_owned(),
+            expires_in_minutes: 5,
+            locale: None,
+        };
+        self.send_email_otp_templated(to, &ctx).await
+    }
+
+    async fn send_email_otp_templated(
+        &self,
+        to: &EmailAddress,
+        ctx: &EmailOtpTemplateContext,
+    ) -> Result<(), DomainError> {
+        let (subject, body) = render_email_otp_message(ctx);
         self.send_plain_text(to, subject, body).await?;
         tracing::info!(
-            recipient = %to,
-            tenant = tenant_name,
+            recipient_redacted = %mask_email_for_log(to.as_str()),
+            tenant = %ctx.tenant_name,
+            purpose = ctx.purpose.as_str(),
             "dispatched Email OTP via SMTP"
+        );
+        Ok(())
+    }
+
+    async fn send_security_notice(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), DomainError> {
+        self.send_plain_text(to, subject.to_owned(), body.to_owned())
+            .await?;
+        tracing::info!(
+            recipient_redacted = %mask_email_for_log(to.as_str()),
+            tenant = tenant_name,
+            "dispatched security notification email via SMTP"
         );
         Ok(())
     }

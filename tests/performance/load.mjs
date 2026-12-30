@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 const scenarios = new Set([
   "discovery", "jwks", "introspection", "introspection-hint", "device", "federation",
+  "email-otp-send", "email-otp-verify",
 ]);
 
 function positiveInteger(value, name, fallback, maximum) {
@@ -98,7 +99,25 @@ export async function configuration(env) {
     const unique = new Set(fixtures.map((fixture) => JSON.stringify([fixture.method, fixture.path, fixture.body])));
     if (unique.size !== fixtures.length) throw new Error("federation callback fixtures must be unique");
   }
-  return { scenario, origins, count, concurrency, timeoutMs, tenant, clientId, authorization, token, deviceCodes, fixtures };
+  let otpFixtures = null;
+  if (scenario === "email-otp-send" || scenario === "email-otp-verify") {
+    otpFixtures = await readJsonFixture(env.RCIAM_LOAD_OTP_FIXTURES, "RCIAM_LOAD_OTP_FIXTURES");
+    if (!Array.isArray(otpFixtures) || otpFixtures.length === 0) {
+      throw new Error("RCIAM_LOAD_OTP_FIXTURES must be a non-empty JSON array");
+    }
+    for (const entry of otpFixtures) {
+      if (!entry || typeof entry.email !== "string" || !entry.email) {
+        throw new Error("each OTP fixture must include a non-empty email");
+      }
+      if (scenario === "email-otp-verify" && (typeof entry.code !== "string" || !entry.code)) {
+        throw new Error("each email-otp-verify fixture must include a non-empty code");
+      }
+    }
+    if (scenario === "email-otp-verify" && otpFixtures.length < count) {
+      throw new Error("email-otp-verify requires at least one single-use OTP fixture per request");
+    }
+  }
+  return { scenario, origins, count, concurrency, timeoutMs, tenant, clientId, authorization, token, deviceCodes, fixtures, otpFixtures };
 }
 
 function request(config, index) {
@@ -120,6 +139,23 @@ function request(config, index) {
   if (config.scenario === "discovery" || config.scenario === "jwks") {
     const path = config.scenario === "discovery" ? "openid-configuration" : "jwks.json";
     return { url: new URL(`${base}/.well-known/${path}`, origin), options: {}, expectedStatus: 200 };
+  }
+  if (config.scenario === "email-otp-send" || config.scenario === "email-otp-verify") {
+    const entry = config.otpFixtures[index % config.otpFixtures.length];
+    const isSend = config.scenario === "email-otp-send";
+    const payload = isSend
+      ? { email: entry.email, purpose: entry.purpose ?? "login_otp" }
+      : { email: entry.email, code: entry.code, purpose: entry.purpose ?? "login_otp" };
+    return {
+      url: new URL(`${base}/auth/otp/email/${isSend ? "send" : "verify"}`, origin),
+      options: {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      expectedStatus: 200,
+      acceptedStatuses: isSend ? new Set([200, 202]) : null,
+    };
   }
   const body = new URLSearchParams();
   let path;
@@ -171,7 +207,9 @@ export async function run(config) {
         });
         const body = await response.text();
         statuses[response.status] = (statuses[response.status] ?? 0) + 1;
-        let valid = response.status === item.expectedStatus;
+        let valid = item.acceptedStatuses
+          ? item.acceptedStatuses.has(response.status)
+          : response.status === item.expectedStatus;
         if (valid && item.expectedLocationPrefix) {
           valid = (response.headers.get("location") ?? "").startsWith(item.expectedLocationPrefix);
         }

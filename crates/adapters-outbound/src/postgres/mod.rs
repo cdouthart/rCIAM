@@ -1,4 +1,6 @@
+pub mod audit_repo;
 pub mod auth_flow_repo;
+pub mod authenticator_repo;
 pub mod client_repo;
 pub mod clustering;
 pub mod consent_repo;

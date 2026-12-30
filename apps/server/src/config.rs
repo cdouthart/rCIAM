@@ -295,6 +295,10 @@ pub struct SecurityConfig {
     /// Env override: `RCIAM_SECURITY__REGISTRATION_HMAC_SECRET`.
     #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
     pub registration_hmac_secret: Option<String>,
+    /// Optional secret used to key HMAC-SHA256 digests for Email OTP challenges and enrollment tokens.
+    /// Env override: `RCIAM_SECURITY__EMAIL_OTP_HMAC_SECRET`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub email_otp_hmac_secret: Option<String>,
     /// Opt-in flag allowing loopback outbound HTTP (`localhost`, `127.0.0.1`, `::1`) for local
     /// development and functional test harnesses while still blocking RFC1918/metadata IPs.
     /// Env override: `RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP`.
@@ -314,6 +318,7 @@ impl Default for SecurityConfig {
             master_key_id: default_master_key_id(),
             retired_master_keys: std::collections::BTreeMap::new(),
             registration_hmac_secret: None,
+            email_otp_hmac_secret: None,
             allow_localhost_outbound_http: false,
         }
     }
@@ -339,6 +344,10 @@ impl std::fmt::Debug for SecurityConfig {
             .field(
                 "dpop_nonce_secret",
                 &self.dpop_nonce_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "email_otp_hmac_secret",
+                &self.email_otp_hmac_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "master_key",
@@ -901,6 +910,7 @@ max_connections = 10
             },
             security: SecurityConfig {
                 dpop_nonce_secret: Some("supersecret_dpop".into()),
+                email_otp_hmac_secret: None,
                 master_key: Some("supersecret_master_key".into()),
                 master_key_id: "k1".into(),
                 retired_master_keys: std::collections::BTreeMap::new(),

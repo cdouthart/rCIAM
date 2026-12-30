@@ -13,8 +13,9 @@ use tracing_subscriber::EnvFilter;
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
-    InMemoryAuditTransport, LoggingEmailSender, SecretCipher, SmtpEmailConfig, SmtpEmailSender,
-    SmtpTlsMode, ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
+    InMemoryAuditTransport, LoggingEmailSender, PgChainedAuditTee, PostgresAuditEventRepository,
+    SecretCipher, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, ValkeyFederationStateRepository,
+    ValkeyStreamsConfig, ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
@@ -105,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let shutdown = CancellationToken::new();
-    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg).await?;
+    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg, &pool).await?;
 
     let email_sender = build_email_sender(&cfg)?;
     let write_valkey_state = cfg.federation_state.backend == FederationStateBackend::Valkey;
@@ -168,18 +169,30 @@ async fn main() -> anyhow::Result<()> {
         trusted_proxies: cfg.server.trusted_proxies.clone(),
         ..RouterOptions::default()
     };
+    let otp_rate_limit_store: Option<
+        Arc<dyn rciam_domain::ports::repositories::OtpRateLimitStore>,
+    > = match &cfg.federation_state.valkey_url {
+        Some(url) if !cfg.federation_state.valkey_cluster => Some(Arc::new(
+            rciam_adapters_outbound::ValkeyOtpRateLimitStore::connect(url)
+                .await
+                .context("failed to initialize Valkey OTP rate limit store")?,
+        )),
+        _ => None,
+    };
     let state = AppState::new_with_security_options(
         pool.clone(),
         audit_publisher,
         pii_hasher,
-        email_sender,
+        email_sender.clone(),
         federation_state.map(|store| (store, write_valkey_state)),
         config_base_url,
         global_admin_tenant,
         cfg.security.dpop_nonce_secret.as_deref(),
         cfg.security.registration_hmac_secret.as_deref(),
+        cfg.security.email_otp_hmac_secret.as_deref(),
         registration_challenge_store,
-        secret_cipher,
+        otp_rate_limit_store,
+        secret_cipher.clone(),
         cfg.security.allow_localhost_outbound_http,
     );
     state
@@ -203,6 +216,12 @@ async fn main() -> anyhow::Result<()> {
         Some(state.secret_rotation_service.clone()),
         shutdown.clone(),
     );
+    worker_handles.push(workers::spawn_email_job_worker(
+        pool.clone(),
+        email_sender,
+        secret_cipher,
+        shutdown.clone(),
+    ));
     worker_handles.push(state.spawn_cache_invalidation_listener(pool, shutdown.clone()));
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
@@ -266,6 +285,7 @@ fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
 
 async fn build_audit_pipeline(
     cfg: &AppConfig,
+    pool: &sqlx::PgPool,
 ) -> anyhow::Result<(
     Arc<dyn AuditPublisher>,
     Arc<dyn PiiHasher>,
@@ -327,6 +347,11 @@ async fn build_audit_pipeline(
         built_in_consumer_enabled = cfg.audit.built_in_consumer_enabled,
         "audit event pipeline configured"
     );
+
+    let transport_pub: Arc<dyn AuditTransportPublisher> = Arc::new(PgChainedAuditTee::new(
+        transport_pub,
+        Arc::new(PostgresAuditEventRepository::new(pool.clone())),
+    ));
 
     let dispatcher = AuditDispatcher::new(receiver, transport_pub);
     let audit_workers = AuditWorkerConfig {

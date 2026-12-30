@@ -297,6 +297,8 @@ pub enum UserCommand {
     },
     /// Get a single user by UUID
     Get { user_id: String },
+    /// List metadata-only authenticators enrolled by a user
+    Authenticators { user_id: String },
 }
 
 #[derive(Debug, Subcommand)]

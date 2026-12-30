@@ -99,3 +99,20 @@ Hosted authentication pages provide enumeration-safe self-service recovery and b
 - **Forgot Password** (`/t/{tenant_slug}/auth/password-reset`): Sends a single-use, 30-minute SHA-256-hashed reset link for local and writable external stores, or a configured self-service redirect URL. Completing a reset validates the token before updating the external store (so transient failures do not burn the token), atomically consumes the token after success, and revokes all active sessions and refresh token families for the user.
 - **Forgot Username** (`/t/{tenant_slug}/auth/forgot-username`): Sends a reminder email containing the user's login username without disclosing whether the address exists.
 - **MFA Recovery Codes** (`/t/{tenant_slug}/auth/account/recovery-codes/regenerate`): Signed-in users can regenerate 10 single-use recovery codes (shown once, hashed at rest with SHA-256) protected by same-origin CSRF checks, and submit a recovery code by selecting **Recovery Code** on the MFA verification prompt.
+
+## Tenant Admin Authenticator Management
+
+From a user's detail view in the Admin Console (metadata-only view), or via the Admin REST API (`/t/{tenant_slug}/admin/users/{user_id}/authenticators*` / `rciam api`) for mutations, tenant administrators can inspect and manage all enrolled authenticators (TOTP devices, synced/device-bound passkeys, roaming security keys, and Email OTP).
+
+- **Metadata-only inspection:** Lists friendly name, type, status (`pending`, `active`, `suspended`, `revoked`), synced/device-bound flags, created timestamp, and last-used timestamp. TOTP seeds, OTP codes, and private key material are never exposed.
+- **Actions & Guardrails:**
+  - **Rename** — Audited update of the friendly label.
+  - **Suspend / Reactivate** — Reason required; revoked authenticators cannot be reactivated.
+  - **Revoke / Revoke All** — Reason and confirmation required, with an option to revoke all active sessions and refresh tokens. Revoking a user's last active authenticator moves the account into a **recovery state** rather than downgrading to password-only or email-only access.
+  - **Require Re-enrollment** — Requires the user to enroll a new authenticator before their next full session.
+  - **Change Email OTP Address** — Requires verifying the new address; notifies the old address; no silent changes.
+  - **Issue Enrollment Invitation** — Single-use, short-lived (15 min) invitation sent to a verified channel; never bypasses tenant MFA policy on its own.
+  - **Bulk Actions** — Preview (`bulk/preview`) and execute (`bulk/execute`) capped at 100 users with per-user audit records and mandatory user notifications.
+- **Security Enforcement:** All mutations are strictly scoped to the admin's tenant (cross-tenant IDs return `404`), require granular permissions and recent **phishing-resistant** step-up authentication (`amr` containing `fido`/`hwk`), block self-weakening, and prevent managing equal- or higher-privilege accounts without `authenticators:manage_privileged`. User security notifications cannot be suppressed.
+
+For incident response, metrics, and staged rollout guidance, see [Authenticator Operations Runbook](../authenticator-runbook.md).

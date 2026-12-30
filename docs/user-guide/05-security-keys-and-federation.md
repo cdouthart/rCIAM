@@ -65,3 +65,17 @@ Before (or after) enabling an external Identity Provider for end users, you can 
    - **OIDC / OAuth 2.0 Payloads**: Shows authorization callback parameters, token endpoint HTTP status and OAuth metadata (`token_type`, `expires_in`, `scope`, token presence flags), granular `id_token` verification badges (`Signature`, `Issuer`, `Audience`, `Nonce`, `Not Expired`), decoded `id_token` JWT header & payload JSON (even when signature, `iss`, or `aud` verification fails), and decoded JWT `access_token` header & payload (or an opaque token indicator). Raw secret tokens are never persisted or rendered.
    - **SAML 2.0 Assertions & XML**: Shows `<samlp:Status>` (`StatusCode` and `StatusMessage`), `<saml:Assertion>` metadata (`Issuer`, `NameID` & format, `SessionIndex`, `AuthnInstant`, `NotBefore`/`NotOnOrAfter` conditions, `<saml:Audience>` restrictions), full **XML-DSig cryptographic signature verification** and X.509 certificate match status against the configured IdP signing PEM, extracted `<saml:AttributeStatement>` attributes, and the decoded `<samlp:Response>` XML.
    - **Claim Mapping Evaluation & Actionable Advice**: Evaluates every configured `source_claim → target_attribute` rule alongside core identity and logout claims (`sub`/`NameID`, `email`, `display_name`, `sid`/`SessionIndex`). When a mapped claim is missing, rCIAM highlights candidate claim names actually present in the upstream response (such as case-insensitive or URI-prefixed matches), flags missing OIDC scopes (e.g. `email` or `profile`), and lets you click **Edit IDP & Mappings** to adjust mappings and **Save & Dry Run** again immediately.
+
+## End-User Passkeys, TOTP, Email OTP & Self-Service Security
+
+When enabled by tenant policy (all new methods are **off by default** except TOTP), users interact with the unified authenticator model through:
+
+- **Self-Registration (`/t/{tenant_slug}/auth/register/{start,verify}`):** Email-first registration creates a temporary `registration_intent` (preventing pre-registration takeover) and sends a verification code. After email verification, the account is activated and the user **must** enroll an MFA device (**Passkey** first, then **TOTP**). Email OTP alone never satisfies required MFA enrollment.
+- **Security Page (`/t/{tenant_slug}/account/security`):**
+  - Lists passkeys, security keys, TOTP devices, and email with status, synced vs. device-bound indicator, created, and last-used timestamps.
+  - Supports adding multiple passkeys/security keys and TOTP devices (subject to tenant cap), renaming, removing, and a **Lost device** flow that revokes the authenticator and optionally terminates all active sessions.
+  - Requires recent step-up authentication (default 5 minutes) at the same or higher assurance level and blocks removing the last factor that satisfies tenant policy.
+  - Supports verified email address changes (new address verified via OTP; old address notified) and single-use recovery codes (shown once, stored hashed).
+- **Email OTP Assurance Notice:** Per NIST SP 800-63B-4, Email OTP sign-in is **not phishing-resistant** and is strictly capped at **AAL1**. It is disabled by default and never satisfies AAL2, admin sign-in, or step-up for sensitive actions.
+
+For operational runbooks, alert thresholds, and the cross-platform WebAuthn test matrix, see [Authenticator Operations Runbook](../authenticator-runbook.md).

@@ -997,6 +997,9 @@ pub struct UpdateTenantSettingsPayload {
     pub default_auth_flow_slug: Option<String>,
     #[serde(default)]
     pub attributes: Option<BTreeMap<String, Value>>,
+    /// Unified authenticators, WebAuthn/passkey, Email OTP, and recovery policy.
+    #[serde(default)]
+    pub authenticators: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

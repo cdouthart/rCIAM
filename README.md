@@ -254,6 +254,8 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Audit event design](docs/audit-events.md)
 - [MCP server guide](docs/mcp.md)
 - [CLI user guide](docs/cli.md)
+- [Competitive analysis and feature gap assessment](docs/competitive-analysis.md)
+- [Technical roadmap](docs/roadmap.md)
 - [GitHub Discussions](https://github.com/cdouthart/rCIAM/discussions)
 - [GitHub Issues](https://github.com/cdouthart/rCIAM/issues)
 

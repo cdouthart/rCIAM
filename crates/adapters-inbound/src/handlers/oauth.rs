@@ -1648,6 +1648,16 @@ pub struct DynamicClientRegistrationRequest {
     pub client_name: Option<String>,
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub backchannel_logout_session_required: Option<bool>,
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_session_required: Option<bool>,
     pub token_endpoint_auth_method: Option<String>,
     #[serde(default)]
     pub grant_types: Vec<String>,
@@ -1698,6 +1708,14 @@ pub struct DynamicClientRegistrationResponse {
     pub client_secret_expires_at: Option<i64>,
     pub client_name: String,
     pub redirect_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_logout_redirect_uris: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_uri: Option<String>,
+    pub backchannel_logout_session_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontchannel_logout_uri: Option<String>,
+    pub frontchannel_logout_session_required: bool,
     pub token_endpoint_auth_method: String,
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
@@ -1745,6 +1763,11 @@ impl From<DcrResult> for DynamicClientRegistrationResponse {
             client_secret_expires_at: res.client_secret_expires_at,
             client_name: res.client_name,
             redirect_uris: res.redirect_uris,
+            post_logout_redirect_uris: res.post_logout_redirect_uris,
+            backchannel_logout_uri: res.backchannel_logout_uri,
+            backchannel_logout_session_required: res.backchannel_logout_session_required,
+            frontchannel_logout_uri: res.frontchannel_logout_uri,
+            frontchannel_logout_session_required: res.frontchannel_logout_session_required,
             token_endpoint_auth_method: res.token_endpoint_auth_method,
             grant_types: res.grant_types,
             response_types: res.response_types,
@@ -1809,6 +1832,11 @@ pub async fn register_client(
                 initial_access_token,
                 client_name: body.client_name,
                 redirect_uris: body.redirect_uris,
+                post_logout_redirect_uris: body.post_logout_redirect_uris,
+                backchannel_logout_uri: body.backchannel_logout_uri,
+                backchannel_logout_session_required: body.backchannel_logout_session_required,
+                frontchannel_logout_uri: body.frontchannel_logout_uri,
+                frontchannel_logout_session_required: body.frontchannel_logout_session_required,
                 token_endpoint_auth_method: body.token_endpoint_auth_method,
                 grant_types: body.grant_types,
                 response_types: body.response_types,
@@ -1831,6 +1859,130 @@ pub async fn register_client(
         StatusCode::CREATED,
         Json(DynamicClientRegistrationResponse::from(res)),
     ))
+}
+
+/// Parameters for OIDC RP-Initiated Logout 1.0 (`GET` / `POST /oauth/logout`).
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct LogoutParams {
+    pub id_token_hint: Option<String>,
+    pub client_id: Option<String>,
+    pub post_logout_redirect_uri: Option<String>,
+    pub state: Option<String>,
+    pub ui_locales: Option<String>,
+}
+
+/// OIDC RP-Initiated Logout 1.0 Endpoint (`GET /oauth/logout`).
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/oauth/logout",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("id_token_hint" = Option<String>, Query, description = "Previously issued ID token"),
+        ("client_id" = Option<String>, Query, description = "OAuth 2.0 client identifier"),
+        ("post_logout_redirect_uri" = Option<String>, Query, description = "Registered post-logout redirect URI"),
+        ("state" = Option<String>, Query, description = "Opaque value echoed to post_logout_redirect_uri"),
+        ("ui_locales" = Option<String>, Query, description = "Preferred UI locales")
+    ),
+    responses(
+        (status = 200, description = "Logged out confirmation or front-channel logout page"),
+        (status = 303, description = "Redirect to post_logout_redirect_uri or upstream IdP logout"),
+        (status = 400, description = "Invalid logout request", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn end_session_get(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    State(fed): State<rciam_application::FederationService>,
+    State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    Query(params): Query<LogoutParams>,
+) -> Result<(CookieJar, Response), AppError> {
+    end_session_inner(tenant, auth, fed, templates, jar, params).await
+}
+
+/// OIDC RP-Initiated Logout 1.0 Endpoint (`POST /oauth/logout`).
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/oauth/logout",
+    tag = "oauth",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug")
+    ),
+    request_body(content = LogoutParams, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Logged out confirmation or front-channel logout page"),
+        (status = 303, description = "Redirect to post_logout_redirect_uri or upstream IdP logout"),
+        (status = 400, description = "Invalid logout request", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn end_session_post(
+    TenantContext(tenant): TenantContext,
+    State(auth): State<AuthService>,
+    State(fed): State<rciam_application::FederationService>,
+    State(templates): State<TemplateEngine>,
+    jar: CookieJar,
+    Form(params): Form<LogoutParams>,
+) -> Result<(CookieJar, Response), AppError> {
+    end_session_inner(tenant, auth, fed, templates, jar, params).await
+}
+
+async fn end_session_inner(
+    tenant: rciam_domain::models::tenant::Tenant,
+    auth: AuthService,
+    fed: rciam_application::FederationService,
+    templates: TemplateEngine,
+    jar: CookieJar,
+    params: LogoutParams,
+) -> Result<(CookieJar, Response), AppError> {
+    let cookie_session_id = jar
+        .get(SESSION_COOKIE_NAME)
+        .and_then(|c| Uuid::parse_str(c.value()).ok())
+        .map(SessionId::from_uuid);
+
+    let upstream_logout_url = if let Some(sid) = cookie_session_id {
+        fed.build_rp_initiated_logout_url(&tenant, sid, params.post_logout_redirect_uri.as_deref())
+            .await?
+    } else {
+        None
+    };
+
+    let outcome = auth
+        .rp_initiated_logout(
+            &tenant,
+            rciam_application::RpInitiatedLogoutInput {
+                id_token_hint: params.id_token_hint,
+                client_id: params.client_id,
+                post_logout_redirect_uri: params.post_logout_redirect_uri,
+                state: params.state,
+                ui_locales: params.ui_locales,
+                cookie_session_id,
+            },
+        )
+        .await?;
+
+    let removal = crate::handlers::auth_ui::clear_session_cookie(
+        crate::handlers::auth_ui::is_https_issuer(&tenant),
+    );
+    let updated_jar = jar.remove(removal);
+
+    let redirect_target = outcome
+        .post_logout_redirect_uri
+        .as_deref()
+        .or(upstream_logout_url.as_deref());
+
+    if !outcome.frontchannel_logout_urls.is_empty() {
+        let html =
+            templates.render_logout(&tenant, &outcome.frontchannel_logout_urls, redirect_target)?;
+        return Ok((updated_jar, Html(html).into_response()));
+    }
+
+    if let Some(dest) = redirect_target {
+        return Ok((updated_jar, Redirect::to(dest).into_response()));
+    }
+
+    let html = templates.render_logout(&tenant, &[], None)?;
+    Ok((updated_jar, Html(html).into_response()))
 }
 
 #[cfg(test)]

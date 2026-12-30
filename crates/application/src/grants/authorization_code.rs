@@ -290,6 +290,23 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             None
         };
 
+        if let Some(sid) = auth_code.session_id
+            && let Some(sessions) = &self.sessions
+        {
+            sessions
+                .record_client_participation(
+                    &rciam_domain::models::session::SessionClientParticipant {
+                        tenant_id: ctx.tenant.id,
+                        session_id: sid,
+                        client_id: ctx.client.id.clone(),
+                        subject: user.id.as_uuid().to_string(),
+                        created_at: now,
+                        logged_out_at: None,
+                    },
+                )
+                .await?;
+        }
+
         let offline_scope = Scope::parse("offline_access")?;
         let refresh_token = if auth_code.scope.contains(&offline_scope) {
             let raw_rt = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());

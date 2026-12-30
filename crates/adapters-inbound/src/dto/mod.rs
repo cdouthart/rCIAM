@@ -92,6 +92,11 @@ pub struct DiscoveryResponse {
     pub revocation_endpoint: String,
     pub introspection_endpoint: String,
     pub device_authorization_endpoint: String,
+    pub end_session_endpoint: String,
+    pub backchannel_logout_supported: bool,
+    pub backchannel_logout_session_supported: bool,
+    pub frontchannel_logout_supported: bool,
+    pub frontchannel_logout_session_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,6 +131,11 @@ impl From<DiscoveryDocument> for DiscoveryResponse {
             revocation_endpoint: doc.revocation_endpoint,
             introspection_endpoint: doc.introspection_endpoint,
             device_authorization_endpoint: doc.device_authorization_endpoint,
+            end_session_endpoint: doc.end_session_endpoint,
+            backchannel_logout_supported: doc.backchannel_logout_supported,
+            backchannel_logout_session_supported: doc.backchannel_logout_session_supported,
+            frontchannel_logout_supported: doc.frontchannel_logout_supported,
+            frontchannel_logout_session_supported: doc.frontchannel_logout_session_supported,
             registration_endpoint: doc.registration_endpoint,
             pushed_authorization_request_endpoint: doc.pushed_authorization_request_endpoint,
             require_pushed_authorization_requests: doc.require_pushed_authorization_requests,

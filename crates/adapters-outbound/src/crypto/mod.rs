@@ -351,16 +351,60 @@ impl TokenSigner for CryptoProvider {
         key: &SigningKey,
         claims: &serde_json::Value,
     ) -> Result<String, DomainError> {
+        self.sign_jwt_with_typ(key, "JWT", claims).await
+    }
+
+    async fn sign_jwt_with_typ(
+        &self,
+        key: &SigningKey,
+        typ: &str,
+        claims: &serde_json::Value,
+    ) -> Result<String, DomainError> {
         let encoding_key = self.encoding_key_for(key)?;
         let header = JwtHeader {
             alg: key.algorithm.as_str().to_owned(),
-            typ: Some("JWT".to_owned()),
+            typ: Some(typ.to_owned()),
             kid: Some(key.id.as_str().to_owned()),
             cty: None,
             enc: None,
             jwk: None,
         };
         encode_jws(&header, claims, &encoding_key)
+    }
+
+    async fn verify_id_token_hint(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+    ) -> Result<serde_json::Value, DomainError> {
+        if token.split('.').count() == 5 {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "encrypted id_token_hint is not supported".into(),
+            });
+        }
+        let header = decode_header(token).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: format!("invalid id_token_hint header: {e}"),
+        })?;
+        let jwk =
+            find_jwk_in_list(jwks, header.kid.as_deref()).ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "id_token_hint signing key not found".into(),
+            })?;
+        let decoding_key = self
+            .decoding_key_for_jwk(jwk)
+            .map_err(|e| DomainError::Internal(format!("unsupported JWK: {e}")))?;
+        let mut validation = JwtValidation::new(header.alg);
+        validation.expected_issuers = vec![expected_issuer.to_owned()];
+        validation.validate_exp = false;
+        validation.validate_aud = false;
+        validation.required_spec_claims = vec!["iss".into(), "sub".into(), "aud".into()];
+        decode_jws(token, &decoding_key, &validation).map_err(|e| DomainError::OAuth {
+            code: OAuthErrorCode::InvalidRequest,
+            description: format!("invalid id_token_hint: {e}"),
+        })
     }
 
     async fn encrypt_jwe(
@@ -1476,6 +1520,82 @@ mod tests {
                     &client_id,
                     std::slice::from_ref(&aud)
                 )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_jwt_with_typ_and_verify_id_token_hint_accepts_expired_token() {
+        let crypto = CryptoProvider::new();
+        let key = crypto
+            .generate_signing_key(
+                TenantId::new(),
+                KeyId::parse("logout-key").unwrap(),
+                SigningAlgorithm::EdDSA,
+            )
+            .await
+            .unwrap();
+        let jwks = vec![key.public_jwk.clone()];
+        let issuer = "https://auth.example.com/t/acme".to_owned();
+        let now = Utc::now().timestamp();
+
+        let logout_jwt = crypto
+            .sign_jwt_with_typ(
+                &key,
+                "logout+jwt",
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "user-1",
+                    "aud": "spa-client",
+                    "iat": now,
+                    "exp": now + 120,
+                    "jti": "jti-1",
+                    "events": {
+                        "http://schemas.openid.net/event/backchannel-logout": {}
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let hdr = decode_header(&logout_jwt).unwrap();
+        assert_eq!(hdr.typ.as_deref(), Some("logout+jwt"));
+
+        // Expired ID token hint MUST still be accepted per OIDC RP-Initiated Logout 1.0 §2.
+        let expired_id_token = crypto
+            .sign_jwt(
+                &key,
+                &serde_json::json!({
+                    "iss": issuer,
+                    "sub": "user-1",
+                    "aud": "spa-client",
+                    "iat": now - 7200,
+                    "exp": now - 3600,
+                }),
+            )
+            .await
+            .unwrap();
+        let claims = crypto
+            .verify_id_token_hint(&jwks, &expired_id_token, &issuer)
+            .await
+            .unwrap();
+        assert_eq!(claims["sub"], "user-1");
+
+        // Wrong issuer is rejected.
+        assert!(
+            crypto
+                .verify_id_token_hint(&jwks, &expired_id_token, "https://evil.example.com")
+                .await
+                .is_err()
+        );
+
+        // Tampered signature is rejected.
+        let mut parts: Vec<&str> = expired_id_token.split('.').collect();
+        parts[2] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let tampered = parts.join(".");
+        assert!(
+            crypto
+                .verify_id_token_hint(&jwks, &tampered, &issuer)
                 .await
                 .is_err()
         );

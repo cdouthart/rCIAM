@@ -22,7 +22,7 @@ use crate::models::mfa::{
     WebAuthnChallenge, WebAuthnCredential,
 };
 use crate::models::resource::Resource;
-use crate::models::session::Session;
+use crate::models::session::{Session, SessionClientParticipant};
 use crate::models::tenant::{ScopeDefinition, SessionPolicy, Tenant};
 use crate::models::token::{
     AuthorizationCode, DeviceCodeRecord, PushedAuthorizationRequest, RefreshTokenRecord,
@@ -389,6 +389,33 @@ pub trait SessionRepository: Send + Sync {
         &self,
         _tenant_id: TenantId,
         _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Records that a client received tokens under `participant.session_id`.
+    async fn record_client_participation(
+        &self,
+        _participant: &SessionClientParticipant,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Lists all relying party clients that participated in `session_id`.
+    async fn list_client_participants(
+        &self,
+        _tenant_id: TenantId,
+        _session_id: SessionId,
+    ) -> Result<Vec<SessionClientParticipant>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Marks `client_id` as having been notified of logout for `session_id`.
+    async fn mark_client_logged_out(
+        &self,
+        _tenant_id: TenantId,
+        _session_id: SessionId,
+        _client_id: &ClientId,
     ) -> Result<(), DomainError> {
         Ok(())
     }

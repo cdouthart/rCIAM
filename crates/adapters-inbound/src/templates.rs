@@ -8,6 +8,59 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::tenant::{Tenant, TenantBranding};
 
+const LOGOUT_HTML: &str = r#"{% extends "base.html" %}
+{% block title %}{% set b = branding | default({}) %}{{ b.display_name | default(tenant_name) }} — Sign Out{% endblock %}
+{% block content %}
+  {% if frontchannel_logout_urls and frontchannel_logout_urls | length > 0 %}
+  <div class="header">
+    <h1>Signing you out&hellip;</h1>
+    <p class="subtitle">Completing sign-out with connected applications.</p>
+  </div>
+  {% for fc_url in frontchannel_logout_urls %}
+  <iframe src="{{ fc_url }}" style="display:none;width:0;height:0;border:0" aria-hidden="true"></iframe>
+  {% endfor %}
+  {% if redirect_target %}
+  <div class="footer" style="margin-top:16px">
+    <a href="{{ redirect_target }}" class="btn btn-primary">Continue</a>
+  </div>
+  <script>
+    (function () {
+      var target = {{ redirect_target_json | safe }};
+      var frames = document.querySelectorAll("iframe");
+      var remaining = frames.length;
+      var redirected = false;
+      function go() {
+        if (!redirected) {
+          redirected = true;
+          window.location.replace(target);
+        }
+      }
+      frames.forEach(function (f) {
+        f.addEventListener("load", function () {
+          remaining -= 1;
+          if (remaining <= 0) { go(); }
+        });
+      });
+      setTimeout(go, 2000);
+    })();
+  </script>
+  {% else %}
+  <div class="footer" style="margin-top:16px">
+    <p class="subtitle">You have been signed out.</p>
+    <a href="/t/{{ tenant_slug }}/auth/login" class="btn btn-primary">Sign in again</a>
+  </div>
+  {% endif %}
+  {% else %}
+  <div class="header">
+    <h1>Signed out</h1>
+    {% set b = branding | default({}) %}<p class="subtitle">Your session for {{ b.display_name | default(tenant_name) }} has ended.</p>
+  </div>
+  <div class="footer" style="margin-top:16px">
+    <a href="/t/{{ tenant_slug }}/auth/login" class="btn btn-primary">Sign in again</a>
+  </div>
+  {% endif %}
+{% endblock %}"#;
+
 const BASE_HTML: &str = r#"<!DOCTYPE html>
 {%- set b = branding | default({}) -%}
 {%- set brand_name = b.display_name | default(tenant_name) -%}
@@ -1742,6 +1795,33 @@ impl TemplateEngine {
         self.render_inner(tenant_slug, Some(branding), template_name, ctx)
     }
 
+    pub fn render_logout(
+        &self,
+        tenant: &Tenant,
+        frontchannel_logout_urls: &[String],
+        redirect_target: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let redirect_target_json = redirect_target
+            .map(|t| {
+                serde_json::to_string(t)
+                    .map(|s| s.replace("</", "<\\/"))
+                    .map_err(|e| DomainError::Internal(format!("serialize redirect_target: {e}")))
+            })
+            .transpose()?;
+        self.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "logout.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => tenant.display_name.as_str(),
+                frontchannel_logout_urls => Serde(frontchannel_logout_urls),
+                redirect_target => redirect_target,
+                redirect_target_json => redirect_target_json,
+            },
+        )
+    }
+
     pub fn render_federation_dry_run_complete(
         &self,
         tenant: &Tenant,
@@ -1811,6 +1891,7 @@ impl TemplateEngine {
                 "federation_dry_run_complete.html",
                 FEDERATION_DRY_RUN_COMPLETE_HTML,
             ),
+            ("logout.html", LOGOUT_HTML),
         ];
 
         for (name, default_src) in builtins {
@@ -2019,6 +2100,16 @@ mod tests {
                     dry_run_id_json => "\"00000000-0000-0000-0000-000000000000\"",
                     idp_slug_json => "\"okta\"",
                     success => true,
+                },
+            ),
+            (
+                "logout.html",
+                context! {
+                    tenant_slug => "t",
+                    tenant_name => "Tenant",
+                    frontchannel_logout_urls => Serde(&Vec::<String>::new()),
+                    redirect_target => Option::<String>::None,
+                    redirect_target_json => Option::<String>::None,
                 },
             ),
         ];

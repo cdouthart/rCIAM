@@ -282,6 +282,21 @@ pub struct UpsertClientPayload {
     /// Allowed OAuth 2.0 redirect URIs.
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    /// Allowed OIDC RP-Initiated Logout 1.0 post-logout redirect URIs.
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    /// Optional OIDC Back-Channel Logout 1.0 endpoint URI.
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    /// Whether the `sid` claim is required in back-channel logout tokens.
+    #[serde(default)]
+    pub backchannel_logout_session_required: bool,
+    /// Optional OIDC Front-Channel Logout 1.0 endpoint URI.
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    /// Whether `iss` and `sid` parameters are required in front-channel logout requests.
+    #[serde(default)]
+    pub frontchannel_logout_session_required: bool,
     /// Enabled OAuth 2.0 grant types for this client.
     #[serde(default)]
     pub allowed_grants: Vec<GrantTypeSchema>,

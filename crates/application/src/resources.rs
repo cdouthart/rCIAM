@@ -259,6 +259,11 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: BTreeSet::from([
                 GrantType::AuthorizationCode,
                 GrantType::ClientCredentials,

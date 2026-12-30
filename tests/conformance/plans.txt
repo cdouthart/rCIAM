@@ -11,5 +11,6 @@ oidcc-basic-certification-test-plan[server_metadata=discovery][client_registrati
 # oidcc-hybrid-certification-test-plan[server_metadata=discovery][client_registration=static_client]
 # oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]
 # oidcc-dynamic-certification-test-plan
+# OP-side RP-Initiated and Back-Channel Logout are implemented; enable once live OIDF suite runs:
 # oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]
 # oidcc-backchannel-logout-certification-test-plan[response_type=code][client_registration=static_client]

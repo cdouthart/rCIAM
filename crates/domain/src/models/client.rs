@@ -5,6 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
+use crate::error::DomainError;
 use crate::models::resource::ClientResourcePolicy;
 use crate::models::token_contract::ContractRef;
 use crate::values::ids::{ClientId, GroupId, TenantId, UserId};
@@ -188,6 +189,44 @@ pub fn validate_webhook_url_with_options(value: &str, allow_localhost: bool) -> 
     }
 }
 
+/// Validates an OIDC Back-Channel or Front-Channel logout URI.
+///
+/// Requires `https://` with a host (or `http://localhost` / `http://127.0.0.1` for local dev),
+/// and forbids URL fragments per OIDC Back-Channel / Front-Channel Logout 1.0.
+/// Outbound SSRF protection for back-channel dispatch is enforced at request time.
+pub fn validate_logout_uri(field: &str, value: &str) -> Result<String, DomainError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::Validation(format!(
+            "{field} must not be empty or whitespace"
+        )));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| DomainError::Validation(format!("invalid {field}: {e}")))?;
+    if parsed.fragment().is_some() {
+        return Err(DomainError::Validation(format!(
+            "{field} must not contain a fragment"
+        )));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(DomainError::Validation(format!(
+            "{field} must include a host"
+        )));
+    };
+    let is_localhost = match &host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    match parsed.scheme() {
+        "https" => Ok(parsed.into()),
+        "http" if is_localhost => Ok(parsed.into()),
+        scheme => Err(DomainError::Validation(format!(
+            "{field} has disallowed URL scheme '{scheme}'; use https:// (or http://localhost for development)"
+        ))),
+    }
+}
+
 /// OAuth 2.0 client classification (RFC 6749 Section 2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +270,11 @@ pub struct Client {
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
     pub redirect_uris: Vec<RedirectUri>,
+    pub post_logout_redirect_uris: Vec<RedirectUri>,
+    pub backchannel_logout_uri: Option<String>,
+    pub backchannel_logout_session_required: bool,
+    pub frontchannel_logout_uri: Option<String>,
+    pub frontchannel_logout_session_required: bool,
     pub allowed_grants: BTreeSet<GrantType>,
     pub allowed_scopes: ScopeSet,
     pub resource_policy: ClientResourcePolicy,

@@ -14,6 +14,7 @@ All examples assume a local development server running at `http://localhost:8080
 | **PKCE** (RFC 7636) | `S256` code challenge method (enforced for public clients by default) | `code_challenge`, `code_challenge_method=S256`, `code_verifier` |
 | **Pushed Authorization Requests (PAR)** (RFC 9126) | Pushed authorization parameters returning `request_uri` | `/oauth/par`, `request_uri` |
 | **OpenID Connect Core 1.0** | Authorization Code flow, `openid` scope, ID tokens, `nonce`, UserInfo | `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo` |
+| **OIDC Single Logout 1.0** | OP-side RP-Initiated, Back-Channel (`logout+jwt`), & Front-Channel Logout | `/oauth/logout` (`end_session_endpoint`) |
 | **OIDC Discovery 1.0** | Tenant-scoped provider metadata | `/.well-known/openid-configuration` |
 | **OAuth 2.0 Authorization Server Metadata** (RFC 8414) | Tenant-scoped authorization server metadata | `/.well-known/oauth-authorization-server` |
 | **OAuth 2.0 Protected Resource Metadata** (RFC 9728) | Tenant-scoped resource server & MCP discovery metadata | `/.well-known/oauth-protected-resource` |
@@ -59,6 +60,11 @@ Example response:
   "revocation_endpoint": "http://localhost:8080/t/dev/oauth/revoke",
   "introspection_endpoint": "http://localhost:8080/t/dev/oauth/introspect",
   "device_authorization_endpoint": "http://localhost:8080/t/dev/oauth/device_authorization",
+  "end_session_endpoint": "http://localhost:8080/t/dev/oauth/logout",
+  "backchannel_logout_supported": true,
+  "backchannel_logout_session_supported": true,
+  "frontchannel_logout_supported": true,
+  "frontchannel_logout_session_supported": true,
   "pushed_authorization_request_endpoint": "http://localhost:8080/t/dev/oauth/par",
   "require_pushed_authorization_requests": false,
   "response_types_supported": ["code"],
@@ -575,7 +581,21 @@ Email OTP sign-in is disabled by default per tenant (`authenticators.email_otp.e
 
 ---
 
-## 9. Error Responses
+## 9. OIDC Single Logout (OP-Side)
+
+rCIAM implements OP-side **RP-Initiated Logout 1.0**, **Back-Channel Logout 1.0**, and **Front-Channel Logout 1.0**:
+
+- **Discovery metadata:** `end_session_endpoint` (`/t/{tenant_slug}/oauth/logout`), `backchannel_logout_supported: true`, `backchannel_logout_session_supported: true`, `frontchannel_logout_supported: true`, `frontchannel_logout_session_supported: true`.
+- **Client configuration:** Each OAuth/OIDC client can configure `post_logout_redirect_uris`, `backchannel_logout_uri`, `backchannel_logout_session_required`, `frontchannel_logout_uri`, and `frontchannel_logout_session_required` via the Admin API, Admin Console, bootstrap YAML, or RFC 7591 DCR.
+- **Endpoint:** `GET` or `POST /t/{tenant_slug}/oauth/logout` (accepts `id_token_hint`, `client_id`, `post_logout_redirect_uri`, `state`, `ui_locales`).
+  - Expired `id_token_hint` JWTs remain accepted when signed by an active or retiring tenant key with matching `iss`.
+  - `post_logout_redirect_uri` must exactly match a registered entry for the resolved client; otherwise HTTP `400 invalid_request` is returned.
+  - Participating clients with `backchannel_logout_uri` receive a form-encoded `logout_token` JWT (`typ: "logout+jwt"`, `iss`, `sub`, `aud`, `iat`, `exp`, `jti`, and `events["http://schemas.openid.net/event/backchannel-logout"]`, with no `nonce`) over SSRF-pinned HTTP with redirects disabled. The `sid` claim is always included to identify the session, whether or not `backchannel_logout_session_required` is true.
+  - Participating clients with `frontchannel_logout_uri` are invoked via hidden iframes carrying both `iss` and `sid` before redirecting to `post_logout_redirect_uri`.
+
+---
+
+## 10. Error Responses
 
 OAuth and OIDC endpoints return standard JSON error payloads:
 

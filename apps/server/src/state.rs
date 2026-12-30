@@ -11,17 +11,17 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
     PostgresAuthFlowRepository, PostgresAuthFlowSessionRepository,
 };
 use rciam_adapters_outbound::{
-    CompositeUserStoreProvider, CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver,
-    HttpClientJwksFetcher, HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher,
-    LoggingEmailSender, PostgresAuditEventRepository, PostgresAuthenticatorRepository,
-    PostgresCacheInvalidator, PostgresClientRepository, PostgresConsentRepository,
-    PostgresEmailJobDispatcher, PostgresEmailVerificationRepository, PostgresFederationRepository,
-    PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
-    PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresPasswordResetRepository,
-    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
-    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
-    PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
-    WebAuthnPasskeyProvider,
+    CompositeUserStoreProvider, CryptoProvider, HttpBackchannelLogoutDispatcher,
+    HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher, HttpOidcFederationClient,
+    HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender, PostgresAuditEventRepository,
+    PostgresAuthenticatorRepository, PostgresCacheInvalidator, PostgresClientRepository,
+    PostgresConsentRepository, PostgresEmailJobDispatcher, PostgresEmailVerificationRepository,
+    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
+    PostgresKeyRepository, PostgresMfaRecoveryCodeRepository, PostgresMfaRepository,
+    PostgresPasswordResetRepository, PostgresResourceRepository, PostgresSessionRepository,
+    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
+    PostgresUserRepository, PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient,
+    SecretCipher, TotpAdapter, WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -320,6 +320,10 @@ impl AppState {
         .with_consents(consent_repo.clone())
         .with_resources(resource_repo.clone())
         .with_jwks_fetcher(jwks_fetcher)
+        .with_backchannel_logout_dispatcher(Arc::new(
+            HttpBackchannelLogoutDispatcher::new()
+                .with_allow_localhost(allow_localhost_outbound_http),
+        ))
         .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
@@ -866,6 +870,11 @@ mod tests {
             jwks: None,
             jwks_uri: Some(format!("http://{addr}/jwks.json")),
             redirect_uris: Vec::new(),
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: BTreeSet::new(),
             allowed_scopes: ScopeSet::default(),
             resource_policy: ClientResourcePolicy::default(),

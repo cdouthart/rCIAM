@@ -41,6 +41,11 @@ pub struct DcrInput {
     pub initial_access_token: Option<String>,
     pub client_name: Option<String>,
     pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
+    pub backchannel_logout_session_required: Option<bool>,
+    pub frontchannel_logout_uri: Option<String>,
+    pub frontchannel_logout_session_required: Option<bool>,
     pub token_endpoint_auth_method: Option<String>,
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
@@ -62,6 +67,11 @@ pub struct DcrResult {
     pub client_secret_expires_at: Option<i64>,
     pub client_name: String,
     pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
+    pub backchannel_logout_session_required: bool,
+    pub frontchannel_logout_uri: Option<String>,
+    pub frontchannel_logout_session_required: bool,
     pub token_endpoint_auth_method: String,
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
@@ -465,6 +475,32 @@ impl DynamicClientRegistrationService {
             ClientAuthMethod::None | ClientAuthMethod::PrivateKeyJwt => (None, None, None),
         };
 
+        let post_logout_redirect_uris = input
+            .post_logout_redirect_uris
+            .iter()
+            .map(|u| RedirectUri::parse(u.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let backchannel_logout_uri = input
+            .backchannel_logout_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| rciam_domain::models::client::validate_logout_uri("backchannel_logout_uri", s))
+            .transpose()?;
+        let backchannel_logout_session_required =
+            input.backchannel_logout_session_required.unwrap_or(false);
+        let frontchannel_logout_uri = input
+            .frontchannel_logout_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                rciam_domain::models::client::validate_logout_uri("frontchannel_logout_uri", s)
+            })
+            .transpose()?;
+        let frontchannel_logout_session_required =
+            input.frontchannel_logout_session_required.unwrap_or(false);
+
         let dpop_bound = input.dpop_bound_access_tokens.unwrap_or(false);
         let now = Utc::now();
 
@@ -478,6 +514,11 @@ impl DynamicClientRegistrationService {
             jwks: input.jwks.clone(),
             jwks_uri: input.jwks_uri.clone(),
             redirect_uris: redirect_uris.clone(),
+            post_logout_redirect_uris: post_logout_redirect_uris.clone(),
+            backchannel_logout_uri: backchannel_logout_uri.clone(),
+            backchannel_logout_session_required,
+            frontchannel_logout_uri: frontchannel_logout_uri.clone(),
+            frontchannel_logout_session_required,
             allowed_grants: allowed_grants.clone(),
             allowed_scopes: requested_scopes.clone(),
             resource_policy,
@@ -529,6 +570,14 @@ impl DynamicClientRegistrationService {
                 .into_iter()
                 .map(|u| u.as_str().to_owned())
                 .collect(),
+            post_logout_redirect_uris: post_logout_redirect_uris
+                .into_iter()
+                .map(|u| u.as_str().to_owned())
+                .collect(),
+            backchannel_logout_uri,
+            backchannel_logout_session_required,
+            frontchannel_logout_uri,
+            frontchannel_logout_session_required,
             token_endpoint_auth_method: auth_method_str.to_owned(),
             grant_types: allowed_grants
                 .into_iter()
@@ -1149,6 +1198,11 @@ mod tests {
             initial_access_token: Some("iat-dpop-1".into()),
             client_name: Some("Billing App".into()),
             redirect_uris: vec!["https://app.example.com/cb".into()],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: None,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: None,
             token_endpoint_auth_method: Some("none".into()),
             grant_types: vec!["authorization_code".into()],
             response_types: vec!["code".into()],

@@ -67,6 +67,16 @@ pub struct ClientSummaryDto {
     #[schema(value_type = String)]
     pub auth_method: ClientAuthMethod,
     pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub backchannel_logout_session_required: bool,
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_session_required: bool,
     #[schema(value_type = Vec<String>)]
     pub allowed_grants: BTreeSet<GrantType>,
     pub allowed_scopes: String,
@@ -123,6 +133,16 @@ pub struct UpsertClientRequest {
     pub secret: Option<String>,
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub backchannel_logout_session_required: bool,
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_session_required: bool,
     #[serde(default)]
     #[schema(value_type = Vec<String>)]
     pub allowed_grants: BTreeSet<GrantType>,
@@ -191,6 +211,15 @@ pub async fn list_clients(
                     kind: c.kind,
                     auth_method: c.auth_method,
                     redirect_uris: c.redirect_uris.into_iter().map(String::from).collect(),
+                    post_logout_redirect_uris: c
+                        .post_logout_redirect_uris
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                    backchannel_logout_uri: c.backchannel_logout_uri,
+                    backchannel_logout_session_required: c.backchannel_logout_session_required,
+                    frontchannel_logout_uri: c.frontchannel_logout_uri,
+                    frontchannel_logout_session_required: c.frontchannel_logout_session_required,
                     allowed_grants: c.allowed_grants,
                     allowed_scopes: c.allowed_scopes.to_space_delimited(),
                     resource_policy: c.resource_policy,
@@ -242,6 +271,11 @@ pub async fn upsert_client(
         auth_method: body.auth_method,
         secret: body.secret,
         redirect_uris: body.redirect_uris,
+        post_logout_redirect_uris: body.post_logout_redirect_uris,
+        backchannel_logout_uri: body.backchannel_logout_uri,
+        backchannel_logout_session_required: body.backchannel_logout_session_required,
+        frontchannel_logout_uri: body.frontchannel_logout_uri,
+        frontchannel_logout_session_required: body.frontchannel_logout_session_required,
         allowed_grants: body.allowed_grants,
         allowed_scopes: body.allowed_scopes,
         resource_policy: body.resource_policy,

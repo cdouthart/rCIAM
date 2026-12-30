@@ -63,6 +63,25 @@ pub trait EmailSender: Send + Sync {
         self.send_otp(to, tenant_name, verify_url).await
     }
 
+    async fn send_password_reset_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        reset_url: &str,
+        _expires_in_minutes: i64,
+    ) -> Result<(), DomainError> {
+        self.send_otp(to, tenant_name, reset_url).await
+    }
+
+    async fn send_username_reminder_email(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        username: &str,
+    ) -> Result<(), DomainError> {
+        self.send_otp(to, tenant_name, username).await
+    }
+
     /// Sends a 7-day advance warning email to a client admin before an automatic `client_secret` rotation.
     #[allow(clippy::too_many_arguments)]
     async fn send_client_secret_rotation_warning(

@@ -768,8 +768,8 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 {% if show_password is not defined or show_password %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/login/form">
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" required autocomplete="username webauthn" placeholder="you@example.com" />
+  <label for="email">Username or Email</label>
+  <input id="email" name="email" type="text" required autocomplete="username webauthn" placeholder="jdoe or you@example.com" />
   <label for="password">Password</label>
   <div class="rciam-pw-wrap">
     <input id="password" name="password" type="password" required autocomplete="current-password" />
@@ -778,6 +778,11 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
     </button>
   </div>
   <button type="submit">Sign In</button>
+  <p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+    <a href="/t/{{ tenant_slug }}/auth/password-reset" class="rciam-link">Forgot password?</a>
+    &middot;
+    <a href="/t/{{ tenant_slug }}/auth/forgot-username" class="rciam-link">Forgot username?</a>
+  </p>
 </form>
 {% endif %}
 {% if show_passkey is not defined or show_passkey %}
@@ -874,9 +879,10 @@ const MFA_HTML: &str = r#"{% extends "base.html" %}
   {% set active_method = method | default('totp') %}
   <select id="method" name="method">
     <option value="{{ active_method }}" selected>{% if active_method == 'totp' %}Authenticator App (TOTP){% elif active_method == 'email_otp' %}Email Verification Code{% else %}{{ active_method }}{% endif %}</option>
+    <option value="recovery_code">Recovery Code</option>
   </select>
-  <label for="code">6-digit Code</label>
-  <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus placeholder="000000" />
+  <label for="code">Verification or Recovery Code</label>
+  <input id="code" name="code" type="text" autocomplete="one-time-code" required autofocus placeholder="000000 or XXXX-XXXX" />
   <button type="submit">Verify</button>
 </form>
 {% endblock %}
@@ -977,7 +983,7 @@ const CUSTOM_STEP_HTML: &str = r#"{% extends "base.html" %}
 const IDENTIFIER_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Sign in to {{ tenant_name }}</h1>
-<p class="rciam-subtitle">Enter your email address to continue.</p>
+  <p class="rciam-subtitle">Enter your username or email address to continue.</p>
 {% if error %}
 <div class="error" role="alert">
   <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
@@ -988,8 +994,8 @@ const IDENTIFIER_HTML: &str = r#"{% extends "base.html" %}
   <input type="hidden" name="flow_session_id" value="{{ flow_session_id | default('') }}" />
   <input type="hidden" name="node_id" value="{{ node_id | default('') }}" />
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
-  <label for="email">Email</label>
-  <input id="email" name="email" type="email" required autofocus autocomplete="username" placeholder="you@example.com" />
+  <label for="email">Username or Email</label>
+  <input id="email" name="email" type="text" required autofocus autocomplete="username" placeholder="jdoe or you@example.com" />
   <button type="submit">Continue</button>
 </form>
 {% endblock %}
@@ -1377,6 +1383,78 @@ function updatePasswordFeedback() {
 {% endblock %}
 "#;
 
+const PASSWORD_RESET_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>Reset your password</h1>
+{% if submitted %}
+<div class="ok" role="status">
+  <span>If an account matches that identifier, password reset instructions have been sent.</span>
+</div>
+{% else %}
+<p class="rciam-subtitle">Enter your username or email address and we will send reset instructions if an account matches.</p>
+<form method="post" action="{{ issuer_base }}/auth/password-reset/form">
+  <label for="identifier">Username or Email</label>
+  <input id="identifier" name="identifier" type="text" required autocomplete="username" autofocus />
+  <button type="submit">Send reset link</button>
+</form>
+{% endif %}
+<p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+  <a href="{{ issuer_base }}/auth/login" class="rciam-link">Back to sign in</a>
+</p>
+{% endblock %}
+"#;
+
+const PASSWORD_RESET_CONFIRM_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+{% if completed %}
+<h1>Password updated</h1>
+<div class="ok" role="status">
+  <span>Your password has been updated. Existing sessions were signed out.</span>
+</div>
+<p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+  <a href="{{ issuer_base }}/auth/login" class="rciam-link">Sign in with your new password</a>
+</p>
+{% else %}
+<h1>Choose a new password</h1>
+{% if error %}
+<div class="error" role="alert">
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+<form method="post" action="{{ issuer_base }}/auth/password-reset/confirm/form">
+  <input type="hidden" name="token" value="{{ token | default('') }}" />
+  <label for="new_password">New Password (min 8 characters)</label>
+  <input id="new_password" name="new_password" type="password" minlength="8" required autocomplete="new-password" autofocus />
+  <button type="submit">Reset password</button>
+</form>
+<p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+  <a href="{{ issuer_base }}/auth/password-reset" class="rciam-link">Request a new reset link</a>
+</p>
+{% endif %}
+{% endblock %}
+"#;
+
+const FORGOT_USERNAME_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>Forgot your username?</h1>
+{% if submitted %}
+<div class="ok" role="status">
+  <span>If an account matches that email address, your username reminder has been sent.</span>
+</div>
+{% else %}
+<p class="rciam-subtitle">Enter the email address associated with your account and we will send your login username.</p>
+<form method="post" action="{{ issuer_base }}/auth/forgot-username/form">
+  <label for="email">Email address</label>
+  <input id="email" name="email" type="email" required autocomplete="email" autofocus />
+  <button type="submit">Send reminder</button>
+</form>
+{% endif %}
+<p class="rciam-text-center" style="margin-top:0.75rem;font-size:0.875rem;">
+  <a href="{{ issuer_base }}/auth/login" class="rciam-link">Back to sign in</a>
+</p>
+{% endblock %}
+"#;
+
 const VERIFY_EMAIL_HTML: &str = r#"{% extends "base.html" %}
 {% block title %}{{ tenant_name }} — Verify Email{% endblock %}
 {% block content %}
@@ -1542,6 +1620,9 @@ impl TemplateEngine {
             ("consent.html", CONSENT_HTML),
             ("register.html", REGISTER_HTML),
             ("verify_email.html", VERIFY_EMAIL_HTML),
+            ("password_reset.html", PASSWORD_RESET_HTML),
+            ("password_reset_confirm.html", PASSWORD_RESET_CONFIRM_HTML),
+            ("forgot_username.html", FORGOT_USERNAME_HTML),
             (
                 "federation_dry_run_complete.html",
                 FEDERATION_DRY_RUN_COMPLETE_HTML,

@@ -111,6 +111,10 @@ pub struct AuthenticatorConfig {
     /// Script and/or REST endpoint configuration for `CustomScript` steps.
     #[serde(default)]
     pub script_config: Option<ScriptStepConfig>,
+    /// Optional list of user store slugs allowed for `Identifier` or `Password` steps.
+    /// Empty means all enabled stores in priority order (including the built-in `local` store).
+    #[serde(default)]
+    pub user_store_slugs: Vec<String>,
 }
 
 /// Typed and CEL-extensible predicates governing `Conditional` flow nodes.
@@ -121,6 +125,9 @@ pub enum FlowCondition {
     UserHasMfaEnrolled,
     AuthMethodIs {
         method: String,
+    },
+    UserStoreIs {
+        slug: String,
     },
     TagMatches {
         key: String,
@@ -245,6 +252,8 @@ pub struct AuthFlowSession {
     pub federation_session_index: Option<String>,
     #[serde(default)]
     pub federation_raw_id_token: Option<String>,
+    #[serde(default)]
+    pub user_store_slug: Option<String>,
     #[serde(default)]
     pub custom_data: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]

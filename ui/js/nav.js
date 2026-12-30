@@ -26,6 +26,7 @@ const VALID_VIEWS = new Set([
   "registration",
   "keys",
   "idps",
+  "user-stores",
   "auth-flows",
   "branding",
   "policies",

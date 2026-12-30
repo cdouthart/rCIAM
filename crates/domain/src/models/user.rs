@@ -7,13 +7,16 @@ use crate::models::TagMap;
 use crate::values::ids::{GroupId, TenantId, UserId};
 use crate::values::web::EmailAddress;
 
-/// Tenant-scoped local identity.
+/// Tenant-scoped local or store-linked identity.
 #[derive(Debug, Clone)]
 pub struct User {
     pub id: UserId,
     pub tenant_id: TenantId,
     pub email: EmailAddress,
     pub email_verified: bool,
+    pub username: Option<String>,
+    pub user_store_id: Option<Uuid>,
+    pub external_id: Option<String>,
     pub display_name: Option<String>,
     pub password_hash: Option<SecretString>,
     pub attributes: serde_json::Map<String, serde_json::Value>,
@@ -43,6 +46,29 @@ pub struct EmailVerificationToken {
     pub token_hash: String,
     pub expires_at: DateTime<Utc>,
     pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Single-use password reset token issued for local or writable external user stores.
+#[derive(Debug, Clone)]
+pub struct PasswordResetToken {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
+    pub token_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Single-use hashed MFA recovery code belonging to a user.
+#[derive(Debug, Clone)]
+pub struct MfaRecoveryCode {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
+    pub code_hash: String,
+    pub used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 

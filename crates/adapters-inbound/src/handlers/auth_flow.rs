@@ -18,7 +18,6 @@ use rciam_application::{
 use rciam_domain::error::DomainError;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::values::ids::ClientId;
-use rciam_domain::values::web::EmailAddress;
 
 use crate::error::AppError;
 use crate::extractors::TenantContext;
@@ -48,11 +47,16 @@ pub enum MfaEnrollmentActionDto {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StepSubmissionDto {
     Identifier {
-        email: String,
+        #[serde(alias = "email")]
+        identifier: String,
     },
     Password {
-        email: String,
+        #[serde(alias = "email")]
+        identifier: String,
         password: String,
+    },
+    RecoveryCode {
+        code: String,
     },
     Passkey {
         ceremony_id: Uuid,
@@ -241,13 +245,17 @@ fn to_step_submission(
     dto: StepSubmissionDto,
 ) -> Result<StepSubmission, DomainError> {
     match dto {
-        StepSubmissionDto::Identifier { email } => Ok(StepSubmission::Identifier {
-            email: EmailAddress::parse(email)?,
-        }),
-        StepSubmissionDto::Password { email, password } => Ok(StepSubmission::Password {
-            email: EmailAddress::parse(email)?,
+        StepSubmissionDto::Identifier { identifier } => {
+            Ok(StepSubmission::IdentifierLogin { identifier })
+        }
+        StepSubmissionDto::Password {
+            identifier,
+            password,
+        } => Ok(StepSubmission::PasswordLogin {
+            identifier,
             password: SecretString::from(password),
         }),
+        StepSubmissionDto::RecoveryCode { code } => Ok(StepSubmission::RecoveryCode { code }),
         StepSubmissionDto::Passkey {
             ceremony_id,
             rp_id: _,

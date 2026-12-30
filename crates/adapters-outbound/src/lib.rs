@@ -10,6 +10,7 @@ pub mod mfa;
 pub mod postgres;
 pub mod scripting;
 pub mod secret_cipher;
+pub mod user_stores;
 pub mod webhook;
 
 pub use audit::{
@@ -34,13 +35,17 @@ pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;
 pub use postgres::federation_repo::PostgresFederationRepository;
 pub use postgres::global_settings_repo::PostgresGlobalSettingsRepository;
 pub use postgres::key_repo::PostgresKeyRepository;
+pub use postgres::mfa_recovery_repo::PostgresMfaRecoveryCodeRepository;
 pub use postgres::mfa_repo::PostgresMfaRepository;
+pub use postgres::password_reset_repo::PostgresPasswordResetRepository;
 pub use postgres::resource_repo::PostgresResourceRepository;
 pub use postgres::session_repo::PostgresSessionRepository;
 pub use postgres::tenant_repo::{PostgresGlobalScopeRepository, PostgresTenantRepository};
 pub use postgres::token_contract_repo::PostgresTokenContractRepository;
 pub use postgres::token_repo::PostgresTokenRepository;
 pub use postgres::user_repo::PostgresUserRepository;
+pub use postgres::user_store_repo::PostgresUserStoreRepository;
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
 pub use secret_cipher::SecretCipher;
+pub use user_stores::{CompositeUserStoreProvider, ExternalPostgresUserStore, LdapUserStore};
 pub use webhook::{HttpWebhookDispatcher, compute_webhook_signature};

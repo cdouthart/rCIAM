@@ -2,7 +2,7 @@
 
 ## Users
 
-Navigate to **Directory → Users** to view and manage local user accounts in the active tenant. *(Federated logins create transient server-side sessions carrying `upstream_idp_slug`, mapped attributes, and live `upstream_claims` for token contracts and hooks—they do not create local `users` rows.)*
+Navigate to **Directory → Users** to view and manage local user accounts (and JIT-provisioned accounts linked to external user stores) in the active tenant. Users authenticated via an external user store appear with their **Username** and a **User Store** badge. *(By contrast, OIDC/SAML federated logins create transient server-side sessions carrying `upstream_idp_slug`, mapped attributes, and live `upstream_claims` for token contracts and hooks—they do not create `users` rows.)*
 
 ### Search, Bulk Selection & Pagination
 - Use **Search email or name...** to run server-side filtering across the tenant's local users.
@@ -26,7 +26,7 @@ On any user row, click **Groups** or **Tags** to update group memberships or key
 
 ## Groups
 
-Navigate to **Directory → Groups** to view tenant groups and click **+ New Group** to create a group with a **Group Name** and optional **Description**.
+Navigate to **Directory → Groups** to view tenant groups and click **+ New Group** to create a group with a **Group Name** and optional **Description**. Group memberships synced from an external user store are source-tracked (`source_store_id`), so manually assigned local memberships are preserved on subsequent logins.
 
 ### Editing a Group
 On any group row, click **Edit** to open the **Create / Edit Group** modal and rename the group or update its description without affecting existing memberships.
@@ -74,3 +74,28 @@ Navigate to **Directory → Active Sessions** to monitor and control live local 
 - **Relative Timestamps & Copyable IDs**: Last Activity, Expires At, and Idle Expires show relative times (with exact timestamps on hover), and each truncated session ID includes a **Copy** button.
 - **Search & Refresh**: Filter by user email, display name, or session ID, or click **Refresh**.
 - **Extend / Revoke**: Choose an extension duration (`+30m`, `+1h`, `+4h`, `+12h`) and click **Extend** on a session row, or click **Revoke** to terminate the session and invalidate its linked refresh tokens.
+
+---
+
+## Pluggable User Stores (LDAP & External PostgreSQL)
+
+Navigate to **Auth & Security → User Stores** to configure external directories and databases alongside the built-in `local` Postgres user store.
+
+- **Stores Table & Connectivity Test**: Each row shows **Slug**, **Display Name**, **Kind**, **Priority**, **Status**, and actions (**Test**, **Edit**, **Delete**). Enter an optional username or email in **Test identifier (optional)** and click **Test** on any store row to verify binding, lookup, latency, and group resolution.
+- **Add / Edit User Store Form**: Configure **Slug**, **Display Name**, **Kind** (`LDAP` or `External PostgreSQL`), **Priority** (lower numbers are tried first), **Enabled**, and **Allow email linking to local users**. Changing **Kind** switches between:
+  - **LDAP Settings**: Configure **LDAP URL** (`ldap://` or `ldaps://`), **TLS Mode** (`None`, `StartTLS`, `LDAPS`—scheme must match TLS mode), **Bind DN**, **Bind Password**, **User Search Base**, **User Search Filter** (must contain `{0}`), **Group Attribute** (`memberOf` or `isMemberOf`), **Password Reset Mode** (`Disabled`, `RFC 3062 Extended Op`, `userPassword Modify`, or `Self-Service URL`), and optional **Self-Service Reset URL**.
+  - **External PostgreSQL Settings**: Configure **Connection URL**, **Hash Algorithm** (`Auto`, `Argon2`, `Bcrypt`, `Scrypt`, `PBKDF2`), parameterized lookup query (`$1` = login identifier), optional groups query (`$1` = `external_id`), and optional password update query (`$1` = `external_id`, `$2` = `new_password_hash`).
+- **Secrets**: Bind passwords and external Postgres connection URLs are write-only, encrypted at rest, and redacted in API responses. When editing an existing store, leave secret fields blank to keep the existing stored credentials.
+- **Group Provenance & JIT Provisioning**: Users authenticating against an external store are materialized in rCIAM **only after password verification succeeds**. Store-managed group memberships are synced non-destructively so manually assigned local memberships are preserved.
+- **Using in Authentication Flows**: Restrict `Password` or `Identifier` steps with **User Store Slugs** (`user_store_slugs`) or gate downstream MFA stages with `User store slug matches` (`user_store_is`). See [Authentication Flows → Using User Stores in Authentication Flows](06-authentication-flows.md#using-user-stores-in-authentication-flows) and [Pluggable User Stores Guide](../user-stores.md) for full JSON examples.
+- **CLI & MCP Parity**: Manage stores with `rciam user-stores list|get|create|update|test|delete` (see [CLI Guide](../cli.md#user-stores-rciam-user-stores)). Read-only inspection and connectivity testing are exposed in `rciam-mcp` as `list_user_stores`, `get_user_store`, and `test_user_store` (see [MCP Guide](../mcp.md)).
+
+---
+
+## Account Recovery
+
+Hosted authentication pages provide enumeration-safe self-service recovery and backup MFA access:
+
+- **Forgot Password** (`/t/{tenant_slug}/auth/password-reset`): Sends a single-use, 30-minute SHA-256-hashed reset link for local and writable external stores, or a configured self-service redirect URL. Completing a reset validates the token before updating the external store (so transient failures do not burn the token), atomically consumes the token after success, and revokes all active sessions and refresh token families for the user.
+- **Forgot Username** (`/t/{tenant_slug}/auth/forgot-username`): Sends a reminder email containing the user's login username without disclosing whether the address exists.
+- **MFA Recovery Codes** (`/t/{tenant_slug}/auth/account/recovery-codes/regenerate`): Signed-in users can regenerate 10 single-use recovery codes (shown once, hashed at rest with SHA-256) protected by same-origin CSRF checks, and submit a recovery code by selecting **Recovery Code** on the MFA verification prompt.

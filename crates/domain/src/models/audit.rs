@@ -330,6 +330,24 @@ pub enum AuditEventType {
     GlobalSettingsUpdated,
     #[serde(rename = "Config.Imported")]
     ConfigImported,
+    #[serde(rename = "UserStore.Created")]
+    UserStoreCreated,
+    #[serde(rename = "UserStore.Updated")]
+    UserStoreUpdated,
+    #[serde(rename = "UserStore.Deleted")]
+    UserStoreDeleted,
+    #[serde(rename = "UserStore.Tested")]
+    UserStoreTested,
+    #[serde(rename = "PasswordReset.Requested")]
+    PasswordResetRequested,
+    #[serde(rename = "PasswordReset.Completed")]
+    PasswordResetCompleted,
+    #[serde(rename = "UsernameReminder.Requested")]
+    UsernameReminderRequested,
+    #[serde(rename = "Mfa.RecoveryCodesGenerated")]
+    MfaRecoveryCodesGenerated,
+    #[serde(rename = "Mfa.RecoveryCodeUsed")]
+    MfaRecoveryCodeUsed,
 
     // Security
     #[serde(rename = "Hook.Rejected")]
@@ -404,6 +422,15 @@ impl AuditEventType {
             Self::GlobalScopeDeleted => "GlobalScope.Deleted",
             Self::GlobalSettingsUpdated => "GlobalSettings.Updated",
             Self::ConfigImported => "Config.Imported",
+            Self::UserStoreCreated => "UserStore.Created",
+            Self::UserStoreUpdated => "UserStore.Updated",
+            Self::UserStoreDeleted => "UserStore.Deleted",
+            Self::UserStoreTested => "UserStore.Tested",
+            Self::PasswordResetRequested => "PasswordReset.Requested",
+            Self::PasswordResetCompleted => "PasswordReset.Completed",
+            Self::UsernameReminderRequested => "UsernameReminder.Requested",
+            Self::MfaRecoveryCodesGenerated => "Mfa.RecoveryCodesGenerated",
+            Self::MfaRecoveryCodeUsed => "Mfa.RecoveryCodeUsed",
             Self::HookRejected => "Hook.Rejected",
             Self::RateLimitExceeded => "RateLimit.Exceeded",
         }
@@ -480,7 +507,17 @@ impl AuditEventType {
             | Self::GlobalScopeUpserted
             | Self::GlobalScopeDeleted
             | Self::GlobalSettingsUpdated
-            | Self::ConfigImported => AuditCategory::Admin,
+            | Self::ConfigImported
+            | Self::UserStoreCreated
+            | Self::UserStoreUpdated
+            | Self::UserStoreDeleted
+            | Self::UserStoreTested => AuditCategory::Admin,
+
+            Self::PasswordResetRequested
+            | Self::PasswordResetCompleted
+            | Self::UsernameReminderRequested => AuditCategory::Identity,
+
+            Self::MfaRecoveryCodesGenerated | Self::MfaRecoveryCodeUsed => AuditCategory::Mfa,
 
             Self::HookRejected | Self::RateLimitExceeded => AuditCategory::Security,
         }
@@ -528,6 +565,7 @@ pub enum MfaFactor {
     Totp,
     Passkey,
     EmailOtp,
+    RecoveryCode,
 }
 
 /// Initiator of a session revocation.
@@ -838,6 +876,42 @@ pub enum AuditDetails {
         users: usize,
         clients: usize,
     },
+    UserStoreCreated {
+        store_id: Uuid,
+        slug: String,
+        kind: String,
+    },
+    UserStoreUpdated {
+        store_id: Uuid,
+        slug: String,
+        kind: String,
+    },
+    UserStoreDeleted {
+        slug: String,
+    },
+    UserStoreTested {
+        slug: String,
+        success: bool,
+    },
+    PasswordResetRequested {
+        user_id: Option<UserId>,
+        store_slug: Option<String>,
+    },
+    PasswordResetCompleted {
+        user_id: UserId,
+        store_slug: Option<String>,
+    },
+    UsernameReminderRequested {
+        matched: bool,
+    },
+    MfaRecoveryCodesGenerated {
+        user_id: UserId,
+        count: usize,
+    },
+    MfaRecoveryCodeUsed {
+        user_id: UserId,
+        remaining: usize,
+    },
 
     // Security
     HookRejected {
@@ -918,6 +992,15 @@ impl AuditDetails {
             Self::GlobalScopeDeleted { .. } => AuditEventType::GlobalScopeDeleted,
             Self::GlobalSettingsUpdated { .. } => AuditEventType::GlobalSettingsUpdated,
             Self::ConfigImported { .. } => AuditEventType::ConfigImported,
+            Self::UserStoreCreated { .. } => AuditEventType::UserStoreCreated,
+            Self::UserStoreUpdated { .. } => AuditEventType::UserStoreUpdated,
+            Self::UserStoreDeleted { .. } => AuditEventType::UserStoreDeleted,
+            Self::UserStoreTested { .. } => AuditEventType::UserStoreTested,
+            Self::PasswordResetRequested { .. } => AuditEventType::PasswordResetRequested,
+            Self::PasswordResetCompleted { .. } => AuditEventType::PasswordResetCompleted,
+            Self::UsernameReminderRequested { .. } => AuditEventType::UsernameReminderRequested,
+            Self::MfaRecoveryCodesGenerated { .. } => AuditEventType::MfaRecoveryCodesGenerated,
+            Self::MfaRecoveryCodeUsed { .. } => AuditEventType::MfaRecoveryCodeUsed,
             Self::HookRejected { .. } => AuditEventType::HookRejected,
             Self::RateLimitExceeded { .. } => AuditEventType::RateLimitExceeded,
         }

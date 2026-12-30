@@ -584,7 +584,7 @@ export function removePromptField(stageIdx, stepIdx, fIdx) {
 
 export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
   const t = cond?.type || "has_registered_idps";
-  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "tag_matches", "cel"].includes(t);
+  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "user_store_is", "tag_matches", "cel"].includes(t);
   const typeAction = target === "stage" ? "update-stage-condition-type" : "update-step-condition-type";
   const fieldAction = target === "stage" ? "update-stage-condition-field" : "update-step-condition-field";
   const stepAttr = target === "stage" ? "" : ` data-step-idx="${stepIdx}"`;
@@ -594,6 +594,9 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
   if (t === "auth_method_is") {
     extra = `<label>Auth Method (e.g. pwd, hwk, fed)</label>
       <input type="text" value="${esc(cond?.method || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="method" />`;
+  } else if (t === "user_store_is") {
+    extra = `<label>User Store Slug (e.g. local, corp-ldap)</label>
+      <input type="text" value="${esc(cond?.slug || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="slug" />`;
   } else if (t === "tag_matches") {
     extra = `<div class="row-2" style="margin-top:0.4rem;">
       <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="key" /></div>
@@ -613,6 +616,7 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
         <option value="has_registered_idps" ${t === "has_registered_idps" ? "selected" : ""}>Tenant has ≥ 1 enabled Identity Provider</option>
         <option value="user_has_mfa_enrolled" ${t === "user_has_mfa_enrolled" ? "selected" : ""}>User already has MFA enrolled</option>
         <option value="auth_method_is" ${t === "auth_method_is" ? "selected" : ""}>Primary auth method matches</option>
+        <option value="user_store_is" ${t === "user_store_is" ? "selected" : ""}>User store slug matches</option>
         <option value="tag_matches" ${t === "tag_matches" ? "selected" : ""}>Required tag matches</option>
         <option value="cel" ${t === "cel" ? "selected" : ""}>Custom CEL expression</option>
       </select>
@@ -622,6 +626,15 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
 }
 
 export function renderStepOptionsHtml(stageIdx, stepIdx, step) {
+  if (step.kind === "password" || step.kind === "identifier") {
+    const storeSlugs = (step.config?.user_store_slugs || []).join(", ");
+    return `
+      <div class="flow-step-subbox">
+        <label style="margin-top:0;">Allowed User Stores (comma-separated slugs; empty = all enabled)</label>
+        <input type="text" value="${esc(storeSlugs)}" placeholder="local, corp-ldap" data-action="update-step-user-store-slugs" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" />
+      </div>
+    `;
+  }
   if (step.kind === "identity_provider") {
     const slugs = (step.config?.idp_slugs || []).join(", ");
     return `

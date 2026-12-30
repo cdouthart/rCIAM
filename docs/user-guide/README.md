@@ -7,9 +7,9 @@ Welcome to the **rCIAM Admin Console** user guide. This guide covers every admin
 1. [Getting Started & Platform Overview](01-getting-started.md) — Signing in, Dashboard KPI drill-downs, Tenant Readiness checklist, Quick Endpoints, and Topbar Developer Tools.
 2. [Tenants & Bulk Configuration](02-tenants-and-configuration.md) — Managing multi-tenant isolation, tenant attributes, quick tenant switching, bulk JSON/YAML import & export, and Server Settings.
 3. [Applications, OAuth Clients, DCR & CIMD](03-applications-and-clients.md) — Registering clients in the tabbed modal, `private_key_jwt` browser-side keygen, RFC 8707 resource rules, Agentic OBO, Dynamic Client Registration (RFC 7591), and CIMD policy.
-4. [Users, Groups, Registration & Sessions](04-users-groups-and-sessions.md) — Managing local users with bulk selection, group memberships, breadcrumbs, self-registration & password complexity policies, and active user sessions.
+4. [Users, Groups, Registration, User Stores & Sessions](04-users-groups-and-sessions.md) — Managing local and JIT-provisioned external users, group memberships, self-registration & password complexity policies, active sessions, pluggable LDAP/PostgreSQL user stores, and account recovery.
 5. [Signing Keys (JWKS) & Identity Providers](05-security-keys-and-federation.md) — Tenant JWKS key rotation, client credential public keys, and external OIDC / SAML 2.0 federation with dry-run diagnostics.
-6. [Authentication Flows & Visual Flow Builder](06-authentication-flows.md) — Configuring tenant defaults, cloning built-in flows, and building multi-stage login/MFA journeys visually or via `FlowNode` JSON.
+6. [Authentication Flows & Visual Flow Builder](06-authentication-flows.md) — Configuring tenant defaults, cloning built-in flows, scoping steps to user stores (`user_store_slugs` / `user_store_is`), and building multi-stage login/MFA journeys visually or via `FlowNode` JSON.
 7. [Branding & Theme Customization](07-branding-and-themes.md) — Customizing tenant sign-in identity, layout presets, color tokens, WCAG contrast ratios, and testing with the Live Sign-In Preview.
 8. [Security & Token Policy, Scopes & Protected Resources](08-tokens-scopes-and-resources.md) — Tabbed Security & Token Policy with diff-based review, global/tenant scopes, and RFC 8707 resource servers.
 9. [Token Contracts & Lifecycle Hooks](09-token-contracts-and-hooks.md) — Native `path` & CEL token contracts, 2-row rule cards, dry-run testing, external REST API connections, and QuickJS lifecycle hooks.
@@ -45,11 +45,11 @@ Authentication uses a confidential OIDC Backend-for-Frontend (`rciam-bff`) with 
 
 Once signed in, the console layout consists of:
 
-- **Left Sidebar**: Consolidated into six focused sections (14 top-level items):
+- **Left Sidebar**: Consolidated into six focused sections (15 top-level items):
   - **Overview**: Dashboard
   - **Directory**: Users, Groups, Active Sessions, Self-Registration
   - **Applications**: Clients *(sub-tabs: Directory · Dynamic Registration (DCR) · CIMD Policy)*, Protected Resources
-  - **Auth & Security**: Authentication Flows, Identity Providers, Signing Keys, Security & Token Policy
+  - **Auth & Security**: Authentication Flows, Identity Providers, User Stores, Signing Keys, Security & Token Policy
   - **Customization**: Branding & Theme, Scopes & Contracts *(sub-tabs: Scopes · Token Contracts)*, Lifecycle Hooks & APIs
   - **Platform** *(global-only)*: Tenants, Server Settings
 - **URL Hash Routing & Breadcrumbs**: Navigation syncs with `location.hash` (e.g., `#/clients`, `#/clients/dcr`, `#/users/<id>`, `#/groups/<id>`, `#/policies/<tab>`), supporting browser Back/Forward, deep linking, and refresh persistence. Detail views keep their parent sidebar item highlighted and render a breadcrumb trail.

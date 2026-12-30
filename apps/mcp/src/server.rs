@@ -421,6 +421,39 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_user_stores",
+                "List pluggable user stores (LDAP, external Postgres) configured for a tenant (secrets redacted).",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_user_store",
+                "Get configuration details for a single tenant user store by slug (secrets redacted).",
+                json!({
+                    "type": "object",
+                    "required": ["slug"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "slug": { "type": "string", "description": "User store slug" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "test_user_store",
+                "Test connectivity, bind/authentication, and optional user/group lookup for a configured user store.",
+                json!({
+                    "type": "object",
+                    "required": ["slug"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "slug": { "type": "string", "description": "User store slug" },
+                        "identifier": { "type": "string", "description": "Optional username or email to test lookup & group resolution" }
+                    }
+                }),
+                Self::open_world_read_annotations(),
+            ),
+            Self::make_tool(
                 "discover_oidc_idp",
                 "Fetch and inspect discovery metadata for an external OIDC issuer URL.",
                 json!({
@@ -740,6 +773,35 @@ impl RciamMcpServer {
                 let tenant = self.resolve_tenant(args)?;
                 let url = self.client.build_tenant_url(&tenant, &["admin", "idps"])?;
                 self.client.get_json(&url, auth).await
+            }
+            "list_user_stores" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "user-stores"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_user_store" => {
+                let tenant = self.resolve_tenant(args)?;
+                let slug = Self::require_slug(args, "slug")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "user-stores", &slug])?;
+                self.client.get_json(&url, auth).await
+            }
+            "test_user_store" => {
+                let tenant = self.resolve_tenant(args)?;
+                let slug = Self::require_slug(args, "slug")?;
+                let identifier = args
+                    .and_then(|m| m.get("identifier"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "user-stores", &slug, "test"])?;
+                self.client
+                    .post_json(&url, auth, &json!({ "identifier": identifier }))
+                    .await
             }
             "discover_oidc_idp" => {
                 let tenant = self.resolve_tenant(args)?;

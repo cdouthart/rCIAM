@@ -1,6 +1,6 @@
 # rCIAM MCP Server (`rciam-mcp`)
 
-`rciam-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for inspecting and (optionally) managing **rCIAM** tenants, OAuth 2.0/OIDC clients, scopes, resources, users, groups, sessions, identity providers, public signing/encryption keys, token contracts, and authentication flows.
+`rciam-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for inspecting and (optionally) managing **rCIAM** tenants, OAuth 2.0/OIDC clients, scopes, resources, users, groups, sessions, identity providers, user stores, public signing/encryption keys, token contracts, and authentication flows.
 
 It mirrors the `apps/bff` companion-app pattern: it runs as a separate process, talks exclusively to rCIAM's REST API over HTTP, and forwards caller `Authorization: Bearer <token>` headers (matching `Bearer` case-insensitively) so all tenant isolation, rate limits, and audit events remain enforced by `rciam-server`.
 
@@ -129,6 +129,7 @@ All write and dry-run payload tools publish typed JSON Schema 2020-12 `inputSche
 - **Clients & Protected Resources:** `list_clients` (secrets never returned), `get_client_assignments`, `get_client_secret_rotation` (webhook secrets never returned), `list_resources`.
 - **Users, Groups & Sessions:** `list_users` (`limit` validated in `1..=200`, `offset >= 0`, optional case-insensitive `search` on email or display name), `get_user`, `list_groups`, `get_group_members`, `list_sessions` (transient federated sessions carry a nil `user_id` and populate `upstream_idp_slug`).
 - **Federation Diagnostics:** `list_idps`, `discover_oidc_idp` (marked with `openWorldHint: true` because `rciam-server` queries an external OIDC issuer URL), `get_idp_dry_run` (`GET /t/{tenant}/admin/idps/{slug}/dry-run/{dry_run_id}` — inspects status and captured claim-mapping diagnostics for an IdP dry-run session).
+- **User Stores:** `list_user_stores`, `get_user_store` (write-only secrets redacted), `test_user_store` (tests connectivity, bind/auth, and optional user/group lookup).
 - **Token Contracts & Auth Flows:** `list_contracts`, `list_global_contracts` (requires `rciam:admin`), `test_contract` (read-only dry-run evaluation against a typed `AuthContext`), `list_auth_flows`, `get_auth_flow`.
 
 ### Curated Write Tools (only when `--allow-writes` / `MCP_ALLOW_WRITES=true`)
@@ -183,3 +184,6 @@ Every administrative route in `crates/adapters-inbound/src/router.rs` not listed
 | `POST /t/{tenant_slug}/admin/auth-flows` | Creates custom authentication decision trees (MFA, passkey, IdP, and step-up routing); misconfiguration can weaken authentication requirements. |
 | `PUT /t/{tenant_slug}/admin/auth-flows/{slug}` | Modifies live authentication flow graphs (e.g., removing MFA or step-up branches), risking authentication bypass or tenant lockout. |
 | `DELETE /t/{tenant_slug}/admin/auth-flows/{slug}` | Destructive deletion of a custom authentication flow that clients or tenant defaults may reference. |
+| `POST /t/{tenant_slug}/admin/user-stores` | Creates external user stores carrying sensitive credentials (`bind_password`, external Postgres `connection_url`) and raw SQL queries (read-only inspection and connectivity testing remain exposed via `list_user_stores`, `get_user_store`, and `test_user_store`). |
+| `PUT /t/{tenant_slug}/admin/user-stores/{slug}` | Updates external user store credentials, LDAP filters, or SQL queries, risking credential leakage or authentication bypass. |
+| `DELETE /t/{tenant_slug}/admin/user-stores/{slug}` | Destructive deletion of a user store; cascades removal of synced group memberships and breaks logins for bound users. |

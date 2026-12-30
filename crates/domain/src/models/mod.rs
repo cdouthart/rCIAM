@@ -13,6 +13,7 @@ pub mod tenant;
 pub mod token;
 pub mod token_contract;
 pub mod user;
+pub mod user_store;
 
 use std::collections::BTreeMap;
 

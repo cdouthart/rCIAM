@@ -28,6 +28,7 @@ Every command outputs structured JSON to `stdout` and errors/diagnostics to `std
   - [Token Contracts (`rciam contract`)](#token-contracts-rciam-contract)
   - [Authentication Flows (`rciam auth-flow`)](#authentication-flows-rciam-auth-flow)
   - [Identity Providers (`rciam idp`)](#identity-providers-rciam-idp)
+  - [User Stores (`rciam user-stores`)](#user-stores-rciam-user-stores)
   - [Keys & JWKS (`rciam key`)](#keys--jwks-rciam-key)
 - [Agentic & Scripting Recipes](#agentic--scripting-recipes)
 - [Safety & `rciam` vs `rciam-mcp`](#safety--rciam-vs-rciam-mcp)
@@ -530,6 +531,104 @@ rciam idp start-dry-run okta-prod
 rciam idp dry-run okta-prod 00000000-0000-0000-0000-000000000001
 ```
 
+### User Stores (`rciam user-stores`)
+
+Manage pluggable per-tenant user stores (LDAP directories and external PostgreSQL databases). Secrets (`bind_password`, `connection_url`) are write-only, encrypted at rest, and redacted in `list`/`get` responses (`has_bind_password` / `has_connection_url`).
+
+```bash
+# List configured user stores (secrets redacted)
+rciam user-stores list
+
+# Get a single user store by slug (secrets redacted)
+rciam user-stores get corp-ldap
+
+# Create a user store from a file or stdin (`-`)
+rciam user-stores create --input - <<'EOF'
+{
+  "slug": "corp-ldap",
+  "display_name": "Corporate LDAP (LLDAP)",
+  "kind": "ldap",
+  "priority": 10,
+  "enabled": true,
+  "allow_email_linking": false,
+  "ldap": {
+    "url": "ldap://lldap:3890",
+    "tls_mode": "none",
+    "bind_dn": "uid=admin,ou=people,dc=rciam,dc=local",
+    "bind_password": "adminpass",
+    "user_search_base": "ou=people,dc=rciam,dc=local",
+    "user_search_filter": "(|(uid={0})(mail={0}))",
+    "member_of_attribute": "memberOf",
+    "extract_cn_from_dn": true,
+    "password_reset_mode": "self_service_url",
+    "self_service_reset_url": "http://localhost:17170/reset-password/step1"
+  }
+}
+EOF
+
+# Update an existing user store (omit secret fields to keep stored credentials)
+rciam user-stores update corp-ldap --input ldap-store.json
+
+# Test connectivity, bind/auth, and optional user/group lookup
+rciam user-stores test corp-ldap --identifier jdoe
+
+# Delete a user store by slug (requires --yes; preview with --dry-run)
+rciam user-stores delete corp-ldap --dry-run
+rciam user-stores delete corp-ldap --yes
+```
+
+To wire a user store into an authentication flow from the CLI (e.g. LDAP-only login with required TOTP MFA), use `rciam api`:
+
+```bash
+rciam api POST /t/admin/admin/auth-flows --input - <<'EOF'
+{
+  "slug": "ldap-mfa",
+  "display_name": "LDAP + Required TOTP MFA",
+  "enabled": true,
+  "root": {
+    "type": "sub_flow",
+    "id": "root",
+    "name": "LDAP + MFA",
+    "requirement": "required",
+    "steps": [
+      {
+        "type": "sub_flow",
+        "id": "primary",
+        "name": "Primary Auth",
+        "requirement": "required",
+        "steps": [
+          {
+            "type": "authenticator",
+            "id": "ldap-password",
+            "kind": "password",
+            "requirement": "required",
+            "config": { "user_store_slugs": ["corp-ldap"] }
+          }
+        ]
+      },
+      {
+        "type": "sub_flow",
+        "id": "mfa",
+        "name": "Second Factor",
+        "requirement": "required",
+        "steps": [
+          {
+            "type": "authenticator",
+            "id": "totp",
+            "kind": "totp",
+            "requirement": "required",
+            "config": { "mfa_enforcement": "required_with_inline_enrollment" }
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+```
+
+See [Pluggable User Stores & Account Recovery](user-stores.md) for external PostgreSQL, multi-store hybrid flows, and identifier-first examples.
+
 ### Keys & JWKS (`rciam key`)
 
 ```bash
@@ -586,7 +685,7 @@ done
 
 ## Safety & `rciam` vs `rciam-mcp`
 
-- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, and `contract delete-global` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
+- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, and `user-stores delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
 - **No secret leakage in status/debug & atomic `0600` credentials**: `rciam auth status` never prints raw access/refresh tokens, `Debug` implementations redact bearer tokens, and `config.json` is written atomically via a `0600` temporary file inside a `0700` directory. On shared hosts, prefer `RCIAM_TOKEN` or `rciam auth login --token-stdin` over `--token <TOKEN>`.
 - **Path, redirect & origin validation**: `rciam-client` disables automatic HTTP redirect following, validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin URLs and `..` path traversal.
 - **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands.

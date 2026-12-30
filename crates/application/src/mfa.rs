@@ -730,11 +730,13 @@ impl MfaService {
                     .await?
                     .is_some()
             }
+            MfaMethod::RecoveryCode => false,
         };
 
         let factor = match method {
             MfaMethod::Totp => MfaFactor::Totp,
             MfaMethod::EmailOtp => MfaFactor::EmailOtp,
+            MfaMethod::RecoveryCode => MfaFactor::RecoveryCode,
         };
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
 
@@ -1851,6 +1853,9 @@ mod tests {
             tenant_id,
             email: EmailAddress::parse("alice@acme.com").unwrap(),
             email_verified: true,
+            username: None,
+            user_store_id: None,
+            external_id: None,
             display_name: Some("Alice".into()),
             password_hash: Some(SecretString::from("OldPass123!".to_owned())),
             attributes: serde_json::Map::new(),

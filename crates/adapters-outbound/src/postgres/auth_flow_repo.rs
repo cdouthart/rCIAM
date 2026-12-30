@@ -252,6 +252,10 @@ impl TryFrom<AuthFlowSessionRow> for AuthFlowSession {
             federation_idp_slug: row.federation_idp_slug,
             federation_session_index: row.federation_session_index,
             federation_raw_id_token: row.federation_raw_id_token,
+            user_store_slug: custom_data
+                .get("user_store")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
             custom_data,
             access_token_claims,
             id_token_claims,

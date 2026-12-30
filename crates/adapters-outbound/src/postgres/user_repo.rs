@@ -19,6 +19,9 @@ struct UserRow {
     tenant_id: Uuid,
     email: String,
     email_verified: bool,
+    username: Option<String>,
+    user_store_id: Option<Uuid>,
+    external_id: Option<String>,
     display_name: Option<String>,
     password_hash: Option<String>,
     attributes: serde_json::Value,
@@ -42,6 +45,9 @@ impl TryFrom<UserRow> for User {
             tenant_id: TenantId::from_uuid(row.tenant_id),
             email: EmailAddress::parse(row.email)?,
             email_verified: row.email_verified,
+            username: row.username,
+            user_store_id: row.user_store_id,
+            external_id: row.external_id,
             display_name: row.display_name,
             password_hash: row.password_hash.map(SecretString::from),
             attributes,
@@ -115,8 +121,8 @@ impl UserRepository for PostgresUserRepository {
         user_id: UserId,
     ) -> Result<Option<User>, DomainError> {
         let row: Option<UserRow> = sqlx::query_as(
-            "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
-             attributes, tags, enabled, created_at, updated_at \
+            "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -134,8 +140,8 @@ impl UserRepository for PostgresUserRepository {
         email: &EmailAddress,
     ) -> Result<Option<User>, DomainError> {
         let row: Option<UserRow> = sqlx::query_as(
-            "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
-             attributes, tags, enabled, created_at, updated_at \
+            "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND email = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -147,10 +153,54 @@ impl UserRepository for PostgresUserRepository {
         row.map(User::try_from).transpose()
     }
 
+    async fn find_by_username(
+        &self,
+        tenant_id: TenantId,
+        username: &str,
+    ) -> Result<Option<User>, DomainError> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             FROM users WHERE tenant_id = $1 AND lower(username) = lower($2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(trimmed)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        row.map(User::try_from).transpose()
+    }
+
+    async fn find_by_external_id(
+        &self,
+        tenant_id: TenantId,
+        user_store_id: Uuid,
+        external_id: &str,
+    ) -> Result<Option<User>, DomainError> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             FROM users WHERE tenant_id = $1 AND user_store_id = $2 AND external_id = $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_store_id)
+        .bind(external_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        row.map(User::try_from).transpose()
+    }
+
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {
         let rows: Vec<UserRow> = sqlx::query_as(
-            "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
-             attributes, tags, enabled, created_at, updated_at \
+            "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
              FROM users WHERE tenant_id = $1 ORDER BY email ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -196,7 +246,7 @@ impl UserRepository for PostgresUserRepository {
                 let count: (i64,) = sqlx::query_as(
                     "SELECT COUNT(*)::bigint FROM users \
                      WHERE tenant_id = $1 \
-                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\')",
+                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(username, '') ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\')",
                 )
                 .bind(tenant_id.as_uuid())
                 .bind(&pat)
@@ -205,11 +255,11 @@ impl UserRepository for PostgresUserRepository {
                 .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
                 let rows: Vec<UserRow> = sqlx::query_as(
-                    "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
-                     attributes, tags, enabled, created_at, updated_at \
+                    "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+                     display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
                      FROM users \
                      WHERE tenant_id = $1 \
-                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\') \
+                       AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(username, '') ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\') \
                      ORDER BY email ASC \
                      LIMIT $3 OFFSET $4",
                 )
@@ -232,8 +282,8 @@ impl UserRepository for PostgresUserRepository {
                         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
                 let rows: Vec<UserRow> = sqlx::query_as(
-                    "SELECT id, tenant_id, email, email_verified, display_name, password_hash, \
-                     attributes, tags, enabled, created_at, updated_at \
+                    "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+                     display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
                      FROM users \
                      WHERE tenant_id = $1 \
                      ORDER BY email ASC \
@@ -261,11 +311,14 @@ impl UserRepository for PostgresUserRepository {
         let tags_json = serde_json::to_value(&user.tags)
             .map_err(|e| DomainError::Internal(format!("serialize user tags: {e}")))?;
         sqlx::query(
-            "INSERT INTO users (id, tenant_id, email, email_verified, display_name, password_hash, \
-             attributes, tags, enabled, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+            "INSERT INTO users (id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+             display_name, password_hash, attributes, tags, enabled, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
              ON CONFLICT (tenant_id, email) DO UPDATE SET \
                email_verified = EXCLUDED.email_verified, \
+               username = COALESCE(EXCLUDED.username, users.username), \
+               user_store_id = COALESCE(EXCLUDED.user_store_id, users.user_store_id), \
+               external_id = COALESCE(EXCLUDED.external_id, users.external_id), \
                display_name = EXCLUDED.display_name, \
                password_hash = COALESCE(EXCLUDED.password_hash, users.password_hash), \
                attributes = EXCLUDED.attributes, \
@@ -277,6 +330,9 @@ impl UserRepository for PostgresUserRepository {
         .bind(user.tenant_id.as_uuid())
         .bind(user.email.as_str())
         .bind(user.email_verified)
+        .bind(&user.username)
+        .bind(user.user_store_id)
+        .bind(&user.external_id)
         .bind(&user.display_name)
         .bind(
             user.password_hash
@@ -302,18 +358,24 @@ impl UserRepository for PostgresUserRepository {
             "UPDATE users SET \
                email = $3, \
                email_verified = $4, \
-               display_name = $5, \
-               password_hash = $6, \
-               attributes = $7, \
-               tags = $8, \
-               enabled = $9, \
-               updated_at = $10 \
+               username = $5, \
+               user_store_id = $6, \
+               external_id = $7, \
+               display_name = $8, \
+               password_hash = $9, \
+               attributes = $10, \
+               tags = $11, \
+               enabled = $12, \
+               updated_at = $13 \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(user.tenant_id.as_uuid())
         .bind(user.id.as_uuid())
         .bind(user.email.as_str())
         .bind(user.email_verified)
+        .bind(&user.username)
+        .bind(user.user_store_id)
+        .bind(&user.external_id)
         .bind(&user.display_name)
         .bind(
             user.password_hash
@@ -510,8 +572,8 @@ impl UserRepository for PostgresUserRepository {
         group_id: GroupId,
     ) -> Result<Vec<User>, DomainError> {
         let rows: Vec<UserRow> = sqlx::query_as(
-            "SELECT u.id, u.tenant_id, u.email, u.email_verified, u.display_name, u.password_hash, \
-             u.attributes, u.tags, u.enabled, u.created_at, u.updated_at \
+            "SELECT u.id, u.tenant_id, u.email, u.email_verified, u.username, u.user_store_id, u.external_id, \
+             u.display_name, u.password_hash, u.attributes, u.tags, u.enabled, u.created_at, u.updated_at \
              FROM users u \
              INNER JOIN user_groups ug ON ug.user_id = u.id AND ug.tenant_id = u.tenant_id \
              WHERE ug.tenant_id = $1 AND ug.group_id = $2 \
@@ -587,12 +649,14 @@ impl UserRepository for PostgresUserRepository {
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        sqlx::query("DELETE FROM user_groups WHERE tenant_id = $1 AND user_id = $2")
-            .bind(tenant_id.as_uuid())
-            .bind(user_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        sqlx::query(
+            "DELETE FROM user_groups WHERE tenant_id = $1 AND user_id = $2 AND source_store_id IS NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         for gid in group_ids {
             sqlx::query(
@@ -649,5 +713,98 @@ impl UserRepository for PostgresUserRepository {
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
         Ok(())
+    }
+
+    async fn sync_store_groups(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        store_id: Uuid,
+        group_names: &[String],
+    ) -> Result<Vec<Group>, DomainError> {
+        let mut deduped: Vec<String> = Vec::with_capacity(group_names.len());
+        for name in group_names {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        let now = Utc::now();
+        let mut target_groups: Vec<Group> = Vec::with_capacity(deduped.len());
+        for name in &deduped {
+            let candidate_id = Uuid::now_v7();
+            let row: GroupRow = sqlx::query_as(
+                "INSERT INTO groups (id, tenant_id, name, description, created_at) \
+                 VALUES ($1, $2, $3, NULL, $4) \
+                 ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+                 RETURNING id, tenant_id, name, description, created_at",
+            )
+            .bind(candidate_id)
+            .bind(tenant_id.as_uuid())
+            .bind(name)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+            target_groups.push(Group::from(row));
+        }
+
+        // Remove stale memberships managed ONLY by this user store.
+        // Manually assigned local memberships (source_store_id IS NULL) are preserved.
+        let target_ids: Vec<Uuid> = target_groups.iter().map(|g| g.id.as_uuid()).collect();
+        if target_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM user_groups \
+                 WHERE tenant_id = $1 AND user_id = $2 AND source_store_id = $3",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(store_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        } else {
+            sqlx::query(
+                "DELETE FROM user_groups \
+                 WHERE tenant_id = $1 AND user_id = $2 AND source_store_id = $3 \
+                   AND NOT (group_id = ANY($4))",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(store_id)
+            .bind(&target_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        // Insert missing store-managed memberships without overwriting manual rows.
+        for gid in &target_ids {
+            sqlx::query(
+                "INSERT INTO user_groups (tenant_id, user_id, group_id, source_store_id) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (tenant_id, user_id, group_id) DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(*gid)
+            .bind(store_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(target_groups)
     }
 }

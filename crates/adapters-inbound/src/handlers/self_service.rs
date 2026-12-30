@@ -22,20 +22,20 @@ use crate::handlers::auth_ui::{build_session_cookie, extract_session_id, is_http
 const REG_TX_COOKIE: &str = "rciam_reg_tx";
 const WEBAUTHN_ENROLL_TX_COOKIE: &str = "rciam_webauthn_enroll_tx";
 
-fn tx_cookie(name: &'static str, value: String, secure: bool) -> Cookie<'static> {
+fn tx_cookie(name: &'static str, value: String, _secure: bool) -> Cookie<'static> {
     Cookie::build((name, value))
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(secure)
+        .secure(true)
         .path("/")
         .build()
 }
 
-fn clear_cookie(name: &'static str, secure: bool) -> Cookie<'static> {
+fn clear_cookie(name: &'static str, _secure: bool) -> Cookie<'static> {
     let mut c = Cookie::build((name, String::new()))
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(secure)
+        .secure(true)
         .path("/")
         .build();
     c.make_removal();

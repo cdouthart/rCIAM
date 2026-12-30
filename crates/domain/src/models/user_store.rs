@@ -165,8 +165,8 @@ pub struct ExternalPostgresUserStoreConfig {
     #[serde(default)]
     pub groups_query: Option<String>,
     /// Optional parameterized update statement (`$1` = `external_id`, `$2` = `new_password_hash`).
-    #[serde(default)]
-    pub password_update_query: Option<String>,
+    #[serde(default, rename = "password_update_query")]
+    pub update_query: Option<String>,
     #[serde(default)]
     pub hash_algorithm: ExternalPostgresHashAlgorithm,
     #[serde(default = "default_connect_timeout_secs")]

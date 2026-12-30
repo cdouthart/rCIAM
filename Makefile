@@ -12,7 +12,7 @@ RUSTUP        ?= rustup
 # Container CLI (docker or podman)
 DOCKER               ?= docker
 CLUSTER_COMPOSE_FILE ?= docker-compose.cluster.yml
-MSRV                 ?= 1.88.0
+MSRV                 ?= 1.94.0
 
 VERSION       ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "0.1.0")
 DIST_DIR      ?= dist
@@ -138,7 +138,7 @@ fmt-check: ## Verify Rust formatting without modifying files
 clippy: ## Run Clippy across the workspace (warnings as errors)
 	$(CARGO) clippy --workspace --all-targets $(CARGO_FLAGS) -- -D warnings
 
-msrv: ## Check workspace compatibility with MSRV (default 1.88.0)
+msrv: ## Check workspace compatibility with MSRV (default 1.94.0)
 	$(CARGO) +$(MSRV) check --workspace --all-targets $(CARGO_FLAGS)
 
 deny: ## Run cargo-deny (advisories, licenses, bans, sources)

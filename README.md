@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/cdouthart/rCIAM/actions/workflows/ci.yml/badge.svg)](https://github.com/cdouthart/rCIAM/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](https://www.rust-lang.org/)
 
 rCIAM is an open-source, multi-tenant Customer Identity and Access Management platform written in Rust. It provides OAuth 2.0 and OpenID Connect services, local authentication, external identity federation, and a browser-based management console.
 
@@ -109,7 +109,7 @@ Running native rCIAM binaries directly is supported on Linux (`x86_64` and `aarc
 Prerequisites:
 
 - Linux (`x86_64` or `aarch64`)
-- Rust 1.88 or later
+- Rust 1.94 or later
 - Cargo
 - PostgreSQL 15 or later
 

@@ -1097,7 +1097,7 @@ mod tests {
                 connection_url: None,
                 lookup_query: "SELECT 1".into(),
                 groups_query: None,
-                password_update_query: None,
+                update_query: None,
                 hash_algorithm: ExternalPostgresHashAlgorithm::Auto,
                 connect_timeout_secs: 5,
                 self_service_reset_url: Some("ftp://bad.example.com".into()),
@@ -1187,6 +1187,8 @@ mod tests {
 
         let stores = Arc::new(MemStoreRepo(Mutex::new(vec![linking_store, other_store])));
         let users = Arc::new(MemUsers::default());
+        let stored_secret = Uuid::new_v4().to_string();
+        let wrong_secret = Uuid::new_v4().to_string();
         let local_user = User {
             id: rciam_domain::values::ids::UserId::new(),
             tenant_id: tenant.id,
@@ -1196,7 +1198,7 @@ mod tests {
             user_store_id: None,
             external_id: None,
             display_name: Some("Alice".into()),
-            password_hash: Some(SecretString::from("local-secret".to_owned())),
+            password_hash: Some(SecretString::from(stored_secret)),
             attributes: serde_json::Map::new(),
             tags: TagMap::new(),
             enabled: true,
@@ -1220,12 +1222,7 @@ mod tests {
 
         // Wrong local password falls through ONLY to allow_email_linking=true store (ldap-other).
         let res = svc
-            .authenticate_identifier(
-                &tenant,
-                "alice",
-                &SecretString::from("wrong-local".to_owned()),
-                &[],
-            )
+            .authenticate_identifier(&tenant, "alice", &SecretString::from(wrong_secret), &[])
             .await
             .unwrap();
         assert_eq!(res.unwrap().1, "ldap-other");

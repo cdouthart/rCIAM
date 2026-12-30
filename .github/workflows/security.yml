@@ -79,7 +79,6 @@ jobs:
           # chrono and unsafe-libyaml are unmaintained; replacing them requires
           # a broader migration. Neither has a maintained compatible release.
           cargo audit --deny warnings \
-            --ignore RUSTSEC-2023-0071 \
             --ignore RUSTSEC-2026-0459 \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2024-0449

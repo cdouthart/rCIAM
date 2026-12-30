@@ -105,22 +105,22 @@ jobs:
           kubectl kustomize deploy/kubernetes > /dev/null
 
   msrv:
-    name: MSRV Check (Rust 1.88)
+    name: MSRV Check (Rust 1.94)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install MSRV toolchain (1.88.0)
+      - name: Install MSRV toolchain (1.94.0)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: "1.88.0"
+          toolchain: "1.94.0"
 
       - name: Cache Cargo dependencies (MSRV)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: msrv-1.88
+          shared-key: msrv-1.94
 
       - name: Check workspace against MSRV
         run: cargo check --workspace --all-targets --locked
@@ -429,7 +429,7 @@ jobs:
             echo "| Job | Status |"
             echo "| :--- | :--- |"
             echo "| Format & Static Lints | \`${LINT_RESULT}\` |"
-            echo "| MSRV Check (Rust 1.88) | \`${MSRV_RESULT}\` |"
+            echo "| MSRV Check (Rust 1.94) | \`${MSRV_RESULT}\` |"
             echo "| Unit, Integration & Migration Tests | \`${TEST_RESULT}\` |"
             echo "| Supply-Chain & License Audit | \`${SUPPLY_CHAIN_RESULT}\` |"
             echo "| Build & Scan Containers | \`${CONTAINER_RESULT}\` |"

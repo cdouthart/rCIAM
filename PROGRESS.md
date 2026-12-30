@@ -3,7 +3,7 @@
 This file tracks milestone progress so any agent or developer can pick up seamlessly in later sessions.
 
 ## Environment & Tooling Notes
-- **Cargo path:** Standard `cargo` on `PATH` (`rustup` toolchain, Rust 1.88+)
+- **Cargo path:** Standard `cargo` on `PATH` (`rustup` toolchain, Rust 1.94+)
 - **Offline builds:** Dependencies can be cached in `~/.cargo`; run `cargo check --workspace --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline`.
 - **SQLx mode:** Uses runtime `sqlx::query` / `sqlx::query_as` so workspace builds and tests do not require a live PostgreSQL instance at compile time.
 - **OpenAPI:** Served directly at `/openapi.json` via `utoipa` (no build-time Swagger UI network download).

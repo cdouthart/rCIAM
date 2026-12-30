@@ -14,7 +14,7 @@ use scrypt::password_hash::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row};
+use sqlx::{AssertSqlSafe, PgPool, Row};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -186,7 +186,8 @@ impl ExternalPostgresUserStore {
         cfg: &ExternalPostgresUserStoreConfig,
         identifier: &str,
     ) -> Result<Option<(AuthenticatedStoreUser, Option<String>)>, DomainError> {
-        let row = sqlx::query(&cfg.lookup_query)
+        // Admin-configured parameterized SQL template; user input is bound via `$1`.
+        let row = sqlx::query(AssertSqlSafe(cfg.lookup_query.as_str()))
             .bind(identifier.trim())
             .fetch_optional(pool)
             .await
@@ -207,7 +208,8 @@ impl ExternalPostgresUserStore {
 
         let mut groups = Vec::new();
         if let Some(groups_query) = cfg.groups_query.as_deref().filter(|s| !s.trim().is_empty()) {
-            let group_rows = sqlx::query(groups_query)
+            // Admin-configured parameterized SQL template; external_id is bound via `$1`.
+            let group_rows = sqlx::query(AssertSqlSafe(groups_query))
                 .bind(&external_id)
                 .fetch_all(pool)
                 .await
@@ -282,7 +284,7 @@ impl UserStoreProvider for ExternalPostgresUserStore {
             return PasswordResetCapability::Unsupported;
         };
         if cfg
-            .password_update_query
+            .update_query
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
         {
@@ -307,7 +309,7 @@ impl UserStoreProvider for ExternalPostgresUserStore {
     ) -> Result<(), DomainError> {
         let cfg = pg_config(store)?;
         let update_query = cfg
-            .password_update_query
+            .update_query
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
@@ -324,7 +326,8 @@ impl UserStoreProvider for ExternalPostgresUserStore {
             .map_err(|e| DomainError::Internal(format!("password hash task failed: {e}")))??;
 
         let pool = self.get_or_open_pool(store).await?;
-        let res = sqlx::query(update_query)
+        // Admin-configured parameterized SQL template; external_id and password hash are bound via `$1`/`$2`.
+        let res = sqlx::query(AssertSqlSafe(update_query))
             .bind(external_id)
             .bind(&new_hash)
             .execute(&pool)
@@ -406,21 +409,23 @@ mod tests {
 
     #[test]
     fn verifies_argon2_bcrypt_scrypt_and_pbkdf2_with_auto() {
+        let valid_input = Uuid::new_v4().to_string();
+        let invalid_input = Uuid::new_v4().to_string();
         for alg in [
             ExternalPostgresHashAlgorithm::Argon2,
             ExternalPostgresHashAlgorithm::Bcrypt,
             ExternalPostgresHashAlgorithm::Scrypt,
             ExternalPostgresHashAlgorithm::Pbkdf2,
         ] {
-            let hash = hash_external_password(alg, "CorrectHorseBattery1!").unwrap();
+            let hash = hash_external_password(alg, &valid_input).unwrap();
             assert!(verify_external_password(
                 ExternalPostgresHashAlgorithm::Auto,
-                "CorrectHorseBattery1!",
+                &valid_input,
                 &hash
             ));
             assert!(!verify_external_password(
                 ExternalPostgresHashAlgorithm::Auto,
-                "WrongPassword!",
+                &invalid_input,
                 &hash
             ));
         }

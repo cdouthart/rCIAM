@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{Duration, Utc};
 
 use rciam_domain::error::DomainError;
@@ -19,6 +21,8 @@ use crate::audit::NoopAuditPublisher;
 pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Session {
     let now = Utc::now();
     let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    let mut factor_auth_times = BTreeMap::new();
+    factor_auth_times.insert("aal1".into(), now);
     Session {
         id: SessionId::new(),
         tenant_id: tenant.id,
@@ -26,6 +30,7 @@ pub fn new_session(tenant: &Tenant, user_id: UserId, amr: Vec<String>) -> Sessio
         federated_identity: None,
         amr,
         acr: None,
+        factor_auth_times,
         upstream_idp_slug: None,
         upstream_subject: None,
         upstream_sid: None,
@@ -46,6 +51,8 @@ pub fn new_federated_session(
 ) -> Session {
     let now = Utc::now();
     let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    let mut factor_auth_times = BTreeMap::new();
+    factor_auth_times.insert("aal1".into(), now);
     Session {
         id: SessionId::new(),
         tenant_id: tenant.id,
@@ -53,6 +60,7 @@ pub fn new_federated_session(
         federated_identity: Some(Box::new(federated_identity)),
         amr,
         acr: None,
+        factor_auth_times,
         upstream_idp_slug: None,
         upstream_subject: None,
         upstream_sid: None,
@@ -62,6 +70,45 @@ pub fn new_federated_session(
         revoked_at: None,
         created_at: now,
     }
+}
+
+/// Rotates an authenticated session ID on login/step-up to prevent session fixation,
+/// revoking the previous session and inserting a new session carrying updated `amr`/`acr`
+/// and `factor_auth_times`.
+pub async fn rotate_session_with_step_up(
+    sessions: &dyn SessionRepository,
+    tenant: &Tenant,
+    previous: &Session,
+    amr: Vec<String>,
+    acr: Option<String>,
+    assurance_keys: &[&str],
+) -> Result<Session, DomainError> {
+    let now = Utc::now();
+    let max_ttl = i64::try_from(tenant.settings.session_policy.max_ttl_secs).unwrap_or(43_200);
+    let mut factor_auth_times = previous.factor_auth_times.clone();
+    for key in assurance_keys {
+        factor_auth_times.insert((*key).to_owned(), now);
+    }
+    let rotated = Session {
+        id: SessionId::new(),
+        tenant_id: tenant.id,
+        user_id: previous.user_id,
+        federated_identity: previous.federated_identity.clone(),
+        amr,
+        acr,
+        factor_auth_times,
+        upstream_idp_slug: previous.upstream_idp_slug.clone(),
+        upstream_subject: previous.upstream_subject.clone(),
+        upstream_sid: previous.upstream_sid.clone(),
+        upstream_id_token: previous.upstream_id_token.clone(),
+        expires_at: now + Duration::seconds(max_ttl),
+        last_activity_at: now,
+        revoked_at: None,
+        created_at: now,
+    };
+    sessions.revoke(tenant.id, previous.id).await?;
+    sessions.create(&rotated).await?;
+    Ok(rotated)
 }
 
 /// Validates a session against `tenant.settings.session_policy` (absolute `expires_at`

@@ -164,3 +164,31 @@ See [`examples/audit-consumers/`](../examples/audit-consumers/) for ready-to-ada
 - **Rust (`ValkeyStreamsTransport` + `AuditEventHandler`):** [`examples/audit-consumers/rust_siem_consumer.rs`](../examples/audit-consumers/rust_siem_consumer.rs)
 - **Python (`redis-py` / `valkey-py` consumer group -> SIEM webhook):** [`examples/audit-consumers/python_siem_consumer.py`](../examples/audit-consumers/python_siem_consumer.py)
 
+---
+
+## Tamper-Evident Persistent Audit Log (`audit_events`)
+
+In addition to streaming to Valkey Streams, `rciam-server` persists audit events into an append-only PostgreSQL `audit_events` table (`migrations/0012_unified_authenticators_and_audit.sql`) with per-tenant SHA-256 hash chaining (`prev_hash` → `event_hash`, serialized with `pg_advisory_xact_lock`).
+
+### New Authenticator Lifecycle Events
+
+| Event Type | Category | Description |
+| :--- | :--- | :--- |
+| `Authenticator.Renamed` | `mfa` | User or admin renamed an authenticator |
+| `Authenticator.Suspended` | `mfa` | Admin temporarily suspended an authenticator (reason required) |
+| `Authenticator.Reactivated` | `mfa` | Admin reactivated a suspended authenticator (revoked devices cannot be reactivated) |
+| `Authenticator.Revoked` | `mfa` | Authenticator revoked (reason required; optionally revokes sessions) |
+| `Authenticator.ReenrollmentRequired` | `mfa` | Admin forced re-enrollment before next full session |
+| `Authenticator.CounterAnomaly` | `mfa` | WebAuthn signature counter regression detected (risk signal) |
+| `EmailChange.Initiated` / `EmailChange.Completed` | `identity` | Verified email address change workflow |
+| `EnrollmentInvitation.Issued` | `mfa` | Single-use short-lived enrollment invitation issued |
+| `RecoveryState.Entered` | `mfa` | Account entered recovery state (e.g., last strong factor revoked) |
+
+### Tenant Admin Audit API
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /t/{tenant_slug}/admin/audit/events` | Paginated query filtered by `target_user_id`, `category`, `event_type`, `since`, `until`, `before_seq`, `limit` |
+| `GET /t/{tenant_slug}/admin/audit/events/export` | Export tenant audit events as `jsonl` (default) or `csv` (`?format=csv`) |
+| `GET /t/{tenant_slug}/admin/audit/verify-chain` | Recompute and verify the tenant's SHA-256 hash chain integrity |
+

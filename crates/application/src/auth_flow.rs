@@ -1884,6 +1884,7 @@ mod tests {
             federated_identity: None,
             amr: vec!["pwd".into()],
             acr: None,
+            factor_auth_times: std::collections::BTreeMap::new(),
             upstream_idp_slug: None,
             upstream_subject: None,
             upstream_sid: None,

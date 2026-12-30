@@ -176,6 +176,7 @@ impl BootstrapTenantSettings {
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
             session_policy: self.session_policy.unwrap_or(base.session_policy),
+            authenticators: base.authenticators,
             client_secret_rotation: self
                 .client_secret_rotation
                 .unwrap_or(base.client_secret_rotation),

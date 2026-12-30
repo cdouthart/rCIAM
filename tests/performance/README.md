@@ -26,7 +26,20 @@ RCIAM_LOAD_SCENARIO=introspection node tests/performance/load.mjs
 RCIAM_LOAD_SCENARIO=introspection-hint node tests/performance/load.mjs
 RCIAM_LOAD_SCENARIO=device node tests/performance/load.mjs
 RCIAM_LOAD_SCENARIO=federation node tests/performance/load.mjs
+RCIAM_LOAD_SCENARIO=email-otp-send node tests/performance/load.mjs
+RCIAM_LOAD_SCENARIO=email-otp-verify node tests/performance/load.mjs
 ```
+
+For `email-otp-send` and `email-otp-verify`, set `RCIAM_LOAD_OTP_FIXTURES` to a
+private JSON file containing an array of test destinations (and freshly issued
+codes for `email-otp-verify`):
+
+```json
+[{ "email": "loadtest@example.com", "code": "12345678", "purpose": "login_otp" }]
+```
+
+`email-otp-send` accepts HTTP `200` or `202`. `email-otp-verify` expects HTTP
+`200`. Neither scenario prints email addresses, codes, or response bodies.
 
 For introspection, provide `RCIAM_LOAD_CLIENT_ID`, `RCIAM_LOAD_CLIENT_SECRET`
 and an active, unexpired `RCIAM_LOAD_TOKEN` belonging to a real user session.

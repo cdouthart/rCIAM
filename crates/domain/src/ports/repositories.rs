@@ -16,7 +16,10 @@ use crate::models::federation::{
 };
 use crate::models::key::{EncryptionKey, KeyStatus, SigningKey};
 use crate::models::mfa::{
-    EmailOtpChallenge, MfaPendingSession, PasskeyCredential, TotpEnrollment, WebAuthnCeremonyState,
+    Authenticator, AuthenticatorKind, AuthenticatorStatus, EmailOtpChallenge, EmailOtpPurpose,
+    EmailOtpVerifyResult, EnrollmentInvitation, MfaPendingSession, PasskeyCredential,
+    RegistrationIntent, TotpEnrollment, WebAuthnCeremonyKind, WebAuthnCeremonyState,
+    WebAuthnChallenge, WebAuthnCredential,
 };
 use crate::models::resource::Resource;
 use crate::models::session::Session;
@@ -572,6 +575,67 @@ pub trait MfaRepository: Send + Sync {
         code_hash: &str,
     ) -> Result<Option<EmailOtpChallenge>, DomainError>;
 
+    /// Invalidates any previously active (unconsumed, non-invalidated) Email OTP challenges
+    /// for `(tenant_id, user_id, purpose)`.
+    async fn invalidate_active_email_otps(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _purpose: EmailOtpPurpose,
+        _now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Atomically checks attempt count, compares the keyed HMAC digest, increments
+    /// `attempt_count`, and marks `consumed_at` on match.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_and_consume_email_otp(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        _purpose: EmailOtpPurpose,
+        _destination_email: Option<&str>,
+        _login_tx_id: Option<Uuid>,
+        expected_hmac: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<EmailOtpVerifyResult, DomainError> {
+        match self
+            .consume_email_otp(tenant_id, user_id, expected_hmac)
+            .await?
+        {
+            Some(c) => Ok(EmailOtpVerifyResult::Verified(c)),
+            None => Ok(EmailOtpVerifyResult::ExhaustedOrExpired),
+        }
+    }
+
+    /// Returns cumulative consecutive Email OTP verification failures for the user.
+    async fn get_consecutive_otp_failures(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<u32, DomainError> {
+        Ok(0)
+    }
+
+    /// Atomically increments `consecutive_otp_failures` (resending does NOT reset it).
+    async fn increment_consecutive_otp_failures(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<u32, DomainError> {
+        Ok(0)
+    }
+
+    /// Resets `consecutive_otp_failures` after a valid authentication.
+    async fn reset_consecutive_otp_failures(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
     async fn save_pending_mfa(&self, pending: &MfaPendingSession) -> Result<(), DomainError>;
     async fn consume_pending_mfa(
         &self,
@@ -613,6 +677,27 @@ pub trait PasskeyRepository: Send + Sync {
         id: Uuid,
         kind: &str,
     ) -> Result<Option<WebAuthnCeremonyState>, DomainError>;
+
+    /// Persists a browser-bound, single-use WebAuthn Level 3 challenge.
+    async fn save_webauthn_challenge(
+        &self,
+        _challenge: &WebAuthnChallenge,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Atomically consumes an active, unexpired WebAuthn Level 3 challenge matching
+    /// `(tenant_id, id, kind)` and optional `browser_binding_hash`.
+    async fn consume_webauthn_challenge(
+        &self,
+        _tenant_id: TenantId,
+        _id: Uuid,
+        _kind: WebAuthnCeremonyKind,
+        _browser_binding_hash: Option<&str>,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<WebAuthnChallenge>, DomainError> {
+        Ok(None)
+    }
 }
 
 /// Outbound persistence port for tenant-scoped external IdP configs and auth states.
@@ -897,6 +982,169 @@ pub trait MfaRecoveryCodeRepository: Send + Sync {
         tenant_id: TenantId,
         user_id: UserId,
         code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+}
+
+/// Outbound persistence port for the unified authenticator model (`authenticators`
+/// and `webauthn_credentials`).
+#[async_trait]
+pub trait AuthenticatorRepository: Send + Sync {
+    async fn create(&self, authenticator: &Authenticator) -> Result<(), DomainError>;
+
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<Authenticator>, DomainError>;
+
+    async fn list_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<Authenticator>, DomainError>;
+
+    async fn count_active_by_kind(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        kind: AuthenticatorKind,
+    ) -> Result<u32, DomainError>;
+
+    async fn rename(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<Authenticator>, DomainError>;
+
+    async fn update_status(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        status: AuthenticatorStatus,
+        actor: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Authenticator>, DomainError>;
+
+    async fn touch_last_used(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    async fn save_webauthn_credential(
+        &self,
+        credential: &WebAuthnCredential,
+    ) -> Result<(), DomainError>;
+
+    async fn find_webauthn_by_credential_id(
+        &self,
+        rp_id: &str,
+        credential_id: &[u8],
+    ) -> Result<Option<WebAuthnCredential>, DomainError>;
+
+    async fn list_webauthn_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<WebAuthnCredential>, DomainError>;
+
+    async fn update_webauthn_counter_and_backup(
+        &self,
+        tenant_id: TenantId,
+        authenticator_id: Uuid,
+        sign_count: i64,
+        backup_state: bool,
+        passkey_json: &serde_json::Value,
+    ) -> Result<(), DomainError>;
+
+    /// Marks the user account as requiring recovery (e.g. after revoking the last strong factor).
+    async fn set_user_recovery_required(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Requires the user to enroll a new strong authenticator before the next full session.
+    async fn set_user_reenrollment_required(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Persists a single-use, short-lived enrollment invitation.
+    async fn save_enrollment_invitation(
+        &self,
+        _invitation: &EnrollmentInvitation,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+}
+
+/// Atomic multi-dimensional rate limiter for Email OTP and abuse controls.
+#[async_trait]
+pub trait OtpRateLimitStore: Send + Sync {
+    /// Atomically increments the counter for `(namespace, key)` within `window_secs`
+    /// and returns `Ok(true)` if the request is permitted (`count <= max_requests`).
+    async fn check_and_increment(
+        &self,
+        namespace: &str,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<bool, DomainError>;
+}
+
+/// Asynchronous outbound email job dispatcher (backed by PostgreSQL `background_jobs`).
+#[async_trait]
+pub trait EmailJobDispatcher: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_email_otp(
+        &self,
+        tenant_id: TenantId,
+        to: &str,
+        tenant_name: &str,
+        purpose: EmailOtpPurpose,
+        code: &str,
+        expires_in_minutes: u64,
+        locale: Option<&str>,
+    ) -> Result<(), DomainError>;
+
+    async fn enqueue_security_notice(
+        &self,
+        tenant_id: TenantId,
+        to: &str,
+        tenant_name: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), DomainError>;
+}
+
+/// Persistence port for pre-verification self-registration intents (`registration_intents`).
+#[async_trait]
+pub trait RegistrationIntentRepository: Send + Sync {
+    async fn upsert_intent(&self, intent: &RegistrationIntent) -> Result<(), DomainError>;
+
+    async fn find_active_intent(
+        &self,
+        tenant_id: TenantId,
+        email: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RegistrationIntent>, DomainError>;
+
+    async fn mark_intent_verified(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
 }

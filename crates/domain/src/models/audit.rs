@@ -349,6 +349,28 @@ pub enum AuditEventType {
     #[serde(rename = "Mfa.RecoveryCodeUsed")]
     MfaRecoveryCodeUsed,
 
+    // Unified Authenticator Lifecycle
+    #[serde(rename = "Authenticator.Renamed")]
+    AuthenticatorRenamed,
+    #[serde(rename = "Authenticator.Suspended")]
+    AuthenticatorSuspended,
+    #[serde(rename = "Authenticator.Reactivated")]
+    AuthenticatorReactivated,
+    #[serde(rename = "Authenticator.Revoked")]
+    AuthenticatorRevoked,
+    #[serde(rename = "Authenticator.ReenrollmentRequired")]
+    AuthenticatorReenrollmentRequired,
+    #[serde(rename = "Authenticator.CounterAnomaly")]
+    AuthenticatorCounterAnomaly,
+    #[serde(rename = "EmailChange.Initiated")]
+    EmailChangeInitiated,
+    #[serde(rename = "EmailChange.Completed")]
+    EmailChangeCompleted,
+    #[serde(rename = "EnrollmentInvitation.Issued")]
+    EnrollmentInvitationIssued,
+    #[serde(rename = "RecoveryState.Entered")]
+    RecoveryStateEntered,
+
     // Security
     #[serde(rename = "Hook.Rejected")]
     HookRejected,
@@ -431,6 +453,16 @@ impl AuditEventType {
             Self::UsernameReminderRequested => "UsernameReminder.Requested",
             Self::MfaRecoveryCodesGenerated => "Mfa.RecoveryCodesGenerated",
             Self::MfaRecoveryCodeUsed => "Mfa.RecoveryCodeUsed",
+            Self::AuthenticatorRenamed => "Authenticator.Renamed",
+            Self::AuthenticatorSuspended => "Authenticator.Suspended",
+            Self::AuthenticatorReactivated => "Authenticator.Reactivated",
+            Self::AuthenticatorRevoked => "Authenticator.Revoked",
+            Self::AuthenticatorReenrollmentRequired => "Authenticator.ReenrollmentRequired",
+            Self::AuthenticatorCounterAnomaly => "Authenticator.CounterAnomaly",
+            Self::EmailChangeInitiated => "EmailChange.Initiated",
+            Self::EmailChangeCompleted => "EmailChange.Completed",
+            Self::EnrollmentInvitationIssued => "EnrollmentInvitation.Issued",
+            Self::RecoveryStateEntered => "RecoveryState.Entered",
             Self::HookRejected => "Hook.Rejected",
             Self::RateLimitExceeded => "RateLimit.Exceeded",
         }
@@ -517,7 +549,18 @@ impl AuditEventType {
             | Self::PasswordResetCompleted
             | Self::UsernameReminderRequested => AuditCategory::Identity,
 
-            Self::MfaRecoveryCodesGenerated | Self::MfaRecoveryCodeUsed => AuditCategory::Mfa,
+            Self::MfaRecoveryCodesGenerated
+            | Self::MfaRecoveryCodeUsed
+            | Self::AuthenticatorRenamed
+            | Self::AuthenticatorSuspended
+            | Self::AuthenticatorReactivated
+            | Self::AuthenticatorRevoked
+            | Self::AuthenticatorReenrollmentRequired
+            | Self::AuthenticatorCounterAnomaly
+            | Self::EnrollmentInvitationIssued
+            | Self::RecoveryStateEntered => AuditCategory::Mfa,
+
+            Self::EmailChangeInitiated | Self::EmailChangeCompleted => AuditCategory::Identity,
 
             Self::HookRejected | Self::RateLimitExceeded => AuditCategory::Security,
         }
@@ -922,6 +965,58 @@ pub enum AuditDetails {
         route_group: String,
         principal_hash: String,
     },
+    AuthenticatorRenamed {
+        user_id: UserId,
+        authenticator_id: Uuid,
+        method: String,
+    },
+    AuthenticatorSuspended {
+        user_id: UserId,
+        authenticator_id: Uuid,
+        method: String,
+        reason: String,
+    },
+    AuthenticatorReactivated {
+        user_id: UserId,
+        authenticator_id: Uuid,
+        method: String,
+        reason: String,
+    },
+    AuthenticatorRevoked {
+        user_id: UserId,
+        authenticator_id: Uuid,
+        method: String,
+        reason: String,
+        sessions_revoked: bool,
+    },
+    AuthenticatorReenrollmentRequired {
+        user_id: UserId,
+        reason: String,
+    },
+    AuthenticatorCounterAnomaly {
+        user_id: UserId,
+        authenticator_id: Uuid,
+        previous_count: i64,
+        reported_count: i64,
+    },
+    EmailChangeInitiated {
+        user_id: UserId,
+        new_email_hash: String,
+    },
+    EmailChangeCompleted {
+        user_id: UserId,
+    },
+    EnrollmentInvitationIssued {
+        user_id: UserId,
+        invitation_id: Uuid,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    RecoveryStateEntered {
+        user_id: UserId,
+        reason: String,
+    },
 }
 
 impl AuditDetails {
@@ -1003,6 +1098,18 @@ impl AuditDetails {
             Self::MfaRecoveryCodeUsed { .. } => AuditEventType::MfaRecoveryCodeUsed,
             Self::HookRejected { .. } => AuditEventType::HookRejected,
             Self::RateLimitExceeded { .. } => AuditEventType::RateLimitExceeded,
+            Self::AuthenticatorRenamed { .. } => AuditEventType::AuthenticatorRenamed,
+            Self::AuthenticatorSuspended { .. } => AuditEventType::AuthenticatorSuspended,
+            Self::AuthenticatorReactivated { .. } => AuditEventType::AuthenticatorReactivated,
+            Self::AuthenticatorRevoked { .. } => AuditEventType::AuthenticatorRevoked,
+            Self::AuthenticatorReenrollmentRequired { .. } => {
+                AuditEventType::AuthenticatorReenrollmentRequired
+            }
+            Self::AuthenticatorCounterAnomaly { .. } => AuditEventType::AuthenticatorCounterAnomaly,
+            Self::EmailChangeInitiated { .. } => AuditEventType::EmailChangeInitiated,
+            Self::EmailChangeCompleted { .. } => AuditEventType::EmailChangeCompleted,
+            Self::EnrollmentInvitationIssued { .. } => AuditEventType::EnrollmentInvitationIssued,
+            Self::RecoveryStateEntered { .. } => AuditEventType::RecoveryStateEntered,
         }
     }
 }
@@ -1091,6 +1198,52 @@ impl AuditEvent {
             details: draft.details,
         }
     }
+}
+
+/// Persisted tamper-evident audit event record stored in PostgreSQL `audit_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAuditEvent {
+    pub seq: i64,
+    pub id: Uuid,
+    pub tenant_id: Option<TenantId>,
+    pub occurred_at: DateTime<Utc>,
+    pub category: String,
+    pub event_type: String,
+    pub outcome: String,
+    pub actor_type: Option<String>,
+    pub actor_id: Option<String>,
+    pub target_user_id: Option<UserId>,
+    pub method: Option<String>,
+    pub authenticator_id: Option<Uuid>,
+    pub reason: Option<String>,
+    pub ip_hash: Option<String>,
+    pub user_agent: Option<String>,
+    pub correlation_id: Option<String>,
+    pub details: serde_json::Value,
+    pub prev_hash: String,
+    pub event_hash: String,
+}
+
+/// Filter parameters for querying tenant-scoped audit events.
+#[derive(Debug, Clone, Default)]
+pub struct AuditQueryFilter {
+    pub target_user_id: Option<UserId>,
+    pub category: Option<String>,
+    pub event_type: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub before_seq: Option<i64>,
+    pub limit: u32,
+}
+
+/// Result of verifying a tenant's SHA-256 hash chain in `audit_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainVerification {
+    pub valid: bool,
+    pub checked_count: u64,
+    pub first_invalid_seq: Option<i64>,
+    pub first_invalid_id: Option<Uuid>,
+    pub detail: Option<String>,
 }
 
 #[cfg(test)]

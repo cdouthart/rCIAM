@@ -17,7 +17,14 @@ before(async () => {
     let body = "";
     for await (const chunk of req) body += chunk;
     received.push({ url: req.url, body, authorization: req.headers.authorization });
-    if (req.url.includes("/oauth/introspect")) {
+    if (req.url.includes("/auth/otp/email/send")) {
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end('{"accepted":true,"message":"ok"}');
+    } else if (req.url.includes("/auth/otp/email/verify")) {
+      const payload = JSON.parse(body);
+      res.writeHead(payload.code === "12345678" ? 200 : 401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ verified: payload.code === "12345678" }));
+    } else if (req.url.includes("/oauth/introspect")) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ active: new URLSearchParams(body).get("token") === "active" }));
     } else if (req.url.includes("/oauth/token")) {
@@ -120,6 +127,33 @@ test("federation fixtures execute once without following redirects", async () =>
     await assert.rejects(configuration({
       ...env("federation"), RCIAM_LOAD_FIXTURES: file,
     }), /must be unique/);
+  } finally {
+    await rm(file);
+    await rmdir(directory);
+  }
+});
+
+test("email-otp-send and email-otp-verify scenarios use JSON payloads and expected statuses", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "rciam-load-otp-"));
+  const file = join(directory, "otp.json");
+  try {
+    await writeFile(file, JSON.stringify([{ email: "user@example.com", code: "12345678", purpose: "login_otp" }]));
+    received.length = 0;
+    const sendCfg = await configuration({ ...env("email-otp-send"), RCIAM_LOAD_OTP_FIXTURES: file });
+    const sendRes = await run(sendCfg);
+    assert.equal(sendRes.failed, 0);
+    assert.equal(sendRes.statuses["202"], 5);
+    assert.ok(received.every((item) => item.url === "/t/test/auth/otp/email/send"));
+    assert.equal(JSON.parse(received[0].body).purpose, "login_otp");
+    assert.equal(JSON.parse(received[0].body).code, undefined);
+
+    received.length = 0;
+    const verifyCfg = await configuration({ ...env("email-otp-verify"), RCIAM_LOAD_OTP_FIXTURES: file });
+    const verifyRes = await run(verifyCfg);
+    assert.equal(verifyRes.failed, 0);
+    assert.equal(verifyRes.statuses["200"], 5);
+    assert.ok(received.every((item) => item.url === "/t/test/auth/otp/email/verify"));
+    assert.equal(JSON.parse(received[0].body).code, "12345678");
   } finally {
     await rm(file);
     await rmdir(directory);

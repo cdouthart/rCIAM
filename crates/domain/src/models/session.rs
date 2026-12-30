@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -83,6 +85,9 @@ pub struct Session {
     pub amr: Vec<String>,
     #[serde(default)]
     pub acr: Option<String>,
+    /// Per-assurance authentication timestamps (e.g. `"aal1"`, `"aal2"`, `"phishing_resistant"`).
+    #[serde(default)]
+    pub factor_auth_times: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     pub upstream_idp_slug: Option<String>,
     #[serde(default)]
@@ -121,6 +126,17 @@ impl Session {
         })
     }
 
+    /// Returns `true` if the session has a recorded authentication timestamp for `level`
+    /// within `max_age_secs` of `now`.
+    #[must_use]
+    pub fn has_recent_assurance(&self, level: &str, max_age_secs: u64, now: DateTime<Utc>) -> bool {
+        let Some(auth_at) = self.factor_auth_times.get(level) else {
+            return false;
+        };
+        let window = Duration::seconds(i64::try_from(max_age_secs).unwrap_or(i64::MAX / 2));
+        *auth_at <= now && now.signed_duration_since(*auth_at) <= window
+    }
+
     /// Returns `true` if the session is active at `now` under `policy`
     /// (not revoked, before absolute `expires_at`, and within `inactivity_timeout_secs`).
     #[must_use]
@@ -134,5 +150,43 @@ impl Session {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_recent_assurance_respects_window_and_future_timestamps() {
+        let now = Utc::now();
+        let mut factor_auth_times = BTreeMap::new();
+        factor_auth_times.insert("aal2".into(), now - Duration::seconds(120));
+        factor_auth_times.insert("phishing_resistant".into(), now - Duration::seconds(600));
+        factor_auth_times.insert("future".into(), now + Duration::seconds(30));
+
+        let session = Session {
+            id: SessionId::new(),
+            tenant_id: TenantId::new(),
+            user_id: Some(UserId::new()),
+            federated_identity: None,
+            amr: vec!["pwd".into(), "otp".into(), "mfa".into()],
+            acr: Some("urn:rciam:aal2".into()),
+            factor_auth_times,
+            upstream_idp_slug: None,
+            upstream_subject: None,
+            upstream_sid: None,
+            upstream_id_token: None,
+            expires_at: now + Duration::hours(1),
+            last_activity_at: now,
+            revoked_at: None,
+            created_at: now,
+        };
+
+        assert!(session.has_recent_assurance("aal2", 300, now));
+        assert!(!session.has_recent_assurance("phishing_resistant", 300, now));
+        assert!(!session.has_recent_assurance("future", 300, now));
+        assert!(!session.has_recent_assurance("missing", 300, now));
     }
 }

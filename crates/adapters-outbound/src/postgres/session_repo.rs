@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
@@ -17,6 +19,7 @@ struct SessionRow {
     federated_identity: Option<serde_json::Value>,
     amr: Vec<String>,
     acr: Option<String>,
+    factor_auth_times: serde_json::Value,
     upstream_idp_slug: Option<String>,
     upstream_subject: Option<String>,
     upstream_sid: Option<String>,
@@ -37,6 +40,8 @@ impl TryFrom<SessionRow> for Session {
             .transpose()
             .map_err(|e| DomainError::Internal(format!("corrupt federated_identity: {e}")))?
             .map(Box::new);
+        let factor_auth_times: BTreeMap<String, DateTime<Utc>> =
+            serde_json::from_value(row.factor_auth_times).unwrap_or_default();
         Ok(Self {
             id: SessionId::from_uuid(row.id),
             tenant_id: TenantId::from_uuid(row.tenant_id),
@@ -44,6 +49,7 @@ impl TryFrom<SessionRow> for Session {
             federated_identity,
             amr: row.amr,
             acr: row.acr,
+            factor_auth_times,
             upstream_idp_slug: row.upstream_idp_slug,
             upstream_subject: row.upstream_subject,
             upstream_sid: row.upstream_sid,
@@ -77,9 +83,11 @@ impl SessionRepository for PostgresSessionRepository {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|e| DomainError::Internal(format!("serialize federated_identity: {e}")))?;
+        let factor_auth_times = serde_json::to_value(&session.factor_auth_times)
+            .map_err(|e| DomainError::Internal(format!("serialize factor_auth_times: {e}")))?;
         sqlx::query(
-            "INSERT INTO sessions (id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            "INSERT INTO sessions (id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(session.id.as_uuid())
         .bind(session.tenant_id.as_uuid())
@@ -87,6 +95,7 @@ impl SessionRepository for PostgresSessionRepository {
         .bind(federated_identity)
         .bind(&session.amr)
         .bind(&session.acr)
+        .bind(factor_auth_times)
         .bind(&session.upstream_idp_slug)
         .bind(&session.upstream_subject)
         .bind(&session.upstream_sid)
@@ -108,7 +117,7 @@ impl SessionRepository for PostgresSessionRepository {
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > NOW()",
         )
@@ -127,7 +136,7 @@ impl SessionRepository for PostgresSessionRepository {
         session_id: SessionId,
     ) -> Result<Option<Session>, DomainError> {
         let row: Option<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND id = $2",
         )
@@ -145,7 +154,7 @@ impl SessionRepository for PostgresSessionRepository {
         tenant_id: TenantId,
     ) -> Result<Vec<Session>, DomainError> {
         let rows: Vec<SessionRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+            "SELECT id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
              FROM sessions \
              WHERE tenant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() \
              ORDER BY last_activity_at DESC",
@@ -168,7 +177,7 @@ impl SessionRepository for PostgresSessionRepository {
         let rows: Vec<SessionRow> = match (upstream_sid, upstream_subject) {
             (Some(sid), _) => {
                 sqlx::query_as(
-                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
                      FROM sessions \
                      WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_sid = $3 \
                        AND revoked_at IS NULL AND expires_at > NOW()",
@@ -182,7 +191,7 @@ impl SessionRepository for PostgresSessionRepository {
             }
             (None, Some(sub)) => {
                 sqlx::query_as(
-                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
+                    "SELECT id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at \
                      FROM sessions \
                      WHERE tenant_id = $1 AND upstream_idp_slug = $2 AND upstream_subject = $3 \
                        AND revoked_at IS NULL AND expires_at > NOW()",
@@ -244,7 +253,7 @@ impl SessionRepository for PostgresSessionRepository {
             "UPDATE sessions SET last_activity_at = GREATEST(last_activity_at, $3) \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND expires_at > $3 \
                AND ($4::timestamptz IS NULL OR last_activity_at > $4) \
-             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id.as_uuid())
@@ -268,7 +277,7 @@ impl SessionRepository for PostgresSessionRepository {
             "UPDATE sessions \
              SET expires_at = $3, last_activity_at = $4 \
              WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL \
-             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
+             RETURNING id, tenant_id, user_id, federated_identity, amr, acr, factor_auth_times, upstream_idp_slug, upstream_subject, upstream_sid, upstream_id_token, expires_at, last_activity_at, revoked_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id.as_uuid())

@@ -4,8 +4,16 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::ports::repositories::{CacheInvalidator, CacheTopic, RegistrationChallengeStore};
+use rciam_domain::models::mfa::EmailOtpPurpose;
+use rciam_domain::ports::repositories::{
+    CacheInvalidator, CacheTopic, EmailJobDispatcher, OtpRateLimitStore, RegistrationChallengeStore,
+};
 use rciam_domain::values::ids::TenantId;
+
+use crate::secret_cipher::SecretCipher;
+
+/// AAD used to encrypt OTP codes persisted transiently inside `background_jobs.payload`.
+pub const AAD_EMAIL_JOB_CODE: &[u8] = b"background_jobs.email_otp_code";
 
 const CHANNEL: &str = "rciam_cache_invalidation";
 
@@ -258,5 +266,145 @@ impl RegistrationChallengeStore for ValkeyRegistrationChallengeStore {
             DomainError::Internal(format!("registration rate limit store command failed: {e}"))
         })?;
         Ok(count <= u64::from(max_attempts))
+    }
+}
+
+/// Enqueues a durable background job for asynchronous processing by any replica.
+pub async fn enqueue_job(
+    pool: &PgPool,
+    job_type: &str,
+    tenant_id: Option<TenantId>,
+    payload: serde_json::Value,
+) -> Result<Uuid, DomainError> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO background_jobs (id, job_type, tenant_id, payload, status, run_after, created_at) \
+         VALUES ($1, $2, $3, $4, 'pending', NOW(), NOW())",
+    )
+    .bind(id)
+    .bind(job_type)
+    .bind(tenant_id.map(|t| t.as_uuid()))
+    .bind(payload)
+    .execute(pool)
+    .await
+    .map_err(|e| DomainError::Internal(format!("enqueue_job failed: {e}")))?;
+    Ok(id)
+}
+
+/// PostgreSQL-backed asynchronous email job dispatcher encrypting OTP codes at rest
+/// with `SecretCipher` inside `background_jobs.payload`.
+#[derive(Clone)]
+pub struct PostgresEmailJobDispatcher {
+    pool: PgPool,
+    cipher: SecretCipher,
+}
+
+impl PostgresEmailJobDispatcher {
+    #[must_use]
+    pub fn new(pool: PgPool, cipher: SecretCipher) -> Self {
+        Self { pool, cipher }
+    }
+}
+
+#[async_trait]
+impl EmailJobDispatcher for PostgresEmailJobDispatcher {
+    async fn enqueue_email_otp(
+        &self,
+        tenant_id: TenantId,
+        to: &str,
+        tenant_name: &str,
+        purpose: EmailOtpPurpose,
+        code: &str,
+        expires_in_minutes: u64,
+        locale: Option<&str>,
+    ) -> Result<(), DomainError> {
+        let code_enc = self.cipher.encrypt(AAD_EMAIL_JOB_CODE, code)?;
+        let payload = serde_json::json!({
+            "to": to,
+            "tenant_name": tenant_name,
+            "purpose": purpose.as_str(),
+            "code_enc": code_enc,
+            "expires_in_minutes": expires_in_minutes,
+            "locale": locale,
+        });
+        enqueue_job(&self.pool, "send_email_otp", Some(tenant_id), payload).await?;
+        Ok(())
+    }
+
+    async fn enqueue_security_notice(
+        &self,
+        tenant_id: TenantId,
+        to: &str,
+        tenant_name: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), DomainError> {
+        let payload = serde_json::json!({
+            "to": to,
+            "tenant_name": tenant_name,
+            "subject": subject,
+            "body": body,
+        });
+        enqueue_job(&self.pool, "send_security_notice", Some(tenant_id), payload).await?;
+        Ok(())
+    }
+}
+
+/// Valkey-backed atomic multi-dimensional rate limiter using a Lua script with
+/// hash-tagged keys (`rciam:rl:{<namespace>}:<bucket>:<key>`) compatible with
+/// both standalone Valkey and Valkey Cluster.
+#[derive(Clone)]
+pub struct ValkeyOtpRateLimitStore {
+    conn: ConnectionManager,
+}
+
+impl ValkeyOtpRateLimitStore {
+    pub async fn connect(url: &str) -> Result<Self, DomainError> {
+        let client = redis::Client::open(url)
+            .map_err(|e| DomainError::Internal(format!("invalid Valkey URL: {e}")))?;
+        let cfg = ConnectionManagerConfig::new()
+            .set_response_timeout(Some(std::time::Duration::from_secs(5)));
+        let conn = ConnectionManager::new_with_config(client, cfg)
+            .await
+            .map_err(|e| DomainError::Internal(format!("Valkey connection failed: {e}")))?;
+        Ok(Self { conn })
+    }
+}
+
+const ATOMIC_INCR_EXPIRE_LUA: &str = r#"
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"#;
+
+#[async_trait]
+impl OtpRateLimitStore for ValkeyOtpRateLimitStore {
+    async fn check_and_increment(
+        &self,
+        namespace: &str,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<bool, DomainError> {
+        if max_requests == 0 {
+            return Ok(false);
+        }
+        let window = window_secs.max(1);
+        let now_secs = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
+        let bucket = now_secs / window;
+        let rl_key = format!("rciam:rl:{{{namespace}}}:{bucket}:{key}");
+        let expire_secs = i64::try_from(window.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut conn = self.conn.clone();
+        let script = redis::Script::new(ATOMIC_INCR_EXPIRE_LUA);
+        let count: u64 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            script.key(&rl_key).arg(expire_secs).invoke_async(&mut conn),
+        )
+        .await
+        .map_err(|_| DomainError::Internal("OTP rate limit store command timed out".into()))?
+        .map_err(|e| DomainError::Internal(format!("OTP rate limit store command failed: {e}")))?;
+        Ok(count <= u64::from(max_requests))
     }
 }

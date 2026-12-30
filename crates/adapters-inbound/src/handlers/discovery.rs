@@ -101,3 +101,92 @@ pub async fn oauth_protected_resource(
     };
     Ok(([(CACHE_CONTROL, "public, max-age=30")], Json(response)))
 }
+
+/// WebAuthn Level 3 Related Origin Requests response (`GET /.well-known/webauthn`).
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct WebAuthnRelatedOriginsResponse {
+    pub origins: Vec<String>,
+}
+
+/// Serves WebAuthn Level 3 Related Origin Requests metadata (`/.well-known/webauthn`).
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/.well-known/webauthn",
+    tag = "Discovery",
+    responses(
+        (status = 200, description = "WebAuthn related origins", body = WebAuthnRelatedOriginsResponse)
+    )
+)]
+pub async fn webauthn_related_origins(
+    TenantContext(tenant): TenantContext,
+) -> (
+    [(HeaderName, &'static str); 1],
+    Json<WebAuthnRelatedOriginsResponse>,
+) {
+    let origins = tenant.settings.authenticators.webauthn.related_origins;
+    (
+        [(CACHE_CONTROL, "public, max-age=300")],
+        Json(WebAuthnRelatedOriginsResponse { origins }),
+    )
+}
+
+/// Serves Apple Associated Domains metadata (`/.well-known/apple-app-site-association`)
+/// for iOS/macOS native passkey `webcredentials`.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/.well-known/apple-app-site-association",
+    tag = "Discovery",
+    responses(
+        (status = 200, description = "Apple App Site Association JSON")
+    )
+)]
+pub async fn apple_app_site_association(
+    TenantContext(tenant): TenantContext,
+) -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
+    let apps = tenant
+        .settings
+        .authenticators
+        .webauthn
+        .native_apps
+        .apple_app_ids;
+    (
+        [(CACHE_CONTROL, "public, max-age=300")],
+        Json(serde_json::json!({
+            "webcredentials": { "apps": apps }
+        })),
+    )
+}
+
+/// Serves Android Digital Asset Links (`/.well-known/assetlinks.json`)
+/// for Android Credential Manager / FIDO2 passkey sharing.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/.well-known/assetlinks.json",
+    tag = "Discovery",
+    responses(
+        (status = 200, description = "Android Digital Asset Links JSON")
+    )
+)]
+pub async fn android_asset_links(
+    TenantContext(tenant): TenantContext,
+) -> ([(HeaderName, &'static str); 1], Json<serde_json::Value>) {
+    let native = &tenant.settings.authenticators.webauthn.native_apps;
+    let statements: Vec<serde_json::Value> = native
+        .android_package_names
+        .iter()
+        .map(|pkg| {
+            serde_json::json!({
+                "relation": ["delegate_permission/common.get_login_creds"],
+                "target": {
+                    "namespace": "android_app",
+                    "package_name": pkg,
+                    "sha256_cert_fingerprints": native.android_sha256_cert_fingerprints,
+                }
+            })
+        })
+        .collect();
+    (
+        [(CACHE_CONTROL, "public, max-age=300")],
+        Json(serde_json::Value::Array(statements)),
+    )
+}

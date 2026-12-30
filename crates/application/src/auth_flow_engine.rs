@@ -1089,6 +1089,12 @@ impl AuthFlowEngine {
                 flow_session.record_amr("otp");
             }
             StepSubmission::EmailOtp { code } => {
+                if !tenant.settings.authenticators.email_otp.enabled {
+                    return Err(StepExecutionError::Other(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "email OTP sign-in is disabled for this tenant".into(),
+                    }));
+                }
                 let user_id = flow_session.user_id.ok_or_else(|| {
                     StepExecutionError::Other(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
@@ -1138,7 +1144,13 @@ impl AuthFlowEngine {
                             factor: MfaFactor::EmailOtp,
                         },
                     ));
-                    flow_session.record_amr("otp");
+                    // NIST SP 800-63B-4: Email OTP emits distinct `otp_email` and never elevates ACR to AAL2+.
+                    flow_session.record_amr("otp_email");
+                    if flow_session.acr.as_deref() == Some("urn:rciam:aal2")
+                        || flow_session.acr.as_deref() == Some("urn:rciam:aal3")
+                    {
+                        flow_session.acr = Some("urn:rciam:aal1".into());
+                    }
                 } else {
                     self.send_email_otp_for_user(tenant, user_id)
                         .await
@@ -1865,8 +1877,18 @@ impl AuthFlowEngine {
             id: Uuid::new_v4(),
             tenant_id: tenant.id,
             user_id: user.id,
+            purpose: rciam_domain::models::mfa::EmailOtpPurpose::LoginOtp,
+            destination_email: Some(user.email.as_str().to_ascii_lowercase()),
+            login_tx_id: None,
             code_hash,
-            expires_at: now + Duration::minutes(10),
+            attempt_count: 0,
+            max_attempts: tenant
+                .settings
+                .authenticators
+                .email_otp
+                .max_attempts_per_code,
+            invalidated_at: None,
+            expires_at: now + Duration::minutes(5),
             consumed_at: None,
             created_at: now,
         };

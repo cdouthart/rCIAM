@@ -3,9 +3,11 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::error::DomainError;
 use crate::models::auth_context::{ExternalApiConfig, TenantHookScripts};
 use crate::models::client::ClientSecretRotationPolicy;
 use crate::models::key::{EncryptionAlgorithm, SigningAlgorithm};
+use crate::models::mfa::{AssuranceLevel, AuthenticatorKind};
 use crate::models::resource::{CimdResourcePolicy, DcrResourcePolicy, TenantResourcePolicy};
 use crate::models::token_contract::ContractRef;
 use crate::values::ids::TenantId;
@@ -974,6 +976,8 @@ pub struct TenantSettings {
     #[serde(default)]
     pub session_policy: SessionPolicy,
     #[serde(default)]
+    pub authenticators: AuthenticatorPolicy,
+    #[serde(default)]
     pub client_secret_rotation: ClientSecretRotationTenantPolicy,
     #[serde(default)]
     pub branding: TenantBranding,
@@ -1018,6 +1022,7 @@ impl Default for TenantSettings {
             self_registration: SelfRegistrationPolicy::default(),
             password_policy: PasswordPolicy::default(),
             session_policy: SessionPolicy::default(),
+            authenticators: AuthenticatorPolicy::default(),
             client_secret_rotation: ClientSecretRotationTenantPolicy::default(),
             branding: TenantBranding::default(),
             default_token_contract: None,
@@ -1061,6 +1066,388 @@ impl TenantSettings {
             }
         }
         out
+    }
+
+    /// Validates `authenticators` policy rules together with cross-policy invariants
+    /// (including mandatory strong MFA device registration when self-registration is enabled).
+    pub fn validate_authenticator_policies(&self) -> Result<(), DomainError> {
+        self.authenticators.validate()?;
+        if self.self_registration.enabled
+            && self.authenticators.require_mfa_on_self_registration
+            && !self.authenticators.totp.enabled
+            && !self.authenticators.webauthn.enabled
+        {
+            return Err(DomainError::Validation(
+                "self-registration requires MFA device registration, so at least one strong MFA method (totp or webauthn) must be enabled; email_otp alone does not satisfy this requirement"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn default_totp_max_devices() -> u32 {
+    5
+}
+
+const fn default_email_otp_digits() -> u8 {
+    8
+}
+
+const fn default_email_otp_ttl_secs() -> u64 {
+    300
+}
+
+const fn default_email_otp_max_attempts() -> u32 {
+    5
+}
+
+const fn default_email_otp_max_consecutive_failures() -> u32 {
+    100
+}
+
+const fn default_email_otp_resend_cooldown_secs() -> u64 {
+    30
+}
+
+const fn default_email_otp_max_sends_per_hour() -> u32 {
+    5
+}
+
+const fn default_webauthn_max_credentials() -> u32 {
+    10
+}
+
+const fn default_step_up_window_secs() -> u64 {
+    300
+}
+
+const fn default_recovery_delay_hours() -> u32 {
+    24
+}
+
+fn default_allowed_first_factors() -> Vec<AuthenticatorKind> {
+    vec![AuthenticatorKind::Passkey]
+}
+
+fn default_allowed_second_factors() -> Vec<AuthenticatorKind> {
+    vec![AuthenticatorKind::Totp, AuthenticatorKind::SecurityKey]
+}
+
+/// WebAuthn user verification requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UserVerificationPolicy {
+    #[default]
+    Required,
+    Preferred,
+    Discouraged,
+}
+
+/// WebAuthn attestation conveyance preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttestationPolicy {
+    #[default]
+    None,
+    Direct,
+}
+
+/// Native app association configuration for iOS/macOS (`apple-app-site-association`)
+/// and Android (`assetlinks.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NativeAppAssociationPolicy {
+    #[serde(default)]
+    pub apple_app_ids: Vec<String>,
+    #[serde(default)]
+    pub android_package_names: Vec<String>,
+    #[serde(default)]
+    pub android_sha256_cert_fingerprints: Vec<String>,
+}
+
+/// Per-tenant TOTP authenticator settings (enabled by default for backward compatibility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_totp_max_devices")]
+    pub max_devices: u32,
+}
+
+impl Default for TotpPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_devices: default_totp_max_devices(),
+        }
+    }
+}
+
+/// Per-tenant Email OTP settings (disabled by default; strictly AAL1 per NIST SP 800-63B-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailOtpPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_email_otp_digits")]
+    pub digits: u8,
+    #[serde(default = "default_email_otp_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_email_otp_max_attempts")]
+    pub max_attempts_per_code: u32,
+    #[serde(default = "default_email_otp_max_consecutive_failures")]
+    pub max_consecutive_failures: u32,
+    #[serde(default = "default_email_otp_resend_cooldown_secs")]
+    pub resend_cooldown_secs: u64,
+    #[serde(default = "default_email_otp_max_sends_per_hour")]
+    pub max_sends_per_hour: u32,
+}
+
+impl Default for EmailOtpPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            digits: default_email_otp_digits(),
+            ttl_secs: default_email_otp_ttl_secs(),
+            max_attempts_per_code: default_email_otp_max_attempts(),
+            max_consecutive_failures: default_email_otp_max_consecutive_failures(),
+            resend_cooldown_secs: default_email_otp_resend_cooldown_secs(),
+            max_sends_per_hour: default_email_otp_max_sends_per_hour(),
+        }
+    }
+}
+
+/// Per-tenant WebAuthn / Passkey / Security Key settings (disabled by default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    #[serde(default)]
+    pub rp_id_locked: bool,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub related_origins: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_synced_passkeys: bool,
+    #[serde(default = "default_true")]
+    pub allow_device_bound_passkeys: bool,
+    #[serde(default = "default_true")]
+    pub allow_roaming_security_keys: bool,
+    #[serde(default)]
+    pub user_verification_passwordless: UserVerificationPolicy,
+    #[serde(default = "default_uv_preferred")]
+    pub user_verification_second_factor: UserVerificationPolicy,
+    #[serde(default)]
+    pub attestation: AttestationPolicy,
+    #[serde(default)]
+    pub allowed_aaguids: Vec<String>,
+    #[serde(default)]
+    pub require_fido_mds: bool,
+    #[serde(default)]
+    pub native_apps: NativeAppAssociationPolicy,
+    #[serde(default = "default_webauthn_max_credentials")]
+    pub max_credentials: u32,
+}
+
+const fn default_uv_preferred() -> UserVerificationPolicy {
+    UserVerificationPolicy::Preferred
+}
+
+impl Default for WebAuthnPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rp_id: None,
+            rp_id_locked: false,
+            allowed_origins: Vec::new(),
+            related_origins: Vec::new(),
+            allow_synced_passkeys: true,
+            allow_device_bound_passkeys: true,
+            allow_roaming_security_keys: true,
+            user_verification_passwordless: UserVerificationPolicy::Required,
+            user_verification_second_factor: UserVerificationPolicy::Preferred,
+            attestation: AttestationPolicy::None,
+            allowed_aaguids: Vec::new(),
+            require_fido_mds: false,
+            native_apps: NativeAppAssociationPolicy::default(),
+            max_credentials: default_webauthn_max_credentials(),
+        }
+    }
+}
+
+/// Per-tenant recovery policy governing whether email alone may reset stronger factors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPolicy {
+    #[serde(default)]
+    pub allow_email_factor_reset: bool,
+    #[serde(default = "default_recovery_delay_hours")]
+    pub recovery_delay_hours: u32,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            allow_email_factor_reset: false,
+            recovery_delay_hours: default_recovery_delay_hours(),
+        }
+    }
+}
+
+fn default_required_assurance() -> AssuranceLevel {
+    AssuranceLevel::Aal1
+}
+
+/// Unified per-tenant authenticator and assurance policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthenticatorPolicy {
+    #[serde(default)]
+    pub totp: TotpPolicy,
+    #[serde(default)]
+    pub email_otp: EmailOtpPolicy,
+    #[serde(default)]
+    pub webauthn: WebAuthnPolicy,
+    #[serde(default)]
+    pub recovery: RecoveryPolicy,
+    #[serde(default = "default_allowed_first_factors")]
+    pub allowed_first_factors: Vec<AuthenticatorKind>,
+    #[serde(default = "default_allowed_second_factors")]
+    pub allowed_second_factors: Vec<AuthenticatorKind>,
+    #[serde(default = "default_required_assurance")]
+    pub required_assurance: AssuranceLevel,
+    /// Requires new self-registered users to enroll at least one strong MFA device
+    /// (passkey, security key, or TOTP — never email OTP alone) before receiving a full session.
+    #[serde(default = "default_true")]
+    pub require_mfa_on_self_registration: bool,
+    #[serde(default = "default_step_up_window_secs")]
+    pub step_up_window_secs: u64,
+    #[serde(default)]
+    pub enrollment_grace_period_hours: u32,
+}
+
+impl Default for AuthenticatorPolicy {
+    fn default() -> Self {
+        Self {
+            totp: TotpPolicy::default(),
+            email_otp: EmailOtpPolicy::default(),
+            webauthn: WebAuthnPolicy::default(),
+            recovery: RecoveryPolicy::default(),
+            allowed_first_factors: default_allowed_first_factors(),
+            allowed_second_factors: default_allowed_second_factors(),
+            required_assurance: default_required_assurance(),
+            require_mfa_on_self_registration: true,
+            step_up_window_secs: default_step_up_window_secs(),
+            enrollment_grace_period_hours: 0,
+        }
+    }
+}
+
+impl AuthenticatorPolicy {
+    /// Validates internal consistency and NIST SP 800-63B-4 security bounds.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.totp.max_devices == 0 {
+            return Err(DomainError::Validation(
+                "authenticators.totp.max_devices must be at least 1".into(),
+            ));
+        }
+
+        if !(6..=8).contains(&self.email_otp.digits) {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.digits must be between 6 and 8".into(),
+            ));
+        }
+        if self.email_otp.ttl_secs == 0 || self.email_otp.ttl_secs > 600 {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.ttl_secs must be between 1 and 600".into(),
+            ));
+        }
+        if self.email_otp.max_attempts_per_code == 0 || self.email_otp.max_attempts_per_code > 10 {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.max_attempts_per_code must be between 1 and 10".into(),
+            ));
+        }
+        if self.email_otp.max_consecutive_failures == 0
+            || self.email_otp.max_consecutive_failures > 100
+        {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.max_consecutive_failures must be between 1 and 100"
+                    .into(),
+            ));
+        }
+        if self.email_otp.resend_cooldown_secs < 15 {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.resend_cooldown_secs must be at least 15".into(),
+            ));
+        }
+        if self.email_otp.max_sends_per_hour == 0 || self.email_otp.max_sends_per_hour > 20 {
+            return Err(DomainError::Validation(
+                "authenticators.email_otp.max_sends_per_hour must be between 1 and 20".into(),
+            ));
+        }
+
+        if self.webauthn.max_credentials == 0 {
+            return Err(DomainError::Validation(
+                "authenticators.webauthn.max_credentials must be at least 1".into(),
+            ));
+        }
+        if let Some(rp_id) = self.webauthn.rp_id.as_deref() {
+            let trimmed = rp_id.trim();
+            if trimmed.is_empty()
+                || trimmed.contains("://")
+                || trimmed.contains('/')
+                || trimmed.contains('*')
+                || trimmed.contains(char::is_whitespace)
+            {
+                return Err(DomainError::Validation(
+                    "authenticators.webauthn.rp_id must be a bare domain name without scheme, path, or wildcard"
+                        .into(),
+                ));
+            }
+        }
+        for origin in self
+            .webauthn
+            .allowed_origins
+            .iter()
+            .chain(self.webauthn.related_origins.iter())
+        {
+            if origin.contains('*') {
+                return Err(DomainError::Validation(format!(
+                    "wildcard WebAuthn origin is not allowed: {origin}"
+                )));
+            }
+            let parsed = url::Url::parse(origin).map_err(|_| {
+                DomainError::Validation(format!("invalid WebAuthn origin URL: {origin}"))
+            })?;
+            let is_localhost = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+            if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_localhost) {
+                return Err(DomainError::Validation(format!(
+                    "WebAuthn origin must use https (http allowed only for localhost): {origin}"
+                )));
+            }
+        }
+
+        if self.required_assurance >= AssuranceLevel::Aal2
+            && !self.totp.enabled
+            && !self.webauthn.enabled
+        {
+            return Err(DomainError::Validation(
+                "required_assurance AAL2 or higher requires totp or webauthn to be enabled; email_otp never satisfies AAL2+".into(),
+            ));
+        }
+        if self.required_assurance == AssuranceLevel::Aal3 && !self.webauthn.enabled {
+            return Err(DomainError::Validation(
+                "required_assurance AAL3 requires webauthn to be enabled".into(),
+            ));
+        }
+
+        if self.step_up_window_secs == 0 || self.step_up_window_secs > 3600 {
+            return Err(DomainError::Validation(
+                "authenticators.step_up_window_secs must be between 1 and 3600".into(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -1368,5 +1755,56 @@ mod tests {
                 .unwrap();
         assert!(!legacy_captcha.secret_key_configured);
         assert_eq!(legacy_captcha.secret_key, None);
+    }
+
+    #[test]
+    fn authenticator_policy_defaults_and_validations() {
+        let defaults = TenantSettings::default();
+        assert!(defaults.authenticators.totp.enabled);
+        assert!(!defaults.authenticators.email_otp.enabled);
+        assert!(!defaults.authenticators.webauthn.enabled);
+        assert!(defaults.authenticators.require_mfa_on_self_registration);
+        assert!(defaults.validate_authenticator_policies().is_ok());
+
+        // Self-registration with MFA required rejects Email-OTP-only configuration.
+        let mut settings = TenantSettings::default();
+        settings.self_registration.enabled = true;
+        settings.authenticators.totp.enabled = false;
+        settings.authenticators.webauthn.enabled = false;
+        settings.authenticators.email_otp.enabled = true;
+        assert!(settings.validate_authenticator_policies().is_err());
+
+        // Enabling passkeys satisfies mandatory MFA on self-registration.
+        settings.authenticators.webauthn.enabled = true;
+        assert!(settings.validate_authenticator_policies().is_ok());
+
+        // Reject out-of-range OTP settings and wildcard/HTTP origins.
+        let mut bad = AuthenticatorPolicy::default();
+        bad.email_otp.digits = 4;
+        assert!(bad.validate().is_err());
+
+        let mut bad_ttl = AuthenticatorPolicy::default();
+        bad_ttl.email_otp.ttl_secs = 601;
+        assert!(bad_ttl.validate().is_err());
+
+        let mut bad_origin = AuthenticatorPolicy::default();
+        bad_origin.webauthn.allowed_origins = vec!["https://*.example.com".into()];
+        assert!(bad_origin.validate().is_err());
+
+        let mut bad_http = AuthenticatorPolicy::default();
+        bad_http.webauthn.allowed_origins = vec!["http://auth.example.com".into()];
+        assert!(bad_http.validate().is_err());
+
+        let mut ok_localhost = AuthenticatorPolicy::default();
+        ok_localhost.webauthn.allowed_origins = vec!["http://localhost:8080".into()];
+        assert!(ok_localhost.validate().is_ok());
+
+        // Requiring AAL2 with only Email OTP fails.
+        let mut bad_aal = AuthenticatorPolicy::default();
+        bad_aal.totp.enabled = false;
+        bad_aal.webauthn.enabled = false;
+        bad_aal.email_otp.enabled = true;
+        bad_aal.required_assurance = AssuranceLevel::Aal2;
+        assert!(bad_aal.validate().is_err());
     }
 }

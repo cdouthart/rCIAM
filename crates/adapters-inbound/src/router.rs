@@ -11,9 +11,11 @@ use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use rciam_application::{
-    AccountRecoveryService, AdminService, AuthFlowEngine, AuthService, DeviceAuthorizationService,
-    DynamicClientRegistrationService, FederationService, KeyManagerService, MfaService,
-    RegistrationService, TenantService, TokenService, UserStoreService,
+    AccountRecoveryService, AdminAuthenticatorService, AdminService, AuthFlowEngine, AuthService,
+    DeviceAuthorizationService, DynamicClientRegistrationService, EmailOtpService,
+    FederationService, KeyManagerService, MfaService, RegistrationService,
+    SelfServiceAuthenticatorService, TenantService, TokenService, UserStoreService,
+    WebAuthnService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
@@ -35,11 +37,20 @@ use crate::handlers::admin::{
     UpsertGroupRequest, UpsertIdpRequest, UpsertTenantRequest, UpsertTokenContractRequest,
     UserSummaryDto,
 };
+use crate::handlers::admin_authenticators::{
+    AdminAuthenticatorDto, AdminEmailChangeRequest, AdminReasonRequest, AdminRenameRequest,
+    AdminRevokeRequest, AdminRevokeResponse, BulkExecuteItemDto, BulkExecuteRequest,
+    BulkExecuteResponse, BulkPreviewRequest, BulkPreviewResponse, EnrollmentInvitationResponse,
+};
 use crate::handlers::auth_flow::{
     FlowOutcomeResponse, FlowStepRequest, MfaEnrollmentActionDto, StartFlowRequest,
     StepSubmissionDto,
 };
 use crate::handlers::auth_ui::{LoginRequest, LoginResponse};
+use crate::handlers::discovery::WebAuthnRelatedOriginsResponse;
+use crate::handlers::email_otp::{
+    SendEmailOtpRequest, SendEmailOtpResponse, VerifyEmailOtpRequest, VerifyEmailOtpResponse,
+};
 use crate::handlers::oauth::{
     AuthorizeFormRequest, DeviceAuthFormRequest, DynamicClientRegistrationRequest,
     DynamicClientRegistrationResponse, IntrospectFormRequest, IntrospectionResponseDto,
@@ -48,9 +59,19 @@ use crate::handlers::oauth::{
 use crate::handlers::registration::{
     RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
 };
+use crate::handlers::self_service::{
+    AuthenticatorSummaryDto, EmailChangeStartRequest, EmailChangeVerifyRequest,
+    RemoveAuthenticatorResponse, RenameAuthenticatorRequest, SelfRegStartRequest,
+    SelfRegStartResponse, SelfRegVerifyRequest, SelfRegVerifyResponse, TotpEnrollStartResponse,
+    TotpEnrollVerifyRequest, WebAuthnEnrollOptionsRequest, WebAuthnEnrollOptionsResponse,
+    WebAuthnEnrollVerifyRequest,
+};
+use crate::handlers::webauthn::{
+    WebAuthnAuthOptionsResponse, WebAuthnAuthVerifyRequest, WebAuthnAuthVerifyResponse,
+};
 use crate::handlers::{
-    admin, auth_flow, auth_ui, discovery, federation, health, jwks, oauth, recovery, registration,
-    user_stores,
+    admin, admin_authenticators, auth_flow, auth_ui, discovery, email_otp, federation, health,
+    jwks, oauth, recovery, registration, self_service, user_stores, webauthn,
 };
 use crate::templates::TemplateEngine;
 
@@ -81,6 +102,9 @@ impl Modify for SecurityAddon {
         discovery::openid_configuration,
         discovery::oauth_authorization_server,
         discovery::oauth_protected_resource,
+        discovery::webauthn_related_origins,
+        discovery::apple_app_site_association,
+        discovery::android_asset_links,
         jwks::jwks,
         auth_ui::login,
         auth_ui::logout,
@@ -89,6 +113,21 @@ impl Modify for SecurityAddon {
         auth_flow::submit_flow_step,
         registration::register_api,
         registration::verify_email_api,
+        email_otp::send_email_otp,
+        email_otp::verify_email_otp,
+        webauthn::authenticate_options,
+        webauthn::authenticate_verify,
+        self_service::register_start,
+        self_service::register_verify,
+        self_service::list_authenticators,
+        self_service::rename_authenticator,
+        self_service::remove_authenticator,
+        self_service::totp_enroll_start,
+        self_service::totp_enroll_verify,
+        self_service::webauthn_enroll_options,
+        self_service::webauthn_enroll_verify,
+        self_service::email_change_start,
+        self_service::email_change_verify,
         oauth::authorize,
         oauth::authorize_post,
         oauth::par,
@@ -137,6 +176,20 @@ impl Modify for SecurityAddon {
         admin::upsert_tenant,
         admin::get_tenant_settings,
         admin::update_tenant_settings,
+        admin::list_audit_events,
+        admin::export_audit_events,
+        admin::verify_audit_chain,
+        admin_authenticators::list_user_authenticators,
+        admin_authenticators::rename_user_authenticator,
+        admin_authenticators::suspend_user_authenticator,
+        admin_authenticators::reactivate_user_authenticator,
+        admin_authenticators::revoke_user_authenticator,
+        admin_authenticators::revoke_all_user_authenticators,
+        admin_authenticators::require_user_reenrollment,
+        admin_authenticators::admin_change_email_otp,
+        admin_authenticators::issue_enrollment_invitation,
+        admin_authenticators::bulk_preview,
+        admin_authenticators::bulk_execute,
         admin::list_effective_scopes,
         admin::list_global_scopes,
         admin::upsert_global_scope,
@@ -175,6 +228,7 @@ impl Modify for SecurityAddon {
         HealthResponse,
         DiscoveryResponse,
         ProtectedResourceMetadataResponse,
+        WebAuthnRelatedOriginsResponse,
         JwksResponse,
         AuthorizeFormRequest,
         UserinfoFormRequest,
@@ -195,6 +249,27 @@ impl Modify for SecurityAddon {
         RegisterApiResponse,
         VerifyEmailApiRequest,
         VerifyEmailApiResponse,
+        SendEmailOtpRequest,
+        SendEmailOtpResponse,
+        VerifyEmailOtpRequest,
+        VerifyEmailOtpResponse,
+        WebAuthnAuthOptionsResponse,
+        WebAuthnAuthVerifyRequest,
+        WebAuthnAuthVerifyResponse,
+        SelfRegStartRequest,
+        SelfRegStartResponse,
+        SelfRegVerifyRequest,
+        SelfRegVerifyResponse,
+        AuthenticatorSummaryDto,
+        RenameAuthenticatorRequest,
+        RemoveAuthenticatorResponse,
+        TotpEnrollStartResponse,
+        TotpEnrollVerifyRequest,
+        WebAuthnEnrollOptionsRequest,
+        WebAuthnEnrollOptionsResponse,
+        WebAuthnEnrollVerifyRequest,
+        EmailChangeStartRequest,
+        EmailChangeVerifyRequest,
         TokenFormRequest,
         RevokeFormRequest,
         IntrospectFormRequest,
@@ -242,6 +317,20 @@ impl Modify for SecurityAddon {
         TestTokenContractResponse,
         admin::ResourceDto,
         admin::UpsertResourceRequest,
+        admin::StoredAuditEventDto,
+        admin::AuditChainVerificationDto,
+        AdminAuthenticatorDto,
+        AdminRenameRequest,
+        AdminReasonRequest,
+        AdminRevokeRequest,
+        AdminRevokeResponse,
+        AdminEmailChangeRequest,
+        EnrollmentInvitationResponse,
+        BulkPreviewRequest,
+        BulkPreviewResponse,
+        BulkExecuteRequest,
+        BulkExecuteItemDto,
+        BulkExecuteResponse,
         user_stores::AttributeMappingRuleDto,
         user_stores::LdapUserStoreConfigDto,
         user_stores::LdapUserStoreConfigInput,
@@ -296,10 +385,14 @@ where
     TokenService: FromRef<S>,
     AuthService: FromRef<S>,
     MfaService: FromRef<S>,
+    EmailOtpService: FromRef<S>,
+    WebAuthnService: FromRef<S>,
+    SelfServiceAuthenticatorService: FromRef<S>,
     DeviceAuthorizationService: FromRef<S>,
     FederationService: FromRef<S>,
     AuthFlowEngine: FromRef<S>,
     AdminService: FromRef<S>,
+    AdminAuthenticatorService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
@@ -318,10 +411,14 @@ where
     TokenService: FromRef<S>,
     AuthService: FromRef<S>,
     MfaService: FromRef<S>,
+    EmailOtpService: FromRef<S>,
+    WebAuthnService: FromRef<S>,
+    SelfServiceAuthenticatorService: FromRef<S>,
     DeviceAuthorizationService: FromRef<S>,
     FederationService: FromRef<S>,
     AuthFlowEngine: FromRef<S>,
     AdminService: FromRef<S>,
+    AdminAuthenticatorService: FromRef<S>,
     DynamicClientRegistrationService: FromRef<S>,
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
@@ -355,6 +452,51 @@ where
         )
         .route("/auth/passkey/start", post(auth_ui::passkey_login_start))
         .route("/auth/passkey/finish", post(auth_ui::passkey_login_finish))
+        .route("/auth/otp/email/send", post(email_otp::send_email_otp))
+        .route("/auth/otp/email/verify", post(email_otp::verify_email_otp))
+        .route(
+            "/auth/webauthn/authenticate/options",
+            post(webauthn::authenticate_options),
+        )
+        .route(
+            "/auth/webauthn/authenticate/verify",
+            post(webauthn::authenticate_verify),
+        )
+        .route("/auth/register/start", post(self_service::register_start))
+        .route("/auth/register/verify", post(self_service::register_verify))
+        .route(
+            "/account/authenticators",
+            get(self_service::list_authenticators),
+        )
+        .route(
+            "/account/authenticators/totp/start",
+            post(self_service::totp_enroll_start),
+        )
+        .route(
+            "/account/authenticators/totp/verify",
+            post(self_service::totp_enroll_verify),
+        )
+        .route(
+            "/account/authenticators/webauthn/options",
+            post(self_service::webauthn_enroll_options),
+        )
+        .route(
+            "/account/authenticators/webauthn/verify",
+            post(self_service::webauthn_enroll_verify),
+        )
+        .route(
+            "/account/authenticators/{id}",
+            axum::routing::patch(self_service::rename_authenticator)
+                .delete(self_service::remove_authenticator),
+        )
+        .route(
+            "/account/email/change/start",
+            post(self_service::email_change_start),
+        )
+        .route(
+            "/account/email/change/verify",
+            post(self_service::email_change_verify),
+        )
         .route(
             "/account/password",
             get(auth_ui::password_page).post(auth_ui::password_change),
@@ -455,6 +597,63 @@ where
             post(auth_ui::passkey_login_finish),
         )
         .route(
+            "/t/{tenant_slug}/auth/otp/email/send",
+            post(email_otp::send_email_otp),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/otp/email/verify",
+            post(email_otp::verify_email_otp),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/webauthn/authenticate/options",
+            post(webauthn::authenticate_options),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/webauthn/authenticate/verify",
+            post(webauthn::authenticate_verify),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/register/start",
+            post(self_service::register_start),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/register/verify",
+            post(self_service::register_verify),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators",
+            get(self_service::list_authenticators),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators/totp/start",
+            post(self_service::totp_enroll_start),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators/totp/verify",
+            post(self_service::totp_enroll_verify),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators/webauthn/options",
+            post(self_service::webauthn_enroll_options),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators/webauthn/verify",
+            post(self_service::webauthn_enroll_verify),
+        )
+        .route(
+            "/t/{tenant_slug}/account/authenticators/{id}",
+            axum::routing::patch(self_service::rename_authenticator)
+                .delete(self_service::remove_authenticator),
+        )
+        .route(
+            "/t/{tenant_slug}/account/email/change/start",
+            post(self_service::email_change_start),
+        )
+        .route(
+            "/t/{tenant_slug}/account/email/change/verify",
+            post(self_service::email_change_verify),
+        )
+        .route(
             "/t/{tenant_slug}/account/password",
             get(auth_ui::password_page).post(auth_ui::password_change),
         )
@@ -542,6 +741,18 @@ where
         .route(
             "/.well-known/oauth-protected-resource",
             get(discovery::oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/webauthn",
+            get(discovery::webauthn_related_origins),
+        )
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(discovery::apple_app_site_association),
+        )
+        .route(
+            "/.well-known/assetlinks.json",
+            get(discovery::android_asset_links),
         )
         .route("/.well-known/jwks.json", get(jwks::jwks))
         .route(
@@ -701,6 +912,56 @@ where
             "/admin/tenant/settings",
             get(admin::get_tenant_settings).put(admin::update_tenant_settings),
         )
+        .route("/admin/audit/events", get(admin::list_audit_events))
+        .route(
+            "/admin/audit/events/export",
+            get(admin::export_audit_events),
+        )
+        .route("/admin/audit/verify-chain", get(admin::verify_audit_chain))
+        .route(
+            "/admin/users/{user_id}/authenticators",
+            get(admin_authenticators::list_user_authenticators),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/{id}",
+            axum::routing::patch(admin_authenticators::rename_user_authenticator),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/{id}/suspend",
+            post(admin_authenticators::suspend_user_authenticator),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/{id}/reactivate",
+            post(admin_authenticators::reactivate_user_authenticator),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/{id}/revoke",
+            post(admin_authenticators::revoke_user_authenticator),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/revoke-all",
+            post(admin_authenticators::revoke_all_user_authenticators),
+        )
+        .route(
+            "/admin/users/{user_id}/authenticators/require-reenrollment",
+            post(admin_authenticators::require_user_reenrollment),
+        )
+        .route(
+            "/admin/users/{user_id}/email-otp/change",
+            post(admin_authenticators::admin_change_email_otp),
+        )
+        .route(
+            "/admin/users/{user_id}/enrollment-invitations",
+            post(admin_authenticators::issue_enrollment_invitation),
+        )
+        .route(
+            "/admin/authenticators/bulk/preview",
+            post(admin_authenticators::bulk_preview),
+        )
+        .route(
+            "/admin/authenticators/bulk/execute",
+            post(admin_authenticators::bulk_execute),
+        )
         .route("/admin/scopes", get(admin::list_effective_scopes))
         .route(
             "/admin/scopes/global",
@@ -756,6 +1017,18 @@ where
         .route(
             "/t/{tenant_slug}/.well-known/oauth-protected-resource",
             get(discovery::oauth_protected_resource),
+        )
+        .route(
+            "/t/{tenant_slug}/.well-known/webauthn",
+            get(discovery::webauthn_related_origins),
+        )
+        .route(
+            "/t/{tenant_slug}/.well-known/apple-app-site-association",
+            get(discovery::apple_app_site_association),
+        )
+        .route(
+            "/t/{tenant_slug}/.well-known/assetlinks.json",
+            get(discovery::android_asset_links),
         )
         .route("/t/{tenant_slug}/.well-known/jwks.json", get(jwks::jwks))
         .route(
@@ -965,6 +1238,62 @@ where
             get(admin::get_tenant_settings).put(admin::update_tenant_settings),
         )
         .route(
+            "/t/{tenant_slug}/admin/audit/events",
+            get(admin::list_audit_events),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/audit/events/export",
+            get(admin::export_audit_events),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/audit/verify-chain",
+            get(admin::verify_audit_chain),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators",
+            get(admin_authenticators::list_user_authenticators),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}",
+            axum::routing::patch(admin_authenticators::rename_user_authenticator),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/suspend",
+            post(admin_authenticators::suspend_user_authenticator),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/reactivate",
+            post(admin_authenticators::reactivate_user_authenticator),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/revoke",
+            post(admin_authenticators::revoke_user_authenticator),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/revoke-all",
+            post(admin_authenticators::revoke_all_user_authenticators),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/authenticators/require-reenrollment",
+            post(admin_authenticators::require_user_reenrollment),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/email-otp/change",
+            post(admin_authenticators::admin_change_email_otp),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/enrollment-invitations",
+            post(admin_authenticators::issue_enrollment_invitation),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/authenticators/bulk/preview",
+            post(admin_authenticators::bulk_preview),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/authenticators/bulk/execute",
+            post(admin_authenticators::bulk_execute),
+        )
+        .route(
             "/t/{tenant_slug}/admin/scopes",
             get(admin::list_effective_scopes),
         )
@@ -1132,15 +1461,138 @@ mod tests {
         tokens: TokenService,
         auth: AuthService,
         mfa: MfaService,
+        email_otp: EmailOtpService,
+        webauthn: WebAuthnService,
+        self_service: SelfServiceAuthenticatorService,
         device: DeviceAuthorizationService,
         federation: FederationService,
         auth_flow_engine: AuthFlowEngine,
         admin: AdminService,
+        admin_authenticators: AdminAuthenticatorService,
         dcr: DynamicClientRegistrationService,
         registration: RegistrationService,
         user_store_service: UserStoreService,
         recovery_service: AccountRecoveryService,
         templates: TemplateEngine,
+    }
+
+    struct NoopIntentRepo;
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::RegistrationIntentRepository for NoopIntentRepo {
+        async fn upsert_intent(
+            &self,
+            _: &rciam_domain::models::mfa::RegistrationIntent,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_active_intent(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<rciam_domain::models::mfa::RegistrationIntent>, DomainError> {
+            Ok(None)
+        }
+        async fn mark_intent_verified(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+    }
+
+    struct NoopAuthenticatorRepo;
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::AuthenticatorRepository for NoopAuthenticatorRepo {
+        async fn create(
+            &self,
+            _: &rciam_domain::models::mfa::Authenticator,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn count_active_by_kind(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: rciam_domain::models::mfa::AuthenticatorKind,
+        ) -> Result<u32, DomainError> {
+            Ok(0)
+        }
+        async fn rename(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn update_status(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: rciam_domain::models::mfa::AuthenticatorStatus,
+            _: &str,
+            _: Option<&str>,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn touch_last_used(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_webauthn_credential(
+            &self,
+            _: &rciam_domain::models::mfa::WebAuthnCredential,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_webauthn_by_credential_id(
+            &self,
+            _: &str,
+            _: &[u8],
+        ) -> Result<Option<rciam_domain::models::mfa::WebAuthnCredential>, DomainError> {
+            Ok(None)
+        }
+        async fn list_webauthn_for_user(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<rciam_domain::models::mfa::WebAuthnCredential>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn update_webauthn_counter_and_backup(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: i64,
+            _: bool,
+            _: &serde_json::Value,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
     }
 
     struct NoopUserStoreRepo;
@@ -3226,7 +3678,7 @@ mod tests {
             session_repo.clone(),
             federation.clone(),
             mfa_repo.clone(),
-            mfa_repo,
+            mfa_repo.clone(),
             totp_adapter,
             email_sender.clone(),
             passkey_provider,
@@ -3289,12 +3741,50 @@ mod tests {
             email_sender.clone(),
             crypto.clone(),
         );
+        let email_otp = EmailOtpService::new(
+            user_repo.clone(),
+            mfa_repo.clone(),
+            email_sender.clone(),
+            Arc::new(rciam_application::InMemoryOtpRateLimitStore::new()),
+            [9_u8; 32],
+        );
+        let webauthn = WebAuthnService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            Arc::new(rciam_adapters_outbound::WebAuthnPasskeyProvider::new()),
+        );
+        let self_service = SelfServiceAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            Arc::new(NoopIntentRepo),
+            Arc::new(rciam_adapters_outbound::TotpAdapter::new()),
+            Arc::new(rciam_adapters_outbound::WebAuthnPasskeyProvider::new()),
+            email_sender.clone(),
+            [9_u8; 32],
+        );
+        let admin_authenticators = AdminAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            email_sender.clone(),
+            [9_u8; 32],
+        );
         let state = TestState {
             tenants,
             keys,
             tokens,
             auth,
             mfa,
+            email_otp: email_otp.clone(),
+            webauthn: webauthn.clone(),
+            self_service: self_service.clone(),
+            admin_authenticators: admin_authenticators.clone(),
             device,
             federation,
             auth_flow_engine,
@@ -11772,7 +12262,7 @@ tenants:
             user_repo.clone(),
             Arc::new(InMemoryEmailVerificationRepo::default()),
             crypto.clone(),
-            email_sender,
+            email_sender.clone(),
             Arc::new(rciam_adapters_outbound::HttpCaptchaVerifier::new()),
         );
         let dcr = DynamicClientRegistrationService::new(
@@ -11801,16 +12291,54 @@ tenants:
             Arc::new(rciam_adapters_outbound::LoggingEmailSender::new()),
             crypto.clone(),
         );
+        let email_otp = EmailOtpService::new(
+            user_repo.clone(),
+            mfa_repo.clone(),
+            email_sender.clone(),
+            Arc::new(rciam_application::InMemoryOtpRateLimitStore::new()),
+            [9_u8; 32],
+        );
+        let webauthn = WebAuthnService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            Arc::new(rciam_adapters_outbound::WebAuthnPasskeyProvider::new()),
+        );
+        let self_service = SelfServiceAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            Arc::new(NoopIntentRepo),
+            Arc::new(rciam_adapters_outbound::TotpAdapter::new()),
+            Arc::new(rciam_adapters_outbound::WebAuthnPasskeyProvider::new()),
+            email_sender.clone(),
+            [9_u8; 32],
+        );
+        let admin_authenticators = AdminAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            Arc::new(NoopAuthenticatorRepo),
+            email_sender.clone(),
+            [9_u8; 32],
+        );
         let app = build_router(TestState {
             tenants,
             keys: keys.clone(),
             tokens,
             auth: auth.clone(),
             mfa: mfa.clone(),
+            email_otp: email_otp.clone(),
+            webauthn: webauthn.clone(),
+            self_service: self_service.clone(),
             device,
             federation,
             auth_flow_engine,
             admin: admin.clone(),
+            admin_authenticators: admin_authenticators.clone(),
             dcr,
             registration,
             user_store_service,
@@ -12497,7 +13025,13 @@ tenants:
                 id: Uuid::new_v4(),
                 tenant_id: env.tenant.id,
                 user_id: env.user.id,
+                purpose: rciam_domain::models::mfa::EmailOtpPurpose::LoginOtp,
+                destination_email: Some(env.user.email.as_str().to_ascii_lowercase()),
+                login_tx_id: None,
                 code_hash: env.crypto.sha256_hex(otp_code),
+                attempt_count: 0,
+                max_attempts: 5,
+                invalidated_at: None,
                 expires_at: now + chrono::Duration::minutes(5),
                 consumed_at: None,
                 created_at: now,

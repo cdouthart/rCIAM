@@ -13,8 +13,9 @@ use tracing_subscriber::EnvFilter;
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
-    InMemoryAuditTransport, LoggingEmailSender, SecretCipher, SmtpEmailConfig, SmtpEmailSender,
-    SmtpTlsMode, ValkeyFederationStateRepository, ValkeyStreamsConfig, ValkeyStreamsTransport,
+    InMemoryAuditTransport, LoggingEmailSender, PgChainedAuditTee, PostgresAuditEventRepository,
+    SecretCipher, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, ValkeyFederationStateRepository,
+    ValkeyStreamsConfig, ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
@@ -105,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let shutdown = CancellationToken::new();
-    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg).await?;
+    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg, &pool).await?;
 
     let email_sender = build_email_sender(&cfg)?;
     let write_valkey_state = cfg.federation_state.backend == FederationStateBackend::Valkey;
@@ -266,6 +267,7 @@ fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
 
 async fn build_audit_pipeline(
     cfg: &AppConfig,
+    pool: &sqlx::PgPool,
 ) -> anyhow::Result<(
     Arc<dyn AuditPublisher>,
     Arc<dyn PiiHasher>,
@@ -327,6 +329,11 @@ async fn build_audit_pipeline(
         built_in_consumer_enabled = cfg.audit.built_in_consumer_enabled,
         "audit event pipeline configured"
     );
+
+    let transport_pub: Arc<dyn AuditTransportPublisher> = Arc::new(PgChainedAuditTee::new(
+        transport_pub,
+        Arc::new(PostgresAuditEventRepository::new(pool.clone())),
+    ));
 
     let dispatcher = AuditDispatcher::new(receiver, transport_pub);
     let audit_workers = AuditWorkerConfig {

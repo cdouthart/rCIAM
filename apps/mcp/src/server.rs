@@ -390,6 +390,19 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_user_authenticators",
+                "List metadata-only authenticators (passkeys, security keys, TOTP, email OTP) for a user in a tenant. Never returns secrets, seeds, or key material.",
+                json!({
+                    "type": "object",
+                    "required": ["user_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "user_id": { "type": "string", "description": "User UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
@@ -745,6 +758,14 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "users", &user_id])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_user_authenticators" => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "authenticators"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_groups" => {

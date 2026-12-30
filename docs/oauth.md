@@ -559,7 +559,23 @@ curl -s http://localhost:8080/t/dev/oauth/userinfo \
 
 ---
 
-## 8. Error Responses
+## 8. `amr` and `acr` Assurance Claims
+
+Per NIST SP 800-63B-4, `rCIAM` derives `amr` and `acr` from the factors actually verified during authentication:
+
+| Verified Factor(s) | `amr` | `acr` |
+| :--- | :--- | :--- |
+| Password only | `["pwd"]` | `urn:rciam:aal1` |
+| Email OTP (alone or with password) | `["otp_email"]` / `["pwd", "otp_email"]` | `urn:rciam:aal1` *(never AAL2+)* |
+| Password + TOTP | `["pwd", "otp", "mfa"]` | `urn:rciam:aal2` |
+| Passkey (UV verified) | `["fido", "uv"]` (+ `"hwk"` if device-bound) | `urn:rciam:aal2` (`aal3` if device-bound + attested) |
+| Password + Security Key | `["pwd", "hwk", "mfa"]` (+ `"uv"` if UV) | `urn:rciam:aal2` (`aal3` if UV + attested) |
+
+Email OTP sign-in is disabled by default per tenant (`authenticators.email_otp.enabled = false`) and is never accepted for AAL2+, admin sign-in, or step-up authorization.
+
+---
+
+## 9. Error Responses
 
 OAuth and OIDC endpoints return standard JSON error payloads:
 

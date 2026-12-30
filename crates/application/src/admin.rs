@@ -7,8 +7,9 @@ use secrecy::SecretString;
 
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::audit::{
-    ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, ClientCreationSource, SessionRevokedBy,
-    TenantRef, UserCreationSource,
+    ActorRef, AuditChainVerification, AuditDetails, AuditEventDraft, AuditOutcome,
+    AuditQueryFilter, ClientCreationSource, SessionRevokedBy, StoredAuditEvent, TenantRef,
+    UserCreationSource,
 };
 use rciam_domain::models::auth_context::{AuthContext, ExternalApiAuth, TenantHookScripts};
 use rciam_domain::models::auth_flow::AuthFlow;
@@ -32,7 +33,7 @@ use rciam_domain::models::tenant::{
 };
 use rciam_domain::models::token_contract::{ContractRef, ContractScope, TokenContract};
 use rciam_domain::models::user::{Group, User};
-use rciam_domain::ports::audit::AuditPublisher;
+use rciam_domain::ports::audit::{AuditEventRepository, AuditPublisher};
 use rciam_domain::ports::crypto::{SecretHasher, TokenSigner};
 use rciam_domain::ports::federation::OidcFederationClient;
 use rciam_domain::ports::repositories::{
@@ -174,6 +175,7 @@ pub struct AdminService {
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
     pub(crate) audit: Arc<dyn AuditPublisher>,
+    audit_events: Option<Arc<dyn AuditEventRepository>>,
     discovery_cache: TtlCache<(TenantId, DateTime<Utc>), DiscoveryDocument>,
     dpop_nonce_secret: [u8; 32],
 }
@@ -216,6 +218,7 @@ impl AdminService {
             hasher,
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
+            audit_events: None,
             discovery_cache: TtlCache::new(StdDuration::from_secs(30), 1024),
             dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
@@ -237,6 +240,41 @@ impl AdminService {
     pub fn with_audit_publisher(mut self, audit: Arc<dyn AuditPublisher>) -> Self {
         self.audit = audit;
         self
+    }
+
+    #[must_use]
+    pub fn with_audit_events(mut self, repo: Arc<dyn AuditEventRepository>) -> Self {
+        self.audit_events = Some(repo);
+        self
+    }
+
+    /// Queries persisted hash-chained audit events scoped strictly to the caller's tenant.
+    pub async fn query_audit_events(
+        &self,
+        ctx: &RequestContext,
+        filter: &AuditQueryFilter,
+    ) -> Result<Vec<StoredAuditEvent>, DomainError> {
+        let Some(repo) = self.audit_events.as_ref() else {
+            return Ok(Vec::new());
+        };
+        repo.query(ctx.tenant.id, filter).await
+    }
+
+    /// Verifies the SHA-256 hash chain integrity of persisted audit events for the caller's tenant.
+    pub async fn verify_audit_chain(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<AuditChainVerification, DomainError> {
+        let Some(repo) = self.audit_events.as_ref() else {
+            return Ok(AuditChainVerification {
+                valid: true,
+                checked_count: 0,
+                first_invalid_seq: None,
+                first_invalid_id: None,
+                detail: Some("persistent audit event repository is not configured".into()),
+            });
+        };
+        repo.verify_chain(ctx.tenant.id).await
     }
 
     #[must_use]
@@ -900,6 +938,19 @@ impl AdminService {
             .session_policy
             .validate_policy()
             .map_err(DomainError::Validation)?;
+        settings.validate_authenticator_policies()?;
+        let existing_webauthn = &ctx.tenant.settings.authenticators.webauthn;
+        if existing_webauthn.rp_id_locked
+            && settings.authenticators.webauthn.rp_id != existing_webauthn.rp_id
+        {
+            return Err(DomainError::Validation(
+                "authenticators.webauthn.rp_id is locked because passkeys are enrolled; changing it would strand existing passkeys"
+                    .into(),
+            ));
+        }
+        if existing_webauthn.rp_id_locked {
+            settings.authenticators.webauthn.rp_id_locked = true;
+        }
         settings
             .client_secret_rotation
             .validate()

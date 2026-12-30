@@ -3139,6 +3139,228 @@ pub async fn delete_auth_flow(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Query parameters for `GET /admin/audit/events` and `GET /admin/audit/events/export`.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct AuditEventsQuery {
+    pub target_user_id: Option<uuid::Uuid>,
+    pub category: Option<String>,
+    pub event_type: Option<String>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    pub before_seq: Option<i64>,
+    pub limit: Option<u32>,
+    /// Export format (`jsonl` or `csv`) for `/admin/audit/events/export`.
+    pub format: Option<String>,
+}
+
+/// Persisted tamper-evident audit event record returned by the admin audit API.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StoredAuditEventDto {
+    pub seq: i64,
+    pub id: uuid::Uuid,
+    pub tenant_id: Option<uuid::Uuid>,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    pub category: String,
+    pub event_type: String,
+    pub outcome: String,
+    pub actor_type: Option<String>,
+    pub actor_id: Option<String>,
+    pub target_user_id: Option<uuid::Uuid>,
+    pub method: Option<String>,
+    pub authenticator_id: Option<uuid::Uuid>,
+    pub reason: Option<String>,
+    pub ip_hash: Option<String>,
+    pub user_agent: Option<String>,
+    pub correlation_id: Option<String>,
+    pub details: serde_json::Value,
+    pub prev_hash: String,
+    pub event_hash: String,
+}
+
+impl From<rciam_domain::models::audit::StoredAuditEvent> for StoredAuditEventDto {
+    fn from(e: rciam_domain::models::audit::StoredAuditEvent) -> Self {
+        Self {
+            seq: e.seq,
+            id: e.id,
+            tenant_id: e.tenant_id.map(|t| t.as_uuid()),
+            occurred_at: e.occurred_at,
+            category: e.category,
+            event_type: e.event_type,
+            outcome: e.outcome,
+            actor_type: e.actor_type,
+            actor_id: e.actor_id,
+            target_user_id: e.target_user_id.map(|u| u.as_uuid()),
+            method: e.method,
+            authenticator_id: e.authenticator_id,
+            reason: e.reason,
+            ip_hash: e.ip_hash,
+            user_agent: e.user_agent,
+            correlation_id: e.correlation_id,
+            details: e.details,
+            prev_hash: e.prev_hash,
+            event_hash: e.event_hash,
+        }
+    }
+}
+
+/// Result of verifying the tenant's SHA-256 hash chain in `audit_events`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditChainVerificationDto {
+    pub valid: bool,
+    pub checked_count: u64,
+    pub first_invalid_seq: Option<i64>,
+    pub first_invalid_id: Option<uuid::Uuid>,
+    pub detail: Option<String>,
+}
+
+fn to_audit_filter(q: &AuditEventsQuery) -> rciam_domain::models::audit::AuditQueryFilter {
+    rciam_domain::models::audit::AuditQueryFilter {
+        target_user_id: q.target_user_id.map(UserId::from_uuid),
+        category: q.category.clone(),
+        event_type: q.event_type.clone(),
+        since: q.since,
+        until: q.until,
+        before_seq: q.before_seq,
+        limit: q.limit.unwrap_or(100),
+    }
+}
+
+/// Queries tamper-evident audit events scoped strictly to the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/audit/events",
+    tag = "Admin",
+    security(("bearer_auth" = ["rciam:admin"])),
+    params(AuditEventsQuery),
+    responses(
+        (status = 200, description = "Paginated tenant audit events", body = Vec<StoredAuditEventDto>),
+        (status = 401, description = "Unauthorized", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn list_audit_events(
+    auth: Authorized<TenantAdmin>,
+    Query(query): Query<AuditEventsQuery>,
+    State(admin): State<AdminService>,
+) -> Result<Json<Vec<StoredAuditEventDto>>, AppError> {
+    let filter = to_audit_filter(&query);
+    let events = admin.query_audit_events(&auth.context(), &filter).await?;
+    Ok(Json(
+        events.into_iter().map(StoredAuditEventDto::from).collect(),
+    ))
+}
+
+/// Exports tamper-evident audit events as JSONL (default) or CSV.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/audit/events/export",
+    tag = "Admin",
+    security(("bearer_auth" = ["rciam:admin"])),
+    params(AuditEventsQuery),
+    responses(
+        (status = 200, description = "Exported audit events (JSONL or CSV)", content_type = "text/plain"),
+        (status = 401, description = "Unauthorized", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn export_audit_events(
+    auth: Authorized<TenantAdmin>,
+    Query(query): Query<AuditEventsQuery>,
+    State(admin): State<AdminService>,
+) -> Result<axum::response::Response, AppError> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let filter = to_audit_filter(&query);
+    let events: Vec<StoredAuditEventDto> = admin
+        .query_audit_events(&auth.context(), &filter)
+        .await?
+        .into_iter()
+        .map(StoredAuditEventDto::from)
+        .collect();
+
+    let format = query.format.as_deref().unwrap_or("jsonl");
+    match format {
+        "csv" => {
+            let mut out = String::from(
+                "seq,id,occurred_at,category,event_type,outcome,actor_type,actor_id,target_user_id,method,authenticator_id,reason,prev_hash,event_hash\n",
+            );
+            for e in events {
+                let row = [
+                    e.seq.to_string(),
+                    e.id.to_string(),
+                    e.occurred_at.to_rfc3339(),
+                    e.category,
+                    e.event_type,
+                    e.outcome,
+                    e.actor_type.unwrap_or_default(),
+                    e.actor_id.unwrap_or_default(),
+                    e.target_user_id.map(|u| u.to_string()).unwrap_or_default(),
+                    e.method.unwrap_or_default(),
+                    e.authenticator_id
+                        .map(|u| u.to_string())
+                        .unwrap_or_default(),
+                    e.reason.unwrap_or_default(),
+                    e.prev_hash,
+                    e.event_hash,
+                ];
+                let escaped: Vec<String> = row
+                    .into_iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect();
+                out.push_str(&escaped.join(","));
+                out.push('\n');
+            }
+            Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], out).into_response())
+        }
+        "jsonl" => {
+            let mut out = String::new();
+            for e in events {
+                let line = serde_json::to_string(&e).map_err(|err| {
+                    DomainError::Internal(format!("serialize audit event: {err}"))
+                })?;
+                out.push_str(&line);
+                out.push('\n');
+            }
+            Ok((
+                [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+                out,
+            )
+                .into_response())
+        }
+        other => Err(DomainError::Validation(format!(
+            "unsupported audit export format '{other}'; expected 'jsonl' or 'csv'"
+        ))
+        .into()),
+    }
+}
+
+/// Verifies the SHA-256 hash chain integrity of persisted audit events for the tenant.
+#[utoipa::path(
+    get,
+    path = "/t/{tenant_slug}/admin/audit/verify-chain",
+    tag = "Admin",
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "Audit hash chain verification result", body = AuditChainVerificationDto),
+        (status = 401, description = "Unauthorized", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn verify_audit_chain(
+    auth: Authorized<TenantAdmin>,
+    State(admin): State<AdminService>,
+) -> Result<Json<AuditChainVerificationDto>, AppError> {
+    let result = admin.verify_audit_chain(&auth.context()).await?;
+    Ok(Json(AuditChainVerificationDto {
+        valid: result.valid,
+        checked_count: result.checked_count,
+        first_invalid_seq: result.first_invalid_seq,
+        first_invalid_id: result.first_invalid_id,
+        detail: result.detail,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::SetUserTagsRequest;

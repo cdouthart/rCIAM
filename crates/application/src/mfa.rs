@@ -117,6 +117,11 @@ impl MfaService {
         self
     }
 
+    #[must_use]
+    pub fn sessions_repo(&self) -> &dyn SessionRepository {
+        self.sessions.as_ref()
+    }
+
     /// Verifies email/password and either issues a session or an `MfaPendingSession` if TOTP is enrolled.
     pub async fn login_with_mfa_check(
         &self,
@@ -655,8 +660,18 @@ impl MfaService {
             id: Uuid::new_v4(),
             tenant_id: tenant.id,
             user_id: user.id,
+            purpose: rciam_domain::models::mfa::EmailOtpPurpose::LoginOtp,
+            destination_email: Some(user.email.as_str().to_ascii_lowercase()),
+            login_tx_id: None,
             code_hash,
-            expires_at: now + Duration::minutes(10),
+            attempt_count: 0,
+            max_attempts: tenant
+                .settings
+                .authenticators
+                .email_otp
+                .max_attempts_per_code,
+            invalidated_at: None,
+            expires_at: now + Duration::minutes(5),
             consumed_at: None,
             created_at: now,
         };

@@ -13,8 +13,9 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
 use rciam_adapters_outbound::{
     CompositeUserStoreProvider, CryptoProvider, HttpCaptchaVerifier, HttpCimdResolver,
     HttpClientJwksFetcher, HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher,
-    LoggingEmailSender, PostgresCacheInvalidator, PostgresClientRepository,
-    PostgresConsentRepository, PostgresEmailVerificationRepository, PostgresFederationRepository,
+    LoggingEmailSender, PostgresAuditEventRepository, PostgresAuthenticatorRepository,
+    PostgresCacheInvalidator, PostgresClientRepository, PostgresConsentRepository,
+    PostgresEmailJobDispatcher, PostgresEmailVerificationRepository, PostgresFederationRepository,
     PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
     PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresPasswordResetRepository,
     PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
@@ -24,13 +25,14 @@ use rciam_adapters_outbound::{
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
-    AccountRecoveryService, AdminService, AuthFlowEngine, AuthService,
+    AccountRecoveryService, AdminAuthenticatorService, AdminService, AuthFlowEngine, AuthService,
     AuthorizationCodeGrantHandler, BaseUrlTenantRepository, ClientCredentialsGrantHandler,
     ClientSecretRotationService, DeviceAuthorizationService, DeviceCodeGrantHandler,
-    DynamicClientRegistrationService, FederationService, GrantRegistry, HookPipeline,
-    JwtBearerGrantHandler, KeyManagerService, MfaService, RefreshTokenGrantHandler,
-    RegistrationService, Saml2BearerGrantHandler, TenantService, TokenContractService,
-    TokenExchangeGrantHandler, TokenService, UserStoreService,
+    DynamicClientRegistrationService, EmailOtpService, FederationService, GrantRegistry,
+    HookPipeline, InMemoryOtpRateLimitStore, JwtBearerGrantHandler, KeyManagerService, MfaService,
+    RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
+    SelfServiceAuthenticatorService, TenantService, TokenContractService,
+    TokenExchangeGrantHandler, TokenService, UserStoreService, WebAuthnService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::mfa::EmailSender;
@@ -48,10 +50,14 @@ pub struct AppState {
     pub token_service: TokenService,
     pub auth_service: AuthService,
     pub mfa_service: MfaService,
+    pub email_otp_service: EmailOtpService,
+    pub webauthn_service: WebAuthnService,
+    pub self_service_authenticators: SelfServiceAuthenticatorService,
     pub device_service: DeviceAuthorizationService,
     pub federation_service: FederationService,
     pub auth_flow_engine: AuthFlowEngine,
     pub admin_service: AdminService,
+    pub admin_authenticator_service: AdminAuthenticatorService,
     pub secret_rotation_service: ClientSecretRotationService,
     pub dcr_service: DynamicClientRegistrationService,
     pub registration_service: RegistrationService,
@@ -398,6 +404,65 @@ impl AppState {
         )
         .with_audit_publisher(audit_publisher.clone());
 
+        let email_otp_hmac_secret = std::env::var("RCIAM_SECURITY__EMAIL_OTP_HMAC_SECRET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map_or(dpop_nonce_secret, |raw| {
+                rciam_application::grants::derive_dpop_nonce_secret(&raw)
+            });
+        let email_otp_service = EmailOtpService::new(
+            user_repo.clone(),
+            mfa_repo.clone(),
+            email_sender.clone(),
+            Arc::new(InMemoryOtpRateLimitStore::new()),
+            email_otp_hmac_secret,
+        )
+        .with_job_dispatcher(Arc::new(PostgresEmailJobDispatcher::new(
+            pool.clone(),
+            secret_cipher.clone(),
+        )))
+        .with_audit_publisher(audit_publisher.clone())
+        .with_pii_hasher(pii_hasher.clone());
+
+        let authenticator_repo = Arc::new(PostgresAuthenticatorRepository::new(pool.clone()));
+        let webauthn_service = WebAuthnService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            authenticator_repo.clone(),
+            passkeys.clone(),
+        )
+        .with_audit_publisher(audit_publisher.clone());
+
+        let self_service_authenticators = SelfServiceAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            mfa_repo.clone(),
+            authenticator_repo.clone(),
+            authenticator_repo.clone(),
+            totp.clone(),
+            passkeys.clone(),
+            email_sender.clone(),
+            email_otp_hmac_secret,
+        )
+        .with_tokens(token_repo.clone())
+        .with_audit_publisher(audit_publisher.clone())
+        .with_pii_hasher(pii_hasher.clone());
+
+        let admin_authenticator_service = AdminAuthenticatorService::new(
+            user_repo.clone(),
+            session_repo.clone(),
+            mfa_repo.clone(),
+            authenticator_repo,
+            email_sender.clone(),
+            email_otp_hmac_secret,
+        )
+        .with_tokens(token_repo.clone())
+        .with_audit_publisher(audit_publisher.clone())
+        .with_pii_hasher(pii_hasher.clone());
+
         let auth_flow_engine = AuthFlowEngine::new(
             auth_flow_repo.clone(),
             auth_flow_session_repo,
@@ -454,7 +519,8 @@ impl AppState {
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo)
         .with_secret_rotation(secret_rotation_service.clone())
-        .with_audit_publisher(audit_publisher.clone());
+        .with_audit_publisher(audit_publisher.clone())
+        .with_audit_events(Arc::new(PostgresAuditEventRepository::new(pool.clone())));
 
         let dcr_service = DynamicClientRegistrationService::new(
             tenant_repo,
@@ -476,10 +542,14 @@ impl AppState {
             token_service,
             auth_service,
             mfa_service,
+            email_otp_service,
+            webauthn_service,
+            self_service_authenticators,
             device_service,
             federation_service,
             auth_flow_engine,
             admin_service,
+            admin_authenticator_service,
             secret_rotation_service,
             dcr_service,
             registration_service,

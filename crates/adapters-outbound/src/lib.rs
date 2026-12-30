@@ -22,12 +22,17 @@ pub use crypto::{CryptoProvider, HttpClientJwksFetcher};
 pub use federation::state::ValkeyFederationStateRepository;
 pub use federation::{HttpOidcFederationClient, Saml2SpClient};
 pub use mfa::{
-    LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, TotpAdapter,
-    WebAuthnPasskeyProvider,
+    FidoMdsEntry, FidoMdsPolicyVerifier, LoggingEmailSender, SmtpEmailConfig, SmtpEmailSender,
+    SmtpTlsMode, TotpAdapter, WebAuthnPasskeyProvider,
 };
+pub use postgres::audit_repo::{
+    GENESIS_AUDIT_HASH, PgChainedAuditTee, PostgresAuditEventRepository, compute_audit_event_hash,
+};
+pub use postgres::authenticator_repo::PostgresAuthenticatorRepository;
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
-    PostgresCacheInvalidator, claim_next_job, cleanup_expired_records, mark_job_done,
+    AAD_EMAIL_JOB_CODE, PostgresCacheInvalidator, PostgresEmailJobDispatcher,
+    ValkeyOtpRateLimitStore, claim_next_job, cleanup_expired_records, enqueue_job, mark_job_done,
     with_secret_rotation_lock,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;

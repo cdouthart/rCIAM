@@ -1,19 +1,25 @@
+pub mod mds;
 pub mod smtp;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+pub use mds::{FidoMdsEntry, FidoMdsPolicyVerifier};
 use secrecy::{ExposeSecret, SecretString};
 
 pub use smtp::{SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 use url::Url;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
+    DiscoverableAuthentication, DiscoverableKey, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    SecurityKeyAuthentication, SecurityKeyRegistration, Webauthn, WebauthnBuilder,
 };
 
 use rciam_domain::error::DomainError;
-use rciam_domain::ports::mfa::{EmailSender, PasskeyProvider, TotpProvider};
+use rciam_domain::models::mfa::{WebAuthnAuthOutcome, WebAuthnRegistrationOutcome};
+use rciam_domain::ports::mfa::{
+    EmailOtpTemplateContext, EmailSender, PasskeyProvider, TotpProvider,
+};
 use rciam_domain::values::ids::UserId;
 use rciam_domain::values::web::EmailAddress;
 
@@ -154,6 +160,43 @@ impl EmailSender for LoggingEmailSender {
         Ok(())
     }
 
+    async fn send_email_otp_templated(
+        &self,
+        to: &EmailAddress,
+        ctx: &EmailOtpTemplateContext,
+    ) -> Result<(), DomainError> {
+        let otp_code = if self.log_sensitive_payloads {
+            ctx.code.as_str()
+        } else {
+            "[REDACTED]"
+        };
+        tracing::info!(
+            recipient = %to,
+            tenant = %ctx.tenant_name,
+            purpose = ctx.purpose.as_str(),
+            expires_in_minutes = ctx.expires_in_minutes,
+            otp_code = otp_code,
+            "dispatched templated Email OTP"
+        );
+        Ok(())
+    }
+
+    async fn send_security_notice(
+        &self,
+        to: &EmailAddress,
+        tenant_name: &str,
+        subject: &str,
+        _body: &str,
+    ) -> Result<(), DomainError> {
+        tracing::info!(
+            recipient = %to,
+            tenant = tenant_name,
+            subject = subject,
+            "dispatched security notification email"
+        );
+        Ok(())
+    }
+
     async fn send_verification_email(
         &self,
         to: &EmailAddress,
@@ -239,6 +282,30 @@ impl WebAuthnPasskeyProvider {
         WebauthnBuilder::new(rp_id, &origin)
             .map_err(|e| DomainError::Internal(format!("webauthn builder error: {e}")))?
             .rp_name("rCIAM")
+            .build()
+            .map_err(|e| DomainError::Internal(format!("webauthn build error: {e}")))
+    }
+
+    fn build_webauthn_multi(
+        rp_id: &str,
+        rp_name: &str,
+        allowed_origins: &[String],
+    ) -> Result<Webauthn, DomainError> {
+        let (first, rest) = allowed_origins.split_first().ok_or_else(|| {
+            DomainError::Validation("at least one allowed WebAuthn origin is required".into())
+        })?;
+        let primary = Url::parse(first)
+            .map_err(|e| DomainError::Validation(format!("invalid WebAuthn origin URL: {e}")))?;
+        let mut builder = WebauthnBuilder::new(rp_id, &primary)
+            .map_err(|e| DomainError::Internal(format!("webauthn builder error: {e}")))?
+            .rp_name(rp_name);
+        for extra in rest {
+            let url = Url::parse(extra).map_err(|e| {
+                DomainError::Validation(format!("invalid WebAuthn origin URL: {e}"))
+            })?;
+            builder = builder.append_allowed_origin(&url);
+        }
+        builder
             .build()
             .map_err(|e| DomainError::Internal(format!("webauthn build error: {e}")))
     }
@@ -380,6 +447,213 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
             }
         }
         Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_registration_l3(
+        &self,
+        rp_id: &str,
+        rp_name: &str,
+        allowed_origins: &[String],
+        user_handle_uuid: uuid::Uuid,
+        username: &str,
+        display_name: &str,
+        exclude_passkeys: Vec<serde_json::Value>,
+        is_security_key: bool,
+    ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+        let webauthn = Self::build_webauthn_multi(rp_id, rp_name, allowed_origins)?;
+        let existing: Vec<Passkey> = exclude_passkeys
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DomainError::Internal(format!("corrupt stored passkey: {e}")))?;
+        let exclude_ids = if existing.is_empty() {
+            None
+        } else {
+            Some(existing.into_iter().map(|p| p.cred_id().clone()).collect())
+        };
+
+        if is_security_key {
+            let (ccr, reg_state) = webauthn
+                .start_securitykey_registration(
+                    user_handle_uuid,
+                    username,
+                    display_name,
+                    exclude_ids,
+                    None,
+                    None,
+                )
+                .map_err(|e| {
+                    DomainError::Internal(format!("security key reg start failed: {e}"))
+                })?;
+            Ok((
+                serde_json::to_value(&ccr)
+                    .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?,
+                serde_json::to_value(&reg_state)
+                    .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?,
+            ))
+        } else {
+            let (ccr, reg_state) = webauthn
+                .start_passkey_registration(user_handle_uuid, username, display_name, exclude_ids)
+                .map_err(|e| DomainError::Internal(format!("passkey reg start failed: {e}")))?;
+            Ok((
+                serde_json::to_value(&ccr)
+                    .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?,
+                serde_json::to_value(&reg_state)
+                    .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?,
+            ))
+        }
+    }
+
+    async fn finish_registration_l3(
+        &self,
+        rp_id: &str,
+        rp_name: &str,
+        allowed_origins: &[String],
+        response: serde_json::Value,
+        state: serde_json::Value,
+        is_security_key: bool,
+    ) -> Result<WebAuthnRegistrationOutcome, DomainError> {
+        let webauthn = Self::build_webauthn_multi(rp_id, rp_name, allowed_origins)?;
+        let reg_cred: RegisterPublicKeyCredential =
+            serde_json::from_value(response).map_err(|e| {
+                DomainError::Validation(format!("invalid WebAuthn registration payload: {e}"))
+            })?;
+
+        if is_security_key {
+            let reg_state: SecurityKeyRegistration = serde_json::from_value(state)
+                .map_err(|e| DomainError::Internal(format!("corrupt security key state: {e}")))?;
+            let sk = webauthn
+                .finish_securitykey_registration(&reg_cred, &reg_state)
+                .map_err(|e| {
+                    DomainError::Validation(format!("security key registration failed: {e}"))
+                })?;
+            let cred_id = sk.cred_id().to_vec();
+            let passkey_json = serde_json::to_value(&sk)
+                .map_err(|e| DomainError::Internal(format!("serialize security key: {e}")))?;
+            Ok(WebAuthnRegistrationOutcome {
+                credential_id: cred_id,
+                passkey_json,
+                backup_eligible: false,
+                backup_state: false,
+                aaguid: None,
+                transports: Vec::new(),
+                attestation_format: None,
+                attestation_verified: false,
+            })
+        } else {
+            let reg_state: PasskeyRegistration = serde_json::from_value(state)
+                .map_err(|e| DomainError::Internal(format!("corrupt passkey reg state: {e}")))?;
+            let passkey = webauthn
+                .finish_passkey_registration(&reg_cred, &reg_state)
+                .map_err(|e| {
+                    DomainError::Validation(format!("passkey registration failed: {e}"))
+                })?;
+            let cred_id = passkey.cred_id().to_vec();
+            let passkey_json = serde_json::to_value(&passkey)
+                .map_err(|e| DomainError::Internal(format!("serialize passkey: {e}")))?;
+            let backup_eligible = passkey_json
+                .pointer("/cred/backup_eligible")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let backup_state = passkey_json
+                .pointer("/cred/backup_state")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            Ok(WebAuthnRegistrationOutcome {
+                credential_id: cred_id,
+                passkey_json,
+                backup_eligible,
+                backup_state,
+                aaguid: None,
+                transports: Vec::new(),
+                attestation_format: None,
+                attestation_verified: false,
+            })
+        }
+    }
+
+    async fn start_discoverable_authentication_l3(
+        &self,
+        rp_id: &str,
+        rp_name: &str,
+        allowed_origins: &[String],
+    ) -> Result<(serde_json::Value, serde_json::Value), DomainError> {
+        let webauthn = Self::build_webauthn_multi(rp_id, rp_name, allowed_origins)?;
+        let (rcr, auth_state) = webauthn
+            .start_discoverable_authentication()
+            .map_err(|e| DomainError::Internal(format!("discoverable auth start failed: {e}")))?;
+        Ok((
+            serde_json::to_value(&rcr)
+                .map_err(|e| DomainError::Internal(format!("serialize rcr: {e}")))?,
+            serde_json::to_value(&auth_state)
+                .map_err(|e| DomainError::Internal(format!("serialize auth_state: {e}")))?,
+        ))
+    }
+
+    fn identify_discoverable_credential(
+        &self,
+        response: &serde_json::Value,
+    ) -> Result<(uuid::Uuid, Vec<u8>), DomainError> {
+        let auth_cred: PublicKeyCredential = serde_json::from_value(response.clone())
+            .map_err(|e| DomainError::Validation(format!("invalid passkey assertion: {e}")))?;
+        let user_uuid = auth_cred
+            .get_user_unique_id()
+            .and_then(|b| uuid::Uuid::from_slice(b).ok())
+            .ok_or_else(|| {
+                DomainError::Validation("assertion missing valid opaque user handle".into())
+            })?;
+        let cred_id = auth_cred.get_credential_id().to_vec();
+        Ok((user_uuid, cred_id))
+    }
+
+    async fn finish_discoverable_authentication_l3(
+        &self,
+        rp_id: &str,
+        rp_name: &str,
+        allowed_origins: &[String],
+        response: serde_json::Value,
+        state: serde_json::Value,
+        passkeys: Vec<serde_json::Value>,
+    ) -> Result<WebAuthnAuthOutcome, DomainError> {
+        let webauthn = Self::build_webauthn_multi(rp_id, rp_name, allowed_origins)?;
+        let auth_cred: PublicKeyCredential = serde_json::from_value(response)
+            .map_err(|e| DomainError::Validation(format!("invalid passkey assertion: {e}")))?;
+        let auth_state: DiscoverableAuthentication = serde_json::from_value(state)
+            .map_err(|e| DomainError::Internal(format!("corrupt discoverable state: {e}")))?;
+
+        let mut creds: Vec<Passkey> = passkeys
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| DomainError::Internal(format!("corrupt stored passkey: {e}")))?;
+        let discoverable: Vec<DiscoverableKey> =
+            creds.iter().cloned().map(DiscoverableKey::from).collect();
+
+        let auth_result = webauthn
+            .finish_discoverable_authentication(&auth_cred, auth_state, &discoverable)
+            .map_err(|e| {
+                DomainError::Validation(format!("discoverable passkey auth failed: {e}"))
+            })?;
+
+        let mut updated_passkey_json = None;
+        for cred in &mut creds {
+            if let Some(true) = cred.update_credential(&auth_result) {
+                updated_passkey_json = serde_json::to_value(&*cred).ok();
+                break;
+            }
+        }
+
+        let _ = std::marker::PhantomData::<SecurityKeyAuthentication>;
+        Ok(WebAuthnAuthOutcome {
+            credential_id: auth_result.cred_id().to_vec(),
+            user_handle: auth_cred.get_user_unique_id().map(<[u8]>::to_vec),
+            sign_count: i64::from(auth_result.counter()),
+            user_verified: auth_result.user_verified(),
+            backup_eligible: auth_result.backup_eligible(),
+            backup_state: auth_result.backup_state(),
+            updated_passkey_json,
+        })
     }
 }
 

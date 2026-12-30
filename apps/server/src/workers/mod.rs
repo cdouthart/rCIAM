@@ -144,6 +144,143 @@ pub fn spawn_workers(
     handles
 }
 
+/// Spawns a cluster-safe asynchronous email dispatch worker draining
+/// `send_email_otp` and `send_security_notice` jobs from PostgreSQL `background_jobs`.
+#[allow(dead_code)]
+pub fn spawn_email_job_worker(
+    pool: PgPool,
+    email_sender: Arc<dyn rciam_domain::ports::mfa::EmailSender>,
+    cipher: rciam_adapters_outbound::SecretCipher,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = tokio::time::interval(Duration::from_secs(2));
+        run_periodically(interval, shutdown, || {
+            let pool = pool.clone();
+            let sender = email_sender.clone();
+            let cipher = cipher.clone();
+            async move {
+                loop {
+                    let job = match rciam_adapters_outbound::claim_next_job(&pool).await {
+                        Ok(Some(j)) => j,
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "email job claim failed");
+                            break;
+                        }
+                    };
+                    let res = process_email_job(&job, sender.as_ref(), &cipher).await;
+                    match &res {
+                        Ok(()) => {
+                            tracing::info!(
+                                target: "rciam::metrics",
+                                metric = "authenticator.mail.delivery",
+                                job_type = %job.job_type,
+                                outcome = "sent",
+                                "authenticator metric"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "rciam::metrics",
+                                metric = "authenticator.mail.delivery",
+                                job_type = %job.job_type,
+                                outcome = "failed",
+                                "authenticator metric"
+                            );
+                            tracing::warn!(
+                                job_id = %job.id,
+                                job_type = %job.job_type,
+                                error = %e,
+                                "email background job failed"
+                            );
+                        }
+                    }
+                    if let Err(e) = rciam_adapters_outbound::mark_job_done(&pool, job.id).await {
+                        tracing::warn!(job_id = %job.id, error = %e, "failed to mark email job done");
+                    }
+                }
+            }
+        })
+        .await;
+    })
+}
+
+async fn process_email_job(
+    job: &rciam_adapters_outbound::postgres::clustering::BackgroundJob,
+    sender: &dyn rciam_domain::ports::mfa::EmailSender,
+    cipher: &rciam_adapters_outbound::SecretCipher,
+) -> Result<(), rciam_domain::error::DomainError> {
+    use rciam_domain::models::mfa::EmailOtpPurpose;
+    use rciam_domain::ports::mfa::EmailOtpTemplateContext;
+    use rciam_domain::values::web::EmailAddress;
+
+    let to_raw = job
+        .payload
+        .get("to")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| rciam_domain::error::DomainError::Internal("missing job.to".into()))?;
+    let to = EmailAddress::parse(to_raw)?;
+    let tenant_name = job
+        .payload
+        .get("tenant_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rCIAM");
+
+    match job.job_type.as_str() {
+        "send_email_otp" => {
+            let code_enc = job
+                .payload
+                .get("code_enc")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    rciam_domain::error::DomainError::Internal("missing job.code_enc".into())
+                })?;
+            let code = cipher.decrypt(rciam_adapters_outbound::AAD_EMAIL_JOB_CODE, code_enc)?;
+            let purpose = job
+                .payload
+                .get("purpose")
+                .and_then(|v| v.as_str())
+                .and_then(EmailOtpPurpose::parse_str)
+                .unwrap_or(EmailOtpPurpose::LoginOtp);
+            let expires_in_minutes = job
+                .payload
+                .get("expires_in_minutes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(5);
+            let locale = job
+                .payload
+                .get("locale")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let ctx = EmailOtpTemplateContext {
+                tenant_name: tenant_name.to_owned(),
+                purpose,
+                code,
+                expires_in_minutes,
+                locale,
+            };
+            sender.send_email_otp_templated(&to, &ctx).await
+        }
+        "send_security_notice" => {
+            let subject = job
+                .payload
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Security notification");
+            let body = job
+                .payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            sender
+                .send_security_notice(&to, tenant_name, subject, body)
+                .await
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn run_periodically<F, Fut>(
     mut interval: tokio::time::Interval,
     shutdown: CancellationToken,

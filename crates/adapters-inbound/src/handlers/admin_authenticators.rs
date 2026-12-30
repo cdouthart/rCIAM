@@ -197,11 +197,22 @@ fn parse_bulk_action(raw: &str) -> Result<BulkActionKind, AppError> {
     }
 }
 
+#[derive(Deserialize)]
+pub struct UserIdPath {
+    user_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct UserAuthIdPath {
+    user_id: Uuid,
+    id: Uuid,
+}
+
 /// Lists metadata-only authenticators for a user (never secrets, seeds, or raw key material).
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
         (status = 200, description = "User authenticators (metadata only)", body = Vec<AdminAuthenticatorDto>),
@@ -210,7 +221,7 @@ fn parse_bulk_action(raw: &str) -> Result<BulkActionKind, AppError> {
 )]
 pub async fn list_user_authenticators(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id)): Path<(String, Uuid)>,
+    Path(UserIdPath { user_id }): Path<UserIdPath>,
     State(svc): State<AdminAuthenticatorService>,
 ) -> Result<Json<Vec<AdminAuthenticatorDto>>, AppError> {
     let list = svc
@@ -225,7 +236,7 @@ pub async fn list_user_authenticators(
 #[utoipa::path(
     patch,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminRenameRequest,
     responses(
@@ -234,7 +245,7 @@ pub async fn list_user_authenticators(
 )]
 pub async fn rename_user_authenticator(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id, id)): Path<(String, Uuid, Uuid)>,
+    Path(UserAuthIdPath { user_id, id }): Path<UserAuthIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminRenameRequest>,
 ) -> Result<Json<AdminAuthenticatorDto>, AppError> {
@@ -248,14 +259,14 @@ pub async fn rename_user_authenticator(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/suspend",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminReasonRequest,
     responses((status = 204, description = "Authenticator suspended"))
 )]
 pub async fn suspend_user_authenticator(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id, id)): Path<(String, Uuid, Uuid)>,
+    Path(UserAuthIdPath { user_id, id }): Path<UserAuthIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminReasonRequest>,
 ) -> Result<StatusCode, AppError> {
@@ -273,14 +284,14 @@ pub async fn suspend_user_authenticator(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/reactivate",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminReasonRequest,
     responses((status = 204, description = "Authenticator reactivated"))
 )]
 pub async fn reactivate_user_authenticator(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id, id)): Path<(String, Uuid, Uuid)>,
+    Path(UserAuthIdPath { user_id, id }): Path<UserAuthIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminReasonRequest>,
 ) -> Result<StatusCode, AppError> {
@@ -298,14 +309,14 @@ pub async fn reactivate_user_authenticator(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/revoke",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminRevokeRequest,
     responses((status = 200, description = "Authenticator revoked", body = AdminRevokeResponse))
 )]
 pub async fn revoke_user_authenticator(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id, id)): Path<(String, Uuid, Uuid)>,
+    Path(UserAuthIdPath { user_id, id }): Path<UserAuthIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminRevokeRequest>,
 ) -> Result<Json<AdminRevokeResponse>, AppError> {
@@ -330,14 +341,14 @@ pub async fn revoke_user_authenticator(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/revoke-all",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminRevokeRequest,
     responses((status = 200, description = "All authenticators revoked", body = AdminRevokeResponse))
 )]
 pub async fn revoke_all_user_authenticators(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id)): Path<(String, Uuid)>,
+    Path(UserIdPath { user_id }): Path<UserIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminRevokeRequest>,
 ) -> Result<Json<AdminRevokeResponse>, AppError> {
@@ -361,14 +372,14 @@ pub async fn revoke_all_user_authenticators(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/authenticators/require-reenrollment",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminReasonRequest,
     responses((status = 204, description = "Re-enrollment required"))
 )]
 pub async fn require_user_reenrollment(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id)): Path<(String, Uuid)>,
+    Path(UserIdPath { user_id }): Path<UserIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminReasonRequest>,
 ) -> Result<StatusCode, AppError> {
@@ -381,14 +392,14 @@ pub async fn require_user_reenrollment(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/email-otp/change",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminEmailChangeRequest,
     responses((status = 202, description = "Verification code sent to new address"))
 )]
 pub async fn admin_change_email_otp(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id)): Path<(String, Uuid)>,
+    Path(UserIdPath { user_id }): Path<UserIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminEmailChangeRequest>,
 ) -> Result<StatusCode, AppError> {
@@ -407,14 +418,14 @@ pub async fn admin_change_email_otp(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/users/{user_id}/enrollment-invitations",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = AdminReasonRequest,
     responses((status = 201, description = "Enrollment invitation issued", body = EnrollmentInvitationResponse))
 )]
 pub async fn issue_enrollment_invitation(
     auth: Authorized<TenantAdmin>,
-    Path((_slug, user_id)): Path<(String, Uuid)>,
+    Path(UserIdPath { user_id }): Path<UserIdPath>,
     State(svc): State<AdminAuthenticatorService>,
     Json(body): Json<AdminReasonRequest>,
 ) -> Result<(StatusCode, Json<EnrollmentInvitationResponse>), AppError> {
@@ -435,7 +446,7 @@ pub async fn issue_enrollment_invitation(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/authenticators/bulk/preview",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = BulkPreviewRequest,
     responses((status = 200, description = "Bulk action preview", body = BulkPreviewResponse))
@@ -455,7 +466,7 @@ pub async fn bulk_preview(
 #[utoipa::path(
     post,
     path = "/t/{tenant_slug}/admin/authenticators/bulk/execute",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
     request_body = BulkExecuteRequest,
     responses((status = 200, description = "Bulk action execution report", body = BulkExecuteResponse))

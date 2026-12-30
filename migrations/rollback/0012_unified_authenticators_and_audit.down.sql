@@ -12,6 +12,8 @@ ALTER TABLE sessions
 DROP TABLE IF EXISTS enrollment_invitations;
 DROP TABLE IF EXISTS registration_intents;
 
+DROP INDEX IF EXISTS idx_email_otp_active_lookup;
+
 ALTER TABLE email_otp_challenges
     DROP COLUMN IF EXISTS invalidated_at,
     DROP COLUMN IF EXISTS max_attempts,
@@ -19,6 +21,10 @@ ALTER TABLE email_otp_challenges
     DROP COLUMN IF EXISTS login_tx_id,
     DROP COLUMN IF EXISTS destination_email,
     DROP COLUMN IF EXISTS purpose;
+
+DROP INDEX IF EXISTS idx_webauthn_challenges_user_id;
+DROP INDEX IF EXISTS idx_webauthn_challenges_expires_at;
+DROP INDEX IF EXISTS idx_user_totp_tenant_user;
 
 DROP TABLE IF EXISTS webauthn_challenges;
 DROP TABLE IF EXISTS webauthn_credentials;

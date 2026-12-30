@@ -545,7 +545,7 @@ pub trait MfaRepository: Send + Sync {
         tenant_id: TenantId,
         user_id: UserId,
     ) -> Result<Option<TotpEnrollment>, DomainError>;
-    async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError>;
+    async fn mark_totp_verified(&self, tenant_id: TenantId, id: Uuid) -> Result<(), DomainError>;
 
     /// Returns the last accepted RFC 6238 TOTP time-step for `(tenant_id, user_id)`, if any.
     async fn get_totp_last_used_step(
@@ -1042,6 +1042,7 @@ pub trait AuthenticatorRepository: Send + Sync {
 
     async fn find_webauthn_by_credential_id(
         &self,
+        tenant_id: TenantId,
         rp_id: &str,
         credential_id: &[u8],
     ) -> Result<Option<WebAuthnCredential>, DomainError>;
@@ -1061,6 +1062,47 @@ pub trait AuthenticatorRepository: Send + Sync {
         passkey_json: &serde_json::Value,
     ) -> Result<(), DomainError>;
 
+    /// Atomically revokes an authenticator unless it is the user's last active strong factor
+    /// when `require_at_least_one_strong` is true.
+    ///
+    /// Returns `Ok(Some(authenticator))` on revocation, `Ok(None)` if not found / already revoked,
+    /// or `Err(DomainError::Validation(_))` if revoking it would remove the last active strong factor.
+    #[allow(clippy::too_many_arguments)]
+    async fn revoke_unless_last_strong(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: Uuid,
+        actor: &str,
+        reason: Option<&str>,
+        require_at_least_one_strong: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Authenticator>, DomainError> {
+        if require_at_least_one_strong {
+            let existing = self.list_for_user(tenant_id, user_id).await?;
+            let active_strong = existing
+                .iter()
+                .filter(|a| {
+                    a.status == AuthenticatorStatus::Active && a.kind.is_strong_mfa_device()
+                })
+                .count();
+            if active_strong <= 1 {
+                return Err(DomainError::Validation(
+                    "cannot remove your last active strong authenticator".into(),
+                ));
+            }
+        }
+        self.update_status(
+            tenant_id,
+            id,
+            AuthenticatorStatus::Revoked,
+            actor,
+            reason,
+            now,
+        )
+        .await
+    }
+
     /// Marks the user account as requiring recovery (e.g. after revoking the last strong factor).
     async fn set_user_recovery_required(
         &self,
@@ -1079,6 +1121,33 @@ pub trait AuthenticatorRepository: Send + Sync {
         _at: DateTime<Utc>,
     ) -> Result<(), DomainError> {
         Ok(())
+    }
+
+    /// Clears `recovery_required_at` on the user record after recovery completes.
+    async fn clear_user_recovery_required(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Clears `reenrollment_required_at` on the user record after re-enrollment completes.
+    async fn clear_user_reenrollment_required(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Returns `(recovery_required_at, reenrollment_required_at)` for the user.
+    async fn get_user_security_flags(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+    ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), DomainError> {
+        Ok((None, None))
     }
 
     /// Persists a single-use, short-lived enrollment invitation.

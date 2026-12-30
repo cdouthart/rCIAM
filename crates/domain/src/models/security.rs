@@ -39,9 +39,14 @@ impl PrivilegeTier {
                 "admins cannot modify or weaken their own authenticators via the admin API",
             ));
         }
-        if actor_tier <= target_tier && !has_manage_privileged_perm {
+        if actor_tier < target_tier {
             return Err(access_denied(
-                "insufficient privilege to manage an equal or higher privileged user without authenticators:manage_privileged",
+                "insufficient privilege to manage a higher privileged user",
+            ));
+        }
+        if actor_tier == target_tier && !has_manage_privileged_perm {
+            return Err(access_denied(
+                "insufficient privilege to manage an equal privileged user without authenticators:manage_privileged",
             ));
         }
         Ok(())

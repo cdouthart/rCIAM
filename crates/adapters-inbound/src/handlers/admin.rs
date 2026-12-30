@@ -3229,9 +3229,12 @@ fn to_audit_filter(q: &AuditEventsQuery) -> rciam_domain::models::audit::AuditQu
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/admin/audit/events",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
-    params(AuditEventsQuery),
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        AuditEventsQuery
+    ),
     responses(
         (status = 200, description = "Paginated tenant audit events", body = Vec<StoredAuditEventDto>),
         (status = 401, description = "Unauthorized", body = crate::error::ErrorResponseBody),
@@ -3254,11 +3257,14 @@ pub async fn list_audit_events(
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/admin/audit/events/export",
-    tag = "Admin",
+    tag = "admin",
     security(("bearer_auth" = ["rciam:admin"])),
-    params(AuditEventsQuery),
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        AuditEventsQuery
+    ),
     responses(
-        (status = 200, description = "Exported audit events (JSONL or CSV)", content_type = "text/plain"),
+        (status = 200, description = "Exported audit events (JSONL or CSV)", content_type = "application/x-ndjson"),
         (status = 401, description = "Unauthorized", body = crate::error::ErrorResponseBody),
         (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
     )
@@ -3339,7 +3345,8 @@ pub async fn export_audit_events(
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/admin/audit/verify-chain",
-    tag = "Admin",
+    tag = "admin",
+    params(("tenant_slug" = String, Path, description = "Tenant slug")),
     security(("bearer_auth" = ["rciam:admin"])),
     responses(
         (status = 200, description = "Audit hash chain verification result", body = AuditChainVerificationDto),

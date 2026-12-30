@@ -171,7 +171,7 @@ impl EmailSender for LoggingEmailSender {
             "[REDACTED]"
         };
         tracing::info!(
-            recipient = %to,
+            recipient_redacted = %mask_email_for_log(to.as_str()),
             tenant = %ctx.tenant_name,
             purpose = ctx.purpose.as_str(),
             expires_in_minutes = ctx.expires_in_minutes,
@@ -189,7 +189,7 @@ impl EmailSender for LoggingEmailSender {
         _body: &str,
     ) -> Result<(), DomainError> {
         tracing::info!(
-            recipient = %to,
+            recipient_redacted = %mask_email_for_log(to.as_str()),
             tenant = tenant_name,
             subject = subject,
             "dispatched security notification email"
@@ -263,6 +263,48 @@ impl EmailSender for LoggingEmailSender {
             "dispatched client_secret rotated notification email"
         );
         Ok(())
+    }
+}
+
+fn extract_webauthn_metadata(
+    passkey_json: &serde_json::Value,
+    reg_cred: &RegisterPublicKeyCredential,
+) -> (Option<uuid::Uuid>, Vec<String>, Option<String>, bool) {
+    let aaguid = passkey_json
+        .pointer("/cred/attestation/metadata/aaguid")
+        .or_else(|| passkey_json.pointer("/cred/aaguid"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let transports = reg_cred
+        .response
+        .transports
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|t| format!("{t:?}").to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let attestation_format = passkey_json
+        .pointer("/cred/attestation/fmt")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let attestation_verified = passkey_json
+        .pointer("/cred/attestation/data")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| {
+            m.contains_key("Basic") || m.contains_key("AttCA") || m.contains_key("AnonCA")
+        });
+    (aaguid, transports, attestation_format, attestation_verified)
+}
+
+fn mask_email_for_log(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) => {
+            let prefix: String = local.chars().take(1).collect();
+            format!("{prefix}***@{domain}")
+        }
+        None => "***".to_owned(),
     }
 }
 
@@ -531,15 +573,17 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
             let cred_id = sk.cred_id().to_vec();
             let passkey_json = serde_json::to_value(&sk)
                 .map_err(|e| DomainError::Internal(format!("serialize security key: {e}")))?;
+            let (aaguid, transports, attestation_format, attestation_verified) =
+                extract_webauthn_metadata(&passkey_json, &reg_cred);
             Ok(WebAuthnRegistrationOutcome {
                 credential_id: cred_id,
                 passkey_json,
                 backup_eligible: false,
                 backup_state: false,
-                aaguid: None,
-                transports: Vec::new(),
-                attestation_format: None,
-                attestation_verified: false,
+                aaguid,
+                transports,
+                attestation_format,
+                attestation_verified,
             })
         } else {
             let reg_state: PasskeyRegistration = serde_json::from_value(state)
@@ -560,15 +604,17 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
                 .pointer("/cred/backup_state")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let (aaguid, transports, attestation_format, attestation_verified) =
+                extract_webauthn_metadata(&passkey_json, &reg_cred);
             Ok(WebAuthnRegistrationOutcome {
                 credential_id: cred_id,
                 passkey_json,
                 backup_eligible,
                 backup_state,
-                aaguid: None,
-                transports: Vec::new(),
-                attestation_format: None,
-                attestation_verified: false,
+                aaguid,
+                transports,
+                attestation_format,
+                attestation_verified,
             })
         }
     }

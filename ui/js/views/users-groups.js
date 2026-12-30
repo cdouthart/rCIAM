@@ -242,6 +242,8 @@ export function renderUserDetail() {
   void loadUserAuthenticatorsPanel(user.id);
 }
 
+let authPanelAbortController = null;
+
 async function loadUserAuthenticatorsPanel(userId) {
   let host = document.getElementById("udAuthenticatorsPanel");
   if (!host) {
@@ -253,9 +255,17 @@ async function loadUserAuthenticatorsPanel(userId) {
     host.style.marginTop = "1rem";
     anchor.parentElement.appendChild(host);
   }
+  if (authPanelAbortController) {
+    authPanelAbortController.abort();
+  }
+  const controller = new AbortController();
+  authPanelAbortController = controller;
   host.innerHTML = `<h3 style="margin-top:0;">Authenticators (metadata only)</h3><p class="subtitle">Loading...</p>`;
   try {
-    const items = await api(`/users/${encodeURIComponent(userId)}/authenticators`);
+    const items = await api(`/users/${encodeURIComponent(userId)}/authenticators`, {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted || state.selectedDetailUserId !== userId) return;
     const rows = Array.isArray(items) && items.length
       ? items.map((a) => `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;padding:0.45rem 0;border-bottom:1px solid var(--border, #e5e7eb);flex-wrap:wrap;">
@@ -269,14 +279,22 @@ async function loadUserAuthenticatorsPanel(userId) {
     host.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.5rem;">
         <h3 style="margin:0;">Authenticators (metadata only)</h3>
-        <button type="button" class="btn-secondary btn-sm" id="udAuthRefreshBtn">Refresh</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="udAuthRefreshBtn">Refresh</button>
       </div>
       ${rows}
       <p class="subtitle" style="margin-top:0.5rem;margin-bottom:0;">Mutations (suspend, reactivate, revoke, re-enrollment, enrollment invite, email change) require phishing-resistant admin step-up and always notify the user.</p>`;
     const refreshBtn = document.getElementById("udAuthRefreshBtn");
     if (refreshBtn) refreshBtn.onclick = () => void loadUserAuthenticatorsPanel(userId);
   } catch (err) {
-    host.innerHTML = `<h3 style="margin-top:0;">Authenticators (metadata only)</h3><p class="subtitle">Unable to load authenticators.</p>`;
+    if (controller.signal.aborted || state.selectedDetailUserId !== userId) return;
+    host.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <h3 style="margin:0;">Authenticators (metadata only)</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="udAuthRetryBtn">Retry</button>
+      </div>
+      <p class="subtitle" style="margin-top:0.5rem;margin-bottom:0;">Unable to load authenticators.</p>`;
+    const retryBtn = document.getElementById("udAuthRetryBtn");
+    if (retryBtn) retryBtn.onclick = () => void loadUserAuthenticatorsPanel(userId);
   }
 }
 

@@ -146,13 +146,15 @@ pub fn spawn_workers(
 
 /// Spawns a cluster-safe asynchronous email dispatch worker draining
 /// `send_email_otp` and `send_security_notice` jobs from PostgreSQL `background_jobs`.
-#[allow(dead_code)]
 pub fn spawn_email_job_worker(
     pool: PgPool,
     email_sender: Arc<dyn rciam_domain::ports::mfa::EmailSender>,
     cipher: rciam_adapters_outbound::SecretCipher,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    const EMAIL_JOB_TYPES: &[&str] = &["send_email_otp", "send_security_notice"];
+    const MAX_ATTEMPTS: i32 = 5;
+
     tokio::spawn(async move {
         let interval = tokio::time::interval(Duration::from_secs(2));
         run_periodically(interval, shutdown, || {
@@ -161,7 +163,12 @@ pub fn spawn_email_job_worker(
             let cipher = cipher.clone();
             async move {
                 loop {
-                    let job = match rciam_adapters_outbound::claim_next_job(&pool).await {
+                    let job = match rciam_adapters_outbound::claim_next_job_of_types(
+                        &pool,
+                        EMAIL_JOB_TYPES,
+                    )
+                    .await
+                    {
                         Ok(Some(j)) => j,
                         Ok(None) => break,
                         Err(e) => {
@@ -169,8 +176,7 @@ pub fn spawn_email_job_worker(
                             break;
                         }
                     };
-                    let res = process_email_job(&job, sender.as_ref(), &cipher).await;
-                    match &res {
+                    match process_email_job(&job, sender.as_ref(), &cipher).await {
                         Ok(()) => {
                             tracing::info!(
                                 target: "rciam::metrics",
@@ -179,8 +185,18 @@ pub fn spawn_email_job_worker(
                                 outcome = "sent",
                                 "authenticator metric"
                             );
+                            if let Err(e) =
+                                rciam_adapters_outbound::mark_job_done(&pool, job.id).await
+                            {
+                                tracing::warn!(
+                                    job_id = %job.id,
+                                    error = %e,
+                                    "failed to mark email job done"
+                                );
+                            }
                         }
                         Err(e) => {
+                            let err_msg = e.to_string();
                             tracing::warn!(
                                 target: "rciam::metrics",
                                 metric = "authenticator.mail.delivery",
@@ -191,13 +207,24 @@ pub fn spawn_email_job_worker(
                             tracing::warn!(
                                 job_id = %job.id,
                                 job_type = %job.job_type,
-                                error = %e,
-                                "email background job failed"
+                                error = %err_msg,
+                                "email background job failed; scheduling retry"
                             );
+                            if let Err(re) = rciam_adapters_outbound::retry_or_fail_job(
+                                &pool,
+                                job.id,
+                                &err_msg,
+                                MAX_ATTEMPTS,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    job_id = %job.id,
+                                    error = %re,
+                                    "failed to reschedule or fail email job"
+                                );
+                            }
                         }
-                    }
-                    if let Err(e) = rciam_adapters_outbound::mark_job_done(&pool, job.id).await {
-                        tracing::warn!(job_id = %job.id, error = %e, "failed to mark email job done");
                     }
                 }
             }

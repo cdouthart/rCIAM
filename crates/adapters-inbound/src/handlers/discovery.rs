@@ -112,7 +112,7 @@ pub struct WebAuthnRelatedOriginsResponse {
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/.well-known/webauthn",
-    tag = "Discovery",
+    tag = "discovery",
     responses(
         (status = 200, description = "WebAuthn related origins", body = WebAuthnRelatedOriginsResponse)
     )
@@ -135,7 +135,7 @@ pub async fn webauthn_related_origins(
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/.well-known/apple-app-site-association",
-    tag = "Discovery",
+    tag = "discovery",
     responses(
         (status = 200, description = "Apple App Site Association JSON")
     )
@@ -162,7 +162,7 @@ pub async fn apple_app_site_association(
 #[utoipa::path(
     get,
     path = "/t/{tenant_slug}/.well-known/assetlinks.json",
-    tag = "Discovery",
+    tag = "discovery",
     responses(
         (status = 200, description = "Android Digital Asset Links JSON")
     )

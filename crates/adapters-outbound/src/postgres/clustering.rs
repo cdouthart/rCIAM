@@ -83,12 +83,101 @@ pub async fn claim_next_job(pool: &PgPool) -> Result<Option<BackgroundJob>, Doma
     Ok(job)
 }
 
+/// Atomically claims the next due background job matching one of `job_types`
+/// using `FOR UPDATE SKIP LOCKED` so multiple Kubernetes replicas never execute
+/// the same job concurrently.
+pub async fn claim_next_job_of_types(
+    pool: &PgPool,
+    job_types: &[&str],
+) -> Result<Option<BackgroundJob>, DomainError> {
+    let job: Option<BackgroundJob> = sqlx::query_as(
+        "WITH next_job AS ( \
+           SELECT id FROM background_jobs \
+           WHERE status = 'pending' AND run_after <= NOW() AND job_type = ANY($1) \
+           ORDER BY run_after ASC \
+           FOR UPDATE SKIP LOCKED \
+           LIMIT 1 \
+         ) \
+         UPDATE background_jobs \
+         SET status = 'running', locked_at = NOW() \
+         FROM next_job \
+         WHERE background_jobs.id = next_job.id \
+         RETURNING background_jobs.id, background_jobs.job_type, background_jobs.tenant_id, background_jobs.payload",
+    )
+    .bind(job_types)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| DomainError::Internal(format!("claim_next_job_of_types failed: {e}")))?;
+
+    Ok(job)
+}
+
 pub async fn mark_job_done(pool: &PgPool, id: Uuid) -> Result<(), DomainError> {
     sqlx::query("UPDATE background_jobs SET status = 'done' WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await
         .map_err(|e| DomainError::Internal(format!("mark_job_done failed: {e}")))?;
+    Ok(())
+}
+
+/// Reschedules a failed background job with bounded exponential backoff, or marks it
+/// `'failed'` once `max_attempts` is reached. Attempt count is stored in `payload._attempts`.
+pub async fn retry_or_fail_job(
+    pool: &PgPool,
+    id: Uuid,
+    error: &str,
+    max_attempts: i32,
+) -> Result<(), DomainError> {
+    let attempts: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((payload->>'_attempts')::int, 0) + 1 FROM background_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| DomainError::Internal(format!("retry_or_fail_job select failed: {e}")))?
+    .unwrap_or(max_attempts);
+
+    let truncated_err: String = error.chars().take(500).collect();
+    if attempts >= max_attempts {
+        sqlx::query(
+            "UPDATE background_jobs \
+             SET status = 'failed', \
+                 locked_at = NULL, \
+                 payload = jsonb_set( \
+                     jsonb_set(payload, '{_attempts}', to_jsonb($2::int), true), \
+                     '{_last_error}', to_jsonb($3::text), true \
+                 ) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(attempts)
+        .bind(truncated_err)
+        .execute(pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("retry_or_fail_job fail failed: {e}")))?;
+    } else {
+        let backoff_secs =
+            (5_i64.saturating_mul(3_i64.saturating_pow((attempts - 1).max(0) as u32))).min(300);
+        sqlx::query(
+            "UPDATE background_jobs \
+             SET status = 'pending', \
+                 locked_at = NULL, \
+                 run_after = NOW() + make_interval(secs => $4::double precision), \
+                 payload = jsonb_set( \
+                     jsonb_set(payload, '{_attempts}', to_jsonb($2::int), true), \
+                     '{_last_error}', to_jsonb($3::text), true \
+                 ) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(attempts)
+        .bind(truncated_err)
+        .bind(backoff_secs as f64)
+        .execute(pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("retry_or_fail_job retry failed: {e}")))?;
+    }
     Ok(())
 }
 

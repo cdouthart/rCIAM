@@ -136,13 +136,13 @@ impl OtpRateLimitStore for InMemoryOtpRateLimitStore {
         let bucket_key = (namespace.to_owned(), key.to_owned());
 
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((count, start)) = map.get_mut(&bucket_key) {
-            if now.saturating_duration_since(*start) >= window {
+        if let Some((count, expires_at)) = map.get_mut(&bucket_key) {
+            if now >= *expires_at {
                 if max_requests == 0 {
                     return Ok(false);
                 }
                 *count = 1;
-                *start = now;
+                *expires_at = now + window;
                 return Ok(true);
             }
             if *count < max_requests {
@@ -157,17 +157,17 @@ impl OtpRateLimitStore for InMemoryOtpRateLimitStore {
         }
 
         if map.len() >= MAX_IN_MEMORY_RATE_KEYS {
-            map.retain(|_, (_, start)| now.saturating_duration_since(*start) < window);
+            map.retain(|_, (_, expires_at)| *expires_at > now);
             if map.len() >= MAX_IN_MEMORY_RATE_KEYS
                 && let Some(oldest) = map
                     .iter()
-                    .min_by_key(|(_, (_, start))| *start)
+                    .min_by_key(|(_, (_, expires_at))| *expires_at)
                     .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest);
             }
         }
-        map.insert(bucket_key, (1, now));
+        map.insert(bucket_key, (1, now + window));
         Ok(true)
     }
 }
@@ -235,6 +235,18 @@ impl EmailOtpService {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "email OTP sign-in is disabled for this tenant".into(),
+            });
+        }
+        if purpose == EmailOtpPurpose::Recovery
+            && !tenant
+                .settings
+                .authenticators
+                .recovery
+                .allow_email_factor_reset
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "email-based account recovery is disabled for this tenant".into(),
             });
         }
         Ok(())
@@ -389,8 +401,13 @@ impl EmailOtpService {
             });
         }
 
-        // 2. Enumeration-safe lookup: perform dummy HMAC work if account is missing.
-        let Some(user) = self.users.find_by_email(tenant.id, destination).await? else {
+        // 2. Enumeration-safe lookup: perform dummy HMAC work if account is missing or disabled.
+        let Some(user) = self
+            .users
+            .find_by_email(tenant.id, destination)
+            .await?
+            .filter(|u| u.enabled)
+        else {
             let dummy_code = generate_numeric_otp(policy.digits)?;
             let _ = compute_otp_hmac(
                 self.hmac_secret.as_slice(),
@@ -534,7 +551,12 @@ impl EmailOtpService {
             }
         }
 
-        let Some(user) = self.users.find_by_email(tenant.id, destination).await? else {
+        let Some(user) = self
+            .users
+            .find_by_email(tenant.id, destination)
+            .await?
+            .filter(|u| u.enabled)
+        else {
             let _ = compute_otp_hmac(
                 self.hmac_secret.as_slice(),
                 tenant.id,
@@ -779,7 +801,7 @@ mod tests {
         ) -> Result<Option<TotpEnrollment>, DomainError> {
             Ok(None)
         }
-        async fn mark_totp_verified(&self, _: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(&self, _: TenantId, _: Uuid) -> Result<(), DomainError> {
             Ok(())
         }
         async fn save_email_otp(&self, challenge: &EmailOtpChallenge) -> Result<(), DomainError> {

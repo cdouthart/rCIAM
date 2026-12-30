@@ -329,10 +329,19 @@ pub async fn list_authenticators(
 }
 
 /// Renames a user-owned authenticator.
+#[derive(Deserialize)]
+pub struct AuthenticatorIdPath {
+    id: Uuid,
+}
+
 #[utoipa::path(
     patch,
     path = "/t/{tenant_slug}/account/authenticators/{id}",
     tag = "Self-Service",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("id" = Uuid, Path, description = "Authenticator ID")
+    ),
     request_body = RenameAuthenticatorRequest,
     responses(
         (status = 200, description = "Authenticator renamed", body = AuthenticatorSummaryDto),
@@ -341,7 +350,7 @@ pub async fn list_authenticators(
 )]
 pub async fn rename_authenticator(
     TenantContext(tenant): TenantContext,
-    Path((_slug, id)): Path<(String, Uuid)>,
+    Path(AuthenticatorIdPath { id }): Path<AuthenticatorIdPath>,
     State(svc): State<SelfServiceAuthenticatorService>,
     jar: CookieJar,
     Json(body): Json<RenameAuthenticatorRequest>,
@@ -367,7 +376,7 @@ pub async fn rename_authenticator(
 )]
 pub async fn remove_authenticator(
     TenantContext(tenant): TenantContext,
-    Path((_slug, id)): Path<(String, Uuid)>,
+    Path(AuthenticatorIdPath { id }): Path<AuthenticatorIdPath>,
     Query(q): Query<RemoveAuthenticatorQuery>,
     State(svc): State<SelfServiceAuthenticatorService>,
     jar: CookieJar,

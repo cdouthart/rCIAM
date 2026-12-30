@@ -850,7 +850,8 @@ fn is_expired_access_token_response(status: StatusCode, body: &[u8]) -> bool {
             .and_then(|v| v.as_str())
             .is_some_and(|d| {
                 let lower = d.to_ascii_lowercase();
-                lower.contains("expired") || lower.contains("unknown token issuer")
+                !lower.contains("step-up")
+                    && (lower.contains("expired") || lower.contains("unknown token issuer"))
             });
         return is_access_denied && desc_requires_refresh;
     }

@@ -169,18 +169,30 @@ async fn main() -> anyhow::Result<()> {
         trusted_proxies: cfg.server.trusted_proxies.clone(),
         ..RouterOptions::default()
     };
+    let otp_rate_limit_store: Option<
+        Arc<dyn rciam_domain::ports::repositories::OtpRateLimitStore>,
+    > = match &cfg.federation_state.valkey_url {
+        Some(url) if !cfg.federation_state.valkey_cluster => Some(Arc::new(
+            rciam_adapters_outbound::ValkeyOtpRateLimitStore::connect(url)
+                .await
+                .context("failed to initialize Valkey OTP rate limit store")?,
+        )),
+        _ => None,
+    };
     let state = AppState::new_with_security_options(
         pool.clone(),
         audit_publisher,
         pii_hasher,
-        email_sender,
+        email_sender.clone(),
         federation_state.map(|store| (store, write_valkey_state)),
         config_base_url,
         global_admin_tenant,
         cfg.security.dpop_nonce_secret.as_deref(),
         cfg.security.registration_hmac_secret.as_deref(),
+        cfg.security.email_otp_hmac_secret.as_deref(),
         registration_challenge_store,
-        secret_cipher,
+        otp_rate_limit_store,
+        secret_cipher.clone(),
         cfg.security.allow_localhost_outbound_http,
     );
     state
@@ -204,6 +216,12 @@ async fn main() -> anyhow::Result<()> {
         Some(state.secret_rotation_service.clone()),
         shutdown.clone(),
     );
+    worker_handles.push(workers::spawn_email_job_worker(
+        pool.clone(),
+        email_sender,
+        secret_cipher,
+        shutdown.clone(),
+    ));
     worker_handles.push(state.spawn_cache_invalidation_listener(pool, shutdown.clone()));
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 

@@ -26,14 +26,15 @@ pub use mfa::{
     SmtpTlsMode, TotpAdapter, WebAuthnPasskeyProvider,
 };
 pub use postgres::audit_repo::{
-    GENESIS_AUDIT_HASH, PgChainedAuditTee, PostgresAuditEventRepository, compute_audit_event_hash,
+    AuditHashInput, GENESIS_AUDIT_HASH, PgChainedAuditTee, PostgresAuditEventRepository,
+    compute_audit_event_hash,
 };
 pub use postgres::authenticator_repo::PostgresAuthenticatorRepository;
 pub use postgres::client_repo::PostgresClientRepository;
 pub use postgres::clustering::{
     AAD_EMAIL_JOB_CODE, PostgresCacheInvalidator, PostgresEmailJobDispatcher,
-    ValkeyOtpRateLimitStore, claim_next_job, cleanup_expired_records, enqueue_job, mark_job_done,
-    with_secret_rotation_lock,
+    ValkeyOtpRateLimitStore, claim_next_job, claim_next_job_of_types, cleanup_expired_records,
+    enqueue_job, mark_job_done, retry_or_fail_job, with_secret_rotation_lock,
 };
 pub use postgres::consent_repo::PostgresConsentRepository;
 pub use postgres::email_verification_repo::PostgresEmailVerificationRepository;

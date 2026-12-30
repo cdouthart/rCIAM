@@ -69,13 +69,11 @@ pub struct VerifyEmailOtpResponse {
 }
 
 fn parse_purpose(raw: Option<&str>) -> Result<EmailOtpPurpose, DomainError> {
-    match raw {
-        None => Ok(EmailOtpPurpose::LoginOtp),
-        Some(s) => EmailOtpPurpose::parse_str(s.trim()).ok_or_else(|| {
-            DomainError::Validation(format!(
-                "invalid Email OTP purpose '{s}'; expected email_verification, login_otp, email_change, or recovery"
-            ))
-        }),
+    match raw.map(str::trim) {
+        None | Some("login_otp") => Ok(EmailOtpPurpose::LoginOtp),
+        Some(other) => Err(DomainError::Validation(format!(
+            "unsupported purpose '{other}' on unauthenticated Email OTP endpoint; only 'login_otp' is permitted"
+        ))),
     }
 }
 

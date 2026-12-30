@@ -1571,6 +1571,7 @@ mod tests {
         }
         async fn find_webauthn_by_credential_id(
             &self,
+            _: TenantId,
             _: &str,
             _: &[u8],
         ) -> Result<Option<rciam_domain::models::mfa::WebAuthnCredential>, DomainError> {
@@ -3040,7 +3041,11 @@ mod tests {
                 .find(|t| t.tenant_id == tenant_id && t.user_id == user_id)
                 .cloned())
         }
-        async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(
+            &self,
+            _tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<(), DomainError> {
             for t in self.totp.write().await.iter_mut() {
                 if t.id == id {
                     t.verified = true;

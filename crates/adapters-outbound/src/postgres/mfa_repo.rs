@@ -239,6 +239,17 @@ impl MfaRepository for PostgresMfaRepository {
             .map_err(db_err)?;
 
         sqlx::query(
+            "DELETE FROM authenticators \
+             WHERE tenant_id = $1 AND user_id = $2 AND kind = 'totp' AND id <> $3",
+        )
+        .bind(enrollment.tenant_id.as_uuid())
+        .bind(enrollment.user_id.as_uuid())
+        .bind(enrollment.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        sqlx::query(
             "INSERT INTO user_totp ( \
                id, tenant_id, user_id, authenticator_id, secret_base32, verified, last_used_step, created_at \
              ) VALUES ($1, $2, $3, $1, $4, $5, $6, $7) \
@@ -270,8 +281,15 @@ impl MfaRepository for PostgresMfaRepository {
         user_id: UserId,
     ) -> Result<Option<TotpEnrollment>, DomainError> {
         let row: Option<TotpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, user_id, secret_base32, verified, last_used_step, created_at \
-             FROM user_totp WHERE tenant_id = $1 AND user_id = $2",
+            "SELECT ut.id, ut.tenant_id, ut.user_id, ut.secret_base32, \
+                    (ut.verified AND COALESCE(a.status = 'active', TRUE)) AS verified, \
+                    ut.last_used_step, ut.created_at \
+             FROM user_totp ut \
+             LEFT JOIN authenticators a ON a.id = ut.authenticator_id \
+             WHERE ut.tenant_id = $1 AND ut.user_id = $2 \
+               AND (a.status IS NULL OR a.status IN ('pending', 'active')) \
+             ORDER BY ut.created_at DESC \
+             LIMIT 1",
         )
         .bind(tenant_id.as_uuid())
         .bind(user_id.as_uuid())
@@ -281,9 +299,10 @@ impl MfaRepository for PostgresMfaRepository {
         row.map(|r| decode_totp_row(r, &self.cipher)).transpose()
     }
 
-    async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+    async fn mark_totp_verified(&self, tenant_id: TenantId, id: Uuid) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("UPDATE user_totp SET verified = TRUE WHERE id = $1")
+        sqlx::query("UPDATE user_totp SET verified = TRUE WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id.as_uuid())
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -291,9 +310,11 @@ impl MfaRepository for PostgresMfaRepository {
         sqlx::query(
             "UPDATE authenticators \
              SET status = 'active', activated_at = COALESCE(activated_at, NOW()) \
-             WHERE id = (SELECT authenticator_id FROM user_totp WHERE id = $1) \
+             WHERE tenant_id = $1 \
+               AND id = (SELECT authenticator_id FROM user_totp WHERE tenant_id = $1 AND id = $2) \
                AND status <> 'revoked'",
         )
+        .bind(tenant_id.as_uuid())
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -755,7 +776,7 @@ impl PasskeyRepository for PostgresMfaRepository {
              SET consumed_at = $5 \
              WHERE tenant_id = $1 AND id = $2 AND ceremony_kind = $3 \
                AND consumed_at IS NULL AND expires_at > $5 \
-               AND ($4::text IS NULL OR browser_binding_hash = $4) \
+               AND (browser_binding_hash IS NULL OR browser_binding_hash = $4) \
              RETURNING id, tenant_id, user_id, ceremony_kind, rp_id, origin, \
                        browser_binding_hash, state_json, expires_at, consumed_at, created_at",
         )

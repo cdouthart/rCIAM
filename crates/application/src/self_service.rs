@@ -155,15 +155,23 @@ impl SelfServiceAuthenticatorService {
             .find_by_id(tenant.id, user_id)
             .await?
             .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user account is disabled".into(),
+            });
+        }
         Ok((session, user))
     }
 
     fn require_step_up(tenant: &Tenant, session: &Session) -> Result<(), DomainError> {
         let window = tenant.settings.authenticators.step_up_window_secs;
-        let required_level = match session.acr.as_deref() {
-            Some("urn:rciam:aal3") => "phishing_resistant",
-            Some("urn:rciam:aal2") => "aal2",
-            _ => "aal1",
+        let required_level = match (
+            session.acr.as_deref(),
+            tenant.settings.authenticators.required_assurance,
+        ) {
+            (Some("urn:rciam:aal3"), _) | (_, AssuranceLevel::Aal3) => "phishing_resistant",
+            _ => "aal2",
         };
         if !session.has_recent_assurance(required_level, window, Utc::now()) {
             return Err(DomainError::OAuth {
@@ -270,7 +278,18 @@ impl SelfServiceAuthenticatorService {
         }
 
         let now = Utc::now();
+        if !tenant.settings.self_registration.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "self-registration is disabled for this tenant".into(),
+            });
+        }
         let norm_email = email.as_str().trim().to_ascii_lowercase();
+        if self.users.find_by_email(tenant.id, email).await?.is_some() {
+            return Err(DomainError::Conflict(
+                "an account with this email address already exists".into(),
+            ));
+        }
         let intent_id = Uuid::new_v4();
         let intent = RegistrationIntent {
             id: intent_id,
@@ -343,7 +362,18 @@ impl SelfServiceAuthenticatorService {
         browser_binding_hash: Option<&str>,
     ) -> Result<SelfRegistrationVerifyOutcome, DomainError> {
         let now = Utc::now();
+        if !tenant.settings.self_registration.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "self-registration is disabled for this tenant".into(),
+            });
+        }
         let norm_email = email.as_str().trim().to_ascii_lowercase();
+        if self.users.find_by_email(tenant.id, email).await?.is_some() {
+            return Err(DomainError::Conflict(
+                "an account with this email address already exists".into(),
+            ));
+        }
         let intent = self
             .intents
             .find_active_intent(tenant.id, &norm_email, now)
@@ -420,7 +450,15 @@ impl SelfServiceAuthenticatorService {
         };
         self.users.upsert(&user).await?;
 
-        let mut session = new_session(tenant, user.id, vec!["otp_email".into()]);
+        let mfa_required = tenant
+            .settings
+            .authenticators
+            .require_mfa_on_self_registration;
+        let mut amr = vec!["otp_email".into()];
+        if mfa_required {
+            amr.push("onboarding_mfa_required".into());
+        }
+        let mut session = new_session(tenant, user.id, amr);
         session.acr = Some("urn:rciam:aal1".into());
         self.sessions.create(&session).await?;
 
@@ -573,15 +611,6 @@ impl SelfServiceAuthenticatorService {
                 .settings
                 .authenticators
                 .require_mfa_on_self_registration;
-        if existing.kind.is_strong_mfa_device() && requires_strong {
-            let active_strong = self.count_active_strong_factors(tenant.id, user.id).await?;
-            if active_strong <= 1 {
-                return Err(DomainError::Validation(
-                    "cannot remove your last active authenticator required by tenant policy".into(),
-                ));
-            }
-        }
-
         let webauthn_cred = self
             .authenticators
             .list_webauthn_for_user(tenant.id, user.id)
@@ -595,15 +624,17 @@ impl SelfServiceAuthenticatorService {
             .filter(|s| !s.is_empty())
             .unwrap_or("user_removed");
         self.authenticators
-            .update_status(
+            .revoke_unless_last_strong(
                 tenant.id,
+                user.id,
                 existing.id,
-                AuthenticatorStatus::Revoked,
                 &user.id.to_string(),
                 Some(reason_str),
+                requires_strong && existing.status == AuthenticatorStatus::Active,
                 now,
             )
-            .await?;
+            .await?
+            .ok_or_else(|| DomainError::NotFound("authenticator not found".into()))?;
 
         if revoke_all_sessions {
             self.sessions
@@ -735,7 +766,40 @@ impl SelfServiceAuthenticatorService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid TOTP code".into(),
             })?;
-        self.mfa_repo.mark_totp_verified(enrollment.id).await?;
+        let now = Utc::now();
+        if self
+            .authenticators
+            .find_by_id(tenant.id, enrollment.id)
+            .await?
+            .is_none()
+        {
+            self.authenticators
+                .create(&Authenticator {
+                    id: enrollment.id,
+                    tenant_id: tenant.id,
+                    user_id: user.id,
+                    kind: AuthenticatorKind::Totp,
+                    name: "Authenticator App".into(),
+                    status: AuthenticatorStatus::Active,
+                    created_at: enrollment.created_at,
+                    activated_at: Some(now),
+                    last_used_at: None,
+                    suspended_at: None,
+                    suspended_by: None,
+                    revoked_at: None,
+                    revoked_by: None,
+                    status_reason: None,
+                    metadata: serde_json::json!({}),
+                })
+                .await?;
+        }
+        self.mfa_repo
+            .mark_totp_verified(tenant.id, enrollment.id)
+            .await?;
+        let _ = self
+            .authenticators
+            .clear_user_reenrollment_required(tenant.id, user.id)
+            .await;
         let _ = self
             .mfa_repo
             .record_totp_step(tenant.id, user.id, step)
@@ -775,6 +839,18 @@ impl SelfServiceAuthenticatorService {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description: "passkeys are disabled for this tenant".into(),
+            });
+        }
+        if is_security_key
+            && !tenant
+                .settings
+                .authenticators
+                .webauthn
+                .allow_roaming_security_keys
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "roaming security keys are disabled for this tenant".into(),
             });
         }
         let (session, user) = self
@@ -889,6 +965,49 @@ impl SelfServiceAuthenticatorService {
                 is_security_key,
             )
             .await?;
+
+        let wa_policy = &tenant.settings.authenticators.webauthn;
+        if is_security_key && !wa_policy.allow_roaming_security_keys {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "roaming security keys are disabled for this tenant".into(),
+            });
+        }
+        if !is_security_key {
+            if outcome.backup_eligible && !wa_policy.allow_synced_passkeys {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "synced passkeys are disabled by tenant policy".into(),
+                });
+            }
+            if !outcome.backup_eligible && !wa_policy.allow_device_bound_passkeys {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "device-bound passkeys are disabled by tenant policy".into(),
+                });
+            }
+        }
+        if !wa_policy.allowed_aaguids.is_empty() {
+            let Some(aaguid) = outcome.aaguid else {
+                return Err(DomainError::Validation(
+                    "authenticator AAGUID is required by tenant policy".into(),
+                ));
+            };
+            let allowed = wa_policy
+                .allowed_aaguids
+                .iter()
+                .any(|s| Uuid::parse_str(s.trim()).ok() == Some(aaguid));
+            if !allowed {
+                return Err(DomainError::Validation(format!(
+                    "authenticator AAGUID {aaguid} is not in tenant allowlist"
+                )));
+            }
+        }
+        if wa_policy.require_fido_mds && !outcome.attestation_verified {
+            return Err(DomainError::Validation(
+                "FIDO MDS3 attestation verification is required by tenant policy".into(),
+            ));
+        }
 
         let kind = if is_security_key {
             AuthenticatorKind::SecurityKey
@@ -1353,7 +1472,7 @@ mod tests {
         ) -> Result<Option<TotpEnrollment>, DomainError> {
             Ok(None)
         }
-        async fn mark_totp_verified(&self, _: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(&self, _: TenantId, _: Uuid) -> Result<(), DomainError> {
             Ok(())
         }
         async fn save_email_otp(&self, c: &EmailOtpChallenge) -> Result<(), DomainError> {
@@ -1555,6 +1674,7 @@ mod tests {
         }
         async fn find_webauthn_by_credential_id(
             &self,
+            _: TenantId,
             _: &str,
             _: &[u8],
         ) -> Result<Option<WebAuthnCredential>, DomainError> {

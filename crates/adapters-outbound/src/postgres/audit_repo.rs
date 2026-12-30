@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -28,27 +28,74 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Inputs included in an audit event's SHA-256 chain hash.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditHashInput<'a> {
+    pub prev_hash: &'a str,
+    pub id: Uuid,
+    pub tenant_id: Option<Uuid>,
+    pub occurred_at: DateTime<Utc>,
+    pub category: &'a str,
+    pub event_type: &'a str,
+    pub outcome: &'a str,
+    pub actor_type: Option<&'a str>,
+    pub actor_id: Option<&'a str>,
+    pub target_user_id: Option<Uuid>,
+    pub method: Option<&'a str>,
+    pub authenticator_id: Option<Uuid>,
+    pub reason: Option<&'a str>,
+    pub ip_hash: Option<&'a str>,
+    pub correlation_id: Option<&'a str>,
+    pub details: &'a serde_json::Value,
+}
+
+fn update_opt(hasher: &mut Sha256, value: Option<&str>) {
+    hasher.update(b"|");
+    if let Some(v) = value {
+        hasher.update(b"1:");
+        hasher.update((v.len() as u64).to_be_bytes());
+        hasher.update(b":");
+        hasher.update(v.as_bytes());
+    } else {
+        hasher.update(b"0");
+    }
+}
+
 /// Computes the deterministic SHA-256 hash linking an audit record to its predecessor.
+///
+/// Timestamps are truncated to microsecond precision to match PostgreSQL `TIMESTAMPTZ`.
 #[must_use]
-pub fn compute_audit_event_hash(
-    prev_hash: &str,
-    id: Uuid,
-    occurred_at: DateTime<Utc>,
-    event_type: &str,
-    outcome: &str,
-    details: &serde_json::Value,
-) -> String {
-    let canonical_details = serde_json::to_string(details).unwrap_or_else(|_| "{}".into());
+pub fn compute_audit_event_hash(input: &AuditHashInput<'_>) -> String {
+    let canonical_details = serde_json::to_string(input.details).unwrap_or_else(|_| "{}".into());
+    let ts = input
+        .occurred_at
+        .trunc_subsecs(6)
+        .to_rfc3339_opts(SecondsFormat::Micros, true);
+    let tenant_str = input.tenant_id.map(|u| u.to_string());
+    let target_user_str = input.target_user_id.map(|u| u.to_string());
+    let authenticator_str = input.authenticator_id.map(|u| u.to_string());
+
     let mut hasher = Sha256::new();
-    hasher.update(prev_hash.as_bytes());
+    hasher.update(input.prev_hash.as_bytes());
     hasher.update(b"|");
-    hasher.update(id.to_string().as_bytes());
+    hasher.update(input.id.to_string().as_bytes());
+    update_opt(&mut hasher, tenant_str.as_deref());
     hasher.update(b"|");
-    hasher.update(occurred_at.to_rfc3339().as_bytes());
+    hasher.update(ts.as_bytes());
     hasher.update(b"|");
-    hasher.update(event_type.as_bytes());
+    hasher.update(input.category.as_bytes());
     hasher.update(b"|");
-    hasher.update(outcome.as_bytes());
+    hasher.update(input.event_type.as_bytes());
+    hasher.update(b"|");
+    hasher.update(input.outcome.as_bytes());
+    update_opt(&mut hasher, input.actor_type);
+    update_opt(&mut hasher, input.actor_id);
+    update_opt(&mut hasher, target_user_str.as_deref());
+    update_opt(&mut hasher, input.method);
+    update_opt(&mut hasher, authenticator_str.as_deref());
+    update_opt(&mut hasher, input.reason);
+    update_opt(&mut hasher, input.ip_hash);
+    update_opt(&mut hasher, input.correlation_id);
     hasher.update(b"|");
     hasher.update(canonical_details.as_bytes());
     hex_encode(&hasher.finalize())
@@ -144,6 +191,22 @@ impl AuditEventRepository for PostgresAuditEventRepository {
             .await
             .map_err(db_err)?;
 
+        // Idempotency: return existing row if this event_id was already chained (e.g. on retry).
+        let existing: Option<AuditEventRow> = sqlx::query_as(
+            "SELECT seq, id, tenant_id, occurred_at, category, event_type, outcome, \
+                    actor_type, actor_id, target_user_id, method, authenticator_id, \
+                    reason, ip_hash, user_agent, correlation_id, details, prev_hash, event_hash \
+             FROM audit_events WHERE id = $1",
+        )
+        .bind(event.event_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(row) = existing {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(StoredAuditEvent::from(row));
+        }
+
         let prev_hash: String = if let Some(tid) = event.tenant.tenant_id {
             sqlx::query_scalar(
                 "SELECT event_hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1",
@@ -165,16 +228,13 @@ impl AuditEventRepository for PostgresAuditEventRepository {
 
         let details = serde_json::to_value(&event.details)
             .map_err(|e| DomainError::Internal(format!("serialize audit details: {e}")))?;
+        let tenant_uuid = event.tenant.tenant_id.map(|id| id.as_uuid());
+        let occurred_at = event.timestamp.trunc_subsecs(6);
+        let category = event.category.as_str();
         let event_type = event.event_type.as_str();
         let outcome = event.outcome.as_str();
-        let event_hash = compute_audit_event_hash(
-            &prev_hash,
-            event.event_id,
-            event.timestamp,
-            event_type,
-            outcome,
-            &details,
-        );
+        let actor_type = event.actor.as_ref().map(|a| a.actor_type.as_str());
+        let actor_id = event.actor.as_ref().map(|a| a.actor_id.as_str());
 
         let target_user_id = extract_uuid(&details, "user_id");
         let authenticator_id = extract_uuid(&details, "authenticator_id");
@@ -189,6 +249,25 @@ impl AuditEventRepository for PostgresAuditEventRepository {
             .clone()
             .or_else(|| event.correlation.trace_id.clone());
 
+        let event_hash = compute_audit_event_hash(&AuditHashInput {
+            prev_hash: &prev_hash,
+            id: event.event_id,
+            tenant_id: tenant_uuid,
+            occurred_at,
+            category,
+            event_type,
+            outcome,
+            actor_type,
+            actor_id,
+            target_user_id,
+            method: method.as_deref(),
+            authenticator_id,
+            reason: reason.as_deref(),
+            ip_hash: ip_hash.as_deref(),
+            correlation_id: correlation_id.as_deref(),
+            details: &details,
+        });
+
         let row: AuditEventRow = sqlx::query_as(
             "INSERT INTO audit_events ( \
                id, tenant_id, occurred_at, category, event_type, outcome, \
@@ -202,13 +281,13 @@ impl AuditEventRepository for PostgresAuditEventRepository {
                        reason, ip_hash, user_agent, correlation_id, details, prev_hash, event_hash",
         )
         .bind(event.event_id)
-        .bind(event.tenant.tenant_id.map(|id| id.as_uuid()))
-        .bind(event.timestamp)
-        .bind(event.category.as_str())
+        .bind(tenant_uuid)
+        .bind(occurred_at)
+        .bind(category)
         .bind(event_type)
         .bind(outcome)
-        .bind(event.actor.as_ref().map(|a| a.actor_type.as_str()))
-        .bind(event.actor.as_ref().map(|a| a.actor_id.as_str()))
+        .bind(actor_type)
+        .bind(actor_id)
         .bind(target_user_id)
         .bind(method)
         .bind(authenticator_id)
@@ -267,51 +346,76 @@ impl AuditEventRepository for PostgresAuditEventRepository {
         &self,
         tenant_id: TenantId,
     ) -> Result<AuditChainVerification, DomainError> {
-        let rows: Vec<AuditEventRow> = sqlx::query_as(
-            "SELECT seq, id, tenant_id, occurred_at, category, event_type, outcome, \
-                    actor_type, actor_id, target_user_id, method, authenticator_id, \
-                    reason, ip_hash, user_agent, correlation_id, details, prev_hash, event_hash \
-             FROM audit_events \
-             WHERE tenant_id = $1 \
-             ORDER BY seq ASC",
-        )
-        .bind(tenant_id.as_uuid())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-
+        const PAGE_SIZE: i64 = 1000;
         let mut expected_prev = GENESIS_AUDIT_HASH.to_owned();
         let mut checked: u64 = 0;
+        let mut last_seq: i64 = 0;
 
-        for row in rows {
-            checked += 1;
-            if row.prev_hash != expected_prev {
-                return Ok(AuditChainVerification {
-                    valid: false,
-                    checked_count: checked,
-                    first_invalid_seq: Some(row.seq),
-                    first_invalid_id: Some(row.id),
-                    detail: Some("prev_hash mismatch".into()),
-                });
+        loop {
+            let rows: Vec<AuditEventRow> = sqlx::query_as(
+                "SELECT seq, id, tenant_id, occurred_at, category, event_type, outcome, \
+                        actor_type, actor_id, target_user_id, method, authenticator_id, \
+                        reason, ip_hash, user_agent, correlation_id, details, prev_hash, event_hash \
+                 FROM audit_events \
+                 WHERE tenant_id = $1 AND seq > $2 \
+                 ORDER BY seq ASC \
+                 LIMIT $3",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(last_seq)
+            .bind(PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+
+            if rows.is_empty() {
+                break;
             }
-            let recomputed = compute_audit_event_hash(
-                &row.prev_hash,
-                row.id,
-                row.occurred_at,
-                &row.event_type,
-                &row.outcome,
-                &row.details,
-            );
-            if recomputed != row.event_hash {
-                return Ok(AuditChainVerification {
-                    valid: false,
-                    checked_count: checked,
-                    first_invalid_seq: Some(row.seq),
-                    first_invalid_id: Some(row.id),
-                    detail: Some("event_hash mismatch".into()),
+            let page_len = rows.len() as i64;
+            for row in rows {
+                last_seq = row.seq;
+                checked += 1;
+                if row.prev_hash != expected_prev {
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked_count: checked,
+                        first_invalid_seq: Some(row.seq),
+                        first_invalid_id: Some(row.id),
+                        detail: Some("prev_hash mismatch".into()),
+                    });
+                }
+                let recomputed = compute_audit_event_hash(&AuditHashInput {
+                    prev_hash: &row.prev_hash,
+                    id: row.id,
+                    tenant_id: row.tenant_id,
+                    occurred_at: row.occurred_at,
+                    category: &row.category,
+                    event_type: &row.event_type,
+                    outcome: &row.outcome,
+                    actor_type: row.actor_type.as_deref(),
+                    actor_id: row.actor_id.as_deref(),
+                    target_user_id: row.target_user_id,
+                    method: row.method.as_deref(),
+                    authenticator_id: row.authenticator_id,
+                    reason: row.reason.as_deref(),
+                    ip_hash: row.ip_hash.as_deref(),
+                    correlation_id: row.correlation_id.as_deref(),
+                    details: &row.details,
                 });
+                if recomputed != row.event_hash {
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked_count: checked,
+                        first_invalid_seq: Some(row.seq),
+                        first_invalid_id: Some(row.id),
+                        detail: Some("event_hash mismatch".into()),
+                    });
+                }
+                expected_prev = row.event_hash;
             }
-            expected_prev = row.event_hash;
+            if page_len < PAGE_SIZE {
+                break;
+            }
         }
 
         Ok(AuditChainVerification {
@@ -346,13 +450,7 @@ impl AuditTransportPublisher for PgChainedAuditTee {
     async fn publish_batch(&self, events: &[AuditEvent]) -> Result<(), DomainError> {
         self.primary.publish_batch(events).await?;
         for event in events {
-            if let Err(err) = self.pg_repo.append_chained(event).await {
-                tracing::warn!(
-                    error = %err,
-                    event_id = %event.event_id,
-                    "failed to persist hash-chained audit event to PostgreSQL"
-                );
-            }
+            self.pg_repo.append_chained(event).await?;
         }
         Ok(())
     }
@@ -370,49 +468,91 @@ mod tests {
     #[test]
     fn audit_hash_chain_is_deterministic_and_detects_tampering() {
         let id1 = Uuid::nil();
-        let ts = DateTime::parse_from_rfc3339("2026-12-30T10:00:00Z")
+        let tenant_id = Some(Uuid::from_u128(10));
+        // Include nanosecond precision to verify truncation to PostgreSQL TIMESTAMPTZ micros.
+        let ts_nanos = DateTime::parse_from_rfc3339("2026-12-30T10:00:00.123456789Z")
             .unwrap()
             .with_timezone(&Utc);
+        let ts_micros = ts_nanos.trunc_subsecs(6);
         let details = serde_json::json!({ "user_id": "u1", "reason": "lost_device" });
 
-        let h1 = compute_audit_event_hash(
-            GENESIS_AUDIT_HASH,
-            id1,
-            ts,
-            "Authenticator.Revoked",
-            "success",
-            &details,
-        );
-        let h1_repeat = compute_audit_event_hash(
-            GENESIS_AUDIT_HASH,
-            id1,
-            ts,
-            "Authenticator.Revoked",
-            "success",
-            &details,
-        );
-        assert_eq!(h1, h1_repeat);
+        let h1 = compute_audit_event_hash(&AuditHashInput {
+            prev_hash: GENESIS_AUDIT_HASH,
+            id: id1,
+            tenant_id,
+            occurred_at: ts_nanos,
+            category: "mfa",
+            event_type: "Authenticator.Revoked",
+            outcome: "success",
+            actor_type: Some("admin"),
+            actor_id: Some("admin-1"),
+            target_user_id: Some(Uuid::from_u128(99)),
+            method: Some("totp"),
+            authenticator_id: Some(Uuid::from_u128(42)),
+            reason: Some("lost_device"),
+            ip_hash: Some("iphash"),
+            correlation_id: Some("req-1"),
+            details: &details,
+        });
+        let h1_roundtrip = compute_audit_event_hash(&AuditHashInput {
+            prev_hash: GENESIS_AUDIT_HASH,
+            id: id1,
+            tenant_id,
+            occurred_at: ts_micros,
+            category: "mfa",
+            event_type: "Authenticator.Revoked",
+            outcome: "success",
+            actor_type: Some("admin"),
+            actor_id: Some("admin-1"),
+            target_user_id: Some(Uuid::from_u128(99)),
+            method: Some("totp"),
+            authenticator_id: Some(Uuid::from_u128(42)),
+            reason: Some("lost_device"),
+            ip_hash: Some("iphash"),
+            correlation_id: Some("req-1"),
+            details: &details,
+        });
+        assert_eq!(h1, h1_roundtrip);
         assert_eq!(h1.len(), 64);
 
-        let tampered_details = serde_json::json!({ "user_id": "u1", "reason": "tampered" });
-        let h1_tampered = compute_audit_event_hash(
-            GENESIS_AUDIT_HASH,
-            id1,
-            ts,
-            "Authenticator.Revoked",
-            "success",
-            &tampered_details,
-        );
-        assert_ne!(h1, h1_tampered);
+        let h1_tampered_actor = compute_audit_event_hash(&AuditHashInput {
+            prev_hash: GENESIS_AUDIT_HASH,
+            id: id1,
+            tenant_id,
+            occurred_at: ts_micros,
+            category: "mfa",
+            event_type: "Authenticator.Revoked",
+            outcome: "success",
+            actor_type: Some("admin"),
+            actor_id: Some("attacker"),
+            target_user_id: Some(Uuid::from_u128(99)),
+            method: Some("totp"),
+            authenticator_id: Some(Uuid::from_u128(42)),
+            reason: Some("lost_device"),
+            ip_hash: Some("iphash"),
+            correlation_id: Some("req-1"),
+            details: &details,
+        });
+        assert_ne!(h1, h1_tampered_actor);
 
-        let h2 = compute_audit_event_hash(
-            &h1,
-            Uuid::from_u128(2),
-            ts,
-            "Authenticator.Renamed",
-            "success",
-            &details,
-        );
-        assert_ne!(h1, h2);
+        let h1_tampered_tenant = compute_audit_event_hash(&AuditHashInput {
+            prev_hash: GENESIS_AUDIT_HASH,
+            id: id1,
+            tenant_id: None,
+            occurred_at: ts_micros,
+            category: "mfa",
+            event_type: "Authenticator.Revoked",
+            outcome: "success",
+            actor_type: Some("admin"),
+            actor_id: Some("admin-1"),
+            target_user_id: Some(Uuid::from_u128(99)),
+            method: Some("totp"),
+            authenticator_id: Some(Uuid::from_u128(42)),
+            reason: Some("lost_device"),
+            ip_hash: Some("iphash"),
+            correlation_id: Some("req-1"),
+            details: &details,
+        });
+        assert_ne!(h1, h1_tampered_tenant);
     }
 }

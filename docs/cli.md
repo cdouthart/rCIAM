@@ -424,6 +424,9 @@ rciam user list --limit 25 --offset 50 --search alice
 
 # Get a single user by UUID
 rciam user get 00000000-0000-0000-0000-000000000001
+
+# List metadata-only authenticators enrolled by a user
+rciam user authenticators 00000000-0000-0000-0000-000000000001
 ```
 
 ### Groups (`rciam group`)

@@ -23,14 +23,14 @@ Filter structured JSON logs by `"target": "rciam::metrics"` and aggregate by `me
 
 ### 2.1 Email Bombing, OTP Send Spike, or Brute Force
 1. Check `authenticator.otp.send` (`outcome=rate_limited`) and `authenticator.otp.verify` (`outcome=invalid_code` / `locked_out`) to confirm whether abuse is localized to one tenant, IP, or account.
-2. Query tamper-evident audit events via `GET /t/{tenant_slug}/admin/audit/events` filtered by `RateLimitExceeded` and `MfaChallengeFailure`.
+2. Query tamper-evident audit events via `GET /t/{tenant_slug}/admin/audit/events` filtered by `RateLimit.Exceeded` and `Mfa.ChallengeFailure`.
 3. Confirm Valkey rate-limit keys (`otp_send_ip`, `otp_send_tenant`, `otp_send_cooldown`, `otp_send_hourly`, `otp_verify_ip`) are healthy and not failing open.
 4. If the tenant does not strictly require Email OTP sign-in, disable `authenticators.email_otp.enabled` immediately (address verification for registration and email change remains available).
 5. Note: resending an OTP does **not** reset `users.consecutive_otp_failures`; locked accounts remain protected against distributed guessing.
 
 ### 2.2 WebAuthn Signature Counter Regression (`counter_anomaly`)
 Synced passkeys typically report `sign_count = 0` on every use and do **not** trigger anomalies. A regression (`previous_count > 0` and `reported_count < previous_count`, or `reported_count == previous_count` on a previously incrementing roaming key) indicates a potential cloned authenticator.
-1. Inspect `AuthenticatorCounterAnomaly` in `/t/{tenant_slug}/admin/audit/events`.
+1. Inspect `Authenticator.CounterAnomaly` in `/t/{tenant_slug}/admin/audit/events`.
 2. Verify with the user whether they recently restored/replaced the hardware key or experienced a firmware reset.
 3. If unconfirmed, revoke the authenticator via `POST /t/{tenant_slug}/admin/users/{user_id}/authenticators/{id}/revoke` with `revoke_sessions: true` and a documented reason (requires phishing-resistant admin step-up).
 4. Issue a single-use enrollment invitation if the user needs to register a replacement key.
@@ -111,5 +111,5 @@ Also verify negative UX flows manually: user cancellation, timeout, duplicate cr
 ## 5. Support Troubleshooting Quick Reference
 
 - **"Invalid or expired verification code":** Confirm the code was entered within the configured lifetime (default 5 min, max 10 min), is the most recently requested code (new sends invalidate prior codes), and the user has not hit the 5-attempt per-code or cumulative consecutive failure limit.
-- **Admin receives `403` on authenticator mutation:** Verify the admin holds the required granular permission (`authenticators:modify`, `authenticators:revoke`, `authenticators:recovery`, or `authenticators:manage_privileged`), is targeting a lower-privilege user (never self-weakening), and has completed recent **phishing-resistant** step-up (`amr` contains `fido` or `hwk`).
+- **Admin receives `403` on authenticator mutation:** Verify the admin holds the required granular permission (`authenticators:write`, `authenticators:revoke`, `authenticators:recover`, or `authenticators:manage_privileged`), is targeting a lower-privilege user (never self-weakening), and has completed recent **phishing-resistant** step-up (`amr` contains `fido` or `hwk` with `uv`/`mfa`).
 - **User stuck in recovery state:** Revoking a user's last active authenticator places the account into `recovery_required_at` rather than downgrading to password-only or email-only access. Issue a single-use enrollment invitation or follow tenant-approved recovery verification.

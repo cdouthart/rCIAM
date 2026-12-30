@@ -194,7 +194,7 @@ impl WebAuthnService {
 
         let cred = self
             .authenticators
-            .find_webauthn_by_credential_id(&rp_id, &cred_id_bytes)
+            .find_webauthn_by_credential_id(tenant.id, &rp_id, &cred_id_bytes)
             .await?
             .ok_or_else(|| DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
@@ -330,7 +330,7 @@ impl WebAuthnService {
             .update_webauthn_counter_and_backup(
                 tenant.id,
                 cred.authenticator_id,
-                outcome.sign_count,
+                cred.sign_count.max(outcome.sign_count),
                 outcome.backup_state,
                 updated_json,
             )
@@ -353,12 +353,45 @@ impl WebAuthnService {
                 description: "user account is disabled".into(),
             });
         }
+        let (recovery_required_at, reenrollment_required_at) = self
+            .authenticators
+            .get_user_security_flags(tenant.id, user.id)
+            .await?;
+        if recovery_required_at.is_some() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "account recovery is required before signing in".into(),
+            });
+        }
+        if reenrollment_required_at.is_some() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "authenticator re-enrollment is required before signing in".into(),
+            });
+        }
 
         let (amr, acr) = compute_amr_and_acr(&[VerifiedFactor::Passkey {
             uv: outcome.user_verified,
             device_bound: !outcome.backup_eligible,
             attested: cred.attestation_verified,
         }]);
+        let required = tenant.settings.authenticators.required_assurance;
+        if required >= rciam_domain::models::mfa::AssuranceLevel::Aal2 && !outcome.user_verified {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "user verification is required by tenant assurance policy".into(),
+            });
+        }
+        if required >= rciam_domain::models::mfa::AssuranceLevel::Aal3
+            && (outcome.backup_eligible || !cred.attestation_verified)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description:
+                    "device-bound, attested phishing-resistant authenticator required for AAL3"
+                        .into(),
+            });
+        }
         let mut session = new_session(tenant, user.id, amr);
         session.acr = acr;
         if outcome.user_verified {
@@ -723,11 +756,15 @@ mod tests {
         }
         async fn find_webauthn_by_credential_id(
             &self,
+            tenant_id: TenantId,
             rp_id: &str,
             cid: &[u8],
         ) -> Result<Option<WebAuthnCredential>, DomainError> {
             let c = self.cred.lock().unwrap();
-            Ok((c.rp_id == rp_id && c.credential_id == cid).then(|| c.clone()))
+            Ok(
+                (c.tenant_id == tenant_id && c.rp_id == rp_id && c.credential_id == cid)
+                    .then(|| c.clone()),
+            )
         }
         async fn list_webauthn_for_user(
             &self,

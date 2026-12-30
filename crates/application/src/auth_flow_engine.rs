@@ -1240,7 +1240,7 @@ impl AuthFlowEngine {
                             ));
                         }
                         self.mfa_repo
-                            .mark_totp_verified(enrollment.id)
+                            .mark_totp_verified(tenant.id, enrollment.id)
                             .await
                             .map_err(StepExecutionError::Other)?;
                         self.audit.publish(AuditEventDraft::new(
@@ -2774,7 +2774,11 @@ mod tests {
                 .filter(|t| t.tenant_id == tenant_id && t.user_id == user_id)
                 .cloned())
         }
-        async fn mark_totp_verified(&self, id: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(
+            &self,
+            _tenant_id: TenantId,
+            id: Uuid,
+        ) -> Result<(), DomainError> {
             if let Some(t) = self.0.lock().unwrap().as_mut().filter(|t| t.id == id) {
                 t.verified = true;
             }

@@ -29,7 +29,6 @@ use rciam_domain::values::web::EmailAddress;
 
 use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 use crate::email_otp::{compute_otp_hmac, generate_numeric_otp};
-use crate::webauthn::hash_browser_binding;
 
 /// Maximum number of users permitted in a single bulk authenticator operation.
 pub const MAX_BULK_AUTHENTICATOR_USERS: usize = 100;
@@ -187,20 +186,28 @@ impl AdminAuthenticatorService {
         tenant: &Tenant,
         principal: &PrincipalClaims,
     ) -> Result<(), DomainError> {
-        let has_phishing_resistant_amr = principal
-            .raw
-            .get("amr")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str())
-                    .any(|m| m == "fido" || m == "hwk")
-            });
-        if !has_phishing_resistant_amr {
+        let amr_has = |vals: &[&str]| {
+            principal
+                .raw
+                .get("amr")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .any(|m| vals.contains(&m))
+                })
+        };
+        let has_phishing_resistant_amr = amr_has(&["fido", "hwk"]);
+        let has_uv_or_mfa = amr_has(&["uv", "mfa"])
+            || matches!(
+                principal.raw.get("acr").and_then(|v| v.as_str()),
+                Some("urn:rciam:aal2" | "urn:rciam:aal3")
+            );
+        if !(has_phishing_resistant_amr && has_uv_or_mfa) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::AccessDenied,
                 description:
-                    "phishing-resistant step-up authentication (passkey or security key) is required"
+                    "phishing-resistant step-up authentication (passkey or security key with user verification) is required"
                         .into(),
             });
         }
@@ -501,9 +508,9 @@ impl AdminAuthenticatorService {
             .await?
             .filter(|a| a.user_id == user.id)
             .ok_or_else(|| DomainError::NotFound("authenticator not found".into()))?;
-        if existing.status == AuthenticatorStatus::Revoked {
+        if existing.status != AuthenticatorStatus::Suspended {
             return Err(DomainError::Validation(
-                "revoked authenticators cannot be reactivated".into(),
+                "only suspended authenticators can be reactivated".into(),
             ));
         }
 
@@ -833,9 +840,16 @@ impl AdminAuthenticatorService {
     ) -> Result<(), DomainError> {
         Self::require_permission(&ctx.principal, PERM_AUTHENTICATORS_WRITE)?;
         Self::require_phishing_resistant_step_up(&ctx.tenant, &ctx.principal)?;
-        let _reason = Self::require_reason(reason)?;
+        let reason = Self::require_reason(reason)?;
         let user = self.find_tenant_user(ctx, user_id).await?;
         self.enforce_target_privilege(ctx, &user).await?;
+        if let Some(existing) = self.users.find_by_email(ctx.tenant.id, new_email).await?
+            && existing.id != user.id
+        {
+            return Err(DomainError::Conflict(
+                "email address is already assigned to another user".into(),
+            ));
+        }
 
         let otp_policy = &ctx.tenant.settings.authenticators.email_otp;
         let ttl_secs = otp_policy.ttl_secs.clamp(60, 600);
@@ -886,7 +900,10 @@ impl AdminAuthenticatorService {
             &ctx.tenant,
             &user,
             &format!("{}: Email change initiated", ctx.tenant.display_name),
-            "An administrator initiated an email address change for your account. The new address must be verified before any change takes effect.",
+            &format!(
+                "An administrator initiated an email address change for your account (reason: {reason}). \
+                 The new address must be verified before any change takes effect."
+            ),
         )
         .await;
         tracing::info!(
@@ -931,7 +948,23 @@ impl AdminAuthenticatorService {
         let now = Utc::now();
         let inv_id = Uuid::new_v4();
         let raw_token = Uuid::new_v4().to_string();
-        let token_hmac = hash_browser_binding(&raw_token);
+        let token_hmac = {
+            use hmac::{Hmac, KeyInit, Mac};
+            use sha2::Sha256;
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.hmac_secret.as_slice())
+                .map_err(|_| DomainError::Internal("invalid HMAC key".into()))?;
+            mac.update(b"rciam-enrollment-invite-v1:");
+            mac.update(ctx.tenant.id.as_uuid().as_bytes());
+            mac.update(user.id.as_uuid().as_bytes());
+            mac.update(raw_token.as_bytes());
+            let digest = mac.finalize().into_bytes();
+            let mut out = String::with_capacity(digest.len() * 2);
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
         self.authenticators
             .save_enrollment_invitation(&EnrollmentInvitation {
                 id: inv_id,
@@ -955,8 +988,11 @@ impl AdminAuthenticatorService {
                 "{}: Security device enrollment invitation",
                 ctx.tenant.display_name
             ),
-            "An administrator issued a single-use enrollment invitation (valid for 15 minutes). \
-             Sign in and complete enrollment of your required authenticator.",
+            &format!(
+                "An administrator issued a single-use enrollment invitation (valid for 15 minutes). \
+                 Invitation token: {raw_token}\n\n\
+                 Sign in and complete enrollment of your required authenticator."
+            ),
         )
         .await;
         tracing::info!(
@@ -1033,6 +1069,15 @@ impl AdminAuthenticatorService {
         confirm: bool,
         revoke_sessions: bool,
     ) -> Result<BulkExecuteOutcome, DomainError> {
+        let required_perm = match action {
+            BulkActionKind::RevokeAll => {
+                rciam_domain::models::security::PERM_AUTHENTICATORS_RECOVER
+            }
+            BulkActionKind::RequireReenrollment => {
+                rciam_domain::models::security::PERM_AUTHENTICATORS_WRITE
+            }
+        };
+        Self::require_permission(&ctx.principal, required_perm)?;
         Self::require_phishing_resistant_step_up(&ctx.tenant, &ctx.principal)?;
         if !confirm {
             return Err(DomainError::Validation(
@@ -1069,10 +1114,14 @@ impl AdminAuthenticatorService {
                 }
                 Err(e) => {
                     failed += 1;
+                    let safe_err = match &e {
+                        DomainError::Internal(_) => "internal error".to_owned(),
+                        other => other.to_string(),
+                    };
                     results.push(BulkExecuteItem {
                         user_id: uid,
                         ok: false,
-                        error: Some(e.to_string()),
+                        error: Some(safe_err),
                     });
                 }
             }
@@ -1289,7 +1338,7 @@ mod tests {
         ) -> Result<Option<TotpEnrollment>, DomainError> {
             Ok(None)
         }
-        async fn mark_totp_verified(&self, _: Uuid) -> Result<(), DomainError> {
+        async fn mark_totp_verified(&self, _: TenantId, _: Uuid) -> Result<(), DomainError> {
             Ok(())
         }
         async fn save_email_otp(&self, _: &EmailOtpChallenge) -> Result<(), DomainError> {
@@ -1412,6 +1461,7 @@ mod tests {
         }
         async fn find_webauthn_by_credential_id(
             &self,
+            _: TenantId,
             _: &str,
             _: &[u8],
         ) -> Result<Option<WebAuthnCredential>, DomainError> {

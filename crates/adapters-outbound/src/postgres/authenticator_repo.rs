@@ -364,8 +364,79 @@ impl AuthenticatorRepository for PostgresAuthenticatorRepository {
         Ok(())
     }
 
+    async fn revoke_unless_last_strong(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: Uuid,
+        actor: &str,
+        reason: Option<&str>,
+        require_at_least_one_strong: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Authenticator>, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let rows: Vec<AuthenticatorRow> = sqlx::query_as(
+            "SELECT id, tenant_id, user_id, kind, name, status, created_at, activated_at, \
+                    last_used_at, suspended_at, suspended_by, revoked_at, revoked_by, \
+                    status_reason, metadata \
+             FROM authenticators \
+             WHERE tenant_id = $1 AND user_id = $2 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let Some(target) = rows.iter().find(|r| r.id == id) else {
+            return Ok(None);
+        };
+        if target.status == "revoked" {
+            return Ok(None);
+        }
+        let target_is_active_strong = target.status == "active"
+            && matches!(target.kind.as_str(), "totp" | "passkey" | "security_key");
+        if require_at_least_one_strong && target_is_active_strong {
+            let active_strong_count = rows
+                .iter()
+                .filter(|r| {
+                    r.status == "active"
+                        && matches!(r.kind.as_str(), "totp" | "passkey" | "security_key")
+                })
+                .count();
+            if active_strong_count <= 1 {
+                return Err(DomainError::Validation(
+                    "cannot remove your last active strong authenticator".into(),
+                ));
+            }
+        }
+
+        let updated: Option<AuthenticatorRow> = sqlx::query_as(
+            "UPDATE authenticators \
+             SET status = 'revoked', revoked_at = $3, revoked_by = $4, status_reason = $5 \
+             WHERE tenant_id = $1 AND user_id = $2 AND id = $6 AND status <> 'revoked' \
+             RETURNING id, tenant_id, user_id, kind, name, status, created_at, activated_at, \
+                       last_used_at, suspended_at, suspended_by, revoked_at, revoked_by, \
+                       status_reason, metadata",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(now)
+        .bind(actor)
+        .bind(reason)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        updated.map(Authenticator::try_from).transpose()
+    }
+
     async fn find_webauthn_by_credential_id(
         &self,
+        tenant_id: TenantId,
         rp_id: &str,
         credential_id: &[u8],
     ) -> Result<Option<WebAuthnCredential>, DomainError> {
@@ -375,8 +446,9 @@ impl AuthenticatorRepository for PostgresAuthenticatorRepository {
                     backup_eligible, backup_state, attestation_format, attestation_verified, \
                     user_handle, created_at \
              FROM webauthn_credentials \
-             WHERE rp_id = $1 AND credential_id = $2",
+             WHERE tenant_id = $1 AND rp_id = $2 AND credential_id = $3",
         )
+        .bind(tenant_id.as_uuid())
         .bind(rp_id)
         .bind(credential_id)
         .fetch_optional(&self.pool)
@@ -415,9 +487,10 @@ impl AuthenticatorRepository for PostgresAuthenticatorRepository {
         backup_state: bool,
         passkey_json: &serde_json::Value,
     ) -> Result<(), DomainError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "UPDATE webauthn_credentials \
-             SET sign_count = $3, backup_state = $4, passkey_json = $5 \
+             SET sign_count = GREATEST(sign_count, $3), backup_state = $4, passkey_json = $5 \
              WHERE tenant_id = $1 AND authenticator_id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -425,9 +498,21 @@ impl AuthenticatorRepository for PostgresAuthenticatorRepository {
         .bind(sign_count)
         .bind(backup_state)
         .bind(passkey_json)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+
+        sqlx::query(
+            "UPDATE authenticators SET last_used_at = NOW() \
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(authenticator_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -463,6 +548,55 @@ impl AuthenticatorRepository for PostgresAuthenticatorRepository {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn clear_user_recovery_required(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE users SET recovery_required_at = NULL WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn clear_user_reenrollment_required(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE users SET reenrollment_required_at = NULL WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_user_security_flags(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), DomainError> {
+        let row: Option<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT recovery_required_at, reenrollment_required_at \
+             FROM users WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.unwrap_or((None, None)))
     }
 
     async fn save_enrollment_invitation(

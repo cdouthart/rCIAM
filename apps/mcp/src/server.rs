@@ -50,6 +50,7 @@ const ALLOWED_TENANT_SETTINGS_KEYS: &[&str] = &[
     "default_token_contract",
     "default_auth_flow_slug",
     "attributes",
+    "authenticators",
 ];
 
 /// MCP server exposing rCIAM management, diagnostic, and discovery operations.
@@ -400,6 +401,28 @@ impl RciamMcpServer {
                         "user_id": { "type": "string", "description": "User UUID" }
                     }
                 }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_audit_events",
+                "Query tamper-evident hash-chained audit events for a tenant.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "target_user_id": { "type": "string", "description": "Optional target user UUID filter" },
+                        "category": { "type": "string", "description": "Optional audit category filter" },
+                        "event_type": { "type": "string", "description": "Optional dotted event type filter (e.g. Authenticator.Revoked)" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                        "before_seq": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "verify_audit_chain",
+                "Verify the SHA-256 hash chain integrity of persisted audit events for a tenant.",
+                Self::tenant_schema(),
                 ro.clone(),
             ),
             Self::make_tool(
@@ -766,6 +789,68 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "users", &user_id, "authenticators"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_audit_events" => {
+                let tenant = self.resolve_tenant(args)?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "audit", "events"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid audit events URL: {e}"))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(uid) = args
+                        .and_then(|m| m.get("target_user_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let uid = uid.trim();
+                        if !uid.is_empty() {
+                            rciam_client::validate_uuid(uid, "target_user_id")?;
+                            qp.append_pair("target_user_id", uid);
+                        }
+                    }
+                    if let Some(cat) = args
+                        .and_then(|m| m.get("category"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let cat = cat.trim();
+                        if !cat.is_empty() {
+                            qp.append_pair("category", cat);
+                        }
+                    }
+                    if let Some(et) = args
+                        .and_then(|m| m.get("event_type"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let et = et.trim();
+                        if !et.is_empty() {
+                            qp.append_pair("event_type", et);
+                        }
+                    }
+                    if let Some(limit) = args.and_then(|m| m.get("limit")).and_then(|v| v.as_u64())
+                    {
+                        qp.append_pair("limit", &limit.clamp(1, 500).to_string());
+                    }
+                    if let Some(before_seq) = args
+                        .and_then(|m| m.get("before_seq"))
+                        .and_then(|v| v.as_i64())
+                    {
+                        qp.append_pair("before_seq", &before_seq.to_string());
+                    }
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "verify_audit_chain" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "audit", "verify-chain"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_groups" => {

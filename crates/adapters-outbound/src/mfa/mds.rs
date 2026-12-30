@@ -24,6 +24,7 @@ pub struct FidoMdsEntry {
 pub struct FidoMdsPolicyVerifier {
     entries: BTreeMap<Uuid, FidoMdsEntry>,
     loaded: bool,
+    next_update: Option<chrono::NaiveDate>,
 }
 
 impl FidoMdsPolicyVerifier {
@@ -87,9 +88,15 @@ impl FidoMdsPolicyVerifier {
             );
         }
 
+        let next_update = value
+            .get("nextUpdate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
         Ok(Self {
             entries,
             loaded: true,
+            next_update,
         })
     }
 
@@ -137,6 +144,13 @@ impl FidoMdsPolicyVerifier {
                 "FIDO MDS3 verification is required by tenant policy, but no MDS metadata is loaded"
                     .into(),
             ));
+        }
+        if let Some(next_update) = self.next_update
+            && next_update < chrono::Utc::now().date_naive()
+        {
+            return Err(DomainError::Validation(format!(
+                "FIDO MDS3 metadata expired on {next_update}; refresh before enrolling authenticators"
+            )));
         }
 
         let Some(id) = aaguid else {

@@ -128,7 +128,11 @@ SELECT
     up.tenant_id,
     up.user_id,
     split_part(split_part(regexp_replace(t.issuer, '^https?://', ''), '/', 1), ':', 1),
-    convert_to(up.credential_id, 'UTF8'),
+    decode(
+        translate(trim(both '"' from up.credential_id), '-_', '+/')
+        || repeat('=', (4 - length(trim(both '"' from up.credential_id)) % 4) % 4),
+        'base64'
+    ),
     up.passkey_json,
     u.webauthn_user_handle,
     up.created_at
@@ -153,8 +157,15 @@ CREATE TABLE IF NOT EXISTS webauthn_challenges (
     created_at           TIMESTAMPTZ NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_user_totp_tenant_user
+    ON user_totp (tenant_id, user_id);
+
 CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires_at
     ON webauthn_challenges (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user_id
+    ON webauthn_challenges (user_id)
+    WHERE user_id IS NOT NULL;
 
 -- Extend `email_otp_challenges` with purpose, destination, login transaction, and attempt tracking.
 ALTER TABLE email_otp_challenges
@@ -164,6 +175,10 @@ ALTER TABLE email_otp_challenges
     ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 5,
     ADD COLUMN IF NOT EXISTS invalidated_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_email_otp_active_lookup
+    ON email_otp_challenges (tenant_id, user_id, purpose, created_at DESC)
+    WHERE consumed_at IS NULL AND invalidated_at IS NULL;
 
 -- Pre-registration takeover prevention: unverified self-registrations live here, never in `users`.
 CREATE TABLE IF NOT EXISTS registration_intents (
@@ -215,7 +230,7 @@ ALTER TABLE sessions
 CREATE TABLE IF NOT EXISTS audit_events (
     seq              BIGSERIAL,
     id               UUID PRIMARY KEY,
-    tenant_id        UUID REFERENCES tenants (id) ON DELETE SET NULL,
+    tenant_id        UUID,
     occurred_at      TIMESTAMPTZ NOT NULL,
     category         TEXT NOT NULL,
     event_type       TEXT NOT NULL,

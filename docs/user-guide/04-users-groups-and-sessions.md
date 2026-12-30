@@ -102,7 +102,7 @@ Hosted authentication pages provide enumeration-safe self-service recovery and b
 
 ## Tenant Admin Authenticator Management
 
-From a user's detail view in the Admin Console (or via `/t/{tenant_slug}/admin/users/{user_id}/authenticators*`), tenant administrators can inspect and manage all enrolled authenticators (TOTP devices, synced/device-bound passkeys, roaming security keys, and Email OTP).
+From a user's detail view in the Admin Console (metadata-only view), or via the Admin REST API (`/t/{tenant_slug}/admin/users/{user_id}/authenticators*` / `rciam api`) for mutations, tenant administrators can inspect and manage all enrolled authenticators (TOTP devices, synced/device-bound passkeys, roaming security keys, and Email OTP).
 
 - **Metadata-only inspection:** Lists friendly name, type, status (`pending`, `active`, `suspended`, `revoked`), synced/device-bound flags, created timestamp, and last-used timestamp. TOTP seeds, OTP codes, and private key material are never exposed.
 - **Actions & Guardrails:**

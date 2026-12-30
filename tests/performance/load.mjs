@@ -113,6 +113,9 @@ export async function configuration(env) {
         throw new Error("each email-otp-verify fixture must include a non-empty code");
       }
     }
+    if (scenario === "email-otp-verify" && otpFixtures.length < count) {
+      throw new Error("email-otp-verify requires at least one single-use OTP fixture per request");
+    }
   }
   return { scenario, origins, count, concurrency, timeoutMs, tenant, clientId, authorization, token, deviceCodes, fixtures, otpFixtures };
 }

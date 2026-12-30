@@ -43,6 +43,14 @@ pub fn render_email_otp_message(ctx: &EmailOtpTemplateContext) -> (String, Strin
                  Si no solicitaste este cambio, protege tu cuenta inmediatamente.\n"
             ),
         ),
+        ("es", EmailOtpPurpose::Recovery) => (
+            format!("{tenant}: Código de recuperación de cuenta"),
+            format!(
+                "Tu código de recuperación de cuenta para {tenant} es: {code}\n\n\
+                 Este código caduca en {mins} minutos.\n\
+                 Si no solicitaste la recuperación de tu cuenta, ignora este mensaje y revisa la seguridad de tu cuenta.\n"
+            ),
+        ),
         ("es", _) => (
             format!("{tenant}: Tu código de acceso de un solo uso"),
             format!(
@@ -66,6 +74,14 @@ pub fn render_email_otp_message(ctx: &EmailOtpTemplateContext) -> (String, Strin
                 "Votre code pour confirmer le changement d'e-mail sur {tenant} est : {code}\n\n\
                  Ce code expire dans {mins} minutes.\n\
                  Si vous n'avez pas demandé ce changement, sécurisez votre compte immédiatement.\n"
+            ),
+        ),
+        ("fr", EmailOtpPurpose::Recovery) => (
+            format!("{tenant} : Code de récupération de compte"),
+            format!(
+                "Votre code de récupération de compte pour {tenant} est : {code}\n\n\
+                 Ce code expire dans {mins} minutes.\n\
+                 Si vous n'avez pas demandé la récupération de votre compte, ignorez cet e-mail et vérifiez la sécurité de votre compte.\n"
             ),
         ),
         ("fr", _) => (
@@ -112,6 +128,16 @@ pub fn render_email_otp_message(ctx: &EmailOtpTemplateContext) -> (String, Strin
         ),
     }
 }
+fn mask_email_for_log(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) => {
+            let prefix: String = local.chars().take(1).collect();
+            format!("{prefix}***@{domain}")
+        }
+        None => "***".to_owned(),
+    }
+}
+
 use rciam_domain::values::web::EmailAddress;
 
 /// TLS mode for outbound SMTP connections.
@@ -241,7 +267,7 @@ impl EmailSender for SmtpEmailSender {
         let (subject, body) = render_email_otp_message(ctx);
         self.send_plain_text(to, subject, body).await?;
         tracing::info!(
-            recipient = %to,
+            recipient_redacted = %mask_email_for_log(to.as_str()),
             tenant = %ctx.tenant_name,
             purpose = ctx.purpose.as_str(),
             "dispatched Email OTP via SMTP"
@@ -259,7 +285,7 @@ impl EmailSender for SmtpEmailSender {
         self.send_plain_text(to, subject.to_owned(), body.to_owned())
             .await?;
         tracing::info!(
-            recipient = %to,
+            recipient_redacted = %mask_email_for_log(to.as_str()),
             tenant = tenant_name,
             "dispatched security notification email via SMTP"
         );

@@ -22,7 +22,7 @@ before(async () => {
       res.end('{"accepted":true,"message":"ok"}');
     } else if (req.url.includes("/auth/otp/email/verify")) {
       const payload = JSON.parse(body);
-      res.writeHead(payload.code === "12345678" ? 200 : 401, { "content-type": "application/json" });
+      res.writeHead(payload.code === "12345678" ? 200 : 403, { "content-type": "application/json" });
       res.end(JSON.stringify({ verified: payload.code === "12345678" }));
     } else if (req.url.includes("/oauth/introspect")) {
       res.writeHead(200, { "content-type": "application/json" });
@@ -137,7 +137,12 @@ test("email-otp-send and email-otp-verify scenarios use JSON payloads and expect
   const directory = await mkdtemp(join(tmpdir(), "rciam-load-otp-"));
   const file = join(directory, "otp.json");
   try {
-    await writeFile(file, JSON.stringify([{ email: "user@example.com", code: "12345678", purpose: "login_otp" }]));
+    const fixtures = Array.from({ length: 5 }, (_, i) => ({
+      email: `user${i}@example.com`,
+      code: "12345678",
+      purpose: "login_otp",
+    }));
+    await writeFile(file, JSON.stringify(fixtures));
     received.length = 0;
     const sendCfg = await configuration({ ...env("email-otp-send"), RCIAM_LOAD_OTP_FIXTURES: file });
     const sendRes = await run(sendCfg);

@@ -37,8 +37,8 @@ use rciam_application::{
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::mfa::EmailSender;
 use rciam_domain::ports::repositories::{
-    CacheTopic, ClientRepository, FederationStateRepository, RegistrationChallengeStore,
-    TenantRepository, UserRepository,
+    CacheTopic, ClientRepository, FederationStateRepository, OtpRateLimitStore,
+    RegistrationChallengeStore, TenantRepository, UserRepository,
 };
 use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 
@@ -144,6 +144,8 @@ impl AppState {
             env_secret.as_deref(),
             None,
             None,
+            None,
+            None,
             SecretCipher::noop(),
             false,
         )
@@ -161,7 +163,9 @@ impl AppState {
         global_admin_tenant: Option<TenantSlug>,
         configured_dpop_nonce_secret: Option<&str>,
         configured_registration_hmac_secret: Option<&str>,
+        configured_email_otp_hmac_secret: Option<&str>,
         registration_challenge_store: Option<Arc<dyn RegistrationChallengeStore>>,
+        otp_rate_limit_store: Option<Arc<dyn OtpRateLimitStore>>,
         secret_cipher: SecretCipher,
         allow_localhost_outbound_http: bool,
     ) -> Self {
@@ -404,18 +408,30 @@ impl AppState {
         )
         .with_audit_publisher(audit_publisher.clone());
 
-        let email_otp_hmac_secret = std::env::var("RCIAM_SECURITY__EMAIL_OTP_HMAC_SECRET")
-            .ok()
-            .map(|s| s.trim().to_owned())
+        let email_otp_hmac_secret = match configured_email_otp_hmac_secret
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or(dpop_nonce_secret, |raw| {
-                rciam_application::grants::derive_dpop_nonce_secret(&raw)
-            });
+        {
+            Some(raw) => rciam_application::grants::derive_dpop_nonce_secret(raw),
+            None => {
+                tracing::warn!(
+                    "security.email_otp_hmac_secret (RCIAM_SECURITY__EMAIL_OTP_HMAC_SECRET) is unset; deriving domain-separated key from DPoP-Nonce secret"
+                );
+                let mut material = String::from("rciam-email-otp-hmac-v1:");
+                for b in dpop_nonce_secret {
+                    use std::fmt::Write;
+                    let _ = write!(&mut material, "{b:02x}");
+                }
+                rciam_application::grants::derive_dpop_nonce_secret(&material)
+            }
+        };
+        let otp_rate_limit_store =
+            otp_rate_limit_store.unwrap_or_else(|| Arc::new(InMemoryOtpRateLimitStore::new()));
         let email_otp_service = EmailOtpService::new(
             user_repo.clone(),
             mfa_repo.clone(),
             email_sender.clone(),
-            Arc::new(InMemoryOtpRateLimitStore::new()),
+            otp_rate_limit_store.clone(),
             email_otp_hmac_secret,
         )
         .with_job_dispatcher(Arc::new(PostgresEmailJobDispatcher::new(

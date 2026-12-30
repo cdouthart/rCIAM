@@ -2084,6 +2084,16 @@
                 </select>
               </div>
             </div>
+            <hr class="hr-divider" />
+            <div class="font-semibold text-sm mb-1">OIDC Single Logout</div>
+            <label for="cPostLogoutRedirectUris">Post-Logout Redirect URIs (one per line)</label>
+            <textarea id="cPostLogoutRedirectUris" rows="2" placeholder="https://app.example.com/signed-out"></textarea>
+            <label for="cBackchannelLogoutUri">Back-Channel Logout URI (optional)</label>
+            <input id="cBackchannelLogoutUri" type="url" placeholder="https://app.example.com/oidc/backchannel-logout" />
+            <label class="checkbox-item mt-2"><input id="cBackchannelLogoutSessionRequired" type="checkbox" /> <span>Require <code>sid</code> in Back-Channel Logout Token</span></label>
+            <label for="cFrontchannelLogoutUri" class="mt-2">Front-Channel Logout URI (optional)</label>
+            <input id="cFrontchannelLogoutUri" type="url" placeholder="https://app.example.com/oidc/frontchannel-logout" />
+            <label class="checkbox-item mt-2"><input id="cFrontchannelLogoutSessionRequired" type="checkbox" /> <span>Require <code>iss</code> &amp; <code>sid</code> in Front-Channel Logout Request</span></label>
           </div>
         </details>
       </div>

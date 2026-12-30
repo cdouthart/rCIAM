@@ -144,6 +144,11 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
       }
     }
     await page.uncheck("#cConsentRequired");
+    await page.fill("#cPostLogoutRedirectUris", "http://127.0.0.1:18081/signed-out");
+    await page.fill("#cBackchannelLogoutUri", "https://rp.example.com/backchannel-logout");
+    await page.check("#cBackchannelLogoutSessionRequired");
+    await page.fill("#cFrontchannelLogoutUri", "https://rp.example.com/frontchannel-logout");
+    await page.check("#cFrontchannelLogoutSessionRequired");
 
     await page.click('#clientModal button:has-text("Save Client")');
     await page.waitForSelector("#clientModal.open", { state: "hidden" });
@@ -152,6 +157,18 @@ describe("02 - Admin UI Configuration (Headless Browser)", () => {
       const target = rows.find((r) => r.textContent?.includes("ft-ui-spa"));
       return target?.textContent?.includes("No Consent");
     });
+
+    // Reopen Edit modal and verify all 5 OIDC Single Logout fields persisted.
+    await page.locator("#clientsTable tr", { hasText: "ft-ui-spa" }).locator('button:has-text("Edit")').click();
+    await page.waitForSelector("#clientModal.open");
+    await page.click('#clientModalTabs button[data-client-tab="advanced"]');
+    assert.equal(await page.inputValue("#cPostLogoutRedirectUris"), "http://127.0.0.1:18081/signed-out");
+    assert.equal(await page.inputValue("#cBackchannelLogoutUri"), "https://rp.example.com/backchannel-logout");
+    assert.equal(await page.isChecked("#cBackchannelLogoutSessionRequired"), true);
+    assert.equal(await page.inputValue("#cFrontchannelLogoutUri"), "https://rp.example.com/frontchannel-logout");
+    assert.equal(await page.isChecked("#cFrontchannelLogoutSessionRequired"), true);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#clientModal.open", { state: "hidden" });
   });
 
   it("updates Tenant Settings access TTL and persists across reload", async () => {

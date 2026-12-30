@@ -24,6 +24,7 @@ use rciam_domain::ports::repositories::{
     CimdResolver, ClientRepository, ConsentRepository, ResourceRepository, SessionRepository,
     TokenRepository, UserRepository,
 };
+use rciam_domain::ports::webhook::BackchannelLogoutDispatcher;
 use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, PkceChallenge, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, RedirectUri};
@@ -97,6 +98,28 @@ pub struct ConsentPrompt {
     pub request_uri: Option<String>,
 }
 
+/// Input parameters for OIDC RP-Initiated Logout 1.0 (`GET`/`POST /oauth/logout`).
+#[derive(Debug, Clone, Default)]
+pub struct RpInitiatedLogoutInput {
+    pub id_token_hint: Option<String>,
+    pub logout_hint: Option<String>,
+    pub client_id: Option<String>,
+    pub post_logout_redirect_uri: Option<String>,
+    pub state: Option<String>,
+    pub ui_locales: Option<String>,
+    pub cookie_session_id: Option<SessionId>,
+}
+
+/// Outcome of an OP-side OIDC RP-Initiated Logout request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpInitiatedLogoutOutcome {
+    pub post_logout_redirect_uri: Option<String>,
+    pub frontchannel_logout_urls: Vec<String>,
+    pub revoked_session_ids: Vec<SessionId>,
+    pub backchannel_dispatched: usize,
+    pub backchannel_failed: usize,
+}
+
 /// Orchestrates local authentication, sessions, `/authorize`, and `/userinfo`.
 #[derive(Clone)]
 pub struct AuthService {
@@ -111,6 +134,7 @@ pub struct AuthService {
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     jwks_fetcher: Option<Arc<dyn ClientJwksFetcher>>,
+    backchannel_logout: Option<Arc<dyn BackchannelLogoutDispatcher>>,
     hooks: HookPipeline,
     audit: Arc<dyn AuditPublisher>,
     pii_hasher: Arc<dyn PiiHasher>,
@@ -143,11 +167,21 @@ impl AuthService {
             signer,
             hasher,
             jwks_fetcher: None,
+            backchannel_logout: None,
             hooks,
             audit: Arc::new(NoopAuditPublisher),
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
             dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
+    }
+
+    #[must_use]
+    pub fn with_backchannel_logout_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn BackchannelLogoutDispatcher>,
+    ) -> Self {
+        self.backchannel_logout = Some(dispatcher);
+        self
     }
 
     #[must_use]
@@ -353,6 +387,401 @@ impl AuthService {
             ));
         }
         Ok(())
+    }
+
+    /// Revokes a session and dispatches OIDC Back-Channel Logout notifications to all
+    /// participating clients registered with a `backchannel_logout_uri`.
+    pub async fn logout_with_tenant(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<RpInitiatedLogoutOutcome, DomainError> {
+        let existing = self.sessions.find_by_id(tenant.id, session_id).await?;
+        let (dispatched, failed, frontchannel_urls, had_rp_fanout) = self
+            .fan_out_logout_for_session(tenant, session_id, None)
+            .await?;
+        crate::session::revoke_session_and_tokens(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant.id,
+            session_id,
+        )
+        .await?;
+        if let Some(session) = existing {
+            let principal_id = session.principal_id().unwrap_or_else(UserId::new);
+            let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref.clone(),
+                Some(ActorRef::user(principal_id)),
+                AuditDetails::LogoutSuccess {
+                    user_id: principal_id,
+                    session_id: Some(session_id),
+                    scope: if had_rp_fanout {
+                        LogoutScope::FederatedSlo
+                    } else {
+                        LogoutScope::Local
+                    },
+                },
+            ));
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                tenant_ref,
+                Some(ActorRef::user(principal_id)),
+                AuditDetails::SessionRevoked {
+                    session_id,
+                    user_id: principal_id,
+                    revoked_by: SessionRevokedBy::User,
+                },
+            ));
+        }
+        Ok(RpInitiatedLogoutOutcome {
+            post_logout_redirect_uri: None,
+            frontchannel_logout_urls: frontchannel_urls,
+            revoked_session_ids: vec![session_id],
+            backchannel_dispatched: dispatched,
+            backchannel_failed: failed,
+        })
+    }
+
+    /// Executes OIDC RP-Initiated Logout 1.0, revoking local/hinted sessions and fanning out
+    /// Back-Channel Logout 1.0 tokens and Front-Channel Logout 1.0 iframe URLs.
+    pub async fn rp_initiated_logout(
+        &self,
+        tenant: &Tenant,
+        input: RpInitiatedLogoutInput,
+    ) -> Result<RpInitiatedLogoutOutcome, DomainError> {
+        let mut hint_sub: Option<String> = None;
+        let mut hint_sid: Option<SessionId> = None;
+        let mut hint_audiences: Vec<String> = Vec::new();
+        let mut hint_azp: Option<String> = None;
+
+        if let Some(raw_hint) = input
+            .id_token_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let jwks = self.keys.jwks_document(tenant.id).await?;
+            let claims = self
+                .signer
+                .verify_id_token_hint(&jwks.keys, raw_hint, tenant.issuer.as_str())
+                .await?;
+            hint_sub = claims
+                .get("sub")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            hint_sid = claims
+                .get("sid")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .map(SessionId::from_uuid);
+            hint_audiences = extract_audiences(&claims);
+            hint_azp = claims
+                .get("azp")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+
+        let explicit_client_id = input
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(cid) = explicit_client_id
+            && !hint_audiences.is_empty()
+            && !hint_audiences.iter().any(|a| a == cid)
+            && hint_azp.as_deref() != Some(cid)
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "client_id does not match id_token_hint audience".into(),
+            });
+        }
+
+        let resolved_client_id_str = explicit_client_id
+            .map(str::to_owned)
+            .or_else(|| hint_azp.clone())
+            .or_else(|| (hint_audiences.len() == 1).then(|| hint_audiences[0].clone()));
+
+        let resolved_client = if let Some(cid_str) = resolved_client_id_str.as_deref() {
+            let cid = ClientId::parse(cid_str).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "invalid client_id".into(),
+            })?;
+            match self.resolve_client(tenant, &cid).await {
+                Ok(client) if client.enabled => Some(client),
+                Ok(_) | Err(_) if input.post_logout_redirect_uri.is_some() => {
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidRequest,
+                        description: "unknown or disabled client for post_logout_redirect_uri"
+                            .into(),
+                    });
+                }
+                Ok(_) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let post_logout_redirect_uri = if let Some(raw_uri) = input
+            .post_logout_redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(client) = resolved_client.as_ref() else {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description:
+                        "id_token_hint or client_id is required when post_logout_redirect_uri is specified"
+                            .into(),
+                });
+            };
+            let parsed = RedirectUri::parse(raw_uri).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "invalid post_logout_redirect_uri".into(),
+            })?;
+            if !client
+                .post_logout_redirect_uris
+                .iter()
+                .any(|u| u.as_str() == parsed.as_str())
+            {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::InvalidRequest,
+                    description: "post_logout_redirect_uri is not registered for this client"
+                        .into(),
+                });
+            }
+            let mut target = url::Url::parse(parsed.as_str()).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidRequest,
+                description: "invalid post_logout_redirect_uri".into(),
+            })?;
+            if let Some(state) = input.state.as_deref().filter(|s| !s.is_empty()) {
+                target.query_pairs_mut().append_pair("state", state);
+            }
+            Some(target.into())
+        } else {
+            None
+        };
+
+        let mut sessions_to_revoke: Vec<SessionId> = Vec::new();
+        if let Some(cookie_sid) = input.cookie_session_id {
+            sessions_to_revoke.push(cookie_sid);
+        }
+        if let (Some(sid), Some(sub)) = (hint_sid, hint_sub.as_deref())
+            && !sessions_to_revoke.contains(&sid)
+            && let Some(sess) = self.sessions.find_by_id(tenant.id, sid).await?
+            && sess
+                .principal_id()
+                .is_some_and(|p| p.as_uuid().to_string() == sub)
+        {
+            sessions_to_revoke.push(sid);
+        }
+
+        let mut total_dispatched = 0usize;
+        let mut total_failed = 0usize;
+        let mut frontchannel_urls: Vec<String> = Vec::new();
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+
+        for sid in &sessions_to_revoke {
+            let existing = self.sessions.find_by_id(tenant.id, *sid).await?;
+            let fallback_sub = existing
+                .as_ref()
+                .and_then(Session::principal_id)
+                .map(|p| p.as_uuid().to_string())
+                .or_else(|| hint_sub.clone());
+            let fallback = match (resolved_client.as_ref(), fallback_sub.as_deref()) {
+                (Some(c), Some(s)) => Some((c, s)),
+                _ => None,
+            };
+
+            let (dispatched, failed, fc_urls, had_rp_fanout) = self
+                .fan_out_logout_for_session(tenant, *sid, fallback)
+                .await?;
+            total_dispatched += dispatched;
+            total_failed += failed;
+            for u in fc_urls {
+                if !frontchannel_urls.contains(&u) {
+                    frontchannel_urls.push(u);
+                }
+            }
+
+            crate::session::revoke_session_and_tokens(
+                self.sessions.as_ref(),
+                Some(self.tokens.as_ref()),
+                tenant.id,
+                *sid,
+            )
+            .await?;
+
+            if let Some(session) = existing {
+                let principal_id = session.principal_id().unwrap_or_else(UserId::new);
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    tenant_ref.clone(),
+                    Some(ActorRef::user(principal_id)),
+                    AuditDetails::LogoutSuccess {
+                        user_id: principal_id,
+                        session_id: Some(*sid),
+                        scope: if had_rp_fanout {
+                            LogoutScope::FederatedSlo
+                        } else {
+                            LogoutScope::Local
+                        },
+                    },
+                ));
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    tenant_ref.clone(),
+                    Some(ActorRef::user(principal_id)),
+                    AuditDetails::SessionRevoked {
+                        session_id: *sid,
+                        user_id: principal_id,
+                        revoked_by: SessionRevokedBy::User,
+                    },
+                ));
+            }
+        }
+
+        Ok(RpInitiatedLogoutOutcome {
+            post_logout_redirect_uri,
+            frontchannel_logout_urls: frontchannel_urls,
+            revoked_session_ids: sessions_to_revoke,
+            backchannel_dispatched: total_dispatched,
+            backchannel_failed: total_failed,
+        })
+    }
+
+    async fn fan_out_logout_for_session(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        fallback_participant: Option<(&Client, &str)>,
+    ) -> Result<(usize, usize, Vec<String>, bool), DomainError> {
+        let participants = self
+            .sessions
+            .list_client_participants(tenant.id, session_id)
+            .await?;
+
+        let mut targets: Vec<(Client, String)> = Vec::new();
+        for p in participants {
+            match self.resolve_client(tenant, &p.client_id).await {
+                Ok(client) if client.enabled => {
+                    if !targets.iter().any(|(c, _)| c.id == client.id) {
+                        targets.push((client, p.subject));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %tenant.slug,
+                        client_id = %p.client_id,
+                        error = %e,
+                        "skipping logout fan-out for unresolvable client"
+                    );
+                }
+            }
+        }
+
+        if let Some((fb_client, fb_sub)) = fallback_participant
+            && !targets.iter().any(|(c, _)| c.id == fb_client.id)
+        {
+            targets.push((fb_client.clone(), fb_sub.to_owned()));
+        }
+
+        let mut dispatched = 0usize;
+        let mut failed = 0usize;
+        let mut frontchannel_urls = Vec::new();
+        let mut had_rp_fanout = false;
+        let mut cached_signing_key: Option<rciam_domain::models::key::SigningKey> = None;
+        let now_ts = Utc::now().timestamp();
+
+        for (client, subject) in targets {
+            if let Some(bc_uri) = client.backchannel_logout_uri.as_deref() {
+                had_rp_fanout = true;
+                if let Some(dispatcher) = self.backchannel_logout.as_ref() {
+                    let signing_key = match &cached_signing_key {
+                        Some(k) => k,
+                        None => {
+                            let k = self.keys.ensure_active_key_for_tenant(tenant).await?;
+                            cached_signing_key.insert(k)
+                        }
+                    };
+                    let logout_claims = serde_json::json!({
+                        "iss": tenant.issuer.as_str(),
+                        "sub": subject,
+                        "aud": client.id.as_str(),
+                        "iat": now_ts,
+                        "exp": now_ts.saturating_add(120),
+                        "jti": Uuid::new_v4().to_string(),
+                        "sid": session_id.as_uuid().to_string(),
+                        "events": {
+                            "http://schemas.openid.net/event/backchannel-logout": {}
+                        }
+                    });
+                    match self
+                        .signer
+                        .sign_jwt_with_typ(signing_key, "logout+jwt", &logout_claims)
+                        .await
+                    {
+                        Ok(logout_token) => {
+                            match dispatcher
+                                .dispatch_logout_token(bc_uri, &logout_token)
+                                .await
+                            {
+                                Ok(()) => {
+                                    dispatched += 1;
+                                    if let Err(e) = self
+                                        .sessions
+                                        .mark_client_logged_out(tenant.id, session_id, &client.id)
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            tenant = %tenant.slug,
+                                            client_id = %client.id,
+                                            error = %e,
+                                            "failed to mark client logged out"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    failed += 1;
+                                    tracing::warn!(
+                                        tenant = %tenant.slug,
+                                        client_id = %client.id,
+                                        backchannel_logout_uri = bc_uri,
+                                        error = %e,
+                                        "backchannel logout dispatch failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            tracing::warn!(
+                                tenant = %tenant.slug,
+                                client_id = %client.id,
+                                error = %e,
+                                "failed to sign backchannel logout_token"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(fc_uri) = client.frontchannel_logout_uri.as_deref() {
+                had_rp_fanout = true;
+                if let Some(url) =
+                    build_frontchannel_url(fc_uri, tenant.issuer.as_str(), session_id)
+                {
+                    frontchannel_urls.push(url);
+                }
+            }
+        }
+
+        Ok((dispatched, failed, frontchannel_urls, had_rp_fanout))
     }
 
     /// Validates `/oauth/par` (RFC 9126) and persists a single-use PAR record.
@@ -1206,6 +1635,25 @@ impl AuthService {
     }
 }
 
+fn extract_audiences(claims: &serde_json::Value) -> Vec<String> {
+    match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn build_frontchannel_url(base_uri: &str, issuer: &str, session_id: SessionId) -> Option<String> {
+    let mut url = url::Url::parse(base_uri).ok()?;
+    url.query_pairs_mut()
+        .append_pair("iss", issuer)
+        .append_pair("sid", &session_id.as_uuid().to_string());
+    Some(url.into())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1787,6 +2235,11 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![RedirectUri::parse("https://app.acme.com/cb").unwrap()],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: BTreeSet::from([GrantType::AuthorizationCode]),
             allowed_scopes: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
             consent_required: false,

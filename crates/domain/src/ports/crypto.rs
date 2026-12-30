@@ -33,6 +33,29 @@ pub trait TokenSigner: Send + Sync {
         claims: &serde_json::Value,
     ) -> Result<String, DomainError>;
 
+    /// Signs a JSON claims payload into a compact JWS string with an explicit `typ` header
+    /// (e.g., `"logout+jwt"` for OIDC Back-Channel Logout 1.0 tokens).
+    async fn sign_jwt_with_typ(
+        &self,
+        key: &SigningKey,
+        _typ: &str,
+        claims: &serde_json::Value,
+    ) -> Result<String, DomainError> {
+        self.sign_jwt(key, claims).await
+    }
+
+    /// Verifies an OIDC `id_token_hint` JWT against tenant public JWKS.
+    /// Per OIDC RP-Initiated Logout 1.0 Section 2, expired ID tokens MUST still be accepted
+    /// as long as the signature and issuer are valid.
+    async fn verify_id_token_hint(
+        &self,
+        jwks: &[serde_json::Value],
+        token: &str,
+        expected_issuer: &str,
+    ) -> Result<serde_json::Value, DomainError> {
+        self.verify_bearer_jwt(jwks, token, expected_issuer).await
+    }
+
     /// Encrypts `plaintext` (e.g., a signed JWT when `cty = Some("JWT")`, or JSON claims)
     /// into a compact JWE string (`ML-KEM-*` + `A256GCM`) for `recipient_jwk`.
     async fn encrypt_jwe(

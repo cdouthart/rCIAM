@@ -7,8 +7,11 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 
 use rciam_domain::error::DomainError;
+use rciam_domain::models::client::validate_logout_uri;
 use rciam_domain::models::client::validate_webhook_url_with_options;
-use rciam_domain::ports::webhook::{ClientSecretWebhookDispatcher, ClientSecretWebhookPayload};
+use rciam_domain::ports::webhook::{
+    BackchannelLogoutDispatcher, ClientSecretWebhookDispatcher, ClientSecretWebhookPayload,
+};
 
 use crate::http_ssrf::{SsrfHttpClient, SsrfHttpRequest, SsrfPolicy};
 
@@ -117,6 +120,72 @@ impl ClientSecretWebhookDispatcher for HttpWebhookDispatcher {
             status = resp.status.as_u16(),
             "dispatched client_secret rotation webhook"
         );
+        Ok(())
+    }
+}
+
+/// Outbound HTTP adapter for delivering OIDC Back-Channel Logout 1.0 `logout_token` JWTs.
+#[derive(Clone)]
+pub struct HttpBackchannelLogoutDispatcher {
+    http: SsrfHttpClient,
+    allow_localhost: bool,
+}
+
+impl Default for HttpBackchannelLogoutDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpBackchannelLogoutDispatcher {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            http: SsrfHttpClient::new(),
+            allow_localhost: false,
+        }
+    }
+
+    /// Opt-in flag allowing loopback targets (`localhost` / `127.0.0.1`) for local dev/tests.
+    #[must_use]
+    pub fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+}
+
+#[async_trait]
+impl BackchannelLogoutDispatcher for HttpBackchannelLogoutDispatcher {
+    async fn dispatch_logout_token(
+        &self,
+        backchannel_logout_uri: &str,
+        logout_token: &str,
+    ) -> Result<(), DomainError> {
+        let validated = validate_logout_uri("backchannel_logout_uri", backchannel_logout_uri)?;
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("logout_token", logout_token)
+            .finish();
+
+        let req = SsrfHttpRequest::post_bytes(&validated, body.into_bytes())
+            .header("Content-Type", "application/x-www-form-urlencoded");
+
+        let policy = SsrfPolicy::strict()
+            .with_allow_localhost(self.allow_localhost)
+            .with_timeout(Duration::from_secs(5))
+            .with_max_body_bytes(16 * 1024);
+
+        let resp = self
+            .http
+            .send(req, &policy)
+            .await
+            .map_err(DomainError::from)?;
+
+        if !resp.status.is_success() {
+            return Err(DomainError::Internal(format!(
+                "backchannel logout endpoint returned HTTP {}",
+                resp.status.as_u16()
+            )));
+        }
         Ok(())
     }
 }

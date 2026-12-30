@@ -54,7 +54,7 @@ use crate::handlers::email_otp::{
 use crate::handlers::oauth::{
     AuthorizeFormRequest, DeviceAuthFormRequest, DynamicClientRegistrationRequest,
     DynamicClientRegistrationResponse, IntrospectFormRequest, IntrospectionResponseDto,
-    ParFormRequest, RevokeFormRequest, TokenFormRequest, UserinfoFormRequest,
+    LogoutParams, ParFormRequest, RevokeFormRequest, TokenFormRequest, UserinfoFormRequest,
 };
 use crate::handlers::registration::{
     RegisterApiRequest, RegisterApiResponse, VerifyEmailApiRequest, VerifyEmailApiResponse,
@@ -137,6 +137,8 @@ impl Modify for SecurityAddon {
         oauth::introspect,
         oauth::userinfo,
         oauth::userinfo_post,
+        oauth::end_session_get,
+        oauth::end_session_post,
         oauth::register_client,
         admin::list_clients,
         admin::upsert_client,
@@ -232,6 +234,7 @@ impl Modify for SecurityAddon {
         JwksResponse,
         AuthorizeFormRequest,
         UserinfoFormRequest,
+        LogoutParams,
         DeviceAuthFormRequest,
         DeviceAuthorizationResponseDto,
         ParFormRequest,
@@ -779,6 +782,10 @@ where
             get(oauth::userinfo).post(oauth::userinfo_post),
         )
         .route(
+            "/oauth/logout",
+            get(oauth::end_session_get).post(oauth::end_session_post),
+        )
+        .route(
             "/federation/oidc/{idp_slug}/login",
             get(federation::oidc_login),
         )
@@ -1062,6 +1069,10 @@ where
         .route(
             "/t/{tenant_slug}/oauth/userinfo",
             get(oauth::userinfo).post(oauth::userinfo_post),
+        )
+        .route(
+            "/t/{tenant_slug}/oauth/logout",
+            get(oauth::end_session_get).post(oauth::end_session_post),
         )
         .route(
             "/t/{tenant_slug}/federation/oidc/{idp_slug}/login",
@@ -2534,12 +2545,18 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct InMemorySessionRepo(RwLock<HashMap<SessionId, Session>>);
+    struct InMemorySessionRepo {
+        sessions: RwLock<HashMap<SessionId, Session>>,
+        participants: RwLock<Vec<rciam_domain::models::session::SessionClientParticipant>>,
+    }
 
     #[async_trait::async_trait]
     impl SessionRepository for InMemorySessionRepo {
         async fn create(&self, session: &Session) -> Result<(), DomainError> {
-            self.0.write().await.insert(session.id, session.clone());
+            self.sessions
+                .write()
+                .await
+                .insert(session.id, session.clone());
             Ok(())
         }
         async fn find_active(
@@ -2548,7 +2565,7 @@ mod tests {
             session_id: SessionId,
         ) -> Result<Option<Session>, DomainError> {
             Ok(self
-                .0
+                .sessions
                 .read()
                 .await
                 .get(&session_id)
@@ -2563,7 +2580,7 @@ mod tests {
             session_id: SessionId,
         ) -> Result<Option<Session>, DomainError> {
             Ok(self
-                .0
+                .sessions
                 .read()
                 .await
                 .get(&session_id)
@@ -2576,7 +2593,7 @@ mod tests {
         ) -> Result<Vec<Session>, DomainError> {
             let now = Utc::now();
             let mut list: Vec<Session> = self
-                .0
+                .sessions
                 .read()
                 .await
                 .values()
@@ -2597,7 +2614,7 @@ mod tests {
         ) -> Result<Vec<Session>, DomainError> {
             let now = Utc::now();
             Ok(self
-                .0
+                .sessions
                 .read()
                 .await
                 .values()
@@ -2620,7 +2637,7 @@ mod tests {
             session_id: SessionId,
             at: DateTime<Utc>,
         ) -> Result<(), DomainError> {
-            if let Some(s) = self.0.write().await.get_mut(&session_id)
+            if let Some(s) = self.sessions.write().await.get_mut(&session_id)
                 && s.tenant_id == tenant_id
                 && s.revoked_at.is_none()
             {
@@ -2635,7 +2652,7 @@ mod tests {
             new_expires_at: DateTime<Utc>,
             activity_at: DateTime<Utc>,
         ) -> Result<Option<Session>, DomainError> {
-            if let Some(s) = self.0.write().await.get_mut(&session_id)
+            if let Some(s) = self.sessions.write().await.get_mut(&session_id)
                 && s.tenant_id == tenant_id
                 && s.revoked_at.is_none()
             {
@@ -2650,7 +2667,7 @@ mod tests {
             _tenant_id: TenantId,
             session_id: SessionId,
         ) -> Result<(), DomainError> {
-            if let Some(s) = self.0.write().await.get_mut(&session_id) {
+            if let Some(s) = self.sessions.write().await.get_mut(&session_id) {
                 s.revoked_at = Some(Utc::now());
             }
             Ok(())
@@ -2661,11 +2678,56 @@ mod tests {
             user_id: UserId,
         ) -> Result<(), DomainError> {
             let now = Utc::now();
-            for s in self.0.write().await.values_mut() {
+            for s in self.sessions.write().await.values_mut() {
                 if s.tenant_id == tenant_id && s.user_id == Some(user_id) && s.revoked_at.is_none()
                 {
                     s.revoked_at = Some(now);
                 }
+            }
+            Ok(())
+        }
+        async fn record_client_participation(
+            &self,
+            participant: &rciam_domain::models::session::SessionClientParticipant,
+        ) -> Result<(), DomainError> {
+            let mut list = self.participants.write().await;
+            if let Some(existing) = list.iter_mut().find(|p| {
+                p.tenant_id == participant.tenant_id
+                    && p.session_id == participant.session_id
+                    && p.client_id == participant.client_id
+            }) {
+                existing.subject.clone_from(&participant.subject);
+                existing.logged_out_at = None;
+            } else {
+                list.push(participant.clone());
+            }
+            Ok(())
+        }
+        async fn list_client_participants(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+        ) -> Result<Vec<rciam_domain::models::session::SessionClientParticipant>, DomainError>
+        {
+            Ok(self
+                .participants
+                .read()
+                .await
+                .iter()
+                .filter(|p| p.tenant_id == tenant_id && p.session_id == session_id)
+                .cloned()
+                .collect())
+        }
+        async fn mark_client_logged_out(
+            &self,
+            tenant_id: TenantId,
+            session_id: SessionId,
+            client_id: &ClientId,
+        ) -> Result<(), DomainError> {
+            if let Some(p) = self.participants.write().await.iter_mut().find(|p| {
+                p.tenant_id == tenant_id && p.session_id == session_id && &p.client_id == client_id
+            }) {
+                p.logged_out_at = Some(Utc::now());
             }
             Ok(())
         }
@@ -3428,6 +3490,11 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: cc_grants,
             allowed_scopes: ScopeSet::from_scopes([
                 Scope::parse("read:users").unwrap(),
@@ -3471,6 +3538,11 @@ mod tests {
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![RedirectUri::parse("http://localhost:3000/callback").unwrap()],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: spa_grants,
             allowed_scopes: ScopeSet::from_scopes([
                 Scope::parse("openid").unwrap(),
@@ -3890,6 +3962,11 @@ mod tests {
             jwks: Some(serde_json::json!({ "keys": [client_key.public_jwk.clone()] })),
             jwks_uri: None,
             redirect_uris: vec![],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: grants,
             allowed_scopes: ScopeSet::from_scopes([Scope::parse("read:users").unwrap()]),
             resource_policy: ClientResourcePolicy::default(),
@@ -8316,21 +8393,33 @@ tenants:
         assert!(!introspect().await.unwrap().active);
         record.session_id = Some(session.id);
         tokens.refresh_tokens.write().await[0] = record.clone();
-        sessions.0.write().await.remove(&session.id);
+        sessions.sessions.write().await.remove(&session.id);
         assert!(!introspect().await.unwrap().active);
 
         let identity = session.federated_identity.take();
-        sessions.0.write().await.insert(session.id, session.clone());
+        sessions
+            .sessions
+            .write()
+            .await
+            .insert(session.id, session.clone());
         assert!(!introspect().await.unwrap().active);
         session.revoked_at = Some(now);
-        sessions.0.write().await.insert(session.id, session.clone());
+        sessions
+            .sessions
+            .write()
+            .await
+            .insert(session.id, session.clone());
         assert!(!introspect().await.unwrap().active);
 
         session.revoked_at = None;
         session.federated_identity = identity;
         session.last_activity_at = now - chrono::Duration::seconds(120);
         tokens.refresh_tokens.write().await[0] = record.clone();
-        sessions.0.write().await.insert(session.id, session.clone());
+        sessions
+            .sessions
+            .write()
+            .await
+            .insert(session.id, session.clone());
         assert!(!introspect().await.unwrap().active);
 
         record.user_id = Some(principal);
@@ -12041,6 +12130,11 @@ tenants:
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![RedirectUri::parse("http://localhost:3000/callback").unwrap()],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: grants,
             allowed_scopes: ScopeSet::from_scopes([
                 Scope::parse("openid").unwrap(),
@@ -13275,6 +13369,11 @@ tenants:
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: BTreeSet::from([GrantType::ClientCredentials]),
             allowed_scopes: ScopeSet::from_scopes([
                 Scope::parse("rciam:admin").unwrap(),
@@ -15986,5 +16085,344 @@ tenants:
             Some(flow_cookie.as_str()),
             "login_page should reuse the existing flow session when only undefined query params are present"
         );
+    }
+
+    #[derive(Default)]
+    struct SpyBackchannelLogoutDispatcher {
+        sent: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::webhook::BackchannelLogoutDispatcher for SpyBackchannelLogoutDispatcher {
+        async fn dispatch_logout_token(
+            &self,
+            backchannel_logout_uri: &str,
+            logout_token: &str,
+        ) -> Result<(), DomainError> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((backchannel_logout_uri.to_owned(), logout_token.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_op_single_logout_end_to_end_and_security_guards() {
+        let (mut state, tenant, crypto, client_repo, _emails) =
+            setup_test_state_with_email_capture().await;
+        let spy = Arc::new(SpyBackchannelLogoutDispatcher::default());
+        state.auth = state.auth.with_backchannel_logout_dispatcher(spy.clone());
+        let app = build_router(state.clone());
+
+        // 1. Discovery advertises OP-side OIDC Single Logout metadata.
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::OK);
+        let disc_body = axum::body::to_bytes(disc_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let disc: serde_json::Value = serde_json::from_slice(&disc_body).unwrap();
+        assert_eq!(
+            disc["end_session_endpoint"],
+            "http://localhost:8080/t/dev/oauth/logout"
+        );
+        assert_eq!(disc["backchannel_logout_supported"], true);
+        assert_eq!(disc["backchannel_logout_session_supported"], true);
+        assert_eq!(disc["frontchannel_logout_supported"], true);
+        assert_eq!(disc["frontchannel_logout_session_supported"], true);
+
+        // Configure dev-spa with post-logout redirect, back-channel, and front-channel URIs.
+        let mut spa = client_repo
+            .find(tenant.id, &ClientId::parse("dev-spa").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        spa.post_logout_redirect_uris =
+            vec![RedirectUri::parse("http://localhost:3000/signed-out").unwrap()];
+        spa.backchannel_logout_uri = Some("https://rp.example.com/backchannel-logout".into());
+        spa.backchannel_logout_session_required = true;
+        spa.frontchannel_logout_uri = Some("https://rp.example.com/frontchannel-logout".into());
+        spa.frontchannel_logout_session_required = true;
+        client_repo.upsert(&spa).await.unwrap();
+
+        // Log in as alice@example.com and obtain a session cookie.
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/auth/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "alice@example.com",
+                            "password": "password123"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let sid_cookie = login_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|s| {
+                let kv = s.split(';').next()?;
+                kv.starts_with("rciam_sid=").then(|| kv.to_owned())
+            })
+            .unwrap();
+        let sid_uuid = sid_cookie.strip_prefix("rciam_sid=").unwrap();
+
+        // Run authorization_code + PKCE + offline_access to get id_token & refresh_token
+        // and record session_clients participation.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let authz_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid%20offline_access&state=st1&code_challenge={challenge}&code_challenge_method=S256"
+                    ))
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authz_res.status(), StatusCode::SEE_OTHER);
+        let authz_loc =
+            url::Url::parse(authz_res.headers().get(LOCATION).unwrap().to_str().unwrap()).unwrap();
+        let code = authz_loc
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&client_id=dev-spa&code={code}&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&code_verifier={verifier}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_body = axum::body::to_bytes(tok_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let tok: serde_json::Value = serde_json::from_slice(&tok_body).unwrap();
+        let id_token = tok["id_token"].as_str().unwrap().to_owned();
+        let refresh_token = tok["refresh_token"].as_str().unwrap().to_owned();
+
+        // 2. Security guard rejections (400 invalid_request).
+        for bad_uri in [
+            "/t/dev/oauth/logout?post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fsigned-out",
+            "/t/dev/oauth/logout?client_id=dev-spa&post_logout_redirect_uri=https%3A%2F%2Fevil.example.com%2Fout",
+            &format!(
+                "/t/dev/oauth/logout?id_token_hint={id_token}&client_id=dev-confidential&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fsigned-out"
+            ),
+            "/t/dev/oauth/logout?id_token_hint=not.a.jwt",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
+
+        // 3. Logout with valid id_token_hint + registered post_logout_redirect_uri + state
+        // renders front-channel iframes, dispatches back-channel logout_token, revokes session & RT.
+        let logout_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/oauth/logout?id_token_hint={id_token}&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fsigned-out&state=bye123"
+                    ))
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::OK);
+        let cleared_cookie = logout_res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| s.starts_with("rciam_sid=;"));
+        assert!(cleared_cookie, "expected rciam_sid cookie to be cleared");
+        let logout_html = String::from_utf8(
+            axum::body::to_bytes(logout_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            logout_html.contains(
+                "<iframe src=\"https:&#x2f;&#x2f;rp.example.com&#x2f;frontchannel-logout?"
+            )
+        );
+        assert!(logout_html.contains(&format!("sid={sid_uuid}")));
+        assert!(logout_html.contains("http://localhost:3000/signed-out?state=bye123"));
+
+        // Verify back-channel logout_token JWT.
+        let sent = spy.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "https://rp.example.com/backchannel-logout");
+        let bc_header = rciam_adapters_outbound::crypto::jwt::decode_header(&sent[0].1).unwrap();
+        assert_eq!(bc_header.typ.as_deref(), Some("logout+jwt"));
+        let jwks = state.keys.jwks_document(tenant.id).await.unwrap();
+        let bc_claims = crypto
+            .verify_jwt_assertion(&jwks.keys, &sent[0].1, "dev-spa")
+            .await
+            .unwrap();
+        assert_eq!(bc_claims["iss"], tenant.issuer.as_str());
+        assert_eq!(bc_claims["sid"], sid_uuid);
+        assert!(bc_claims.get("nonce").is_none());
+        assert!(bc_claims.get("jti").and_then(|v| v.as_str()).is_some());
+        assert!(
+            bc_claims["events"]
+                .get("http://schemas.openid.net/event/backchannel-logout")
+                .is_some()
+        );
+
+        // OP session is revoked: prompt=none redirects with error=login_required.
+        let after_prompt_none = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/dev/oauth/authorize?response_type=code&client_id=dev-spa&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&scope=openid&state=st2&prompt=none&code_challenge={challenge}&code_challenge_method=S256"
+                    ))
+                    .header(COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_prompt_none.status(), StatusCode::SEE_OTHER);
+        assert!(
+            after_prompt_none
+                .headers()
+                .get(LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("error=login_required")
+        );
+
+        // Refresh token is revoked.
+        let rt_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/token")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=refresh_token&client_id=dev-spa&refresh_token={refresh_token}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_res.status(), StatusCode::BAD_REQUEST);
+
+        // 4. POST /oauth/logout without front-channel URI issues 303 redirect and accepts expired id_token_hint.
+        spa.frontchannel_logout_uri = None;
+        spa.backchannel_logout_uri = None;
+        client_repo.upsert(&spa).await.unwrap();
+        let signing_key = state
+            .keys
+            .ensure_active_key_for_tenant(&tenant)
+            .await
+            .unwrap();
+        let now_ts = Utc::now().timestamp();
+        let expired_hint = crypto
+            .sign_jwt(
+                &signing_key,
+                &serde_json::json!({
+                    "iss": tenant.issuer.as_str(),
+                    "sub": Uuid::new_v4().to_string(),
+                    "aud": "dev-spa",
+                    "iat": now_ts - 7200,
+                    "exp": now_ts - 3600,
+                }),
+            )
+            .await
+            .unwrap();
+        let post_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/t/dev/oauth/logout")
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "id_token_hint={expired_hint}&post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fsigned-out&state=post1"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_logout.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            post_logout
+                .headers()
+                .get(LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "http://localhost:3000/signed-out?state=post1"
+        );
+
+        // 5. Logout without post_logout_redirect_uri renders 200 confirmation page.
+        let confirm_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/t/dev/oauth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirm_res.status(), StatusCode::OK);
+        let confirm_html = String::from_utf8(
+            axum::body::to_bytes(confirm_res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(confirm_html.contains("Signed out"));
     }
 }

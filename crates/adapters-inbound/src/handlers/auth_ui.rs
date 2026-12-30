@@ -1008,7 +1008,7 @@ pub async fn logout(
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), AppError> {
     if let Ok(sid) = extract_session_id(&jar) {
-        auth.logout(tenant.id, sid).await?;
+        let _ = auth.logout_with_tenant(&tenant, sid).await?;
     }
     let removal = clear_session_cookie(is_https_issuer(&tenant));
     Ok((jar.remove(removal), StatusCode::NO_CONTENT))

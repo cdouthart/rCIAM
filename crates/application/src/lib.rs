@@ -35,7 +35,7 @@ pub use admin_authenticators::{
 };
 pub use auth_flow::{
     AuthService, AuthorizeInput, AuthorizeOutcome, ConsentPrompt, PushAuthRequestInput,
-    PushAuthRequestOutcome,
+    PushAuthRequestOutcome, RpInitiatedLogoutInput, RpInitiatedLogoutOutcome,
 };
 pub use auth_flow_engine::{
     AuthFlowEngine, BUILTIN_BROWSER_DEFAULT, BUILTIN_FEDERATED_ONLY, BUILTIN_LOCAL_MFA_REQUIRED,

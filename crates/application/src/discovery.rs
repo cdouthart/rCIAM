@@ -13,6 +13,11 @@ pub struct DiscoveryDocument {
     pub revocation_endpoint: String,
     pub introspection_endpoint: String,
     pub device_authorization_endpoint: String,
+    pub end_session_endpoint: String,
+    pub backchannel_logout_supported: bool,
+    pub backchannel_logout_session_supported: bool,
+    pub frontchannel_logout_supported: bool,
+    pub frontchannel_logout_session_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +65,11 @@ pub fn build_oidc_discovery_with_global_scopes(
         revocation_endpoint: iss.endpoint("/oauth/revoke"),
         introspection_endpoint: iss.endpoint("/oauth/introspect"),
         device_authorization_endpoint: iss.endpoint("/oauth/device_authorization"),
+        end_session_endpoint: iss.endpoint("/oauth/logout"),
+        backchannel_logout_supported: true,
+        backchannel_logout_session_supported: true,
+        frontchannel_logout_supported: true,
+        frontchannel_logout_session_supported: true,
         registration_endpoint: if tenant.settings.dcr.enabled {
             Some(iss.endpoint("/oauth/register"))
         } else {

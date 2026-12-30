@@ -280,6 +280,11 @@ function openClientModal(existing = null) {
     obo.allow_impersonation === true ? "true" : obo.allow_impersonation === false ? "false" : "";
   document.getElementById("cOboRequireActorToken").value =
     obo.require_actor_token === true ? "true" : obo.require_actor_token === false ? "false" : "";
+  document.getElementById("cPostLogoutRedirectUris").value = (existing?.post_logout_redirect_uris || []).join("\n");
+  document.getElementById("cBackchannelLogoutUri").value = existing?.backchannel_logout_uri || "";
+  document.getElementById("cBackchannelLogoutSessionRequired").checked = existing ? (existing.backchannel_logout_session_required ?? false) : false;
+  document.getElementById("cFrontchannelLogoutUri").value = existing?.frontchannel_logout_uri || "";
+  document.getElementById("cFrontchannelLogoutSessionRequired").checked = existing ? (existing.frontchannel_logout_session_required ?? false) : false;
   renderGrantCheckboxes(
     "cGrantsGrid",
     existing ? existing.allowed_grants : ["authorization_code", "refresh_token"],
@@ -1932,6 +1937,11 @@ async function submitClient(btn = null) {
     jwks: jwks ?? null,
     jwks_uri: jwksUri ?? null,
     redirect_uris: redirects,
+    post_logout_redirect_uris: document.getElementById("cPostLogoutRedirectUris").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    backchannel_logout_uri: document.getElementById("cBackchannelLogoutUri").value.trim() || null,
+    backchannel_logout_session_required: document.getElementById("cBackchannelLogoutSessionRequired").checked,
+    frontchannel_logout_uri: document.getElementById("cFrontchannelLogoutUri").value.trim() || null,
+    frontchannel_logout_session_required: document.getElementById("cFrontchannelLogoutSessionRequired").checked,
     allowed_grants: getCheckedGrants("cGrantsGrid"),
     allowed_scopes: document.getElementById("cScopes").value.trim(),
     resource_policy: collectClientResourcePolicy(),

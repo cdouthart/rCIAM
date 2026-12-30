@@ -55,6 +55,16 @@ pub trait ClientSecretWebhookDispatcher: Send + Sync {
     ) -> Result<(), DomainError>;
 }
 
+/// Outbound port for dispatching OIDC Back-Channel Logout 1.0 `logout_token` JWTs.
+#[async_trait]
+pub trait BackchannelLogoutDispatcher: Send + Sync {
+    async fn dispatch_logout_token(
+        &self,
+        backchannel_logout_uri: &str,
+        logout_token: &str,
+    ) -> Result<(), DomainError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

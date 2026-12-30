@@ -88,6 +88,11 @@ pub struct UpsertClientInput {
     pub auth_method: ClientAuthMethod,
     pub secret: Option<String>,
     pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
+    pub backchannel_logout_session_required: bool,
+    pub frontchannel_logout_uri: Option<String>,
+    pub frontchannel_logout_session_required: bool,
     pub allowed_grants: BTreeSet<GrantType>,
     pub allowed_scopes: String,
     pub resource_policy: ClientResourcePolicy,
@@ -1160,6 +1165,31 @@ impl AdminService {
                 None => existing.as_ref().and_then(|c| c.jwks_uri.clone()),
             },
             redirect_uris,
+            post_logout_redirect_uris: input
+                .post_logout_redirect_uris
+                .into_iter()
+                .map(|u| RedirectUri::parse(u.trim()))
+                .collect::<Result<Vec<_>, _>>()?,
+            backchannel_logout_uri: input
+                .backchannel_logout_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    rciam_domain::models::client::validate_logout_uri("backchannel_logout_uri", s)
+                })
+                .transpose()?,
+            backchannel_logout_session_required: input.backchannel_logout_session_required,
+            frontchannel_logout_uri: input
+                .frontchannel_logout_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    rciam_domain::models::client::validate_logout_uri("frontchannel_logout_uri", s)
+                })
+                .transpose()?,
+            frontchannel_logout_session_required: input.frontchannel_logout_session_required,
             allowed_grants: input.allowed_grants,
             allowed_scopes: ScopeSet::parse_space_delimited(&input.allowed_scopes)?,
             resource_policy: input.resource_policy,
@@ -2710,6 +2740,11 @@ impl AdminService {
             jwks: None,
             jwks_uri: None,
             redirect_uris: vec![redirect_uri],
+            post_logout_redirect_uris: Vec::new(),
+            backchannel_logout_uri: None,
+            backchannel_logout_session_required: false,
+            frontchannel_logout_uri: None,
+            frontchannel_logout_session_required: false,
             allowed_grants: BTreeSet::from([GrantType::AuthorizationCode, GrantType::RefreshToken]),
             allowed_scopes: ScopeSet::parse_space_delimited(
                 "openid profile email offline_access rciam:admin",

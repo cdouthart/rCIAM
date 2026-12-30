@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::models::TagMap;
 use crate::models::tenant::SessionPolicy;
 use crate::models::user::User;
-use crate::values::ids::{SessionId, TenantId, UserId};
+use crate::values::ids::{ClientId, SessionId, TenantId, UserId};
 use crate::values::web::EmailAddress;
 
 /// Ephemeral identity for a federated user scoped strictly to an authenticated session.
@@ -71,6 +71,19 @@ impl TransientFederatedUser {
             updated_at: now,
         })
     }
+}
+
+/// Records a relying party client that received tokens under a user's OP session (`sid`),
+/// enabling OIDC Back-Channel and Front-Channel Single Logout fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionClientParticipant {
+    pub tenant_id: TenantId,
+    pub session_id: SessionId,
+    pub client_id: ClientId,
+    pub subject: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_out_at: Option<DateTime<Utc>>,
 }
 
 /// Server-side authenticated user session (referenced by `HttpOnly` cookie).

@@ -54,4 +54,6 @@ pub use postgres::user_store_repo::PostgresUserStoreRepository;
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
 pub use secret_cipher::SecretCipher;
 pub use user_stores::{CompositeUserStoreProvider, ExternalPostgresUserStore, LdapUserStore};
-pub use webhook::{HttpWebhookDispatcher, compute_webhook_signature};
+pub use webhook::{
+    HttpBackchannelLogoutDispatcher, HttpWebhookDispatcher, compute_webhook_signature,
+};

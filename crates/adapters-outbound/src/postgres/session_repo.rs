@@ -6,10 +6,10 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
-use rciam_domain::models::session::{Session, TransientFederatedUser};
+use rciam_domain::models::session::{Session, SessionClientParticipant, TransientFederatedUser};
 use rciam_domain::models::tenant::SessionPolicy;
 use rciam_domain::ports::repositories::SessionRepository;
-use rciam_domain::values::ids::{SessionId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
 
 #[derive(Debug, FromRow)]
 struct SessionRow {
@@ -317,5 +317,121 @@ impl SessionRepository for PostgresSessionRepository {
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         Ok(())
+    }
+
+    async fn record_client_participation(
+        &self,
+        participant: &SessionClientParticipant,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "INSERT INTO session_clients (tenant_id, session_id, client_id, subject, created_at, logged_out_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (tenant_id, session_id, client_id) DO UPDATE SET \
+               subject = EXCLUDED.subject, \
+               logged_out_at = NULL",
+        )
+        .bind(participant.tenant_id.as_uuid())
+        .bind(participant.session_id.as_uuid())
+        .bind(participant.client_id.as_str())
+        .bind(&participant.subject)
+        .bind(participant.created_at)
+        .bind(participant.logged_out_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn list_client_participants(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+    ) -> Result<Vec<SessionClientParticipant>, DomainError> {
+        #[derive(FromRow)]
+        struct ParticipantRow {
+            tenant_id: Uuid,
+            session_id: Uuid,
+            client_id: String,
+            subject: String,
+            created_at: DateTime<Utc>,
+            logged_out_at: Option<DateTime<Utc>>,
+        }
+
+        let rows: Vec<ParticipantRow> = sqlx::query_as(
+            "SELECT tenant_id, session_id, client_id, subject, created_at, logged_out_at \
+             FROM session_clients \
+             WHERE tenant_id = $1 AND session_id = $2 \
+             ORDER BY created_at ASC",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        rows.into_iter()
+            .map(|r| {
+                Ok(SessionClientParticipant {
+                    tenant_id: TenantId::from_uuid(r.tenant_id),
+                    session_id: SessionId::from_uuid(r.session_id),
+                    client_id: ClientId::parse(r.client_id)?,
+                    subject: r.subject,
+                    created_at: r.created_at,
+                    logged_out_at: r.logged_out_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn mark_client_logged_out(
+        &self,
+        tenant_id: TenantId,
+        session_id: SessionId,
+        client_id: &ClientId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE session_clients SET logged_out_at = NOW() \
+             WHERE tenant_id = $1 AND session_id = $2 AND client_id = $3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(session_id.as_uuid())
+        .bind(client_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    #[test]
+    fn migration_0013_up_and_rollback_are_symmetric() {
+        let up = include_str!("../../../../migrations/0013_oidc_op_logout.sql");
+        let down = include_str!("../../../../migrations/rollback/0013_oidc_op_logout.down.sql");
+
+        assert!(up.contains("CREATE TABLE IF NOT EXISTS session_clients"));
+        assert!(down.contains("DROP TABLE IF EXISTS session_clients"));
+        assert!(up.contains("CREATE INDEX IF NOT EXISTS idx_session_clients_tenant_session"));
+        assert!(down.contains("DROP INDEX IF EXISTS idx_session_clients_tenant_session"));
+
+        for col in [
+            "post_logout_redirect_uris",
+            "backchannel_logout_uri",
+            "backchannel_logout_session_required",
+            "frontchannel_logout_uri",
+            "frontchannel_logout_session_required",
+        ] {
+            assert!(
+                up.contains(&format!("ADD COLUMN IF NOT EXISTS {col}")),
+                "up migration missing ADD COLUMN for clients.{col}"
+            );
+            assert!(
+                down.contains(&format!("DROP COLUMN IF EXISTS {col}")),
+                "down migration missing DROP COLUMN for clients.{col}"
+            );
+        }
     }
 }

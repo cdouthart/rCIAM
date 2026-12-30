@@ -254,6 +254,16 @@ pub struct BootstrapClient {
     pub jwks_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_logout_redirect_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub backchannel_logout_session_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_session_required: bool,
     #[serde(default)]
     pub allowed_grants: Vec<String>,
     #[serde(default)]
@@ -586,6 +596,37 @@ impl AdminService {
                     jwks: c.jwks,
                     jwks_uri: c.jwks_uri,
                     redirect_uris,
+                    post_logout_redirect_uris: c
+                        .post_logout_redirect_uris
+                        .into_iter()
+                        .map(RedirectUri::parse)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    backchannel_logout_uri: c
+                        .backchannel_logout_uri
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            rciam_domain::models::client::validate_logout_uri(
+                                "backchannel_logout_uri",
+                                s,
+                            )
+                        })
+                        .transpose()?,
+                    backchannel_logout_session_required: c.backchannel_logout_session_required,
+                    frontchannel_logout_uri: c
+                        .frontchannel_logout_uri
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            rciam_domain::models::client::validate_logout_uri(
+                                "frontchannel_logout_uri",
+                                s,
+                            )
+                        })
+                        .transpose()?,
+                    frontchannel_logout_session_required: c.frontchannel_logout_session_required,
                     allowed_grants: grants,
                     allowed_scopes: ScopeSet::parse_space_delimited(&c.allowed_scopes)?,
                     resource_policy: c.resource_policy,
@@ -889,6 +930,15 @@ impl AdminService {
                         .into_iter()
                         .map(|u| u.as_str().to_owned())
                         .collect(),
+                    post_logout_redirect_uris: c
+                        .post_logout_redirect_uris
+                        .into_iter()
+                        .map(|u| u.as_str().to_owned())
+                        .collect(),
+                    backchannel_logout_uri: c.backchannel_logout_uri,
+                    backchannel_logout_session_required: c.backchannel_logout_session_required,
+                    frontchannel_logout_uri: c.frontchannel_logout_uri,
+                    frontchannel_logout_session_required: c.frontchannel_logout_session_required,
                     allowed_grants: c
                         .allowed_grants
                         .into_iter()
@@ -1467,6 +1517,11 @@ mod tests {
                         auth_method: Some(ClientAuthMethod::ClientSecretBasic),
                         secret: Some("custom-secret".into()),
                         redirect_uris: vec!["http://localhost:3000/bff/callback".into()],
+                        post_logout_redirect_uris: Vec::new(),
+                        backchannel_logout_uri: None,
+                        backchannel_logout_session_required: false,
+                        frontchannel_logout_uri: None,
+                        frontchannel_logout_session_required: false,
                         allowed_grants: vec!["authorization_code".into(), "refresh_token".into()],
                         allowed_scopes:
                             "openid profile email offline_access rciam:admin rciam:admin:global"
@@ -1684,6 +1739,11 @@ mod tests {
                     jwks: None,
                     jwks_uri: None,
                     redirect_uris: vec!["http://localhost:3000/callback".into()],
+                    post_logout_redirect_uris: Vec::new(),
+                    backchannel_logout_uri: None,
+                    backchannel_logout_session_required: false,
+                    frontchannel_logout_uri: None,
+                    frontchannel_logout_session_required: false,
                     allowed_grants: vec!["authorization_code".into()],
                     allowed_scopes: "openid profile".into(),
                     resource_policy: ClientResourcePolicy::default(),

@@ -428,6 +428,48 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_webhooks",
+                "List general-purpose event webhook subscriptions configured for a tenant (signing secrets are never returned).",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_webhook",
+                "Get a single event webhook subscription by UUID (signing secret is never returned).",
+                json!({
+                    "type": "object",
+                    "required": ["webhook_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "webhook_id": { "type": "string", "description": "Webhook subscription UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_webhook_deliveries",
+                "List paginated delivery attempts and dead-letter status for an event webhook subscription.",
+                json!({
+                    "type": "object",
+                    "required": ["webhook_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "webhook_id": { "type": "string", "description": "Webhook subscription UUID" },
+                        "status": { "type": "string", "enum": ["pending", "delivered", "retrying", "dead_letter"] },
+                        "event_type": { "type": "string", "description": "Optional exact event type filter (e.g. User.Created)" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "offset": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_webhook_event_types",
+                "List available audit event types and wildcard prefixes supported by event webhook subscriptions.",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
@@ -859,6 +901,69 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "audit", "verify-chain"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_webhooks" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "webhooks"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_webhook" => {
+                let tenant = self.resolve_tenant(args)?;
+                let webhook_id = Self::require_uuid(args, "webhook_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "webhooks", &webhook_id])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_webhook_deliveries" => {
+                let tenant = self.resolve_tenant(args)?;
+                let webhook_id = Self::require_uuid(args, "webhook_id")?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "webhooks", &webhook_id, "deliveries"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid webhook deliveries URL: {e}"))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(status) = Self::optional_string(args, "status")? {
+                        if !matches!(
+                            status.as_str(),
+                            "pending" | "delivered" | "retrying" | "dead_letter"
+                        ) {
+                            return Err(format!(
+                                "invalid status '{status}': expected pending, delivered, retrying, or dead_letter"
+                            ));
+                        }
+                        qp.append_pair("status", &status);
+                    }
+                    if let Some(event_type) = Self::optional_string(args, "event_type")? {
+                        qp.append_pair("event_type", &event_type);
+                    }
+                    if let Some(limit) = Self::optional_u64(args, "limit")? {
+                        if !(1..=200).contains(&limit) {
+                            return Err("invalid limit: must be between 1 and 200".into());
+                        }
+                        qp.append_pair("limit", &limit.to_string());
+                    }
+                    if let Some(offset) = Self::optional_u64(args, "offset")? {
+                        qp.append_pair("offset", &offset.to_string());
+                    }
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "list_webhook_event_types" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "webhooks", "event-types"])?;
                 self.client.get_json(&url, auth).await
             }
             "list_groups" => {
@@ -2459,5 +2564,143 @@ mod tests {
             .unwrap();
         assert_eq!(res["locked"], false);
         assert_eq!(*captured.lock().await, vec![format!("dev:{uid}")]);
+    }
+
+    #[tokio::test]
+    async fn webhook_read_tools_are_always_enabled_and_validate_inputs() {
+        use axum::Json;
+        use axum::extract::{Path, Query};
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        let app = axum::Router::new()
+            .route(
+                "/t/{tenant}/admin/webhooks/event-types",
+                get(|| async {
+                    Json(json!({
+                        "event_types": ["User.Created"],
+                        "wildcard_prefixes": ["User.*"]
+                    }))
+                }),
+            )
+            .route(
+                "/t/{tenant}/admin/webhooks",
+                get(|| async {
+                    Json(json!([{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "has_signing_secret": true }]))
+                }),
+            )
+            .route(
+                "/t/{tenant}/admin/webhooks/{webhook_id}",
+                get(|Path((_t, id)): Path<(String, String)>| async move {
+                    Json(json!({ "id": id, "has_signing_secret": true }))
+                }),
+            )
+            .route(
+                "/t/{tenant}/admin/webhooks/{webhook_id}/deliveries",
+                get(
+                    |Path((_t, id)): Path<(String, String)>,
+                     Query(q): Query<HashMap<String, String>>| async move {
+                        Json(json!({
+                            "webhook_id": id,
+                            "status_filter": q.get("status"),
+                            "limit": q.get("limit"),
+                            "deliveries": []
+                        }))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RciamClient::new(format!("http://{addr}"), None).unwrap();
+        let ro_server = RciamMcpServer::new(client, Some("dev".into()), false);
+        let tool_names: Vec<_> = ro_server
+            .build_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        for expected in [
+            "list_webhooks",
+            "get_webhook",
+            "list_webhook_deliveries",
+            "list_webhook_event_types",
+        ] {
+            assert!(
+                tool_names.contains(&expected.to_owned()),
+                "missing {expected}"
+            );
+        }
+
+        let wid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let bad_args: JsonObject = serde_json::from_value(json!({ "webhook_id": "bad" })).unwrap();
+        assert!(
+            ro_server
+                .dispatch_tool("get_webhook", Some(&bad_args), &ForwardedAuth::default())
+                .await
+                .is_err()
+        );
+
+        let bad_limit: JsonObject = serde_json::from_value(json!({
+            "webhook_id": wid,
+            "limit": 201
+        }))
+        .unwrap();
+        assert!(
+            ro_server
+                .dispatch_tool(
+                    "list_webhook_deliveries",
+                    Some(&bad_limit),
+                    &ForwardedAuth::default()
+                )
+                .await
+                .is_err()
+        );
+
+        let bad_status: JsonObject = serde_json::from_value(json!({
+            "webhook_id": wid,
+            "status": "unknown"
+        }))
+        .unwrap();
+        assert!(
+            ro_server
+                .dispatch_tool(
+                    "list_webhook_deliveries",
+                    Some(&bad_status),
+                    &ForwardedAuth::default()
+                )
+                .await
+                .is_err()
+        );
+
+        let ok_deliv_args: JsonObject = serde_json::from_value(json!({
+            "webhook_id": wid,
+            "status": "dead_letter",
+            "limit": 25
+        }))
+        .unwrap();
+        let deliv_res = ro_server
+            .dispatch_tool(
+                "list_webhook_deliveries",
+                Some(&ok_deliv_args),
+                &ForwardedAuth::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliv_res["status_filter"], "dead_letter");
+        assert_eq!(deliv_res["limit"], "25");
+
+        let types_res = ro_server
+            .dispatch_tool("list_webhook_event_types", None, &ForwardedAuth::default())
+            .await
+            .unwrap();
+        assert_eq!(types_res["wildcard_prefixes"][0], "User.*");
+        let list_res = ro_server
+            .dispatch_tool("list_webhooks", None, &ForwardedAuth::default())
+            .await
+            .unwrap();
+        assert_eq!(list_res[0]["has_signing_secret"], true);
     }
 }

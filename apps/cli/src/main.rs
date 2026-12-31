@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::cli::{
     ApiArgs, AuthCommand, AuthFlowCommand, Cli, ClientCommand, Command, ContractCommand,
     DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, ResourceCommand, ScopeCommand,
-    SessionCommand, TenantCommand, UserCommand, UserStoreCommand,
+    SessionCommand, TenantCommand, UserCommand, UserStoreCommand, WebhookCommand,
 };
 use crate::config::{ResolvedConfig, require_tenant, resolve_config};
 use crate::io::{
@@ -564,6 +564,91 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let body = json!({ "identifier": identifier });
                 let url = tenant_url(&cfg, &client, &["admin", "user-stores", s, "test"])?;
                 exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+        },
+        Command::Webhook { command } => match command {
+            WebhookCommand::EventTypes => {
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks", "event-types"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            WebhookCommand::List => {
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            WebhookCommand::Get { webhook_id } => {
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks", &wid])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            WebhookCommand::Create { input } => {
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            WebhookCommand::Update { webhook_id, input } => {
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks", &wid])?;
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+            WebhookCommand::Delete { webhook_id, yes } => {
+                if !dry_run {
+                    require_yes(yes, "delete webhook subscription")?;
+                }
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks", &wid])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            WebhookCommand::Test { webhook_id } => {
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "webhooks", &wid, "test"])?;
+                exec_json(&client, Method::POST, &url, None, dry_run, compact).await
+            }
+            WebhookCommand::Deliveries {
+                webhook_id,
+                status,
+                event_type,
+                limit,
+                offset,
+            } => {
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let base = tenant_url(&cfg, &client, &["admin", "webhooks", &wid, "deliveries"])?;
+                let mut parsed =
+                    reqwest::Url::parse(&base).map_err(|e| CliError::usage(e.to_string()))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(st) = status {
+                        qp.append_pair("status", st.trim());
+                    }
+                    if let Some(et) = event_type {
+                        qp.append_pair("event_type", et.trim());
+                    }
+                    if let Some(l) = limit {
+                        qp.append_pair("limit", &l.to_string());
+                    }
+                    if let Some(o) = offset {
+                        qp.append_pair("offset", &o.to_string());
+                    }
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base
+                };
+                exec_json(&client, Method::GET, &final_url, None, dry_run, compact).await
+            }
+            WebhookCommand::Redrive {
+                webhook_id,
+                delivery_id,
+            } => {
+                let wid = validate_uuid("webhook_id", &webhook_id).map_err(CliError::usage)?;
+                let did = validate_uuid("delivery_id", &delivery_id).map_err(CliError::usage)?;
+                let url = tenant_url(
+                    &cfg,
+                    &client,
+                    &["admin", "webhooks", &wid, "deliveries", &did, "redrive"],
+                )?;
+                exec_json(&client, Method::POST, &url, None, dry_run, compact).await
             }
         },
         Command::Idp { command } => match command {

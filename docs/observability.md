@@ -76,6 +76,7 @@ All metrics strictly exclude high-cardinality or PII labels (`tenant_id`, `user_
 | `rciam_authenticator_mail_delivery_total` | Counter | `job_type`, `outcome` | Bridged from `rciam::metrics` (`authenticator.mail.delivery`). |
 | `rciam_authenticator_webauthn_verify_total` | Counter | `outcome` | Bridged from `rciam::metrics` (`authenticator.webauthn.verify`). |
 | `rciam_authenticator_admin_actions_total` | Counter | `action` | Bridged from `rciam::metrics` (`authenticator.admin.action`). |
+| `rciam_webhook_deliveries_total` | Counter | `outcome` | Bridged from `rciam::metrics` (`webhook.delivery`: `enqueued`, `delivered`, `retrying`, `dead_letter`). |
 | `rciam_events_total` | Counter | `metric`, `outcome` | Fallback for uncategorized `rciam::metrics` events. |
 
 ## Kubernetes & Helm Deployment

@@ -34,6 +34,7 @@ const VALID_VIEWS = new Set([
   "contracts",
   "resources",
   "hooks",
+  "webhooks",
 ]);
 
 const GLOBAL_ONLY_VIEWS = new Set(["tenants", "server-settings"]);

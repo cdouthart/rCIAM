@@ -18,3 +18,4 @@ pub mod token_contract_repo;
 pub mod token_repo;
 pub mod user_repo;
 pub mod user_store_repo;
+pub mod webhook_repo;

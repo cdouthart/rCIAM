@@ -13,3 +13,4 @@ pub mod registration;
 pub mod self_service;
 pub mod user_stores;
 pub mod webauthn;
+pub mod webhooks;

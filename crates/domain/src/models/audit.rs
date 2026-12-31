@@ -338,6 +338,16 @@ pub enum AuditEventType {
     UserStoreDeleted,
     #[serde(rename = "UserStore.Tested")]
     UserStoreTested,
+    #[serde(rename = "Webhook.Created")]
+    WebhookCreated,
+    #[serde(rename = "Webhook.Updated")]
+    WebhookUpdated,
+    #[serde(rename = "Webhook.Deleted")]
+    WebhookDeleted,
+    #[serde(rename = "Webhook.Tested")]
+    WebhookTested,
+    #[serde(rename = "Webhook.DeliveryRedriven")]
+    WebhookDeliveryRedriven,
     #[serde(rename = "PasswordReset.Requested")]
     PasswordResetRequested,
     #[serde(rename = "PasswordReset.Completed")]
@@ -385,6 +395,132 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
+    /// Complete list of all audit event types in canonical taxonomy order.
+    pub const ALL: &'static [Self] = &[
+        // Identity
+        Self::UserCreated,
+        Self::UserUpdated,
+        Self::UserDeleted,
+        Self::UserEmailVerified,
+        Self::UserEmailVerificationResent,
+        Self::UserPasswordChanged,
+        Self::UserGroupsUpdated,
+        Self::GroupCreated,
+        Self::GroupUpdated,
+        Self::GroupDeleted,
+        // Authentication
+        Self::LoginSuccess,
+        Self::LoginFailure,
+        Self::LogoutSuccess,
+        Self::AuthFlowStarted,
+        Self::AuthFlowStepCompleted,
+        Self::AuthFlowStepFailed,
+        Self::AuthFlowCompleted,
+        // MFA
+        Self::MfaEnrolled,
+        Self::MfaChallengeSent,
+        Self::MfaChallengeSuccess,
+        Self::MfaChallengeFailure,
+        // Session
+        Self::SessionCreated,
+        Self::SessionExtended,
+        Self::SessionRevoked,
+        // Token & OAuth
+        Self::AuthorizationCodeIssued,
+        Self::ParCreated,
+        Self::DeviceCodeIssued,
+        Self::DeviceCodeAuthorized,
+        Self::AccessTokenIssued,
+        Self::AccessTokenRefresh,
+        Self::IdTokenIssued,
+        Self::TokenRevoked,
+        Self::TokenIntrospected,
+        Self::TokenReplayDetected,
+        // Client
+        Self::ClientAuthSuccess,
+        Self::ClientAuthFailure,
+        Self::ClientCreated,
+        Self::ClientUpdated,
+        Self::ClientSecretRotationWarningSent,
+        Self::ClientSecretRotated,
+        // Federation
+        Self::FederationInitiated,
+        Self::FederationSuccess,
+        Self::FederationFailure,
+        Self::FederationLogoutReceived,
+        // Admin
+        Self::TenantCreated,
+        Self::TenantUpdated,
+        Self::KeyGenerated,
+        Self::KeyRotated,
+        Self::KeyDeactivated,
+        Self::IdpCreated,
+        Self::IdpUpdated,
+        Self::AuthFlowConfigCreated,
+        Self::AuthFlowConfigUpdated,
+        Self::AuthFlowConfigDeleted,
+        Self::TokenContractUpserted,
+        Self::TokenContractDeleted,
+        Self::HooksUpdated,
+        Self::GlobalScopeUpserted,
+        Self::GlobalScopeDeleted,
+        Self::GlobalSettingsUpdated,
+        Self::ConfigImported,
+        Self::UserStoreCreated,
+        Self::UserStoreUpdated,
+        Self::UserStoreDeleted,
+        Self::UserStoreTested,
+        Self::WebhookCreated,
+        Self::WebhookUpdated,
+        Self::WebhookDeleted,
+        Self::WebhookTested,
+        Self::WebhookDeliveryRedriven,
+        // Identity recovery & email change
+        Self::PasswordResetRequested,
+        Self::PasswordResetCompleted,
+        Self::UsernameReminderRequested,
+        Self::EmailChangeInitiated,
+        Self::EmailChangeCompleted,
+        // MFA recovery & unified authenticator lifecycle
+        Self::MfaRecoveryCodesGenerated,
+        Self::MfaRecoveryCodeUsed,
+        Self::AuthenticatorRenamed,
+        Self::AuthenticatorSuspended,
+        Self::AuthenticatorReactivated,
+        Self::AuthenticatorRevoked,
+        Self::AuthenticatorReenrollmentRequired,
+        Self::AuthenticatorCounterAnomaly,
+        Self::EnrollmentInvitationIssued,
+        Self::RecoveryStateEntered,
+        // Security
+        Self::HookRejected,
+        Self::RateLimitExceeded,
+        Self::AccountLocked,
+        Self::AccountUnlocked,
+        Self::PasswordBreachDetected,
+    ];
+
+    /// Parses a dot-delimited wire string into an [`AuditEventType`].
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|ev| ev.as_str() == value)
+    }
+
+    /// Returns distinct wildcard prefix patterns (e.g. `"User.*"`, `"Login.*"`) derived from [`Self::ALL`].
+    #[must_use]
+    pub fn wildcard_prefixes() -> Vec<String> {
+        let mut prefixes = Vec::new();
+        for ev in Self::ALL {
+            if let Some((prefix, _)) = ev.as_str().split_once('.') {
+                let pattern = format!("{prefix}.*");
+                if !prefixes.contains(&pattern) {
+                    prefixes.push(pattern);
+                }
+            }
+        }
+        prefixes
+    }
+
     /// Returns the dot-delimited wire string for this event type.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -454,6 +590,11 @@ impl AuditEventType {
             Self::UserStoreUpdated => "UserStore.Updated",
             Self::UserStoreDeleted => "UserStore.Deleted",
             Self::UserStoreTested => "UserStore.Tested",
+            Self::WebhookCreated => "Webhook.Created",
+            Self::WebhookUpdated => "Webhook.Updated",
+            Self::WebhookDeleted => "Webhook.Deleted",
+            Self::WebhookTested => "Webhook.Tested",
+            Self::WebhookDeliveryRedriven => "Webhook.DeliveryRedriven",
             Self::PasswordResetRequested => "PasswordReset.Requested",
             Self::PasswordResetCompleted => "PasswordReset.Completed",
             Self::UsernameReminderRequested => "UsernameReminder.Requested",
@@ -552,7 +693,12 @@ impl AuditEventType {
             | Self::UserStoreCreated
             | Self::UserStoreUpdated
             | Self::UserStoreDeleted
-            | Self::UserStoreTested => AuditCategory::Admin,
+            | Self::UserStoreTested
+            | Self::WebhookCreated
+            | Self::WebhookUpdated
+            | Self::WebhookDeleted
+            | Self::WebhookTested
+            | Self::WebhookDeliveryRedriven => AuditCategory::Admin,
 
             Self::PasswordResetRequested
             | Self::PasswordResetCompleted
@@ -1046,6 +1192,23 @@ pub enum AuditDetails {
         user_id: UserId,
         reason: String,
     },
+    WebhookCreated {
+        webhook_id: Uuid,
+    },
+    WebhookUpdated {
+        webhook_id: Uuid,
+    },
+    WebhookDeleted {
+        webhook_id: Uuid,
+    },
+    WebhookTested {
+        webhook_id: Uuid,
+        delivery_id: Uuid,
+    },
+    WebhookDeliveryRedriven {
+        webhook_id: Uuid,
+        delivery_id: Uuid,
+    },
 }
 
 impl AuditDetails {
@@ -1142,6 +1305,11 @@ impl AuditDetails {
             Self::EmailChangeCompleted { .. } => AuditEventType::EmailChangeCompleted,
             Self::EnrollmentInvitationIssued { .. } => AuditEventType::EnrollmentInvitationIssued,
             Self::RecoveryStateEntered { .. } => AuditEventType::RecoveryStateEntered,
+            Self::WebhookCreated { .. } => AuditEventType::WebhookCreated,
+            Self::WebhookUpdated { .. } => AuditEventType::WebhookUpdated,
+            Self::WebhookDeleted { .. } => AuditEventType::WebhookDeleted,
+            Self::WebhookTested { .. } => AuditEventType::WebhookTested,
+            Self::WebhookDeliveryRedriven { .. } => AuditEventType::WebhookDeliveryRedriven,
         }
     }
 }
@@ -1569,9 +1737,26 @@ mod tests {
                 mode: "block".into(),
                 breach_count: 42,
             },
+            AuditDetails::WebhookCreated {
+                webhook_id: Uuid::nil(),
+            },
+            AuditDetails::WebhookUpdated {
+                webhook_id: Uuid::nil(),
+            },
+            AuditDetails::WebhookDeleted {
+                webhook_id: Uuid::nil(),
+            },
+            AuditDetails::WebhookTested {
+                webhook_id: Uuid::nil(),
+                delivery_id: Uuid::nil(),
+            },
+            AuditDetails::WebhookDeliveryRedriven {
+                webhook_id: Uuid::nil(),
+                delivery_id: Uuid::nil(),
+            },
         ];
 
-        assert_eq!(all_details.len(), 64);
+        assert_eq!(all_details.len(), 69);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(
@@ -1643,5 +1828,26 @@ mod tests {
         assert_eq!(merged.request_id.as_deref(), Some("req-123"));
         assert_eq!(merged.trace_id.as_deref(), Some("override-trace"));
         assert_eq!(merged.flow_id, Some(Uuid::nil()));
+    }
+
+    #[test]
+    fn audit_event_type_all_roundtrips_parse_and_wildcards() {
+        let mut seen = std::collections::HashSet::new();
+        for ev in AuditEventType::ALL {
+            assert!(
+                seen.insert(*ev),
+                "duplicate AuditEventType in ALL: {}",
+                ev.as_str()
+            );
+            assert_eq!(AuditEventType::parse_str(ev.as_str()), Some(*ev));
+            let json = serde_json::to_string(ev).unwrap();
+            let decoded: AuditEventType = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, *ev);
+        }
+        assert_eq!(AuditEventType::parse_str("DoesNot.Exist"), None);
+        let wildcards = AuditEventType::wildcard_prefixes();
+        assert!(wildcards.contains(&"User.*".to_owned()));
+        assert!(wildcards.contains(&"Webhook.*".to_owned()));
+        assert!(wildcards.contains(&"Login.*".to_owned()));
     }
 }

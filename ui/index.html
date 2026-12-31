@@ -61,6 +61,7 @@
         <button type="button" class="nav-item" data-view="branding" data-action="switch-view">Branding &amp; Theme</button>
         <button type="button" class="nav-item" data-view="scopes" data-action="switch-view">Scopes &amp; Contracts</button>
         <button type="button" class="nav-item" data-view="hooks" data-action="switch-view">Lifecycle Hooks &amp; APIs</button>
+        <button type="button" class="nav-item" data-view="webhooks" data-action="switch-view">Webhooks</button>
 
         <div class="nav-section" data-global-only="true">Platform</div>
         <button type="button" class="nav-item" data-view="tenants" data-global-only="true" data-action="switch-view">Tenants</button>
@@ -1772,6 +1773,50 @@
             </div>
           </div>
         </section>
+
+        <!-- General-Purpose Event Webhooks -->
+        <section id="view-webhooks" class="view hidden">
+          <div class="view-header">
+            <div>
+              <h2 class="m-0">Event Webhooks</h2>
+              <p class="text-muted text-sm mt-1 mb-0">
+                Deliver signed audit events to external HTTPS endpoints with retries, dead-letter tracking, and redrive.
+              </p>
+            </div>
+            <button type="button" class="btn" data-action="open-webhook-modal">+ Add Webhook</button>
+          </div>
+
+          <div id="webhookSecretBanner" class="card mb-4 hidden" style="border-left:4px solid var(--accent, #2563eb);" role="alert">
+            <div class="flex-row" style="justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+              <div>
+                <strong id="webhookSecretLabel">Signing secret (shown once — store it securely):</strong>
+                <div class="mt-1"><code id="webhookSecretValue" class="text-sm"></code></div>
+              </div>
+              <div class="flex-row gap-2">
+                <button type="button" class="btn btn-sm btn-secondary" data-action="copy-webhook-secret">Copy</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-action="dismiss-webhook-secret">Dismiss</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Target URL</th>
+                    <th>Event Types</th>
+                    <th>Status</th>
+                    <th>Delivery Policy</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="webhooksTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -2760,6 +2805,95 @@
       <div class="modal-footer af-modal-sticky-foot">
         <button class="btn btn-secondary" data-action="close-modal" data-modal="authFlowModal">Cancel</button>
         <button class="btn" data-action="submit-auth-flow">Save Flow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create / Edit Event Webhook Modal -->
+  <div id="webhookModal" class="modal-backdrop">
+    <div class="modal" role="document" style="max-width:640px;">
+      <div class="modal-header">
+        <h3 id="webhookModalTitle">Add Event Webhook</h3>
+        <button type="button" class="btn-icon" aria-label="Close dialog" data-action="close-modal" data-modal="webhookModal">✕</button>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label for="whName">Name</label>
+          <input id="whName" type="text" placeholder="CRM Sync" maxlength="128" />
+        </div>
+        <div>
+          <label for="whUrl">Target URL</label>
+          <input id="whUrl" type="url" placeholder="https://hooks.example.com/rciam" required />
+        </div>
+      </div>
+      <label for="whEventTypes">Event Type Patterns (comma or newline separated)</label>
+      <textarea id="whEventTypes" rows="2" placeholder="User.*, Login.Success"></textarea>
+      <div id="whEventPresets" class="flex-row gap-1 mt-2" style="flex-wrap:wrap;"></div>
+      <div class="form-grid mt-2">
+        <div>
+          <label for="whMaxRetries">Max Retries (0–20)</label>
+          <input id="whMaxRetries" type="number" min="0" max="20" value="5" />
+        </div>
+        <div>
+          <label for="whTimeoutMs">Timeout ms (1000–30000)</label>
+          <input id="whTimeoutMs" type="number" min="1000" max="30000" step="500" value="10000" />
+        </div>
+      </div>
+      <label for="whSigningSecret">Custom Signing Secret (optional, 16–256 chars; leave blank to auto-generate or keep existing)</label>
+      <input id="whSigningSecret" type="password" autocomplete="new-password" placeholder="Auto-generated whsec_... if blank" />
+      <div class="flex-row gap-4 mt-3">
+        <label class="checkbox-inline m-0"><input id="whEnabled" type="checkbox" checked /> Enabled</label>
+        <label id="whRotateSecretGroup" class="checkbox-inline m-0" style="display:none;"><input id="whRotateSecret" type="checkbox" /> Rotate signing secret</label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="webhookModal">Cancel</button>
+        <button id="whSubmitBtn" type="button" class="btn" data-action="submit-webhook">Create Webhook</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Webhook Deliveries Inspection Modal -->
+  <div id="webhookDeliveriesModal" class="modal-backdrop">
+    <div class="modal" role="document" style="max-width:960px;width:95%;">
+      <div class="modal-header">
+        <h3 id="webhookDeliveriesModalTitle">Deliveries</h3>
+        <button type="button" class="btn-icon" aria-label="Close dialog" data-action="close-modal" data-modal="webhookDeliveriesModal">✕</button>
+      </div>
+      <div class="flex-row gap-2 mb-3" style="align-items:center;">
+        <label for="webhookDeliveriesStatusFilter" class="m-0 text-sm">Status:</label>
+        <select id="webhookDeliveriesStatusFilter" class="select-inline" data-action="filter-webhook-deliveries">
+          <option value="">All</option>
+          <option value="pending">pending</option>
+          <option value="delivered">delivered</option>
+          <option value="retrying">retrying</option>
+          <option value="dead_letter">dead_letter</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="filter-webhook-deliveries">Refresh</button>
+      </div>
+      <div class="table-wrap" style="max-height:420px;overflow:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Delivery ID</th>
+              <th>Event Type</th>
+              <th>Status</th>
+              <th>Attempts</th>
+              <th>HTTP</th>
+              <th>Last Error</th>
+              <th>Updated</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="webhookDeliveriesTableBody"></tbody>
+        </table>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;align-items:center;">
+        <div id="webhookDeliveriesPagination" class="flex-row gap-2" style="align-items:center;">
+          <button id="webhookDeliveriesPrevBtn" type="button" class="btn btn-sm btn-secondary" data-action="prev-webhook-deliveries" disabled>Prev</button>
+          <span id="webhookDeliveriesPageInfo" class="text-xs text-muted"></span>
+          <button id="webhookDeliveriesNextBtn" type="button" class="btn btn-sm btn-secondary" data-action="next-webhook-deliveries" disabled>Next</button>
+        </div>
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="webhookDeliveriesModal">Close</button>
       </div>
     </div>
   </div>

@@ -28,6 +28,7 @@ pub mod tenant;
 pub mod threat_protection;
 pub mod user_stores;
 pub mod webauthn;
+pub mod webhook;
 
 pub use admin::{AdminService, AdminSessionInfo, GlobalSettingsView, SERVER_BASE_URL_SETTING_KEY};
 pub use admin_authenticators::{
@@ -78,6 +79,11 @@ pub use self_service::{
 };
 pub use webauthn::{
     WebAuthnService, hash_browser_binding, is_counter_regression, resolve_rp_config,
+};
+pub use webhook::{
+    CreateWebhookInput, UpdateWebhookInput, WebhookAuditConsumer, WebhookDirectEnqueueTee,
+    WebhookService, build_event_payload, build_test_payload, compute_retry_backoff,
+    generate_signing_secret,
 };
 
 /// Filters `required_tags` to only keys defined on at least one user or identity provider

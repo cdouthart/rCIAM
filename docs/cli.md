@@ -29,6 +29,7 @@ Every command outputs structured JSON to `stdout` and errors/diagnostics to `std
   - [Authentication Flows (`rciam auth-flow`)](#authentication-flows-rciam-auth-flow)
   - [Identity Providers (`rciam idp`)](#identity-providers-rciam-idp)
   - [User Stores (`rciam user-stores`)](#user-stores-rciam-user-stores)
+  - [Event Webhooks (`rciam webhook`)](#event-webhooks-rciam-webhook)
   - [Keys & JWKS (`rciam key`)](#keys--jwks-rciam-key)
 - [Agentic & Scripting Recipes](#agentic--scripting-recipes)
 - [Safety & `rciam` vs `rciam-mcp`](#safety--rciam-vs-rciam-mcp)
@@ -635,6 +636,48 @@ EOF
 
 See [Pluggable User Stores & Account Recovery](user-stores.md) for external PostgreSQL, multi-store hybrid flows, and identifier-first examples.
 
+### Event Webhooks (`rciam webhook`)
+
+```bash
+# List available audit event types and wildcard prefixes
+rciam webhook event-types
+
+# List subscriptions (signing secrets are never returned)
+rciam webhook list
+
+# Get a subscription by UUID
+rciam webhook get 01950f4b-0000-7000-8000-000000000001
+
+# Create a subscription (signing_secret is returned once)
+rciam webhook create --input - <<'EOF'
+{
+  "name": "CRM Sync",
+  "url": "https://hooks.example.com/rciam",
+  "event_types": ["User.*", "Login.Success"],
+  "max_retries": 5,
+  "timeout_ms": 10000
+}
+EOF
+
+# Update a subscription (set rotate_signing_secret: true to rotate)
+rciam webhook update 01950f4b-0000-7000-8000-000000000001 --input webhook.json
+
+# Send a synchronous Webhook.Test event
+rciam webhook test 01950f4b-0000-7000-8000-000000000001
+
+# Inspect dead-letter deliveries
+rciam webhook deliveries 01950f4b-0000-7000-8000-000000000001 --status dead_letter --limit 25
+
+# Redrive a dead-letter delivery (preserves X-rCIAM-Delivery-Id)
+rciam webhook redrive 01950f4b-0000-7000-8000-000000000001 01950f4c-0000-7000-8000-000000000002
+
+# Delete a subscription (requires --yes; preview with --dry-run)
+rciam webhook delete 01950f4b-0000-7000-8000-000000000001 --dry-run
+rciam webhook delete 01950f4b-0000-7000-8000-000000000001 --yes
+```
+
+See [General-Purpose Event Webhooks](webhooks.md) for payload envelopes, HMAC-SHA256 verification, and retry semantics.
+
 ### Keys & JWKS (`rciam key`)
 
 ```bash
@@ -691,7 +734,7 @@ done
 
 ## Safety & `rciam` vs `rciam-mcp`
 
-- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, and `user-stores delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
+- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, `user-stores delete`, and `webhook delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
 - **No secret leakage in status/debug & atomic `0600` credentials**: `rciam auth status` never prints raw access/refresh tokens, `Debug` implementations redact bearer tokens, and `config.json` is written atomically via a `0600` temporary file inside a `0700` directory. On shared hosts, prefer `RCIAM_TOKEN` or `rciam auth login --token-stdin` over `--token <TOKEN>`.
 - **Path, redirect & origin validation**: `rciam-client` disables automatic HTTP redirect following, validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin URLs and `..` path traversal.
 - **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands. For user authenticators, `rciam user authenticators <user_id>` provides read-only metadata listing, while mutating actions (`suspend`, `reactivate`, `revoke`, `revoke-all`, `require-reenrollment`, `email-otp/change`, `enrollment-invitations`, and `bulk/{preview,execute}`) and audit endpoints (`GET .../admin/audit/{events,events/export,verify-chain}`) are accessed via `rciam api`.

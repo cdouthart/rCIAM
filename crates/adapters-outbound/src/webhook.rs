@@ -11,7 +11,9 @@ use rciam_domain::models::client::validate_logout_uri;
 use rciam_domain::models::client::validate_webhook_url_with_options;
 use rciam_domain::ports::webhook::{
     BackchannelLogoutDispatcher, ClientSecretWebhookDispatcher, ClientSecretWebhookPayload,
+    EventWebhookDeliveryOutcome, EventWebhookDispatcher,
 };
+use uuid::Uuid;
 
 use crate::http_ssrf::{SsrfHttpClient, SsrfHttpRequest, SsrfPolicy};
 
@@ -190,6 +192,108 @@ impl BackchannelLogoutDispatcher for HttpBackchannelLogoutDispatcher {
     }
 }
 
+/// Outbound HTTP adapter for delivering signed general-purpose event webhooks.
+#[derive(Clone)]
+pub struct HttpEventWebhookDispatcher {
+    http: SsrfHttpClient,
+    allow_localhost: bool,
+}
+
+impl Default for HttpEventWebhookDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpEventWebhookDispatcher {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            http: SsrfHttpClient::new(),
+            allow_localhost: false,
+        }
+    }
+
+    /// Opt-in flag allowing loopback webhook targets (`localhost` / `127.0.0.1`) for local dev/tests.
+    #[must_use]
+    pub fn with_allow_localhost(mut self, allow: bool) -> Self {
+        self.allow_localhost = allow;
+        self
+    }
+}
+
+#[async_trait]
+impl EventWebhookDispatcher for HttpEventWebhookDispatcher {
+    async fn deliver(
+        &self,
+        url: &str,
+        signing_secret: &SecretString,
+        delivery_id: Uuid,
+        event_type: &str,
+        payload: &serde_json::Value,
+        timeout: Duration,
+    ) -> EventWebhookDeliveryOutcome {
+        if let Err(msg) = validate_webhook_url_with_options(url, self.allow_localhost) {
+            return EventWebhookDeliveryOutcome {
+                http_status: None,
+                error: Some(format!("invalid webhook URL: {msg}")),
+            };
+        }
+
+        let body = match serde_json::to_vec(payload) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return EventWebhookDeliveryOutcome {
+                    http_status: None,
+                    error: Some(format!("serialize webhook payload: {e}")),
+                };
+            }
+        };
+
+        let timestamp_str = Utc::now().to_rfc3339();
+        let delivery_id_str = delivery_id.to_string();
+        let mut req = SsrfHttpRequest::post_bytes(url, body.clone())
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "rCIAM-Webhook/1.0")
+            .header("X-rCIAM-Event", event_type)
+            .header("X-rCIAM-Delivery-Id", &delivery_id_str)
+            .header("X-rCIAM-Timestamp", &timestamp_str);
+
+        if !signing_secret.expose_secret().is_empty()
+            && let Some(sig) =
+                compute_webhook_signature(signing_secret.expose_secret(), &timestamp_str, &body)
+        {
+            req = req.header("X-rCIAM-Signature-256", sig);
+        }
+
+        let policy = SsrfPolicy::strict()
+            .with_allow_localhost(self.allow_localhost)
+            .with_timeout(timeout)
+            .with_max_body_bytes(MAX_WEBHOOK_RESPONSE_BYTES);
+
+        match self.http.send(req, &policy).await {
+            Ok(resp) if resp.status.is_success() => EventWebhookDeliveryOutcome {
+                http_status: Some(resp.status.as_u16()),
+                error: None,
+            },
+            Ok(resp) => EventWebhookDeliveryOutcome {
+                http_status: Some(resp.status.as_u16()),
+                error: Some(format!(
+                    "webhook endpoint returned HTTP {}",
+                    resp.status.as_u16()
+                )),
+            },
+            Err(err) => {
+                let msg: String = err.to_string().chars().take(500).collect();
+                EventWebhookDeliveryOutcome {
+                    http_status: None,
+                    error: Some(msg),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -361,5 +465,114 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn event_webhook_dispatcher_sends_signed_headers_and_redacts_error_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+
+        let secret = SecretString::from("whsec_event_webhook_test_key_0123456".to_owned());
+        let delivery_id = Uuid::now_v7();
+        let payload = serde_json::json!({
+            "delivery_id": delivery_id,
+            "event_type": "User.Created",
+            "data": { "ok": true }
+        });
+
+        let prod_dispatcher = HttpEventWebhookDispatcher::new();
+        let blocked = prod_dispatcher
+            .deliver(
+                &format!("http://{addr}/hook"),
+                &secret,
+                delivery_id,
+                "User.Created",
+                &payload,
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(!blocked.is_success());
+        assert_eq!(blocked.http_status, None);
+
+        let dispatcher = HttpEventWebhookDispatcher::new().with_allow_localhost(true);
+        let outcome = dispatcher
+            .deliver(
+                &format!("http://{addr}/hook"),
+                &secret,
+                delivery_id,
+                "User.Created",
+                &payload,
+                Duration::from_secs(5),
+            )
+            .await;
+        server.await.unwrap();
+        assert!(outcome.is_success());
+        assert_eq!(outcome.http_status, Some(200));
+
+        let raw_req = rx.await.unwrap();
+        let (head, body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let lower_head = head.to_ascii_lowercase();
+        assert!(lower_head.contains("x-rciam-event: user.created"));
+        assert!(lower_head.contains(&format!("x-rciam-delivery-id: {delivery_id}")));
+        let mut ts = None;
+        let mut sig = None;
+        for line in head.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                if key == "x-rciam-timestamp" {
+                    ts = Some(v.trim().to_owned());
+                } else if key == "x-rciam-signature-256" {
+                    sig = Some(v.trim().to_owned());
+                }
+            }
+        }
+        let expected_sig =
+            compute_webhook_signature(secret.expose_secret(), &ts.unwrap(), body.as_bytes())
+                .unwrap();
+        assert_eq!(sig.unwrap(), expected_sig);
+
+        // Non-2xx response must NOT leak response body.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_server = tokio::spawn(async move {
+            let (mut sock, _) = err_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "super-sensitive-remote-error-body";
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let err_outcome = dispatcher
+            .deliver(
+                &format!("http://{err_addr}/hook"),
+                &secret,
+                delivery_id,
+                "User.Created",
+                &payload,
+                Duration::from_secs(5),
+            )
+            .await;
+        err_server.await.unwrap();
+        assert!(!err_outcome.is_success());
+        assert_eq!(err_outcome.http_status, Some(502));
+        let err_msg = err_outcome.error.unwrap();
+        assert!(err_msg.contains("HTTP 502"));
+        assert!(!err_msg.contains("super-sensitive-remote-error-body"));
     }
 }

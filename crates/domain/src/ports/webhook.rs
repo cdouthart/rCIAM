@@ -1,7 +1,10 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use secrecy::SecretString;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::error::DomainError;
 
@@ -63,6 +66,36 @@ pub trait BackchannelLogoutDispatcher: Send + Sync {
         backchannel_logout_uri: &str,
         logout_token: &str,
     ) -> Result<(), DomainError>;
+}
+
+/// Outcome of a single general-purpose event webhook HTTP delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventWebhookDeliveryOutcome {
+    pub http_status: Option<u16>,
+    pub error: Option<String>,
+}
+
+impl EventWebhookDeliveryOutcome {
+    /// Returns `true` when the remote endpoint acknowledged delivery with HTTP `2xx`.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.error.is_none() && self.http_status.is_some_and(|s| (200..300).contains(&s))
+    }
+}
+
+/// Outbound port for delivering signed general-purpose event webhooks.
+#[async_trait]
+pub trait EventWebhookDispatcher: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver(
+        &self,
+        url: &str,
+        signing_secret: &SecretString,
+        delivery_id: Uuid,
+        event_type: &str,
+        payload: &serde_json::Value,
+        timeout: Duration,
+    ) -> EventWebhookDeliveryOutcome;
 }
 
 #[cfg(test)]

@@ -871,3 +871,120 @@ async fn user_unlock_supports_dry_run_validates_uuid_and_posts_unlock() {
     assert_eq!(ok_json["locked"], false);
     assert_eq!(ok_json["id"], uid);
 }
+
+#[tokio::test]
+async fn webhook_commands_support_dry_run_yes_guard_and_deliveries() {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+
+    let wid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let did = "11111111-2222-3333-4444-555555555555";
+    let app = Router::new()
+        .route(
+            "/t/{tenant}/admin/webhooks/event-types",
+            get(|| async { Json(json!({ "event_types": ["User.Created"], "wildcard_prefixes": ["User.*"] })) }),
+        )
+        .route(
+            "/t/{tenant}/admin/webhooks",
+            get(|| async { Json(json!([{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "has_signing_secret": true }])) })
+                .post(|| async { Json(json!({ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "signing_secret": "whsec_test" })) }),
+        )
+        .route(
+            "/t/{tenant}/admin/webhooks/{webhook_id}",
+            get(|Path((_t, id)): Path<(String, String)>| async move { Json(json!({ "id": id })) })
+                .delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/t/{tenant}/admin/webhooks/{webhook_id}/deliveries",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                Json(json!({ "deliveries": [], "status": q.get("status"), "limit": q.get("limit") }))
+            }),
+        )
+        .route(
+            "/t/{tenant}/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/redrive",
+            post(|Path((_t, _w, d)): Path<(String, String, String)>| async move {
+                (StatusCode::ACCEPTED, Json(json!({ "id": d, "status": "pending" })))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Delete without --yes fails with exit code 2.
+    let mut no_yes = rciam_bin();
+    no_yes.args([
+        "--url", &base_url, "--tenant", "admin", "--token", "t", "webhook", "delete", wid,
+    ]);
+    assert_eq!(run_cmd(no_yes).await.status.code(), Some(2));
+
+    // Delete --dry-run succeeds without --yes.
+    let mut dry_del = rciam_bin();
+    dry_del.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "--dry-run",
+        "webhook",
+        "delete",
+        wid,
+    ]);
+    let dry_out = run_cmd(dry_del).await;
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["method"], "DELETE");
+
+    // Event types.
+    let mut types_cmd = rciam_bin();
+    types_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "webhook",
+        "event-types",
+    ]);
+    let types_out = run_cmd(types_cmd).await;
+    assert_eq!(types_out.status.code(), Some(0));
+    let types_json: Value = serde_json::from_slice(&types_out.stdout).unwrap();
+    assert_eq!(types_json["wildcard_prefixes"][0], "User.*");
+
+    // Deliveries with filters.
+    let mut deliv_cmd = rciam_bin();
+    deliv_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "webhook",
+        "deliveries",
+        wid,
+        "--status",
+        "dead_letter",
+        "--limit",
+        "10",
+    ]);
+    let deliv_out = run_cmd(deliv_cmd).await;
+    assert_eq!(deliv_out.status.code(), Some(0));
+    let deliv_json: Value = serde_json::from_slice(&deliv_out.stdout).unwrap();
+    assert_eq!(deliv_json["status"], "dead_letter");
+    assert_eq!(deliv_json["limit"], "10");
+
+    // Redrive returns pending.
+    let mut redrive_cmd = rciam_bin();
+    redrive_cmd.args([
+        "--url", &base_url, "--tenant", "admin", "--token", "t", "webhook", "redrive", wid, did,
+    ]);
+    let redrive_out = run_cmd(redrive_cmd).await;
+    assert_eq!(redrive_out.status.code(), Some(0));
+    let redrive_json: Value = serde_json::from_slice(&redrive_out.stdout).unwrap();
+    assert_eq!(redrive_json["status"], "pending");
+}

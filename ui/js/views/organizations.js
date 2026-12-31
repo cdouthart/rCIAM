@@ -21,7 +21,7 @@ export function parseVerifiedDomains(raw) {
 }
 
 /**
- * Splits comma- or space-delimited organization role names into unique trimmed entries.
+ * Splits comma- or newline-delimited organization role names into unique trimmed entries.
  */
 export function parseOrgRoles(raw) {
   if (!raw || typeof raw !== "string") return [];
@@ -435,6 +435,12 @@ export async function addOrgMember() {
 export async function removeOrgMember(userId) {
   const orgId = state.selectedOrgId;
   if (!orgId || !userId) return;
+  const confirmed = await confirmDestructiveAction({
+    title: "Remove organization member?",
+    message: "This user will lose access to organization-scoped logins and roles immediately.",
+    confirmLabel: "Remove Member",
+  });
+  if (!confirmed) return;
   try {
     await api(`/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`, {
       method: "DELETE",
@@ -467,6 +473,12 @@ export async function bindOrgIdp() {
 export async function unbindOrgIdp(idpId) {
   const orgId = state.selectedOrgId;
   if (!orgId || !idpId) return;
+  const confirmed = await confirmDestructiveAction({
+    title: "Unbind identity provider?",
+    message: "Users from this identity provider will no longer be able to sign in for this organization.",
+    confirmLabel: "Unbind IdP",
+  });
+  if (!confirmed) return;
   try {
     await api(`/organizations/${encodeURIComponent(orgId)}/idps/${encodeURIComponent(idpId)}`, {
       method: "DELETE",
@@ -506,6 +518,12 @@ export async function createOrgInvitation() {
 export async function revokeOrgInvitation(invitationId) {
   const orgId = state.selectedOrgId;
   if (!orgId || !invitationId) return;
+  const confirmed = await confirmDestructiveAction({
+    title: "Revoke pending invitation?",
+    message: "The invitation link will immediately stop working and cannot be reused.",
+    confirmLabel: "Revoke Invitation",
+  });
+  if (!confirmed) return;
   try {
     await api(`/organizations/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}`, {
       method: "DELETE",

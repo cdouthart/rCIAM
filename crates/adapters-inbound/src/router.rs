@@ -17963,6 +17963,62 @@ tenants:
             inv.accepted_at = Some(now);
             Ok(true)
         }
+        async fn accept_invitation_atomic(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            invitation_id: Uuid,
+            user_id: UserId,
+            invite_roles: &[String],
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<rciam_domain::models::organization::OrganizationMember>, DomainError>
+        {
+            let mut invs = self.invitations.lock().unwrap();
+            let Some(inv) = invs.iter_mut().find(|i| {
+                i.tenant_id == tenant_id && i.organization_id == org_id && i.id == invitation_id
+            }) else {
+                return Ok(None);
+            };
+            if !inv.is_pending_at(now) {
+                return Ok(None);
+            }
+            let mut members = self.members.lock().unwrap();
+            let mut merged: std::collections::BTreeSet<String> = members
+                .iter()
+                .find(|m| {
+                    m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+                })
+                .map(|m| m.roles.iter().cloned().collect())
+                .unwrap_or_default();
+            merged.extend(invite_roles.iter().cloned());
+            if merged.len() > rciam_domain::models::organization::MAX_ROLES_PER_MEMBER {
+                return Err(DomainError::Validation(format!(
+                    "at most {} roles may be assigned per organization member",
+                    rciam_domain::models::organization::MAX_ROLES_PER_MEMBER
+                )));
+            }
+            inv.accepted_at = Some(now);
+            let roles: Vec<String> = merged.into_iter().collect();
+            let member = if let Some(existing) = members.iter_mut().find(|m| {
+                m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+            }) {
+                existing.roles = roles;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let m = rciam_domain::models::organization::OrganizationMember {
+                    tenant_id,
+                    organization_id: org_id,
+                    user_id,
+                    roles,
+                    created_at: now,
+                    updated_at: now,
+                };
+                members.push(m.clone());
+                m
+            };
+            Ok(Some(member))
+        }
         async fn revoke_invitation(
             &self,
             tenant_id: TenantId,
@@ -18068,7 +18124,7 @@ tenants:
             )
             .await
             .unwrap();
-        assert_eq!(dup_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
 
         // 3. Add member with roles.
         let add_mem_res = app

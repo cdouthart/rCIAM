@@ -4,9 +4,11 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
+use std::collections::BTreeSet;
+
 use rciam_domain::models::organization::{
-    Organization, OrganizationIdpBinding, OrganizationInvitation, OrganizationMember,
-    OrganizationMemberDetail,
+    MAX_ORGS_PER_TENANT, MAX_ROLES_PER_MEMBER, Organization, OrganizationIdpBinding,
+    OrganizationInvitation, OrganizationMember, OrganizationMemberDetail,
 };
 use rciam_domain::models::tenant::OrganizationBrandingOverride;
 use rciam_domain::ports::repositories::OrganizationRepository;
@@ -14,6 +16,21 @@ use rciam_domain::values::ids::{OrganizationId, TenantId, UserId};
 
 fn db_err(e: sqlx::Error) -> DomainError {
     DomainError::Internal(format!("database error: {e}"))
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut escaped = String::with_capacity(lower.len());
+    for ch in lower.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    format!("%{escaped}%")
 }
 
 #[derive(Debug, FromRow)]
@@ -197,13 +214,13 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         let pattern = search
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(escape_like_pattern);
 
         let rows: Vec<OrganizationRow> = if let Some(pat) = pattern {
             sqlx::query_as(
                 "SELECT id, tenant_id, slug, display_name, verified_domains, branding_override, metadata, enabled, created_at, updated_at \
                  FROM organizations \
-                 WHERE tenant_id = $1 AND (lower(slug) LIKE $2 OR lower(display_name) LIKE $2) \
+                 WHERE tenant_id = $1 AND (lower(slug) LIKE $2 ESCAPE '\\' OR lower(display_name) LIKE $2 ESCAPE '\\' OR EXISTS (SELECT 1 FROM unnest(verified_domains) AS d WHERE lower(d) LIKE $2 ESCAPE '\\')) \
                  ORDER BY created_at DESC",
             )
             .bind(tenant_id.as_uuid())
@@ -336,13 +353,25 @@ impl OrganizationRepository for PostgresOrganizationRepository {
 
     async fn create(&self, org: &Organization) -> Result<Organization, DomainError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        // Serialize domain uniqueness checks per tenant inside the transaction.
+        // Serialize org count limit and domain uniqueness checks per tenant inside the transaction.
         let lock_key = format!("org_domains:{}", org.tenant_id.as_uuid());
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE tenant_id = $1")
+                .bind(org.tenant_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_ORGS_PER_TENANT {
+            return Err(DomainError::Validation(format!(
+                "maximum of {MAX_ORGS_PER_TENANT} organizations per tenant reached"
+            )));
+        }
 
         if !org.verified_domains.is_empty() {
             let conflict: Option<(String,)> = sqlx::query_as(
@@ -356,7 +385,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
             .await
             .map_err(db_err)?;
             if let Some((domain,)) = conflict {
-                return Err(DomainError::Validation(format!(
+                return Err(DomainError::Conflict(format!(
                     "verified domain '{domain}' is already claimed by another organization in this tenant"
                 )));
             }
@@ -421,7 +450,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
             .await
             .map_err(db_err)?;
             if let Some((domain,)) = conflict {
-                return Err(DomainError::Validation(format!(
+                return Err(DomainError::Conflict(format!(
                     "verified domain '{domain}' is already claimed by another organization in this tenant"
                 )));
             }
@@ -485,7 +514,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         let pattern = search
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+            .map(escape_like_pattern);
 
         let (rows, total) = if let Some(pat) = pattern {
             let total: i64 = sqlx::query_scalar(
@@ -493,7 +522,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
                  FROM organization_members m \
                  JOIN users u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
                  WHERE m.tenant_id = $1 AND m.organization_id = $2 \
-                   AND (lower(u.email) LIKE $3 OR lower(COALESCE(u.display_name, '')) LIKE $3)",
+                   AND (lower(u.email) LIKE $3 ESCAPE '\\' OR lower(COALESCE(u.display_name, '')) LIKE $3 ESCAPE '\\')",
             )
             .bind(tenant_id.as_uuid())
             .bind(org_id.as_uuid())
@@ -507,7 +536,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
                  FROM organization_members m \
                  JOIN users u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
                  WHERE m.tenant_id = $1 AND m.organization_id = $2 \
-                   AND (lower(u.email) LIKE $3 OR lower(COALESCE(u.display_name, '')) LIKE $3) \
+                   AND (lower(u.email) LIKE $3 ESCAPE '\\' OR lower(COALESCE(u.display_name, '')) LIKE $3 ESCAPE '\\') \
                  ORDER BY u.email ASC \
                  LIMIT $4 OFFSET $5",
             )
@@ -861,6 +890,78 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         .await
         .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn accept_invitation_atomic(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        invitation_id: Uuid,
+        user_id: UserId,
+        invite_roles: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Option<OrganizationMember>, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        let accepted = sqlx::query(
+            "UPDATE organization_invitations \
+             SET accepted_at = $4 \
+             WHERE tenant_id = $1 AND organization_id = $2 AND id = $3 \
+               AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $4",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(org_id.as_uuid())
+        .bind(invitation_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if accepted.rows_affected() == 0 {
+            return Ok(None);
+        }
+
+        let existing_roles: Option<(Vec<String>,)> = sqlx::query_as(
+            "SELECT roles FROM organization_members \
+             WHERE tenant_id = $1 AND organization_id = $2 AND user_id = $3 \
+             FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(org_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut merged_roles: BTreeSet<String> = existing_roles
+            .map(|(roles,)| roles.into_iter().collect())
+            .unwrap_or_default();
+        merged_roles.extend(invite_roles.iter().cloned());
+        if merged_roles.len() > MAX_ROLES_PER_MEMBER {
+            return Err(DomainError::Validation(format!(
+                "at most {MAX_ROLES_PER_MEMBER} roles may be assigned per organization member"
+            )));
+        }
+        let roles: Vec<String> = merged_roles.into_iter().collect();
+
+        let row: OrganizationMemberRow = sqlx::query_as(
+            "INSERT INTO organization_members (tenant_id, organization_id, user_id, roles, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $5) \
+             ON CONFLICT (organization_id, user_id) DO UPDATE SET \
+               roles = EXCLUDED.roles, \
+               updated_at = EXCLUDED.updated_at \
+             RETURNING tenant_id, organization_id, user_id, roles, created_at, updated_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(org_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(&roles)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(OrganizationMember::from(row)))
     }
 
     async fn revoke_invitation(

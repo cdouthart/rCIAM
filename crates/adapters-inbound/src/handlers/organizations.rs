@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header::ACCEPT;
+use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum_extra::extract::CookieJar;
@@ -20,7 +20,20 @@ use rciam_domain::models::organization::{
     Organization, OrganizationIdpBinding, OrganizationInvitation, OrganizationMember,
     OrganizationMemberDetail,
 };
-use rciam_domain::models::tenant::OrganizationBrandingOverride;
+use rciam_domain::models::tenant::{
+    AuthLayout, BorderRadiusScale, ColorMode, FontFamily, OrganizationBrandingOverride, ThemePreset,
+};
+
+const MAX_INVITATION_BODY_BYTES: usize = 4096;
+const MAX_INVITATION_TOKEN_LEN: usize = 512;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 use rciam_domain::values::ids::{OrganizationId, SessionId, UserId};
 
 use crate::error::{AppError, ErrorResponseBody};
@@ -76,13 +89,114 @@ pub struct ListOrganizationMembersQuery {
     pub offset: Option<i64>,
 }
 
+/// Typed partial branding override DTO for organizations (rejects unknown fields).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizationBrandingOverrideDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_alt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub preset: Option<ThemePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub color_mode: Option<ColorMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub layout: Option<AuthLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub border_radius: Option<BorderRadiusScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub font_family: Option<FontFamily>,
+}
+
+impl From<OrganizationBrandingOverride> for OrganizationBrandingOverrideDto {
+    fn from(b: OrganizationBrandingOverride) -> Self {
+        Self {
+            display_name: b.display_name,
+            logo_url: b.logo_url,
+            logo_alt: b.logo_alt,
+            favicon_url: b.favicon_url,
+            tagline: b.tagline,
+            support_url: b.support_url,
+            privacy_url: b.privacy_url,
+            terms_url: b.terms_url,
+            footer_text: b.footer_text,
+            preset: b.preset,
+            color_mode: b.color_mode,
+            layout: b.layout,
+            primary_color: b.primary_color,
+            accent_color: b.accent_color,
+            background_color: b.background_color,
+            surface_color: b.surface_color,
+            text_color: b.text_color,
+            border_radius: b.border_radius,
+            font_family: b.font_family,
+        }
+    }
+}
+
+impl From<OrganizationBrandingOverrideDto> for OrganizationBrandingOverride {
+    fn from(b: OrganizationBrandingOverrideDto) -> Self {
+        Self {
+            display_name: b.display_name,
+            logo_url: b.logo_url,
+            logo_alt: b.logo_alt,
+            favicon_url: b.favicon_url,
+            tagline: b.tagline,
+            support_url: b.support_url,
+            privacy_url: b.privacy_url,
+            terms_url: b.terms_url,
+            footer_text: b.footer_text,
+            preset: b.preset,
+            color_mode: b.color_mode,
+            layout: b.layout,
+            primary_color: b.primary_color,
+            accent_color: b.accent_color,
+            background_color: b.background_color,
+            surface_color: b.surface_color,
+            text_color: b.text_color,
+            border_radius: b.border_radius,
+            font_family: b.font_family,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct OrganizationDto {
     pub id: Uuid,
     pub slug: String,
     pub display_name: String,
     pub verified_domains: Vec<String>,
-    pub branding_override: Option<serde_json::Value>,
+    pub branding_override: Option<OrganizationBrandingOverrideDto>,
     pub metadata: serde_json::Map<String, serde_json::Value>,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -91,15 +205,14 @@ pub struct OrganizationDto {
 
 impl From<Organization> for OrganizationDto {
     fn from(o: Organization) -> Self {
-        let branding_override = o
-            .branding_override
-            .and_then(|b| serde_json::to_value(b).ok());
         Self {
             id: o.id.as_uuid(),
             slug: o.slug,
             display_name: o.display_name,
             verified_domains: o.verified_domains,
-            branding_override,
+            branding_override: o
+                .branding_override
+                .map(OrganizationBrandingOverrideDto::from),
             metadata: o.metadata,
             enabled: o.enabled,
             created_at: o.created_at,
@@ -115,7 +228,7 @@ pub struct CreateOrganizationRequest {
     #[serde(default)]
     pub verified_domains: Vec<String>,
     #[serde(default)]
-    pub branding_override: Option<serde_json::Value>,
+    pub branding_override: Option<OrganizationBrandingOverrideDto>,
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
@@ -130,8 +243,9 @@ pub struct UpdateOrganizationRequest {
     pub display_name: Option<String>,
     #[serde(default)]
     pub verified_domains: Option<Vec<String>>,
-    #[serde(default)]
-    pub branding_override: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<OrganizationBrandingOverrideDto>)]
+    pub branding_override: Option<Option<OrganizationBrandingOverrideDto>>,
     #[serde(default)]
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
@@ -296,6 +410,7 @@ pub struct AcceptInvitationQuery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptInvitationForm {
     pub token: String,
 }
@@ -304,17 +419,6 @@ pub struct AcceptInvitationForm {
 pub struct AcceptedInvitationDto {
     pub organization: OrganizationDto,
     pub member: OrganizationMemberDto,
-}
-
-fn parse_branding_override(
-    raw: Option<serde_json::Value>,
-) -> Result<Option<OrganizationBrandingOverride>, DomainError> {
-    match raw {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v)
-            .map(Some)
-            .map_err(|e| DomainError::Validation(format!("invalid branding_override: {e}"))),
-    }
 }
 
 async fn resolve_org_id(
@@ -375,7 +479,9 @@ pub async fn create_organization(
     Json(body): Json<CreateOrganizationRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let tenant = auth.tenant;
-    let branding_override = parse_branding_override(body.branding_override)?;
+    let branding_override = body
+        .branding_override
+        .map(OrganizationBrandingOverride::from);
     let created = orgs
         .create_organization(
             &tenant,
@@ -442,11 +548,9 @@ pub async fn update_organization(
 ) -> Result<Json<OrganizationDto>, AppError> {
     let tenant = auth.tenant;
     let org_id = resolve_org_id(&orgs, tenant.id, &params.org_id).await?;
-    let branding_override = match body.branding_override {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(v)) => Some(parse_branding_override(Some(v))?),
-    };
+    let branding_override = body
+        .branding_override
+        .map(|opt| opt.map(OrganizationBrandingOverride::from));
     let updated = orgs
         .update_organization(
             &tenant,
@@ -931,30 +1035,132 @@ pub async fn accept_invitation_submit(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
 
-    let token = if let Ok(json) = serde_json::from_slice::<AcceptInvitationForm>(&body) {
-        json.token
-    } else if let Some((_, v)) = url::form_urlencoded::parse(&body).find(|(k, _)| k == "token") {
-        v.into_owned()
-    } else {
-        return Err(AppError(DomainError::Validation(
-            "missing or invalid invitation token payload".into(),
-        )));
+    let render_error = |status: StatusCode, msg: String| -> Result<Response, AppError> {
+        let html = templates.render_with_branding(
+            tenant.slug.as_str(),
+            &tenant.settings.branding,
+            "invitation_accept.html",
+            context! {
+                tenant_slug => tenant.slug.as_str(),
+                tenant_name => &tenant.display_name,
+                error => msg,
+                signed_in => false,
+                can_accept => false,
+            },
+        )?;
+        Ok((status, Html(html)).into_response())
     };
 
-    let sid_raw = jar
-        .get(SESSION_COOKIE_NAME)
-        .map(|c| c.value().to_owned())
-        .ok_or_else(|| {
-            DomainError::Validation("sign in before accepting this invitation".into())
-        })?;
-    let sid_uuid = Uuid::parse_str(&sid_raw)
-        .map_err(|_| DomainError::Validation("invalid session cookie".into()))?;
-    let session = auth
+    if body.len() > MAX_INVITATION_BODY_BYTES {
+        let err = DomainError::Validation("invitation request body is too large".into());
+        return if wants_json {
+            Err(AppError(err))
+        } else {
+            render_error(StatusCode::PAYLOAD_TOO_LARGE, err.to_string())
+        };
+    }
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
+
+    let token_res: Result<String, DomainError> = match content_type.as_deref() {
+        Some("application/json") => serde_json::from_slice::<AcceptInvitationForm>(&body)
+            .map(|f| f.token)
+            .map_err(|_| DomainError::Validation("invalid JSON invitation token payload".into())),
+        Some("application/x-www-form-urlencoded") | None => url::form_urlencoded::parse(&body)
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned())
+            .ok_or_else(|| {
+                DomainError::Validation("missing invitation token in form payload".into())
+            }),
+        Some(_) => Err(DomainError::Validation(
+            "unsupported Content-Type for invitation acceptance".into(),
+        )),
+    };
+
+    let token = match token_res {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_INVITATION_TOKEN_LEN {
+                let err = DomainError::Validation("invalid invitation token".into());
+                return if wants_json {
+                    Err(AppError(err))
+                } else {
+                    render_error(StatusCode::BAD_REQUEST, err.to_string())
+                };
+            }
+            trimmed.to_owned()
+        }
+        Err(err) => {
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                render_error(StatusCode::BAD_REQUEST, err.to_string())
+            };
+        }
+    };
+
+    let sid_raw = match jar.get(SESSION_COOKIE_NAME).map(|c| c.value().to_owned()) {
+        Some(sid) => sid,
+        None => {
+            let err = DomainError::Validation("sign in before accepting this invitation".into());
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                render_error(StatusCode::UNAUTHORIZED, err.to_string())
+            };
+        }
+    };
+    let sid_uuid = match Uuid::parse_str(&sid_raw) {
+        Ok(id) => id,
+        Err(_) => {
+            let err = DomainError::Validation("invalid session cookie".into());
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                render_error(StatusCode::UNAUTHORIZED, err.to_string())
+            };
+        }
+    };
+    let session = match auth
         .get_active_session(&tenant, SessionId::from_uuid(sid_uuid))
         .await?
-        .ok_or_else(|| DomainError::Validation("active session required".into()))?;
+    {
+        Some(s) => s,
+        None => {
+            let err = DomainError::Validation("active session required".into());
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                render_error(StatusCode::UNAUTHORIZED, err.to_string())
+            };
+        }
+    };
 
-    let (org, member) = orgs.accept_invitation(&tenant, &session, &token).await?;
+    let (org, member) = match orgs.accept_invitation(&tenant, &session, &token).await {
+        Ok(res) => res,
+        Err(err) => {
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                let status = match &err {
+                    DomainError::NotFound(_) => StatusCode::NOT_FOUND,
+                    DomainError::OAuth { .. } => StatusCode::FORBIDDEN,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                render_error(status, err.to_string())
+            };
+        }
+    };
+
     if wants_json {
         return Ok((
             StatusCode::OK,

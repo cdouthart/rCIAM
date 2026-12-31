@@ -1530,6 +1530,19 @@ pub trait OrganizationRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
 
+    /// Atomically marks a pending invitation as accepted and upserts the organization membership
+    /// with merged roles in a single transaction. Returns `Ok(None)` if the invitation is no
+    /// longer pending or has expired/been revoked.
+    async fn accept_invitation_atomic(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        invitation_id: Uuid,
+        user_id: UserId,
+        invite_roles: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Option<OrganizationMember>, DomainError>;
+
     async fn revoke_invitation(
         &self,
         tenant_id: TenantId,

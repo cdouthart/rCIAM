@@ -666,74 +666,19 @@ impl AuthFlowEngine {
 
         match submission {
             StepSubmission::IdentifierLogin { identifier } => {
-                let mut hrd_has_bound_idps = false;
-                if target_config.enable_email_domain_hrd
-                    && flow_session.organization_id.is_none()
-                    && let Some(ref orgs) = self.organizations
-                    && let Some((org, bindings)) = orgs
-                        .resolve_hrd_for_email(tenant, &identifier)
-                        .await
-                        .map_err(StepExecutionError::Other)?
-                {
-                    let domain = extract_email_domain(&identifier).unwrap_or_default();
-                    flow_session.organization_id = Some(org.id);
-                    if let Some(ref rt) = flow_session.return_to {
-                        let updated = append_org_to_authorize_return_to(rt, &org.slug);
-                        flow_session.return_to = Some(updated.clone());
-                        metadata.insert("return_to".into(), serde_json::Value::String(updated));
-                    }
-                    flow_session.custom_data.insert(
-                        "hrd_organization_slug".into(),
-                        serde_json::Value::String(org.slug.clone()),
-                    );
-                    flow_session.custom_data.insert(
-                        "login_identifier".into(),
-                        serde_json::Value::String(identifier.clone()),
-                    );
-                    metadata.insert(
-                        "login_identifier".into(),
-                        serde_json::Value::String(identifier.clone()),
-                    );
-                    metadata.insert(
-                        "organization_slug".into(),
-                        serde_json::Value::String(org.slug.clone()),
-                    );
-                    let enabled_bindings: Vec<_> =
-                        bindings.into_iter().filter(|b| b.idp_enabled).collect();
-                    hrd_has_bound_idps = !enabled_bindings.is_empty();
-                    let auto_idp = enabled_bindings.iter().find(|b| b.auto_redirect);
-                    self.audit.publish(AuditEventDraft::new(
-                        AuditOutcome::Success,
-                        tenant_ref.clone(),
-                        None,
-                        AuditDetails::OrganizationHrdMatched {
-                            organization_id: org.id,
-                            organization_slug: org.slug.clone(),
-                            domain,
-                            auto_redirect: auto_idp.is_some(),
-                            idp_slug: auto_idp.map(|b| b.idp_slug.clone()),
-                        },
-                    ));
-                    if let Some(idp) = auto_idp {
-                        flow_session.mark_completed(target_id);
-                        flow_session.current_node_id = None;
-                        self.flow_sessions
-                            .update(flow_session)
-                            .await
-                            .map_err(StepExecutionError::Other)?;
-                        let redirect_url = self
-                            .federation
-                            .start_idp_login_for_flow(
-                                tenant,
-                                &idp.idp_slug,
-                                flow_session.return_to.clone(),
-                                &flow_session.required_tags,
-                                Some(flow_session.id),
-                            )
-                            .await
-                            .map_err(StepExecutionError::Other)?;
-                        return Ok(StepExecutionOutcome::Redirect(redirect_url));
-                    }
+                let (hrd_has_bound_idps, auto_redirect_url) = self
+                    .try_apply_email_domain_hrd(
+                        tenant,
+                        tenant_ref,
+                        flow_session,
+                        target_id,
+                        target_config,
+                        &identifier,
+                        &mut metadata,
+                    )
+                    .await?;
+                if let Some(redirect_url) = auto_redirect_url {
+                    return Ok(StepExecutionOutcome::Redirect(redirect_url));
                 }
 
                 let db_found = if let Some(ref store_svc) = self.user_stores {
@@ -987,74 +932,19 @@ impl AuthFlowEngine {
                 flow_session.record_amr("mfa");
             }
             StepSubmission::Identifier { email } => {
-                let mut hrd_has_bound_idps = false;
-                if target_config.enable_email_domain_hrd
-                    && flow_session.organization_id.is_none()
-                    && let Some(ref orgs) = self.organizations
-                    && let Some((org, bindings)) = orgs
-                        .resolve_hrd_for_email(tenant, email.as_str())
-                        .await
-                        .map_err(StepExecutionError::Other)?
-                {
-                    let domain = extract_email_domain(email.as_str()).unwrap_or_default();
-                    flow_session.organization_id = Some(org.id);
-                    if let Some(ref rt) = flow_session.return_to {
-                        let updated = append_org_to_authorize_return_to(rt, &org.slug);
-                        flow_session.return_to = Some(updated.clone());
-                        metadata.insert("return_to".into(), serde_json::Value::String(updated));
-                    }
-                    flow_session.custom_data.insert(
-                        "hrd_organization_slug".into(),
-                        serde_json::Value::String(org.slug.clone()),
-                    );
-                    flow_session.custom_data.insert(
-                        "login_identifier".into(),
-                        serde_json::Value::String(email.as_str().to_owned()),
-                    );
-                    metadata.insert(
-                        "login_identifier".into(),
-                        serde_json::Value::String(email.as_str().to_owned()),
-                    );
-                    metadata.insert(
-                        "organization_slug".into(),
-                        serde_json::Value::String(org.slug.clone()),
-                    );
-                    let enabled_bindings: Vec<_> =
-                        bindings.into_iter().filter(|b| b.idp_enabled).collect();
-                    hrd_has_bound_idps = !enabled_bindings.is_empty();
-                    let auto_idp = enabled_bindings.iter().find(|b| b.auto_redirect);
-                    self.audit.publish(AuditEventDraft::new(
-                        AuditOutcome::Success,
-                        tenant_ref.clone(),
-                        None,
-                        AuditDetails::OrganizationHrdMatched {
-                            organization_id: org.id,
-                            organization_slug: org.slug.clone(),
-                            domain,
-                            auto_redirect: auto_idp.is_some(),
-                            idp_slug: auto_idp.map(|b| b.idp_slug.clone()),
-                        },
-                    ));
-                    if let Some(idp) = auto_idp {
-                        flow_session.mark_completed(target_id);
-                        flow_session.current_node_id = None;
-                        self.flow_sessions
-                            .update(flow_session)
-                            .await
-                            .map_err(StepExecutionError::Other)?;
-                        let redirect_url = self
-                            .federation
-                            .start_idp_login_for_flow(
-                                tenant,
-                                &idp.idp_slug,
-                                flow_session.return_to.clone(),
-                                &flow_session.required_tags,
-                                Some(flow_session.id),
-                            )
-                            .await
-                            .map_err(StepExecutionError::Other)?;
-                        return Ok(StepExecutionOutcome::Redirect(redirect_url));
-                    }
+                let (hrd_has_bound_idps, auto_redirect_url) = self
+                    .try_apply_email_domain_hrd(
+                        tenant,
+                        tenant_ref,
+                        flow_session,
+                        target_id,
+                        target_config,
+                        email.as_str(),
+                        &mut metadata,
+                    )
+                    .await?;
+                if let Some(redirect_url) = auto_redirect_url {
+                    return Ok(StepExecutionOutcome::Redirect(redirect_url));
                 }
 
                 let found_user = self
@@ -1928,6 +1818,7 @@ impl AuthFlowEngine {
             Vec::new()
         };
 
+        // Empty org bindings intentionally inherit all tenant IdPs; lookup errors fail closed.
         let org_idp_slugs: Option<Vec<String>> = if let Some(org_id) = flow_session.organization_id
             && let Some(ref orgs) = self.organizations
         {
@@ -1939,7 +1830,16 @@ impl AuthFlowEngine {
                         .map(|b| b.idp_slug)
                         .collect(),
                 ),
-                _ => None,
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant.id,
+                        org_id = %org_id,
+                        error = %err,
+                        "failed to load organization IdP bindings; failing closed"
+                    );
+                    Some(Vec::new())
+                }
             }
         } else {
             None
@@ -2532,6 +2432,95 @@ fn node_has_idp_or_identifier(node: &FlowNode) -> bool {
 }
 
 impl AuthFlowEngine {
+    /// Applies Email-Domain HRD matching for an `Identifier` step.
+    ///
+    /// Returns `(has_enabled_bound_idps, Some(redirect_url))` when auto-redirecting to a bound
+    /// enterprise IdP (after marking `target_id` completed and persisting `flow_session`).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_apply_email_domain_hrd(
+        &self,
+        tenant: &Tenant,
+        tenant_ref: &TenantRef,
+        flow_session: &mut AuthFlowSession,
+        target_id: &str,
+        target_config: &AuthenticatorConfig,
+        identifier: &str,
+        metadata: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(bool, Option<String>), StepExecutionError> {
+        if !target_config.enable_email_domain_hrd || flow_session.organization_id.is_some() {
+            return Ok((false, None));
+        }
+        let Some(ref orgs) = self.organizations else {
+            return Ok((false, None));
+        };
+        let Some((org, bindings)) = orgs
+            .resolve_hrd_for_email(tenant, identifier)
+            .await
+            .map_err(StepExecutionError::Other)?
+        else {
+            return Ok((false, None));
+        };
+        let domain = extract_email_domain(identifier).unwrap_or_default();
+        flow_session.organization_id = Some(org.id);
+        if let Some(ref rt) = flow_session.return_to {
+            let updated = append_org_to_authorize_return_to(rt, &org.slug);
+            flow_session.return_to = Some(updated.clone());
+            metadata.insert("return_to".into(), serde_json::Value::String(updated));
+        }
+        flow_session.custom_data.insert(
+            "hrd_organization_slug".into(),
+            serde_json::Value::String(org.slug.clone()),
+        );
+        flow_session.custom_data.insert(
+            "login_identifier".into(),
+            serde_json::Value::String(identifier.to_owned()),
+        );
+        metadata.insert(
+            "login_identifier".into(),
+            serde_json::Value::String(identifier.to_owned()),
+        );
+        metadata.insert(
+            "organization_slug".into(),
+            serde_json::Value::String(org.slug.clone()),
+        );
+        let enabled_bindings: Vec<_> = bindings.into_iter().filter(|b| b.idp_enabled).collect();
+        let has_bound_idps = !enabled_bindings.is_empty();
+        let auto_idp = enabled_bindings.iter().find(|b| b.auto_redirect);
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            None,
+            AuditDetails::OrganizationHrdMatched {
+                organization_id: org.id,
+                organization_slug: org.slug.clone(),
+                domain,
+                auto_redirect: auto_idp.is_some(),
+                idp_slug: auto_idp.map(|b| b.idp_slug.clone()),
+            },
+        ));
+        if let Some(idp) = auto_idp {
+            flow_session.mark_completed(target_id);
+            flow_session.current_node_id = None;
+            self.flow_sessions
+                .update(flow_session)
+                .await
+                .map_err(StepExecutionError::Other)?;
+            let redirect_url = self
+                .federation
+                .start_idp_login_for_flow(
+                    tenant,
+                    &idp.idp_slug,
+                    flow_session.return_to.clone(),
+                    &flow_session.required_tags,
+                    Some(flow_session.id),
+                )
+                .await
+                .map_err(StepExecutionError::Other)?;
+            return Ok((has_bound_idps, Some(redirect_url)));
+        }
+        Ok((has_bound_idps, None))
+    }
+
     async fn resolve_org_context_for_flow(
         &self,
         tenant: &Tenant,
@@ -2540,11 +2529,18 @@ impl AuthFlowEngine {
         let org_id: OrganizationId = flow_session.organization_id?;
         let orgs = self.organizations.as_ref()?;
         let org = orgs.get_organization(tenant.id, org_id).await.ok()?;
+        let roles = if let Some(user_id) = flow_session.user_id {
+            orgs.get_member_roles(tenant.id, org_id, user_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(OrgContext {
             id: org.id.as_uuid().to_string(),
             slug: org.slug,
             display_name: org.display_name,
-            roles: Vec::new(),
+            roles,
             metadata: org.metadata,
         })
     }

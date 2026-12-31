@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -15,10 +14,10 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::auth_context::OrgContext;
 use rciam_domain::models::client::{Client, ClientOrganizationMode};
 use rciam_domain::models::organization::{
-    DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, MAX_ORGS_PER_TENANT,
-    MIN_INVITATION_TTL_SECS, Organization, OrganizationIdpBinding, OrganizationInvitation,
-    OrganizationMember, OrganizationMemberDetail, extract_email_domain,
-    normalize_and_validate_domains, normalize_and_validate_roles, validate_org_slug,
+    DEFAULT_INVITATION_TTL_SECS, MAX_INVITATION_TTL_SECS, MIN_INVITATION_TTL_SECS, Organization,
+    OrganizationIdpBinding, OrganizationInvitation, OrganizationMember, OrganizationMemberDetail,
+    extract_email_domain, normalize_and_validate_domains, normalize_and_validate_roles,
+    validate_org_slug,
 };
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::{OrganizationBrandingOverride, Tenant, TenantBranding};
@@ -208,13 +207,6 @@ impl OrganizationService {
         input: CreateOrganizationInput,
         actor: Option<ActorRef>,
     ) -> Result<Organization, DomainError> {
-        let count = self.orgs.count(tenant.id).await?;
-        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_ORGS_PER_TENANT {
-            return Err(DomainError::Validation(format!(
-                "maximum of {MAX_ORGS_PER_TENANT} organizations per tenant reached"
-            )));
-        }
-
         let slug = validate_org_slug(&input.slug)?;
         let display_name = input.display_name.trim().to_owned();
         if display_name.is_empty() || display_name.len() > 200 {
@@ -231,7 +223,7 @@ impl OrganizationService {
             .has_domain_conflict(tenant.id, &verified_domains, None)
             .await?
         {
-            return Err(DomainError::Validation(format!(
+            return Err(DomainError::Conflict(format!(
                 "verified domain '{conflict}' is already claimed by another organization in this tenant"
             )));
         }
@@ -289,7 +281,7 @@ impl OrganizationService {
                 .has_domain_conflict(tenant.id, &domains, Some(org.id))
                 .await?
             {
-                return Err(DomainError::Validation(format!(
+                return Err(DomainError::Conflict(format!(
                     "verified domain '{conflict}' is already claimed by another organization in this tenant"
                 )));
             }
@@ -756,32 +748,15 @@ impl OrganizationService {
             });
         }
 
-        if !self
+        let saved = self
             .orgs
-            .mark_invitation_accepted(tenant.id, inv.id, now)
+            .accept_invitation_atomic(tenant.id, org.id, inv.id, user.id, &inv.roles, now)
             .await?
-        {
-            return Err(DomainError::Validation(
-                "invitation has already been used, revoked, or expired".into(),
-            ));
-        }
-
-        let existing = self.orgs.find_member(tenant.id, org.id, user.id).await?;
-        let mut merged_roles: BTreeSet<String> = existing
-            .as_ref()
-            .map(|m| m.roles.iter().cloned().collect())
-            .unwrap_or_default();
-        merged_roles.extend(inv.roles.iter().cloned());
-
-        let member = OrganizationMember {
-            tenant_id: tenant.id,
-            organization_id: org.id,
-            user_id: user.id,
-            roles: merged_roles.into_iter().collect(),
-            created_at: existing.map_or(now, |m| m.created_at),
-            updated_at: now,
-        };
-        let saved = self.orgs.upsert_member(&member).await?;
+            .ok_or_else(|| {
+                DomainError::Validation(
+                    "invitation has already been used, revoked, or expired".into(),
+                )
+            })?;
 
         self.audit.publish(AuditEventDraft::new(
             AuditOutcome::Success,
@@ -983,6 +958,21 @@ impl OrganizationService {
         Ok(Some((org, bindings)))
     }
 
+    /// Returns the roles assigned to a local user within an organization, if they are a member.
+    pub async fn get_member_roles(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        user_id: UserId,
+    ) -> Result<Vec<String>, DomainError> {
+        Ok(self
+            .orgs
+            .find_member(tenant_id, org_id, user_id)
+            .await?
+            .map(|m| m.roles)
+            .unwrap_or_default())
+    }
+
     /// Computes effective hosted UI branding by overlaying `org.branding_override`
     /// onto `tenant.settings.branding`.
     #[must_use]
@@ -997,7 +987,7 @@ impl OrganizationService {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -1376,6 +1366,62 @@ mod tests {
             }
             inv.accepted_at = Some(now);
             Ok(true)
+        }
+
+        async fn accept_invitation_atomic(
+            &self,
+            tenant_id: TenantId,
+            org_id: OrganizationId,
+            invitation_id: Uuid,
+            user_id: UserId,
+            invite_roles: &[String],
+            now: DateTime<Utc>,
+        ) -> Result<Option<OrganizationMember>, DomainError> {
+            let mut invs = self.invitations.lock().unwrap();
+            let Some(inv) = invs.iter_mut().find(|i| {
+                i.tenant_id == tenant_id && i.organization_id == org_id && i.id == invitation_id
+            }) else {
+                return Ok(None);
+            };
+            if !inv.is_pending_at(now) {
+                return Ok(None);
+            }
+            let mut members = self.members.lock().unwrap();
+            let mut merged: std::collections::BTreeSet<String> = members
+                .iter()
+                .find(|m| {
+                    m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+                })
+                .map(|m| m.roles.iter().cloned().collect())
+                .unwrap_or_default();
+            merged.extend(invite_roles.iter().cloned());
+            if merged.len() > rciam_domain::models::organization::MAX_ROLES_PER_MEMBER {
+                return Err(DomainError::Validation(format!(
+                    "at most {} roles may be assigned per organization member",
+                    rciam_domain::models::organization::MAX_ROLES_PER_MEMBER
+                )));
+            }
+            inv.accepted_at = Some(now);
+            let roles: Vec<String> = merged.into_iter().collect();
+            let member = if let Some(existing) = members.iter_mut().find(|m| {
+                m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+            }) {
+                existing.roles = roles;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let m = OrganizationMember {
+                    tenant_id,
+                    organization_id: org_id,
+                    user_id,
+                    roles,
+                    created_at: now,
+                    updated_at: now,
+                };
+                members.push(m.clone());
+                m
+            };
+            Ok(Some(member))
         }
 
         async fn revoke_invitation(

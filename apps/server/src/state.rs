@@ -11,17 +11,18 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
     PostgresAuthFlowRepository, PostgresAuthFlowSessionRepository,
 };
 use rciam_adapters_outbound::{
-    CompositeUserStoreProvider, CryptoProvider, HttpBackchannelLogoutDispatcher,
-    HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher, HttpOidcFederationClient,
-    HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender, PostgresAuditEventRepository,
-    PostgresAuthenticatorRepository, PostgresCacheInvalidator, PostgresClientRepository,
-    PostgresConsentRepository, PostgresEmailJobDispatcher, PostgresEmailVerificationRepository,
-    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
-    PostgresKeyRepository, PostgresMfaRecoveryCodeRepository, PostgresMfaRepository,
-    PostgresPasswordResetRepository, PostgresResourceRepository, PostgresSessionRepository,
-    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
-    PostgresUserRepository, PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient,
-    SecretCipher, TotpAdapter, WebAuthnPasskeyProvider,
+    CompositeUserStoreProvider, CryptoProvider, HibpKAnonymityChecker,
+    HttpBackchannelLogoutDispatcher, HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher,
+    HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender,
+    PostgresAuditEventRepository, PostgresAuthenticatorRepository, PostgresCacheInvalidator,
+    PostgresClientRepository, PostgresConsentRepository, PostgresEmailJobDispatcher,
+    PostgresEmailVerificationRepository, PostgresFederationRepository,
+    PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
+    PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresPasswordResetRepository,
+    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
+    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
+    PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
+    WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -148,6 +149,7 @@ impl AppState {
             None,
             SecretCipher::noop(),
             false,
+            None,
         )
     }
 
@@ -168,6 +170,7 @@ impl AppState {
         otp_rate_limit_store: Option<Arc<dyn OtpRateLimitStore>>,
         secret_cipher: SecretCipher,
         allow_localhost_outbound_http: bool,
+        hibp_api_base_url: Option<&str>,
     ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
             Arc::new(
@@ -328,6 +331,13 @@ impl AppState {
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
+        let mut hibp =
+            HibpKAnonymityChecker::new().with_allow_localhost(allow_localhost_outbound_http);
+        if let Some(url) = hibp_api_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            hibp = hibp.with_base_url(url);
+        }
+        let breach_checker = Arc::new(hibp);
+
         let mfa_service = MfaService::new(
             user_repo.clone(),
             session_repo.clone(),
@@ -342,6 +352,7 @@ impl AppState {
         .with_clients(client_repo.clone())
         .with_tenants(tenant_repo.clone())
         .with_federation(fed_repo.clone())
+        .with_breach_checker(breach_checker.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
@@ -353,6 +364,7 @@ impl AppState {
             Arc::new(HttpCaptchaVerifier::new()),
         )
         .with_hmac_secret(configured_registration_hmac_secret.or(configured_dpop_nonce_secret))
+        .with_breach_checker(breach_checker.clone())
         .with_audit_publisher(audit_publisher.clone());
         if let Some(store) = registration_challenge_store {
             registration_service = registration_service.with_challenge_store(store);
@@ -410,6 +422,7 @@ impl AppState {
             email_sender.clone(),
             crypto.clone(),
         )
+        .with_breach_checker(breach_checker)
         .with_audit_publisher(audit_publisher.clone());
 
         let email_otp_hmac_secret = match configured_email_otp_hmac_secret
@@ -691,7 +704,16 @@ fn spawn_state_cache_invalidation_listener(
                 };
                 match serde_json::from_str::<CacheInvalidationPayload>(notif.payload()) {
                     Ok(payload) => {
-                        match CacheTopic::from_wire(&payload.topic) {
+                        let parsed_topic = CacheTopic::from_wire(&payload.topic);
+                        #[cfg(feature = "metrics")]
+                        if let Some(topic) = parsed_topic {
+                            metrics::counter!(
+                                "rciam_cache_invalidations_total",
+                                "topic" => topic.as_str(),
+                            )
+                            .increment(1);
+                        }
+                        match parsed_topic {
                             Some(CacheTopic::Tenant) => {
                                 if let Err(err) = admin_service.reload_global_settings().await {
                                     tracing::warn!(error = %err, "failed to reload global settings");

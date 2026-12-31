@@ -308,6 +308,24 @@ async fn process_email_job(
     }
 }
 
+/// Spawns a periodic sampler that updates SQLx PostgreSQL pool gauges.
+pub fn spawn_db_pool_metrics_worker(
+    pool: PgPool,
+    interval_secs: u64,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        run_periodically(interval, shutdown, || {
+            let pool = pool.clone();
+            async move {
+                crate::observability::record_db_pool_metrics(&pool);
+            }
+        })
+        .await;
+    })
+}
+
 async fn run_periodically<F, Fut>(
     mut interval: tokio::time::Interval,
     shutdown: CancellationToken,

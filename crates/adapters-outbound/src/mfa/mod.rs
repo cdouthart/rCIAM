@@ -27,6 +27,37 @@ use rciam_domain::values::web::EmailAddress;
 const MAX_WEBAUTHN_CRED_ID_BYTES: usize = 1024;
 const MAX_WEBAUTHN_USER_HANDLE_BYTES: usize = 64;
 
+/// Ensures WebAuthn registration ceremonies request a discoverable (resident) credential so
+/// passwordless / conditional UI sign-in (`allowCredentials: []`) can locate the enrolled key.
+/// `webauthn-rs`'s `start_passkey_registration` and `start_securitykey_registration` default to
+/// `residentKey: "discouraged"` / `requireResidentKey: false`.
+fn enforce_discoverable_resident_key(options: &mut serde_json::Value) {
+    let Some(public_key) = options
+        .get_mut("publicKey")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    // CTAP2 / WebAuthn rejects `credProtect: userVerificationRequired` when
+    // `userVerification` is `"preferred"` or `"discouraged"`. Align UV when
+    // `webauthn-rs` requests that extension.
+    let cred_protect_requires_uv = public_key
+        .get("extensions")
+        .and_then(|e| e.get("credentialProtectionPolicy"))
+        .and_then(serde_json::Value::as_str)
+        == Some("userVerificationRequired");
+    let selection = public_key
+        .entry("authenticatorSelection")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(obj) = selection.as_object_mut() {
+        obj.insert("residentKey".to_owned(), serde_json::json!("required"));
+        obj.insert("requireResidentKey".to_owned(), serde_json::json!(true));
+        if cred_protect_requires_uv {
+            obj.insert("userVerification".to_owned(), serde_json::json!("required"));
+        }
+    }
+}
+
 fn decode_webauthn_bytes(
     value: &serde_json::Value,
     field_name: &str,
@@ -577,7 +608,7 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
             Some(existing.into_iter().map(|p| p.cred_id().clone()).collect())
         };
 
-        if is_security_key {
+        let options = if is_security_key {
             let (ccr, reg_state) = webauthn
                 .start_securitykey_registration(
                     user_handle_uuid,
@@ -590,23 +621,24 @@ impl PasskeyProvider for WebAuthnPasskeyProvider {
                 .map_err(|e| {
                     DomainError::Internal(format!("security key reg start failed: {e}"))
                 })?;
-            Ok((
-                serde_json::to_value(&ccr)
-                    .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?,
-                serde_json::to_value(&reg_state)
-                    .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?,
-            ))
+            let mut val = serde_json::to_value(&ccr)
+                .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?;
+            enforce_discoverable_resident_key(&mut val);
+            let state = serde_json::to_value(&reg_state)
+                .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?;
+            (val, state)
         } else {
             let (ccr, reg_state) = webauthn
                 .start_passkey_registration(user_handle_uuid, username, display_name, exclude_ids)
                 .map_err(|e| DomainError::Internal(format!("passkey reg start failed: {e}")))?;
-            Ok((
-                serde_json::to_value(&ccr)
-                    .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?,
-                serde_json::to_value(&reg_state)
-                    .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?,
-            ))
-        }
+            let mut val = serde_json::to_value(&ccr)
+                .map_err(|e| DomainError::Internal(format!("serialize ccr: {e}")))?;
+            enforce_discoverable_resident_key(&mut val);
+            let state = serde_json::to_value(&reg_state)
+                .map_err(|e| DomainError::Internal(format!("serialize reg_state: {e}")))?;
+            (val, state)
+        };
+        Ok(options)
     }
 
     async fn finish_registration_l3(
@@ -1019,5 +1051,46 @@ mod tests {
             provider.identify_discoverable_credential(&oversized_raw_id),
             Err(DomainError::Validation(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn start_registration_l3_requests_discoverable_resident_key() {
+        let provider = WebAuthnPasskeyProvider::new();
+        let origins = vec!["http://localhost:8080".to_owned()];
+        for is_security_key in [false, true] {
+            let (options, _state) = provider
+                .start_registration_l3(
+                    "localhost",
+                    "rCIAM Test",
+                    &origins,
+                    uuid::Uuid::new_v4(),
+                    "user@example.test",
+                    "Test User",
+                    Vec::new(),
+                    is_security_key,
+                )
+                .await
+                .unwrap();
+            let sel = options
+                .pointer("/publicKey/authenticatorSelection")
+                .unwrap();
+            assert_eq!(
+                sel.get("residentKey").and_then(serde_json::Value::as_str),
+                Some("required"),
+                "security_key={is_security_key}"
+            );
+            assert_eq!(
+                sel.get("requireResidentKey")
+                    .and_then(serde_json::Value::as_bool),
+                Some(true),
+                "security_key={is_security_key}"
+            );
+            assert_eq!(
+                sel.get("userVerification")
+                    .and_then(serde_json::Value::as_str),
+                Some("required"),
+                "security_key={is_security_key}"
+            );
+        }
     }
 }

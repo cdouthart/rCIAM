@@ -75,6 +75,44 @@
           ]
         },
         {
+          "task": "Verify Post Logout",
+          "optional": true,
+          "match": "https://localhost*/test/a/rciam/post_logout_redirect*",
+          "commands": [
+            [
+              "wait",
+              "xpath",
+              "//*",
+              10,
+              "(?s).*"
+            ]
+          ]
+        },
+        {
+          "task": "Consent",
+          "optional": true,
+          "match": "https://op.rciam.test/t/conformance/oauth/authorize*prompt=consent*",
+          "commands": [
+            [
+              "wait",
+              "css",
+              "button[value=approve]",
+              10
+            ],
+            [
+              "click",
+              "css",
+              "button[value=approve]"
+            ],
+            [
+              "wait",
+              "match",
+              "https://localhost.*/test/a/rciam/callback.*",
+              15
+            ]
+          ]
+        },
+        {
           "task": "Error Page",
           "optional": true,
           "match": "https://op.rciam.test/t/conformance/oauth/authorize*",
@@ -85,6 +123,21 @@
               "//*",
               10,
               "(?s).*Authorization Error.*",
+              "update-image-placeholder-optional"
+            ]
+          ]
+        },
+        {
+          "task": "Logout Page",
+          "optional": true,
+          "match": "https://op.rciam.test/t/conformance/oauth/logout*",
+          "commands": [
+            [
+              "wait",
+              "xpath",
+              "//*",
+              10,
+              "(?s).*",
               "update-image-placeholder-optional"
             ]
           ]

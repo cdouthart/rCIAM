@@ -609,7 +609,13 @@ impl AuthFlowEngine {
                             &target_config.user_store_slugs,
                         )
                         .await
-                        .map_err(StepExecutionError::Other)?
+                        .map_err(|err| match err {
+                            DomainError::OAuth {
+                                code: OAuthErrorCode::AccessDenied,
+                                ..
+                            } => StepExecutionError::VerificationFailed(err),
+                            other => StepExecutionError::Other(other),
+                        })?
                 } else {
                     let found = self
                         .users
@@ -618,14 +624,44 @@ impl AuthFlowEngine {
                         .map_err(StepExecutionError::Other)?;
                     match found {
                         Some(u) if u.enabled => {
-                            if let Some(ref hash) = u.password_hash
-                                && self
+                            crate::threat_protection::enforce_not_locked(
+                                tenant,
+                                &u,
+                                self.audit.as_ref(),
+                                self.hasher.as_ref(),
+                                &password,
+                                u.password_hash.as_ref(),
+                                "invalid username/email or password",
+                            )
+                            .await
+                            .map_err(StepExecutionError::VerificationFailed)?;
+                            if let Some(ref hash) = u.password_hash {
+                                if self
                                     .hasher
                                     .verify_secret(&password, hash)
                                     .await
                                     .map_err(StepExecutionError::Other)?
-                            {
-                                Some((u, "local".to_owned()))
+                                {
+                                    crate::threat_protection::clear_failed_password_attempts(
+                                        tenant,
+                                        u.id,
+                                        self.users.as_ref(),
+                                    )
+                                    .await
+                                    .map_err(StepExecutionError::Other)?;
+                                    Some((u, "local".to_owned()))
+                                } else {
+                                    let _ =
+                                        crate::threat_protection::record_failed_password_attempt(
+                                            tenant,
+                                            u.id,
+                                            self.users.as_ref(),
+                                            self.audit.as_ref(),
+                                        )
+                                        .await
+                                        .map_err(StepExecutionError::Other)?;
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -854,12 +890,31 @@ impl AuthFlowEngine {
                         description: "password login not enabled for user".into(),
                     }));
                 };
+                crate::threat_protection::enforce_not_locked(
+                    tenant,
+                    &user,
+                    self.audit.as_ref(),
+                    self.hasher.as_ref(),
+                    &password,
+                    Some(stored_hash),
+                    "invalid username/email or password",
+                )
+                .await
+                .map_err(StepExecutionError::VerificationFailed)?;
                 if !self
                     .hasher
                     .verify_secret(&password, stored_hash)
                     .await
                     .map_err(StepExecutionError::Other)?
                 {
+                    let _ = crate::threat_protection::record_failed_password_attempt(
+                        tenant,
+                        user.id,
+                        self.users.as_ref(),
+                        self.audit.as_ref(),
+                    )
+                    .await
+                    .map_err(StepExecutionError::Other)?;
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Failure,
                         tenant_ref.clone(),
@@ -886,6 +941,13 @@ impl AuthFlowEngine {
                         description: "invalid email or password".into(),
                     }));
                 }
+                crate::threat_protection::clear_failed_password_attempts(
+                    tenant,
+                    user.id,
+                    self.users.as_ref(),
+                )
+                .await
+                .map_err(StepExecutionError::Other)?;
                 if !user.email_verified {
                     self.audit.publish(AuditEventDraft::new(
                         AuditOutcome::Denied,
@@ -3242,6 +3304,9 @@ mod tests {
             display_name: Some("Alice".into()),
             password_hash: Some("secret123".into()),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             attributes: Default::default(),
             tags: Default::default(),
             created_at: now,
@@ -3302,6 +3367,9 @@ mod tests {
             display_name: None,
             password_hash: Some("secret123".into()),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             attributes: Default::default(),
             tags: Default::default(),
             created_at: now,
@@ -3524,6 +3592,9 @@ mod tests {
             display_name: None,
             password_hash: Some("secret123".into()),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             attributes: Default::default(),
             tags: Default::default(),
             created_at: now,
@@ -3621,6 +3692,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -3637,6 +3711,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -3803,6 +3880,9 @@ mod tests {
             display_name: None,
             password_hash: Some("secret123".into()),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             attributes: Default::default(),
             tags: Default::default(),
             created_at: now,

@@ -5,6 +5,7 @@ pub mod dto;
 pub mod error;
 pub mod extractors;
 pub mod handlers;
+pub mod metrics;
 pub mod qr;
 pub mod rate_limit;
 pub mod router;

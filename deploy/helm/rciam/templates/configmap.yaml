@@ -8,6 +8,11 @@ metadata:
     app.kubernetes.io/component: server
 data:
   RCIAM_SERVER__BIND_ADDR: {{ .Values.server.config.bindAddr | quote }}
+  {{- if and .Values.server.metrics.enabled .Values.server.config.observability.metricsEnabled }}
+  RCIAM_SERVER__METRICS_BIND_ADDR: {{ .Values.server.metrics.bindAddr | quote }}
+  {{- else }}
+  RCIAM_SERVER__METRICS_BIND_ADDR: ""
+  {{- end }}
   {{- if .Values.server.config.baseUrl }}
   RCIAM_SERVER__BASE_URL: {{ .Values.server.config.baseUrl | quote }}
   {{- end }}
@@ -36,6 +41,14 @@ data:
   {{- end }}
   RCIAM_SECURITY__MASTER_KEY_ID: {{ .Values.server.config.security.masterKeyId | quote }}
   RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP: {{ .Values.server.config.security.allowLocalhostOutboundHttp | quote }}
+  RCIAM_OBSERVABILITY__METRICS_ENABLED: {{ .Values.server.config.observability.metricsEnabled | quote }}
+  RCIAM_OBSERVABILITY__DB_POOL_SAMPLE_INTERVAL_SECS: {{ .Values.server.config.observability.dbPoolSampleIntervalSecs | int64 | quote }}
+  RCIAM_OBSERVABILITY__OTEL__ENABLED: {{ .Values.server.config.observability.otel.enabled | quote }}
+  {{- if .Values.server.config.observability.otel.endpoint }}
+  RCIAM_OBSERVABILITY__OTEL__ENDPOINT: {{ .Values.server.config.observability.otel.endpoint | quote }}
+  {{- end }}
+  RCIAM_OBSERVABILITY__OTEL__SERVICE_NAME: {{ .Values.server.config.observability.otel.serviceName | quote }}
+  RCIAM_OBSERVABILITY__OTEL__SAMPLE_RATIO: {{ .Values.server.config.observability.otel.sampleRatio | quote }}
   RCIAM_BOOTSTRAP__ENABLED: {{ .Values.server.config.bootstrap.enabled | quote }}
   RCIAM_BOOTSTRAP__DIR: {{ .Values.server.config.bootstrap.dir | quote }}
 ---

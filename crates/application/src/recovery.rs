@@ -15,7 +15,7 @@ use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::{MfaRecoveryCode, PasswordResetToken};
 use rciam_domain::models::user_store::{LOCAL_USER_STORE_SLUG, PasswordResetCapability};
 use rciam_domain::ports::audit::AuditPublisher;
-use rciam_domain::ports::crypto::SecretHasher;
+use rciam_domain::ports::crypto::{NoopPasswordBreachChecker, PasswordBreachChecker, SecretHasher};
 use rciam_domain::ports::mfa::EmailSender;
 use rciam_domain::ports::repositories::{
     MfaRecoveryCodeRepository, PasswordResetRepository, SessionRepository, TokenRepository,
@@ -77,6 +77,7 @@ pub struct AccountRecoveryService {
     email_sender: Arc<dyn EmailSender>,
     hasher: Arc<dyn SecretHasher>,
     audit: Arc<dyn AuditPublisher>,
+    breach_checker: Arc<dyn PasswordBreachChecker>,
 }
 
 impl AccountRecoveryService {
@@ -102,7 +103,14 @@ impl AccountRecoveryService {
             email_sender,
             hasher,
             audit: Arc::new(NoopAuditPublisher),
+            breach_checker: Arc::new(NoopPasswordBreachChecker),
         }
+    }
+
+    #[must_use]
+    pub fn with_breach_checker(mut self, checker: Arc<dyn PasswordBreachChecker>) -> Self {
+        self.breach_checker = checker;
+        self
     }
 
     #[must_use]
@@ -277,6 +285,20 @@ impl AccountRecoveryService {
             .await?
             .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
 
+        crate::threat_protection::enforce_breached_password_policy(
+            tenant,
+            new_password,
+            self.breach_checker.as_ref(),
+            self.audit.as_ref(),
+            None,
+            Some(user.id),
+            Some(user.email.as_str()),
+            "password_reset",
+        )
+        .await?;
+
+        let was_locked = user.is_locked_at(now);
+
         let store_slug = if let Some(store_id) = user.user_store_id {
             let store = self
                 .user_stores
@@ -303,6 +325,20 @@ impl AccountRecoveryService {
             .ok_or_else(|| {
                 DomainError::Validation("password reset token is invalid or expired".into())
             })?;
+
+        // Clear any persisted failed login lockout state after a successful password reset.
+        let _ = self.users.reset_failed_logins(tenant.id, user.id).await;
+        if was_locked {
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                Some(ActorRef::user(user.id)),
+                AuditDetails::AccountUnlocked {
+                    user_id: user.id,
+                    reason: "password_reset".into(),
+                },
+            ));
+        }
 
         // Revoke all active sessions and refresh token families for the user.
         let _ = self.sessions.revoke_all_for_user(tenant.id, user.id).await;

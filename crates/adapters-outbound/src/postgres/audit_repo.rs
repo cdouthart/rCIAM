@@ -153,12 +153,17 @@ impl From<AuditEventRow> for StoredAuditEvent {
 }
 
 fn extract_str(details: &serde_json::Value, key: &str) -> Option<String> {
-    details.get(key).and_then(|v| v.as_str()).map(str::to_owned)
+    details
+        .get(key)
+        .or_else(|| details.get("data").and_then(|d| d.get(key)))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
 }
 
 fn extract_uuid(details: &serde_json::Value, key: &str) -> Option<Uuid> {
     details
         .get(key)
+        .or_else(|| details.get("data").and_then(|d| d.get(key)))
         .and_then(|v| v.as_str())
         .and_then(|s| Uuid::parse_str(s).ok())
 }
@@ -167,24 +172,85 @@ fn extract_uuid(details: &serde_json::Value, key: &str) -> Option<Uuid> {
 #[derive(Clone)]
 pub struct PostgresAuditEventRepository {
     pool: PgPool,
+    slug_cache: std::sync::Arc<std::sync::Mutex<SlugCache>>,
 }
+
+const SLUG_CACHE_MAX: usize = 1024;
+const SLUG_CACHE_HIT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const SLUG_CACHE_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+type SlugCache = std::collections::HashMap<String, (Option<Uuid>, std::time::Instant)>;
 
 impl PostgresAuditEventRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            slug_cache: std::sync::Arc::new(std::sync::Mutex::new(SlugCache::new())),
+        }
+    }
+
+    /// Resolves a tenant slug taken from an unauthenticated URL path to a tenant id.
+    ///
+    /// Syntactically invalid slugs are rejected without touching the database, and both hits
+    /// and misses are cached in a bounded map so attacker-chosen slugs cannot amplify DB load.
+    async fn resolve_slug(&self, slug: &str) -> Result<Option<TenantId>, DomainError> {
+        if rciam_domain::values::web::TenantSlug::parse(slug).is_err() {
+            return Ok(None);
+        }
+        let now = std::time::Instant::now();
+        if let Ok(cache) = self.slug_cache.lock()
+            && let Some((id, at)) = cache.get(slug)
+        {
+            let ttl = if id.is_some() {
+                SLUG_CACHE_HIT_TTL
+            } else {
+                SLUG_CACHE_MISS_TTL
+            };
+            if now.saturating_duration_since(*at) < ttl {
+                return Ok(id.map(TenantId::from_uuid));
+            }
+        }
+        let row: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tenants WHERE slug = $1 LIMIT 1")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        if let Ok(mut cache) = self.slug_cache.lock() {
+            if cache.len() >= SLUG_CACHE_MAX {
+                cache.retain(|_, (id, at)| {
+                    let ttl = if id.is_some() {
+                        SLUG_CACHE_HIT_TTL
+                    } else {
+                        SLUG_CACHE_MISS_TTL
+                    };
+                    now.saturating_duration_since(*at) < ttl
+                });
+                if cache.len() >= SLUG_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            cache.insert(slug.to_owned(), (row, now));
+        }
+        Ok(row.map(TenantId::from_uuid))
     }
 }
 
 #[async_trait]
 impl AuditEventRepository for PostgresAuditEventRepository {
     async fn append_chained(&self, event: &AuditEvent) -> Result<StoredAuditEvent, DomainError> {
+        // Resolve tenant_slug -> tenant_id for pre-extractor events (e.g. HTTP rate limiting)
+        // so they land in the tenant's hash chain and appear in /admin/audit/events queries.
+        let resolved_tenant_id: Option<TenantId> =
+            match (event.tenant.tenant_id, event.tenant.tenant_slug.as_deref()) {
+                (Some(tid), _) => Some(tid),
+                (None, Some(slug)) => self.resolve_slug(slug).await?,
+                (None, None) => None,
+            };
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        let lock_key = event
-            .tenant
-            .tenant_id
-            .map_or_else(|| "global".to_owned(), |id| id.to_string());
+        let lock_key = resolved_tenant_id.map_or_else(|| "global".to_owned(), |id| id.to_string());
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(format!("audit_chain:{lock_key}"))
             .execute(&mut *tx)
@@ -207,7 +273,7 @@ impl AuditEventRepository for PostgresAuditEventRepository {
             return Ok(StoredAuditEvent::from(row));
         }
 
-        let prev_hash: String = if let Some(tid) = event.tenant.tenant_id {
+        let prev_hash: String = if let Some(tid) = resolved_tenant_id {
             sqlx::query_scalar(
                 "SELECT event_hash FROM audit_events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1",
             )
@@ -228,7 +294,7 @@ impl AuditEventRepository for PostgresAuditEventRepository {
 
         let details = serde_json::to_value(&event.details)
             .map_err(|e| DomainError::Internal(format!("serialize audit details: {e}")))?;
-        let tenant_uuid = event.tenant.tenant_id.map(|id| id.as_uuid());
+        let tenant_uuid = resolved_tenant_id.map(|id| id.as_uuid());
         let occurred_at = event.timestamp.trunc_subsecs(6);
         let category = event.category.as_str();
         let event_type = event.event_type.as_str();
@@ -554,5 +620,34 @@ mod tests {
             details: &details,
         });
         assert_ne!(h1, h1_tampered_tenant);
+    }
+
+    #[test]
+    fn extract_helpers_read_adjacently_tagged_audit_details_data() {
+        let uid = Uuid::from_u128(0x1234);
+        let tagged = serde_json::json!({
+            "type": "account_locked",
+            "data": {
+                "user_id": uid.to_string(),
+                "reason_code": "account_locked",
+                "principal_hash": "hmac-sha256:abc"
+            }
+        });
+        assert_eq!(extract_uuid(&tagged, "user_id"), Some(uid));
+        assert_eq!(
+            extract_str(&tagged, "reason_code").as_deref(),
+            Some("account_locked")
+        );
+        assert_eq!(
+            extract_str(&tagged, "principal_hash").as_deref(),
+            Some("hmac-sha256:abc")
+        );
+
+        let flat = serde_json::json!({
+            "user_id": uid.to_string(),
+            "method": "totp"
+        });
+        assert_eq!(extract_uuid(&flat, "user_id"), Some(uid));
+        assert_eq!(extract_str(&flat, "method").as_deref(), Some("totp"));
     }
 }

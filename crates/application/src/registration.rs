@@ -22,7 +22,7 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::tenant::{CaptchaProvider, Tenant, ip_matches_cidr};
 use rciam_domain::models::user::{EmailVerificationToken, OIDC_PROFILE_ATTRIBUTE_KEYS, User};
 use rciam_domain::ports::audit::AuditPublisher;
-use rciam_domain::ports::crypto::SecretHasher;
+use rciam_domain::ports::crypto::{NoopPasswordBreachChecker, PasswordBreachChecker, SecretHasher};
 use rciam_domain::ports::mfa::{CaptchaVerifier, EmailSender};
 use rciam_domain::ports::repositories::{
     EmailVerificationRepository, RegistrationChallengeStore, UserRepository,
@@ -180,6 +180,7 @@ pub struct RegistrationService {
     hmac_secret: [u8; 32],
     challenge_store: Arc<dyn RegistrationChallengeStore>,
     audit: Arc<dyn AuditPublisher>,
+    breach_checker: Arc<dyn PasswordBreachChecker>,
 }
 
 impl RegistrationService {
@@ -207,7 +208,14 @@ impl RegistrationService {
             hmac_secret,
             challenge_store: Arc::new(InMemoryRegistrationChallengeStore::default()),
             audit: Arc::new(NoopAuditPublisher),
+            breach_checker: Arc::new(NoopPasswordBreachChecker),
         }
+    }
+
+    #[must_use]
+    pub fn with_breach_checker(mut self, checker: Arc<dyn PasswordBreachChecker>) -> Self {
+        self.breach_checker = checker;
+        self
     }
 
     /// Configures a deterministic cluster-shared HMAC secret (derived via SHA-256)
@@ -326,6 +334,18 @@ impl RegistrationService {
             return Err(DomainError::Validation(pw_violations.join("; ")));
         }
 
+        crate::threat_protection::enforce_breached_password_policy(
+            tenant,
+            &input.password,
+            self.breach_checker.as_ref(),
+            self.audit.as_ref(),
+            None,
+            None,
+            Some(email.as_str()),
+            "registration",
+        )
+        .await?;
+
         if let Some(existing) = self.users.find_by_email(tenant.id, &email).await? {
             let _ = self.hasher.hash_secret(&input.password).await?;
             if !existing.email_verified && existing.enabled {
@@ -355,6 +375,9 @@ impl RegistrationService {
             attributes,
             tags: TagMap::default(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -1120,6 +1143,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: TagMap::default(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         }])));
@@ -1185,6 +1211,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: TagMap::default(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         }])));

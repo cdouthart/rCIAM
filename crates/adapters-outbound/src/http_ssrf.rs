@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Certificate, Client, Method, StatusCode};
 use url::{Host, Url};
 
 use rciam_domain::error::DomainError;
@@ -472,10 +472,21 @@ pub async fn read_bounded_body(
     Ok(buf)
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = current {
+        parts.push(source.to_string());
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
 /// Reusable SSRF-safe outbound HTTP executor.
 #[derive(Clone)]
 pub struct SsrfHttpClient {
     literal_client: Client,
+    extra_root_certs: Vec<Certificate>,
 }
 
 impl Default for SsrfHttpClient {
@@ -484,16 +495,76 @@ impl Default for SsrfHttpClient {
     }
 }
 
+/// Environment variable naming a PEM bundle of *additional* trusted root CAs for outbound
+/// SSRF-guarded traffic (federation, HIBP, webhooks). Intended only for private PKI and the
+/// OIDF conformance harness; unset in normal deployments. The generic `SSL_CERT_FILE` variable
+/// is intentionally **not** honored so ambient host configuration cannot widen trust.
+pub const EXTRA_CA_FILE_ENV: &str = "RCIAM_HTTP_EXTRA_CA_FILE";
+
+/// Validates `RCIAM_HTTP_EXTRA_CA_FILE` (when set) so startup can abort on a bad bundle.
+///
+/// # Errors
+/// Returns a description when the file is unreadable, unparsable, or contains no certificates.
+pub fn validate_extra_ca_config() -> Result<(), String> {
+    load_extra_ca_certs().map(|_| ())
+}
+
+fn load_extra_ca_certs() -> Result<Vec<Certificate>, String> {
+    let Ok(path) = std::env::var(EXTRA_CA_FILE_ENV) else {
+        return Ok(Vec::new());
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(trimmed)
+        .map_err(|e| format!("cannot read {EXTRA_CA_FILE_ENV}={trimmed}: {e}"))?;
+    let certs = Certificate::from_pem_bundle(&bytes)
+        .map_err(|e| format!("cannot parse PEM bundle {EXTRA_CA_FILE_ENV}={trimmed}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "{EXTRA_CA_FILE_ENV}={trimmed} contains no certificates"
+        ));
+    }
+    tracing::warn!(
+        path = trimmed,
+        count = certs.len(),
+        "SsrfHttpClient trusting additional root CAs from {EXTRA_CA_FILE_ENV}"
+    );
+    Ok(certs)
+}
+
 impl SsrfHttpClient {
     #[must_use]
     pub fn new() -> Self {
-        let literal_client = Client::builder()
+        // `new()` is infallible; an unusable bundle falls back to the default root store (strictly
+        // less trust) and is logged. Binaries should call [`validate_extra_ca_config`] at
+        // startup to fail fast instead.
+        match load_extra_ca_certs() {
+            Ok(certs) => Self::with_extra_root_certs(certs),
+            Err(msg) => {
+                tracing::error!(error = %msg, "invalid outbound HTTP CA configuration; using default roots only");
+                Self::with_extra_root_certs(Vec::new())
+            }
+        }
+    }
+
+    /// Creates an [`SsrfHttpClient`] trusting the supplied additional PEM/DER root certificates
+    /// on top of the default system/WebPKI root store.
+    #[must_use]
+    pub fn with_extra_root_certs(extra_root_certs: Vec<Certificate>) -> Self {
+        let mut builder = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(2))
-            .pool_max_idle_per_host(32)
-            .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { literal_client }
+            .pool_max_idle_per_host(32);
+        for cert in &extra_root_certs {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+        let literal_client = builder.build().unwrap_or_else(|_| Client::new());
+        Self {
+            literal_client,
+            extra_root_certs,
+        }
     }
 
     /// Executes `req` under `policy`, validating URLs, pinning resolved IPs on a per-request
@@ -508,13 +579,19 @@ impl SsrfHttpClient {
 
         let client = match target {
             ValidatedTarget::LiteralIp(_) => self.literal_client.clone(),
-            ValidatedTarget::PinnedDomain { host, addrs } => Client::builder()
-                .redirect(Policy::none())
-                .connect_timeout(Duration::from_secs(2).min(policy.timeout))
-                .timeout(policy.timeout)
-                .resolve_to_addrs(&host, &addrs)
-                .build()
-                .map_err(|e| SsrfHttpError::ClientBuildFailed(e.to_string()))?,
+            ValidatedTarget::PinnedDomain { host, addrs } => {
+                let mut builder = Client::builder()
+                    .redirect(Policy::none())
+                    .connect_timeout(Duration::from_secs(2).min(policy.timeout))
+                    .timeout(policy.timeout)
+                    .resolve_to_addrs(&host, &addrs);
+                for cert in &self.extra_root_certs {
+                    builder = builder.add_root_certificate(cert.clone());
+                }
+                builder
+                    .build()
+                    .map_err(|e| SsrfHttpError::ClientBuildFailed(e.to_string()))?
+            }
         };
 
         let mut builder = client
@@ -539,7 +616,7 @@ impl SsrfHttpClient {
         let resp = builder
             .send()
             .await
-            .map_err(|e| SsrfHttpError::RequestFailed(e.to_string()))?;
+            .map_err(|e| SsrfHttpError::RequestFailed(format_reqwest_error(&e)))?;
 
         let status = resp.status();
         if policy.reject_redirects && status.is_redirection() {
@@ -761,5 +838,14 @@ mod tests {
             err,
             SsrfHttpError::BodyTooLarge { limit: 100, .. }
         ));
+    }
+
+    #[test]
+    fn loads_extra_root_certificates_from_pem_bundle() {
+        let signer = crate::federation::xmldsig::test_support::TestSamlSigner::generate_p256();
+        let certs = Certificate::from_pem_bundle(signer.cert_pem().as_bytes()).unwrap();
+        assert_eq!(certs.len(), 1);
+        let client = SsrfHttpClient::with_extra_root_certs(certs);
+        assert_eq!(client.extra_root_certs.len(), 1);
     }
 }

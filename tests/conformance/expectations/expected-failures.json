@@ -9,21 +9,176 @@
     "comment": "OIDC claims JSON request parameter (OIDC Core 5.5) is not yet implemented"
   },
   {
-    "test-name": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "test-name": "oidcc-idtoken-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "Verify authorization endpoint response",
+    "condition": "CheckIdTokenSignatureAlgorithm",
+    "expected-result": "failure",
+    "comment": "Conformance tenant defaults to EdDSA signing keys; per-client id_token_signed_response_alg=RS256 negotiation is not yet implemented"
+  },
+  {
+    "test-name": "oidcc-userinfo-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "CheckDiscEndpointUserinfoSigningAlgValuesSupportedContainsRS256",
+    "expected-result": "failure",
+    "comment": "Signed UserInfo JWT responses (userinfo_signed_response_alg) are not yet implemented"
+  },
+  {
+    "test-name": "oidcc-userinfo-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "EnsureContentTypeApplicationJwt",
+    "expected-result": "failure",
+    "comment": "Signed UserInfo JWT responses (userinfo_signed_response_alg) are not yet implemented"
+  },
+  {
+    "test-name": "oidcc-userinfo-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "ValidateUserInfoResponseSignature",
+    "expected-result": "failure",
+    "comment": "Signed UserInfo JWT responses (userinfo_signed_response_alg) are not yet implemented"
+  },
+  {
+    "test-name": "oidcc-userinfo-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "ExtractSignedUserInfoFromUserInfoEndpointResponse",
+    "expected-result": "failure",
+    "comment": "Signed UserInfo JWT responses (userinfo_signed_response_alg) are not yet implemented"
+  },
+  {
+    "test-name": "oidcc-discovery-endpoint-verification",
+    "variant": {
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "client_registration": "dynamic_client"
+    },
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "OIDCCCheckDiscEndpointResponseTypesSupportedDynamic",
+    "expected-result": "failure",
+    "comment": "OAuth 2.1 security posture intentionally omits legacy implicit/hybrid response types"
+  },
+  {
+    "test-name": "oidcc-discovery-endpoint-verification",
+    "variant": {
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "client_registration": "dynamic_client"
+    },
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "OIDCCCheckDiscEndpointGrantTypesSupportedDynamic",
+    "expected-result": "failure",
+    "comment": "OAuth 2.1 security posture intentionally omits legacy implicit grant_type"
+  },
+  {
+    "test-name": "oidcc-server-rotate-keys",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "VerifyNewJwksHasNewSigningKey",
+    "expected-result": "failure",
+    "comment": "Dynamic OP key rotation test requires an out-of-band admin rotation trigger not automated by the harness"
+  },
+  {
+    "test-name": "oidcc-refresh-token-rp-key-rotation",
     "variant": "*",
     "configuration-filename": "*rciam.json",
     "current-block": "",
     "condition": "WebRunner",
     "expected-result": "failure",
-    "comment": "rCIAM treats non-reserved /oauth/authorize query parameters as required user/IdP runtime tags"
+    "comment": "Dynamic offline_access DCR client authorization with prompt=consent awaits consent/grant handling alignment for headless HtmlUnit WebRunner"
   },
   {
-    "test-name": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "test-name": "oidcc-refresh-token-rp-key-rotation",
     "variant": "*",
     "configuration-filename": "*rciam.json",
     "current-block": "",
-    "condition": "oidcc-ensure-request-with-unknown-parameter-succeeds",
+    "condition": "oidcc-refresh-token-rp-key-rotation",
     "expected-result": "failure",
-    "comment": "rCIAM treats non-reserved /oauth/authorize query parameters as required user/IdP runtime tags"
+    "comment": "Dynamic offline_access DCR client authorization with prompt=consent awaits consent/grant handling alignment for headless HtmlUnit WebRunner"
+  },
+  {
+    "test-name": "oidcc-request-uri-unsigned",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "WebRunner",
+    "expected-result": "failure",
+    "comment": "JAR external request_uri fetching is not yet implemented (only PAR urn:ietf:params:oauth:request_uri is supported)"
+  },
+  {
+    "test-name": "oidcc-request-uri-unsigned",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "oidcc-request-uri-unsigned",
+    "expected-result": "failure",
+    "comment": "JAR external request_uri fetching is not yet implemented (only PAR urn:ietf:params:oauth:request_uri is supported)"
+  },
+  {
+    "test-name": "oidcc-request-uri-signed-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "CheckDiscEndpointRequestObjectSigningAlgValuesSupportedContainsRS256",
+    "expected-result": "failure",
+    "comment": "JAR request_object_signing_alg_values_supported / external request_uri is not yet implemented"
+  },
+  {
+    "test-name": "oidcc-request-uri-signed-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "WebRunner",
+    "expected-result": "failure",
+    "comment": "JAR request_object_signing_alg_values_supported / external request_uri is not yet implemented"
+  },
+  {
+    "test-name": "oidcc-request-uri-signed-rs256",
+    "variant": "*",
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "oidcc-request-uri-signed-rs256",
+    "expected-result": "failure",
+    "comment": "JAR request_object_signing_alg_values_supported / external request_uri is not yet implemented"
+  },
+  {
+    "test-name": "oidcc-refresh-token",
+    "variant": {
+      "client_auth_type": "private_key_jwt",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "client_registration": "dynamic_client",
+      "response_mode": "default"
+    },
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "WebRunner",
+    "expected-result": "failure",
+    "comment": "Dynamic offline_access DCR client authorization with prompt=consent awaits consent/grant handling alignment for headless HtmlUnit WebRunner"
+  },
+  {
+    "test-name": "oidcc-refresh-token",
+    "variant": {
+      "client_auth_type": "private_key_jwt",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "client_registration": "dynamic_client",
+      "response_mode": "default"
+    },
+    "configuration-filename": "*rciam.json",
+    "current-block": "",
+    "condition": "oidcc-refresh-token",
+    "expected-result": "failure",
+    "comment": "Dynamic offline_access DCR client authorization with prompt=consent awaits consent/grant handling alignment for headless HtmlUnit WebRunner"
   }
 ]

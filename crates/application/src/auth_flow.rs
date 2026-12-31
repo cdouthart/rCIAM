@@ -288,7 +288,25 @@ impl AuthService {
             });
         };
 
+        crate::threat_protection::enforce_not_locked(
+            tenant,
+            &user,
+            self.audit.as_ref(),
+            self.hasher.as_ref(),
+            password,
+            Some(stored_hash),
+            "invalid email or password",
+        )
+        .await?;
+
         if !self.hasher.verify_secret(password, stored_hash).await? {
+            let _ = crate::threat_protection::record_failed_password_attempt(
+                tenant,
+                user.id,
+                self.users.as_ref(),
+                self.audit.as_ref(),
+            )
+            .await?;
             self.audit.publish(AuditEventDraft::new(
                 AuditOutcome::Failure,
                 tenant_ref,
@@ -305,6 +323,13 @@ impl AuthService {
                 description: "invalid email or password".into(),
             });
         }
+
+        crate::threat_protection::clear_failed_password_attempts(
+            tenant,
+            user.id,
+            self.users.as_ref(),
+        )
+        .await?;
 
         if !user.email_verified {
             self.audit.publish(AuditEventDraft::new(
@@ -2419,6 +2444,9 @@ mod tests {
             display_name: None,
             password_hash: None,
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             attributes: Default::default(),
             tags: Default::default(),
             created_at: now,

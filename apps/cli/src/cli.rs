@@ -299,6 +299,8 @@ pub enum UserCommand {
     Get { user_id: String },
     /// List metadata-only authenticators enrolled by a user
     Authenticators { user_id: String },
+    /// Unlock a locked user account and reset persisted failed login counters
+    Unlock { user_id: String },
 }
 
 #[derive(Debug, Subcommand)]

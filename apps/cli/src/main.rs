@@ -391,6 +391,11 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "authenticators"])?;
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
             }
+            UserCommand::Unlock { user_id } => {
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "unlock"])?;
+                exec_json(&client, Method::POST, &url, None, dry_run, compact).await
+            }
         },
         Command::Group { command } => match command {
             GroupCommand::List => {

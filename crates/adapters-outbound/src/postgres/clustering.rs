@@ -6,7 +6,8 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::mfa::EmailOtpPurpose;
 use rciam_domain::ports::repositories::{
-    CacheInvalidator, CacheTopic, EmailJobDispatcher, OtpRateLimitStore, RegistrationChallengeStore,
+    CacheInvalidator, CacheTopic, EmailJobDispatcher, OtpRateLimitStore, RateLimitDecision,
+    RateLimitStore, RegistrationChallengeStore,
 };
 use rciam_domain::values::ids::TenantId;
 
@@ -495,5 +496,238 @@ impl OtpRateLimitStore for ValkeyOtpRateLimitStore {
         .map_err(|_| DomainError::Internal("OTP rate limit store command timed out".into()))?
         .map_err(|e| DomainError::Internal(format!("OTP rate limit store command failed: {e}")))?;
         Ok(count <= u64::from(max_requests))
+    }
+}
+
+#[derive(Clone)]
+enum RateLimitConnection {
+    Standalone(ConnectionManager),
+    Cluster(redis::cluster_async::ClusterConnection),
+}
+
+/// Distributed Valkey-backed sliding-window HTTP rate limiter supporting both standalone
+/// Valkey and Valkey Cluster. Both window keys share the exact same `{tenant:bucket:key}`
+/// hash tag so Lua execution never hits `CROSSSLOT`.
+#[derive(Clone)]
+pub struct ValkeyRateLimitStore {
+    conn: RateLimitConnection,
+}
+
+impl ValkeyRateLimitStore {
+    pub async fn connect(url: &str, cluster: bool) -> Result<Self, DomainError> {
+        let conn = if cluster {
+            let client = redis::cluster::ClusterClient::new(vec![url])
+                .map_err(|e| DomainError::Internal(format!("invalid Valkey cluster URL: {e}")))?;
+            let conn = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.get_async_connection(),
+            )
+            .await
+            .map_err(|_| DomainError::Internal("Valkey cluster connection timed out".into()))?
+            .map_err(|e| DomainError::Internal(format!("Valkey cluster connection failed: {e}")))?;
+            RateLimitConnection::Cluster(conn)
+        } else {
+            let client = redis::Client::open(url)
+                .map_err(|e| DomainError::Internal(format!("invalid Valkey URL: {e}")))?;
+            let cfg = ConnectionManagerConfig::new()
+                .set_response_timeout(Some(std::time::Duration::from_secs(2)));
+            let conn = ConnectionManager::new_with_config(client, cfg)
+                .await
+                .map_err(|e| DomainError::Internal(format!("Valkey connection failed: {e}")))?;
+            RateLimitConnection::Standalone(conn)
+        };
+        Ok(Self { conn })
+    }
+
+    fn sanitize_tag_part(part: &str) -> String {
+        part.chars()
+            .map(|c| if matches!(c, '{' | '}') { '_' } else { c })
+            .collect()
+    }
+
+    /// Builds `(curr_key, prev_key)` sharing an identical Valkey Cluster `{...}` hash tag.
+    #[must_use]
+    pub fn build_sliding_window_keys(
+        tenant_scope: &str,
+        bucket: &str,
+        key: &str,
+        curr_window: u64,
+        prev_window: u64,
+    ) -> (String, String) {
+        let s_tenant = Self::sanitize_tag_part(tenant_scope);
+        let s_bucket = Self::sanitize_tag_part(bucket);
+        let s_key = Self::sanitize_tag_part(key);
+        let tag = format!("{s_tenant}:{s_bucket}:{s_key}");
+        (
+            format!("rciam:http_rl:{{{tag}}}:{curr_window}"),
+            format!("rciam:http_rl:{{{tag}}}:{prev_window}"),
+        )
+    }
+}
+
+const SLIDING_WINDOW_RL_LUA: &str = r#"
+local max_req = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local elapsed_ms = tonumber(ARGV[3])
+local expire_secs = tonumber(ARGV[4])
+
+local prev_count = tonumber(redis.call('GET', KEYS[2]) or '0')
+local curr_count = tonumber(redis.call('GET', KEYS[1]) or '0')
+local prev_weight = (window_ms - elapsed_ms) / window_ms
+if prev_weight < 0 then prev_weight = 0 end
+
+local effective = (prev_count * prev_weight) + curr_count
+if (effective + 1) > max_req then
+    local retry_ms = window_ms - elapsed_ms
+    if retry_ms < 1000 then retry_ms = 1000 end
+    local retry_secs = math.ceil(retry_ms / 1000)
+    return {0, retry_secs, 0}
+end
+
+local new_curr = redis.call('INCR', KEYS[1])
+if new_curr == 1 then
+    redis.call('EXPIRE', KEYS[1], expire_secs)
+end
+local rem = math.floor(max_req - ((prev_count * prev_weight) + new_curr))
+if rem < 0 then rem = 0 end
+return {1, 0, rem}
+"#;
+
+#[async_trait]
+impl RateLimitStore for ValkeyRateLimitStore {
+    async fn check_and_record(
+        &self,
+        tenant_scope: &str,
+        bucket: &str,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<RateLimitDecision, DomainError> {
+        let window_s = window_secs.max(1);
+        if max_requests == 0 {
+            return Ok(RateLimitDecision {
+                allowed: false,
+                retry_after_secs: window_s,
+                remaining: 0,
+            });
+        }
+        let window_ms = window_s.saturating_mul(1000);
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        let curr_win = now_ms / window_ms;
+        let prev_win = curr_win.saturating_sub(1);
+        let elapsed_ms = now_ms % window_ms;
+        let expire_secs =
+            i64::try_from(window_s.saturating_mul(2).saturating_add(1)).unwrap_or(i64::MAX);
+
+        let (curr_key, prev_key) =
+            Self::build_sliding_window_keys(tenant_scope, bucket, key, curr_win, prev_win);
+
+        let script = redis::Script::new(SLIDING_WINDOW_RL_LUA);
+        let mut invocation = script.prepare_invoke();
+        invocation
+            .key(&curr_key)
+            .key(&prev_key)
+            .arg(max_requests)
+            .arg(window_ms)
+            .arg(elapsed_ms)
+            .arg(expire_secs);
+
+        let raw: Vec<i64> = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            match self.conn.clone() {
+                RateLimitConnection::Standalone(mut conn) => {
+                    invocation.invoke_async(&mut conn).await
+                }
+                RateLimitConnection::Cluster(mut conn) => invocation.invoke_async(&mut conn).await,
+            }
+        })
+        .await
+        .map_err(|_| DomainError::Internal("rate limit store command timed out".into()))?
+        .map_err(|e| DomainError::Internal(format!("rate limit store command failed: {e}")))?;
+
+        let allowed = raw.first().copied().unwrap_or(1) == 1;
+        let retry_after_secs = u64::try_from(raw.get(1).copied().unwrap_or(0).max(0)).unwrap_or(0);
+        let remaining = u32::try_from(raw.get(2).copied().unwrap_or(0).max(0)).unwrap_or(0);
+        Ok(RateLimitDecision {
+            allowed,
+            retry_after_secs,
+            remaining,
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn extract_hash_tag(key: &str) -> &str {
+        let start = key.find('{').unwrap() + 1;
+        let end = key[start..].find('}').unwrap() + start;
+        &key[start..end]
+    }
+
+    #[test]
+    fn valkey_rate_limit_keys_share_sanitized_hash_tag() {
+        let (curr, prev) = ValkeyRateLimitStore::build_sliding_window_keys(
+            "acme{evil}",
+            "/oauth/token",
+            "203.0.113.10",
+            100,
+            99,
+        );
+        assert_eq!(extract_hash_tag(&curr), extract_hash_tag(&prev));
+        assert_eq!(
+            extract_hash_tag(&curr),
+            "acme_evil_:/oauth/token:203.0.113.10"
+        );
+        assert!(curr.ends_with(":100"));
+        assert!(prev.ends_with(":99"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Valkey Cluster (set RCIAM_TEST_VALKEY_CLUSTER_URL)"]
+    async fn valkey_rate_limit_store_cluster_sliding_window_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("RCIAM_TEST_VALKEY_CLUSTER_URL")?;
+        let store = ValkeyRateLimitStore::connect(&url, true).await?;
+        let run_id = uuid::Uuid::now_v7();
+
+        for idx in 0..3 {
+            let tenant = format!("cluster-rl-t{idx}-{run_id}");
+            let bucket = format!("/oauth/token-{idx}");
+            let key = format!("203.0.113.{}", idx + 1);
+
+            let d1 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(d1.allowed, "first request for {tenant} should be allowed");
+            assert_eq!(d1.remaining, 1);
+
+            let d2 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(d2.allowed, "second request for {tenant} should be allowed");
+            assert_eq!(d2.remaining, 0);
+
+            let d3 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(!d3.allowed, "third request for {tenant} should be limited");
+            assert!(d3.retry_after_secs >= 1);
+        }
+
+        // Distinct key in same tenant/bucket must have an independent counter.
+        let other = store
+            .check_and_record(
+                &format!("cluster-rl-t0-{run_id}"),
+                "/oauth/token-0",
+                "203.0.113.99",
+                2,
+                60,
+            )
+            .await?;
+        assert!(other.allowed);
+        assert_eq!(other.remaining, 1);
+        Ok(())
     }
 }

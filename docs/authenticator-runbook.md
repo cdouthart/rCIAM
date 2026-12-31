@@ -15,7 +15,7 @@ rCIAM emits structured tracing events under target `rciam::metrics` for authenti
 | `authenticator.admin.action` | `tenant_id`, `action`, `count` | `rename`, `suspend`, `reactivate`, `revoke`, `revoke_all`, `require_reenrollment`, `change_email`, `enrollment_invitation`, `bulk_execute` | `revoke_all` or `bulk_execute` > 10 users in 10 min (review audit trail) |
 
 ### Log / Dashboard Queries
-Filter structured JSON logs by `"target": "rciam::metrics"` and aggregate by `metric`, `tenant_id`, and `outcome`. Pair these with the existing PostgreSQL pool wait snapshots and Valkey health alerts described in [tests/performance/README.md](../tests/performance/README.md).
+Filter structured JSON logs by `"target": "rciam::metrics"` and aggregate by `metric`, `tenant_id`, and `outcome`. In addition, `rciam-server` automatically bridges these events into native low-cardinality Prometheus counters (dropping `tenant_id`) on the internal `/metrics` listener — see [observability.md](observability.md) for the full catalog (`rciam_authenticator_otp_send_total`, `rciam_authenticator_otp_verify_total`, `rciam_authenticator_mail_delivery_total`, `rciam_authenticator_webauthn_verify_total`, `rciam_authenticator_admin_actions_total`). Pair these with the PostgreSQL pool gauges (`rciam_db_pool_connections_*`) and Valkey health alerts described in [tests/performance/README.md](../tests/performance/README.md).
 
 ---
 

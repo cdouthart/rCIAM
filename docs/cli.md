@@ -427,6 +427,9 @@ rciam user get 00000000-0000-0000-0000-000000000001
 
 # List metadata-only authenticators enrolled by a user
 rciam user authenticators 00000000-0000-0000-0000-000000000001
+
+# Unlock a locked user account and reset failed login counters
+rciam user unlock 00000000-0000-0000-0000-000000000001
 ```
 
 ### Groups (`rciam group`)

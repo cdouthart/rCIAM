@@ -33,6 +33,7 @@ use rciam_domain::models::key::{EncryptionAlgorithm, SigningAlgorithm};
 use rciam_domain::models::resource::{ClientResourcePolicy, Resource};
 use rciam_domain::models::tenant::TenantSettings;
 use rciam_domain::models::token_contract::{ContractClaimRule, ContractRef, TokenContract};
+use rciam_domain::models::user::{Group, User};
 use rciam_domain::values::ids::{ClientId, GroupId, KeyId, SessionId, UserId};
 use rciam_domain::values::oauth::{GrantType, ResourceIndicator, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, IssuerUrl, TenantSlug};
@@ -625,12 +626,41 @@ pub struct UserSummaryDto {
     pub external_id: Option<String>,
     pub display_name: Option<String>,
     pub enabled: bool,
+    pub locked: bool,
+    pub failed_login_attempts: u32,
+    pub last_failed_login_at: Option<DateTime<Utc>>,
+    pub locked_until: Option<DateTime<Utc>>,
     pub groups: Vec<String>,
     pub group_ids: Vec<Uuid>,
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
     #[schema(value_type = Object)]
     pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UserSummaryDto {
+    fn from_user(user: User, groups: &[Group]) -> Self {
+        let now = Utc::now();
+        let locked = user.is_locked_at(now);
+        Self {
+            id: user.id.as_uuid(),
+            email: user.email.as_str().to_owned(),
+            email_verified: user.email_verified,
+            username: user.username,
+            user_store_id: user.user_store_id,
+            external_id: user.external_id,
+            display_name: user.display_name,
+            enabled: user.enabled,
+            locked,
+            failed_login_attempts: user.failed_login_attempts,
+            last_failed_login_at: user.last_failed_login_at,
+            locked_until: user.locked_until,
+            groups: groups.iter().map(|g| g.name.clone()).collect(),
+            group_ids: groups.iter().map(|g| g.id.as_uuid()).collect(),
+            tags: user.tags,
+            attributes: user.attributes,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -713,20 +743,7 @@ pub async fn list_users(
         .into_iter()
         .map(|u| {
             let user_groups = groups_map.get(&u.id).map(Vec::as_slice).unwrap_or(&[]);
-            UserSummaryDto {
-                id: u.id.as_uuid(),
-                email: u.email.as_str().to_owned(),
-                email_verified: u.email_verified,
-                username: u.username,
-                user_store_id: u.user_store_id,
-                external_id: u.external_id,
-                display_name: u.display_name,
-                enabled: u.enabled,
-                groups: user_groups.iter().map(|g| g.name.clone()).collect(),
-                group_ids: user_groups.iter().map(|g| g.id.as_uuid()).collect(),
-                tags: u.tags,
-                attributes: u.attributes,
-            }
+            UserSummaryDto::from_user(u, user_groups)
         })
         .collect();
     let mut headers = HeaderMap::new();
@@ -770,20 +787,7 @@ pub async fn create_user(
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(UserSummaryDto {
-            id: user.id.as_uuid(),
-            email: user.email.as_str().to_owned(),
-            email_verified: user.email_verified,
-            username: user.username,
-            user_store_id: user.user_store_id,
-            external_id: user.external_id,
-            display_name: user.display_name,
-            enabled: user.enabled,
-            groups: vec![],
-            group_ids: vec![],
-            tags: user.tags,
-            attributes: user.attributes,
-        }),
+        Json(UserSummaryDto::from_user(user, &[])),
     ))
 }
 
@@ -816,20 +820,7 @@ pub async fn get_user(
     let user_id = UserId::from_uuid(user_uuid);
     let user = admin.get_user(auth.tenant.id, user_id).await?;
     let groups = admin.list_groups_for_user(auth.tenant.id, user_id).await?;
-    Ok(Json(UserSummaryDto {
-        id: user.id.as_uuid(),
-        email: user.email.as_str().to_owned(),
-        email_verified: user.email_verified,
-        username: user.username,
-        user_store_id: user.user_store_id,
-        external_id: user.external_id,
-        display_name: user.display_name,
-        enabled: user.enabled,
-        groups: groups.iter().map(|g| g.name.clone()).collect(),
-        group_ids: groups.iter().map(|g| g.id.as_uuid()).collect(),
-        tags: user.tags,
-        attributes: user.attributes,
-    }))
+    Ok(Json(UserSummaryDto::from_user(user, &groups)))
 }
 
 /// Updates a user's profile, credentials, status, tags, and attributes.
@@ -884,20 +875,40 @@ pub async fn update_user(
         )
         .await?;
     let groups = admin.list_groups_for_user(ctx.tenant.id, user_id).await?;
-    Ok(Json(UserSummaryDto {
-        id: user.id.as_uuid(),
-        email: user.email.as_str().to_owned(),
-        email_verified: user.email_verified,
-        username: user.username,
-        user_store_id: user.user_store_id,
-        external_id: user.external_id,
-        display_name: user.display_name,
-        enabled: user.enabled,
-        groups: groups.iter().map(|g| g.name.clone()).collect(),
-        group_ids: groups.iter().map(|g| g.id.as_uuid()).collect(),
-        tags: user.tags,
-        attributes: user.attributes,
-    }))
+    Ok(Json(UserSummaryDto::from_user(user, &groups)))
+}
+
+/// Unlocks a locked user account and resets persisted failed login counters.
+#[utoipa::path(
+    post,
+    path = "/t/{tenant_slug}/admin/users/{user_id}/unlock",
+    tag = "admin",
+    params(
+        ("tenant_slug" = String, Path, description = "Tenant slug"),
+        ("user_id" = Uuid, Path, description = "User UUID")
+    ),
+    security(("bearer_auth" = ["rciam:admin"])),
+    responses(
+        (status = 200, description = "User unlocked", body = UserSummaryDto),
+        (status = 404, description = "User not found", body = crate::error::ErrorResponseBody),
+        (status = 403, description = "Forbidden", body = crate::error::ErrorResponseBody)
+    )
+)]
+pub async fn unlock_user(
+    State(admin): State<AdminService>,
+    PathParams(params): PathParams,
+    auth: Authorized<TenantAdmin>,
+) -> Result<Json<UserSummaryDto>, AppError> {
+    let user_id_raw = params
+        .get("user_id")
+        .ok_or_else(|| DomainError::Validation("missing user_id".into()))?;
+    let user_uuid = Uuid::parse_str(user_id_raw)
+        .map_err(|_| DomainError::Validation("invalid user_id UUID".into()))?;
+    let user_id = UserId::from_uuid(user_uuid);
+    let ctx = auth.context();
+    let user = admin.unlock_user(&ctx, user_id).await?;
+    let groups = admin.list_groups_for_user(ctx.tenant.id, user_id).await?;
+    Ok(Json(UserSummaryDto::from_user(user, &groups)))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1121,20 +1132,7 @@ pub async fn get_group_members(
         .into_iter()
         .map(|u| {
             let user_groups = groups_map.get(&u.id).map(Vec::as_slice).unwrap_or(&[]);
-            UserSummaryDto {
-                id: u.id.as_uuid(),
-                email: u.email.as_str().to_owned(),
-                email_verified: u.email_verified,
-                username: u.username,
-                user_store_id: u.user_store_id,
-                external_id: u.external_id,
-                display_name: u.display_name,
-                enabled: u.enabled,
-                groups: user_groups.iter().map(|g| g.name.clone()).collect(),
-                group_ids: user_groups.iter().map(|g| g.id.as_uuid()).collect(),
-                tags: u.tags,
-                attributes: u.attributes,
-            }
+            UserSummaryDto::from_user(u, user_groups)
         })
         .collect();
     Ok(Json(GroupMembersResponseDto {

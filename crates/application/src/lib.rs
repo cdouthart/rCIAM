@@ -25,6 +25,7 @@ pub mod secret_rotation;
 pub mod self_service;
 pub mod session;
 pub mod tenant;
+pub mod threat_protection;
 pub mod user_stores;
 pub mod webauthn;
 

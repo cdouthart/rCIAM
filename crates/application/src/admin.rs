@@ -224,7 +224,7 @@ impl AdminService {
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
             audit_events: None,
-            discovery_cache: TtlCache::new(StdDuration::from_secs(30), 1024),
+            discovery_cache: TtlCache::with_topic(StdDuration::from_secs(30), 1024, "discovery"),
             dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
     }
@@ -940,6 +940,14 @@ impl AdminService {
             .validate_policy()
             .map_err(DomainError::Validation)?;
         settings
+            .lockout_policy
+            .validate_policy()
+            .map_err(DomainError::Validation)?;
+        settings
+            .breached_password_policy
+            .validate_policy()
+            .map_err(DomainError::Validation)?;
+        settings
             .session_policy
             .validate_policy()
             .map_err(DomainError::Validation)?;
@@ -1453,6 +1461,9 @@ impl AdminService {
             attributes,
             tags,
             enabled: enabled.unwrap_or(true),
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };
@@ -1552,6 +1563,30 @@ impl AdminService {
             AuditDetails::UserUpdated {
                 user_id: user.id,
                 changed_fields,
+            },
+        ));
+        Ok(user)
+    }
+
+    /// Unlocks a user account and clears persisted failed login counters.
+    pub async fn unlock_user(
+        &self,
+        ctx: &RequestContext,
+        user_id: UserId,
+    ) -> Result<User, DomainError> {
+        let tenant_id = ctx.tenant.id;
+        let user = self
+            .users
+            .unlock_user(tenant_id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant_id), Some(ctx.tenant.slug.as_str().to_owned())),
+            Some(ActorRef::admin(&ctx.principal.subject)),
+            AuditDetails::AccountUnlocked {
+                user_id: user.id,
+                reason: "admin_unlock".into(),
             },
         ));
         Ok(user)

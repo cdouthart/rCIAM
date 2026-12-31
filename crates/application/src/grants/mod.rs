@@ -259,6 +259,40 @@ impl TokenService {
         tenant: Tenant,
         input: TokenRequestInput,
     ) -> Result<TokenResponse, DomainError> {
+        let grant_type = input.grant_type.to_string();
+        let started = std::time::Instant::now();
+        let result = self.exchange_token_inner(tenant, input).await;
+        let (outcome, error_code) = match &result {
+            Ok(_) => ("success", "none"),
+            Err(DomainError::OAuth { code, .. }) => ("error", code.as_str()),
+            Err(DomainError::Validation(_)) => ("error", "validation_error"),
+            Err(DomainError::Unauthorized { .. }) => ("error", "unauthorized"),
+            Err(DomainError::RateLimited { .. }) => ("error", "rate_limited"),
+            Err(DomainError::TokenReplayDetected { .. }) => ("error", "token_replay_detected"),
+            Err(DomainError::HookRejected(_)) => ("error", "hook_rejected"),
+            Err(_) => ("error", "internal_error"),
+        };
+        metrics::counter!(
+            "rciam_oauth_grants_total",
+            "grant_type" => grant_type.clone(),
+            "outcome" => outcome,
+            "error_code" => error_code,
+        )
+        .increment(1);
+        metrics::histogram!(
+            "rciam_oauth_grant_duration_seconds",
+            "grant_type" => grant_type,
+            "outcome" => outcome,
+        )
+        .record(started.elapsed().as_secs_f64());
+        result
+    }
+
+    async fn exchange_token_inner(
+        &self,
+        tenant: Tenant,
+        input: TokenRequestInput,
+    ) -> Result<TokenResponse, DomainError> {
         if !tenant.settings.allowed_grants.contains(&input.grant_type) {
             return Err(DomainError::OAuth {
                 code: OAuthErrorCode::UnsupportedGrantType,
@@ -269,10 +303,17 @@ impl TokenService {
             });
         }
 
-        let client_id = input.client_id.clone().ok_or_else(|| DomainError::OAuth {
-            code: OAuthErrorCode::InvalidClient,
-            description: "client_id is required".into(),
-        })?;
+        let client_id = match input.client_id.clone() {
+            Some(id) => id,
+            None => crate::client_auth::extract_unverified_client_id_from_jwt_assertion(
+                input.client_assertion_type.as_deref(),
+                input.client_assertion.as_deref(),
+            )
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::InvalidClient,
+                description: "client_id is required".into(),
+            })?,
+        };
 
         let client = match self.clients.find(tenant.id, &client_id).await? {
             Some(c) => c,

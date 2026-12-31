@@ -828,6 +828,51 @@ pub struct SelfRegistrationPolicySchema {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct LockoutPolicySchema {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_failed_attempts: Option<u32>,
+    #[serde(default)]
+    pub base_lockout_secs: Option<u64>,
+    #[serde(default)]
+    pub max_lockout_secs: Option<u64>,
+    #[serde(default)]
+    pub exponential_backoff: Option<bool>,
+    #[serde(default)]
+    pub reset_window_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachedPasswordModeSchema {
+    #[default]
+    Block,
+    Warn,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BreachedPasswordPolicySchema {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<BreachedPasswordModeSchema>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub fail_open: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnlockUserToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// User UUID to unlock.
+    pub user_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct PasswordPolicySchema {
     #[serde(default)]
     pub min_length: Option<usize>,
@@ -1000,6 +1045,10 @@ pub struct UpdateTenantSettingsPayload {
     pub self_registration: Option<SelfRegistrationPolicySchema>,
     #[serde(default)]
     pub password_policy: Option<PasswordPolicySchema>,
+    #[serde(default)]
+    pub lockout_policy: Option<LockoutPolicySchema>,
+    #[serde(default)]
+    pub breached_password_policy: Option<BreachedPasswordPolicySchema>,
     #[serde(default)]
     pub session_policy: Option<SessionPolicySchema>,
     #[serde(default)]

@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
-use rciam_domain::models::user::{Group, User};
+use rciam_domain::models::tenant::LockoutPolicy;
+use rciam_domain::models::user::{FailedLoginResult, Group, User};
 use rciam_domain::ports::repositories::UserRepository;
 use rciam_domain::values::ids::{GroupId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
@@ -27,6 +28,9 @@ struct UserRow {
     attributes: serde_json::Value,
     tags: serde_json::Value,
     enabled: bool,
+    failed_login_attempts: i32,
+    last_failed_login_at: Option<DateTime<Utc>>,
+    locked_until: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -53,6 +57,9 @@ impl TryFrom<UserRow> for User {
             attributes,
             tags,
             enabled: row.enabled,
+            failed_login_attempts: u32::try_from(row.failed_login_attempts.max(0)).unwrap_or(0),
+            last_failed_login_at: row.last_failed_login_at,
+            locked_until: row.locked_until,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -122,7 +129,7 @@ impl UserRepository for PostgresUserRepository {
     ) -> Result<Option<User>, DomainError> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -141,7 +148,7 @@ impl UserRepository for PostgresUserRepository {
     ) -> Result<Option<User>, DomainError> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND email = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -164,7 +171,7 @@ impl UserRepository for PostgresUserRepository {
         }
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND lower(username) = lower($2)",
         )
         .bind(tenant_id.as_uuid())
@@ -184,7 +191,7 @@ impl UserRepository for PostgresUserRepository {
     ) -> Result<Option<User>, DomainError> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
              FROM users WHERE tenant_id = $1 AND user_store_id = $2 AND external_id = $3",
         )
         .bind(tenant_id.as_uuid())
@@ -200,7 +207,7 @@ impl UserRepository for PostgresUserRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {
         let rows: Vec<UserRow> = sqlx::query_as(
             "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-             display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+             display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
              FROM users WHERE tenant_id = $1 ORDER BY email ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -256,7 +263,7 @@ impl UserRepository for PostgresUserRepository {
 
                 let rows: Vec<UserRow> = sqlx::query_as(
                     "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-                     display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+                     display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
                      FROM users \
                      WHERE tenant_id = $1 \
                        AND (email ILIKE $2 ESCAPE '\\' OR COALESCE(username, '') ILIKE $2 ESCAPE '\\' OR COALESCE(display_name, '') ILIKE $2 ESCAPE '\\') \
@@ -283,7 +290,7 @@ impl UserRepository for PostgresUserRepository {
 
                 let rows: Vec<UserRow> = sqlx::query_as(
                     "SELECT id, tenant_id, email, email_verified, username, user_store_id, external_id, \
-                     display_name, password_hash, attributes, tags, enabled, created_at, updated_at \
+                     display_name, password_hash, attributes, tags, enabled, failed_login_attempts, last_failed_login_at, locked_until, created_at, updated_at \
                      FROM users \
                      WHERE tenant_id = $1 \
                      ORDER BY email ASC \
@@ -410,6 +417,135 @@ impl UserRepository for PostgresUserRepository {
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         Ok(())
+    }
+
+    async fn record_failed_login(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        policy: &LockoutPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<FailedLoginResult, DomainError> {
+        #[derive(FromRow)]
+        struct FailedLoginRow {
+            failed_login_attempts: i32,
+            locked_until: Option<DateTime<Utc>>,
+            newly_locked: bool,
+        }
+
+        let max_attempts = i32::try_from(policy.max_failed_attempts).unwrap_or(i32::MAX);
+        let base_secs = i64::try_from(policy.base_lockout_secs).unwrap_or(i64::MAX);
+        let max_secs = i64::try_from(policy.max_lockout_secs).unwrap_or(i64::MAX);
+        let reset_window_secs = policy.reset_window_secs as f64;
+
+        let row: Option<FailedLoginRow> = sqlx::query_as(
+            "WITH current_state AS ( \
+               SELECT id, tenant_id, failed_login_attempts, last_failed_login_at, locked_until \
+               FROM users \
+               WHERE tenant_id = $1 AND id = $2 \
+               FOR UPDATE \
+             ), \
+             computed AS ( \
+               SELECT \
+                 id, \
+                 tenant_id, \
+                 locked_until AS prev_locked_until, \
+                 CASE \
+                   WHEN last_failed_login_at IS NULL \
+                     OR last_failed_login_at < ($3 - make_interval(secs => $9)) \
+                   THEN 1 \
+                   ELSE failed_login_attempts + 1 \
+                 END AS next_attempts \
+               FROM current_state \
+             ) \
+             UPDATE users u \
+             SET \
+               failed_login_attempts = c.next_attempts, \
+               last_failed_login_at = $3, \
+               locked_until = CASE \
+                 WHEN $4 AND c.next_attempts >= $5 THEN \
+                   GREATEST( \
+                     COALESCE(u.locked_until, $3), \
+                     $3 + make_interval(secs => (CASE \
+                       WHEN $8 THEN LEAST($7::bigint, $6::bigint * (1::bigint << LEAST(GREATEST(c.next_attempts - $5, 0), 20))) \
+                       ELSE LEAST($7::bigint, $6::bigint) \
+                     END)::double precision) \
+                   ) \
+                 ELSE u.locked_until \
+               END, \
+               updated_at = $3 \
+             FROM computed c \
+             WHERE u.tenant_id = c.tenant_id AND u.id = c.id \
+             RETURNING \
+               u.failed_login_attempts, \
+               u.locked_until, \
+               (u.locked_until IS NOT NULL AND u.locked_until > $3 AND (c.prev_locked_until IS NULL OR c.prev_locked_until <= $3)) AS newly_locked",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .bind(now)
+        .bind(policy.enabled)
+        .bind(max_attempts)
+        .bind(base_secs)
+        .bind(max_secs)
+        .bind(policy.exponential_backoff)
+        .bind(reset_window_secs)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("record_failed_login failed: {e}")))?;
+
+        Ok(match row {
+            Some(r) => FailedLoginResult {
+                failed_login_attempts: u32::try_from(r.failed_login_attempts.max(0)).unwrap_or(0),
+                locked_until: r.locked_until,
+                newly_locked: r.newly_locked,
+            },
+            None => FailedLoginResult {
+                failed_login_attempts: 0,
+                locked_until: None,
+                newly_locked: false,
+            },
+        })
+    }
+
+    async fn reset_failed_logins(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE users SET failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, updated_at = NOW() \
+             WHERE tenant_id = $1 AND id = $2 \
+               AND (failed_login_attempts <> 0 OR last_failed_login_at IS NOT NULL OR locked_until IS NOT NULL)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("reset_failed_logins failed: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn unlock_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Option<User>, DomainError> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "UPDATE users SET failed_login_attempts = 0, last_failed_login_at = NULL, locked_until = NULL, updated_at = NOW() \
+             WHERE tenant_id = $1 AND id = $2 \
+             RETURNING id, tenant_id, email, email_verified, username, user_store_id, external_id, \
+               display_name, password_hash, attributes, tags, enabled, failed_login_attempts, \
+               last_failed_login_at, locked_until, created_at, updated_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(format!("unlock_user failed: {e}")))?;
+
+        row.map(User::try_from).transpose()
     }
 
     async fn list_groups_for_user(
@@ -573,7 +709,7 @@ impl UserRepository for PostgresUserRepository {
     ) -> Result<Vec<User>, DomainError> {
         let rows: Vec<UserRow> = sqlx::query_as(
             "SELECT u.id, u.tenant_id, u.email, u.email_verified, u.username, u.user_store_id, u.external_id, \
-             u.display_name, u.password_hash, u.attributes, u.tags, u.enabled, u.created_at, u.updated_at \
+             u.display_name, u.password_hash, u.attributes, u.tags, u.enabled, u.failed_login_attempts, u.last_failed_login_at, u.locked_until, u.created_at, u.updated_at \
              FROM users u \
              INNER JOIN user_groups ug ON ug.user_id = u.id AND ug.tenant_id = u.tenant_id \
              WHERE ug.tenant_id = $1 AND ug.group_id = $2 \

@@ -15,10 +15,16 @@ services:
       - default
       - rciam-conformance
   httpd:
+    volumes:
+      - ${RCIAM_CONF_WORK_DIR}/certs/suite.crt:/etc/ssl/certs/ssl-cert-snakeoil.pem:ro,z
+      - ${RCIAM_CONF_WORK_DIR}/certs/suite.key:/etc/ssl/private/ssl-cert-snakeoil.key:ro,z
     networks:
       default:
         aliases:
           - localhost.emobix.co.uk
+      rciam-conformance:
+        aliases:
+          - suite-httpd
   mongodb:
     volumes:
       # Named volume instead of the suite's ./mongo/data bind mount: avoids root-owned

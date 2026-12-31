@@ -165,6 +165,32 @@ if [[ ! -f "$WORK_DIR/certs/op.crt" ]]; then
   chmod 644 "$WORK_DIR/certs/op.key"   # test-only key; container user must read it
   rm -f "$WORK_DIR/truststore/truststore.jks"
 fi
+if [[ ! -f "$WORK_DIR/certs/suite-ca.crt" ]]; then
+  log "Generating throwaway CA + leaf cert for OIDF suite httpd (localhost / localhost.emobix.co.uk)..."
+  openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+    -keyout "$WORK_DIR/certs/suite-ca.key" -out "$WORK_DIR/certs/suite-ca.crt" \
+    -subj "/CN=rCIAM Conformance Suite Test CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout "$WORK_DIR/certs/suite.key" -out "$WORK_DIR/certs/suite.csr" \
+    -subj "/CN=localhost.emobix.co.uk" >/dev/null 2>&1
+  cat >"$WORK_DIR/certs/suite-leaf.ext" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,DNS:localhost.emobix.co.uk,IP:127.0.0.1
+EOF
+  openssl x509 -req -days 30 \
+    -in "$WORK_DIR/certs/suite.csr" \
+    -CA "$WORK_DIR/certs/suite-ca.crt" -CAkey "$WORK_DIR/certs/suite-ca.key" -CAcreateserial \
+    -out "$WORK_DIR/certs/suite.crt" \
+    -extfile "$WORK_DIR/certs/suite-leaf.ext" >/dev/null 2>&1
+  rm -f "$WORK_DIR/certs/suite.csr" "$WORK_DIR/certs/suite-leaf.ext" "$WORK_DIR/certs/suite-ca.srl"
+  chmod 644 "$WORK_DIR/certs/suite-ca.key" "$WORK_DIR/certs/suite-ca.crt" \
+    "$WORK_DIR/certs/suite.key" "$WORK_DIR/certs/suite.crt"
+  chcon -R -t container_file_t -l s0 "$WORK_DIR/certs" 2>/dev/null || true
+fi
 if [[ ! -f "$WORK_DIR/truststore/truststore.jks" ]]; then
   log "Building JVM truststore (default CAs + OP cert)..."
   docker run --rm -v "$WORK_DIR:/work:Z" eclipse-temurin:17-jre bash -c '
@@ -185,7 +211,7 @@ if [[ "$KEEP_VOLUMES" -eq 0 ]]; then
 fi
 
 log "Starting rCIAM stack..."
-docker compose "${RCIAM_COMPOSE[@]}" up -d --build postgres valkey mailpit rciam op-tls
+docker compose "${RCIAM_COMPOSE[@]}" up -d --build postgres valkey mailpit rciam op-tls suite-proxy
 
 wait_for() {
   local name="$1" url="$2" tries="${3:-90}" i=1

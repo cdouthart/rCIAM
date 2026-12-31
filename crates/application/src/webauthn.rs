@@ -909,6 +909,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: std::collections::BTreeMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: now,
             updated_at: now,
         };

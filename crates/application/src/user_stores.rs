@@ -443,14 +443,37 @@ impl UserStoreService {
                 if !existing.enabled {
                     return Ok(None);
                 }
+                crate::threat_protection::enforce_not_locked(
+                    tenant,
+                    &existing,
+                    self.audit.as_ref(),
+                    self.hasher.as_ref(),
+                    password,
+                    None,
+                    "invalid username/email or password",
+                )
+                .await?;
                 let lookup_id = existing.username.as_deref().unwrap_or(trimmed);
                 let Some(store_user) = self
                     .provider
                     .authenticate(bound_store, lookup_id, password)
                     .await?
                 else {
+                    let _ = crate::threat_protection::record_failed_password_attempt(
+                        tenant,
+                        existing.id,
+                        self.users.as_ref(),
+                        self.audit.as_ref(),
+                    )
+                    .await?;
                     return Ok(None);
                 };
+                crate::threat_protection::clear_failed_password_attempts(
+                    tenant,
+                    existing.id,
+                    self.users.as_ref(),
+                )
+                .await?;
                 let synced = match self
                     .upsert_and_sync_store_user(tenant, bound_store, store_user)
                     .await
@@ -471,12 +494,35 @@ impl UserStoreService {
             }
 
             // Local unlinked user: verify locally if local store is allowed.
-            if allow_local
-                && existing.enabled
-                && let Some(ref hash) = existing.password_hash
-                && self.hasher.verify_secret(password, hash).await?
-            {
-                return Ok(Some((existing, LOCAL_USER_STORE_SLUG.to_owned())));
+            if allow_local && existing.enabled {
+                crate::threat_protection::enforce_not_locked(
+                    tenant,
+                    &existing,
+                    self.audit.as_ref(),
+                    self.hasher.as_ref(),
+                    password,
+                    existing.password_hash.as_ref(),
+                    "invalid username/email or password",
+                )
+                .await?;
+                if let Some(ref hash) = existing.password_hash {
+                    if self.hasher.verify_secret(password, hash).await? {
+                        crate::threat_protection::clear_failed_password_attempts(
+                            tenant,
+                            existing.id,
+                            self.users.as_ref(),
+                        )
+                        .await?;
+                        return Ok(Some((existing, LOCAL_USER_STORE_SLUG.to_owned())));
+                    }
+                    let _ = crate::threat_protection::record_failed_password_attempt(
+                        tenant,
+                        existing.id,
+                        self.users.as_ref(),
+                        self.audit.as_ref(),
+                    )
+                    .await?;
+                }
             }
             // Do not silently hijack an unlinked local user from an external store unless opted in.
             if !enabled_external.iter().any(|s| s.allow_email_linking) {
@@ -665,6 +711,9 @@ impl UserStoreService {
                     attributes: store_user.attributes,
                     tags: TagMap::new(),
                     enabled: store_user.enabled,
+                    failed_login_attempts: 0,
+                    last_failed_login_at: None,
+                    locked_until: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -1128,6 +1177,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: TagMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -1202,6 +1254,9 @@ mod tests {
             attributes: serde_json::Map::new(),
             tags: TagMap::new(),
             enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

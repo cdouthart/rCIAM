@@ -144,13 +144,14 @@ All write and dry-run payload tools publish typed JSON Schema 2020-12 `inputSche
 - `upsert_resource` (`POST /t/{tenant}/admin/resources`) — Creates or updates an RFC 8707 protected resource definition.
 - `upsert_group` (`POST /t/{tenant}/admin/groups`) — Creates or updates a tenant group definition.
 - `update_group` (`PUT /t/{tenant}/admin/groups/{group_id}`) — Updates an existing tenant group's name and description by UUID.
+- `unlock_user` (`POST /t/{tenant}/admin/users/{user_id}/unlock`) — Unlocks a locked user account and clears persisted failed login counters (UUID-validated).
 - `revoke_session` (`DELETE /t/{tenant}/admin/sessions/{session_id}`) — Revokes a single active session by UUID.
 - `extend_session` (`POST /t/{tenant}/admin/sessions/{session_id}/extend`) — Extends an active session's expiry.
 - `upsert_contract` (`PUT /t/{tenant}/admin/contracts/{slug}`) — Creates or updates a tenant-scoped token contract (type-checked CEL/path/static claim rules).
 - `upsert_global_contract` (`PUT /t/{tenant}/admin/global-contracts/{slug}`) — Creates or updates a global token contract (requires `rciam:admin:global`).
 - `update_tenant_settings` (`PUT /t/{tenant}/admin/tenant/settings`) — **Safety guards:**
   - Always rejects payloads containing `hooks` or `external_apis` keys (JavaScript hook scripts and external REST API credentials/endpoints cannot be mutated through MCP).
-  - Fetches the tenant's current settings via `GET /t/{tenant}/admin/tenant/settings` and merges **only** the caller-provided top-level policy keys onto the existing `TenantSettings` object before `PUT`ting, preventing partial payloads from wiping existing branding, policies, hooks, or external API configurations.
+  - Fetches the tenant's current settings via `GET /t/{tenant}/admin/tenant/settings` and merges **only** the caller-provided top-level policy keys (including `lockout_policy` and `breached_password_policy`) onto the existing `TenantSettings` object before `PUT`ting, preventing partial payloads from wiping existing branding, policies, hooks, or external API configurations.
 
 ## Excluded Core Admin Endpoints & Safety Rationale
 

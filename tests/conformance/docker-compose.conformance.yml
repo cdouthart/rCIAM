@@ -5,11 +5,25 @@ services:
   rciam:
     environment:
       RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/conformance-bootstrap.d"
+      RCIAM_HTTP_EXTRA_CA_FILE: "/certs/suite-ca.crt"
+      RCIAM_SECURITY__ALLOW_LOCALHOST_OUTBOUND_HTTP: "true"
+    extra_hosts:
+      - "localhost.emobix.co.uk:127.0.0.1"
     volumes:
       - ./tests/conformance/bootstrap.d:/app/conformance-bootstrap.d:ro,Z
+      - ./tests/conformance/.work/certs:/certs:ro,z
     networks:
       - default
       - conformance
+
+  suite-proxy:
+    image: alpine/socat:latest
+    network_mode: "service:rciam"
+    depends_on:
+      - rciam
+    command:
+      - "TCP-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork"
+      - "TCP:suite-httpd:8443"
 
   op-tls:
     image: caddy:2-alpine
@@ -18,7 +32,7 @@ services:
       - rciam
     volumes:
       - ./tests/conformance/caddy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
-      - ./tests/conformance/.work/certs:/certs:ro,Z
+      - ./tests/conformance/.work/certs:/certs:ro,z
     networks:
       default: {}
       conformance:

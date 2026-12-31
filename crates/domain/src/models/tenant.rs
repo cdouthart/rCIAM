@@ -434,6 +434,140 @@ impl PasswordPolicy {
     }
 }
 
+const fn default_lockout_max_failed_attempts() -> u32 {
+    5
+}
+
+const fn default_lockout_base_secs() -> u64 {
+    300
+}
+
+const fn default_lockout_max_secs() -> u64 {
+    3600
+}
+
+const fn default_lockout_reset_window_secs() -> u64 {
+    900
+}
+
+/// Per-tenant persistent per-user account lockout policy protecting against brute-force logins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockoutPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_lockout_max_failed_attempts")]
+    pub max_failed_attempts: u32,
+    #[serde(default = "default_lockout_base_secs")]
+    pub base_lockout_secs: u64,
+    #[serde(default = "default_lockout_max_secs")]
+    pub max_lockout_secs: u64,
+    #[serde(default = "default_true")]
+    pub exponential_backoff: bool,
+    #[serde(default = "default_lockout_reset_window_secs")]
+    pub reset_window_secs: u64,
+}
+
+impl Default for LockoutPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_failed_attempts: default_lockout_max_failed_attempts(),
+            base_lockout_secs: default_lockout_base_secs(),
+            max_lockout_secs: default_lockout_max_secs(),
+            exponential_backoff: true,
+            reset_window_secs: default_lockout_reset_window_secs(),
+        }
+    }
+}
+
+impl LockoutPolicy {
+    /// Validates the lockout policy configuration.
+    pub fn validate_policy(&self) -> Result<(), String> {
+        if !(1..=1000).contains(&self.max_failed_attempts) {
+            return Err("lockout_policy.max_failed_attempts must be between 1 and 1000".into());
+        }
+        if !(1..=86_400).contains(&self.base_lockout_secs) {
+            return Err("lockout_policy.base_lockout_secs must be between 1 and 86400".into());
+        }
+        if self.max_lockout_secs < self.base_lockout_secs || self.max_lockout_secs > 604_800 {
+            return Err(
+                "lockout_policy.max_lockout_secs must be >= base_lockout_secs and at most 604800"
+                    .into(),
+            );
+        }
+        if !(1..=604_800).contains(&self.reset_window_secs) {
+            return Err("lockout_policy.reset_window_secs must be between 1 and 604800".into());
+        }
+        Ok(())
+    }
+
+    /// Computes the lockout duration for a given consecutive failure count, or `None`
+    /// if lockout is disabled or the threshold has not yet been reached.
+    #[must_use]
+    pub fn lockout_duration_for_attempt(&self, failed_attempts: u32) -> Option<chrono::Duration> {
+        if !self.enabled || failed_attempts < self.max_failed_attempts {
+            return None;
+        }
+        let secs = if self.exponential_backoff {
+            let exp = (failed_attempts - self.max_failed_attempts).min(20);
+            let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+            self.base_lockout_secs
+                .saturating_mul(factor)
+                .min(self.max_lockout_secs)
+        } else {
+            self.base_lockout_secs.min(self.max_lockout_secs)
+        };
+        i64::try_from(secs).ok().map(chrono::Duration::seconds)
+    }
+}
+
+/// Enforcement mode for breached-password screening (HIBP k-anonymity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreachedPasswordMode {
+    #[default]
+    Block,
+    Warn,
+}
+
+const fn default_breached_password_timeout_ms() -> u64 {
+    2000
+}
+
+/// Per-tenant breached-password screening policy using privacy-preserving k-anonymity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreachedPasswordPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: BreachedPasswordMode,
+    #[serde(default = "default_breached_password_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub fail_open: bool,
+}
+
+impl Default for BreachedPasswordPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: BreachedPasswordMode::Block,
+            timeout_ms: default_breached_password_timeout_ms(),
+            fail_open: true,
+        }
+    }
+}
+
+impl BreachedPasswordPolicy {
+    /// Validates the breached-password policy configuration.
+    pub fn validate_policy(&self) -> Result<(), String> {
+        if !(100..=15_000).contains(&self.timeout_ms) {
+            return Err("breached_password_policy.timeout_ms must be between 100 and 15000".into());
+        }
+        Ok(())
+    }
+}
+
 /// Supported CAPTCHA providers for user self-registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -974,6 +1108,10 @@ pub struct TenantSettings {
     #[serde(default)]
     pub password_policy: PasswordPolicy,
     #[serde(default)]
+    pub lockout_policy: LockoutPolicy,
+    #[serde(default)]
+    pub breached_password_policy: BreachedPasswordPolicy,
+    #[serde(default)]
     pub session_policy: SessionPolicy,
     #[serde(default)]
     pub authenticators: AuthenticatorPolicy,
@@ -1021,6 +1159,8 @@ impl Default for TenantSettings {
             dcr: DynamicClientRegistrationPolicy::default(),
             self_registration: SelfRegistrationPolicy::default(),
             password_policy: PasswordPolicy::default(),
+            lockout_policy: LockoutPolicy::default(),
+            breached_password_policy: BreachedPasswordPolicy::default(),
             session_policy: SessionPolicy::default(),
             authenticators: AuthenticatorPolicy::default(),
             client_secret_rotation: ClientSecretRotationTenantPolicy::default(),
@@ -1806,5 +1946,85 @@ mod tests {
         bad_aal.email_otp.enabled = true;
         bad_aal.required_assurance = AssuranceLevel::Aal2;
         assert!(bad_aal.validate().is_err());
+    }
+
+    #[test]
+    fn lockout_and_breached_password_policies_validate_and_backoff() {
+        let policy = LockoutPolicy::default();
+        assert!(policy.validate_policy().is_ok());
+        assert_eq!(policy.lockout_duration_for_attempt(4), None);
+        assert_eq!(
+            policy.lockout_duration_for_attempt(5),
+            Some(chrono::Duration::seconds(300))
+        );
+        assert_eq!(
+            policy.lockout_duration_for_attempt(6),
+            Some(chrono::Duration::seconds(600))
+        );
+        assert_eq!(
+            policy.lockout_duration_for_attempt(20),
+            Some(chrono::Duration::seconds(3600))
+        );
+
+        let fixed = LockoutPolicy {
+            exponential_backoff: false,
+            ..policy.clone()
+        };
+        assert_eq!(
+            fixed.lockout_duration_for_attempt(8),
+            Some(chrono::Duration::seconds(300))
+        );
+
+        let disabled = LockoutPolicy {
+            enabled: false,
+            ..policy.clone()
+        };
+        assert_eq!(disabled.lockout_duration_for_attempt(100), None);
+
+        let bad_attempts = LockoutPolicy {
+            max_failed_attempts: 0,
+            ..policy.clone()
+        };
+        assert!(bad_attempts.validate_policy().is_err());
+
+        let bad_max = LockoutPolicy {
+            base_lockout_secs: 600,
+            max_lockout_secs: 300,
+            ..policy
+        };
+        assert!(bad_max.validate_policy().is_err());
+
+        let bp = BreachedPasswordPolicy::default();
+        assert!(bp.validate_policy().is_ok());
+        assert!(!bp.enabled);
+        assert_eq!(bp.mode, BreachedPasswordMode::Block);
+        assert!(bp.fail_open);
+
+        let bad_bp = BreachedPasswordPolicy {
+            timeout_ms: 50,
+            ..bp
+        };
+        assert!(bad_bp.validate_policy().is_err());
+
+        // Serde defaults for older JSON payloads omitting the new fields.
+        let decoded: TenantSettings = serde_json::from_value(
+            serde_json::to_value(TenantSettings::default())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| {
+                    k.as_str() != "lockout_policy" && k.as_str() != "breached_password_policy"
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(decoded.lockout_policy, LockoutPolicy::default());
+        assert_eq!(
+            decoded.breached_password_policy,
+            BreachedPasswordPolicy::default()
+        );
     }
 }

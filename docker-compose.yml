@@ -102,11 +102,13 @@ services:
     restart: on-failure
     environment:
       RCIAM_SERVER__BIND_ADDR: "0.0.0.0:8080"
+      RCIAM_SERVER__METRICS_BIND_ADDR: "0.0.0.0:9090"
       RCIAM_SERVER__BASE_URL: "${RCIAM_SERVER_BASE_URL:-${RCIAM_EXTERNAL_PORT:+http://localhost:${RCIAM_EXTERNAL_PORT}}}"
       RCIAM_DATABASE__URL: "postgres://postgres:postgres@postgres:5432/rciam"
       RCIAM_DATABASE__MAX_CONNECTIONS: "30"
       RCIAM_BOOTSTRAP__DIR: "/app/config/bootstrap.d:/app/local/bootstrap.d"
       RCIAM_AUDIT__VALKEY__URL: "redis://valkey:6379"
+      RCIAM_RATE_LIMIT__VALKEY_URL: "redis://valkey:6379"
       RCIAM_EMAIL__TRANSPORT: "smtp"
       RCIAM_EMAIL__FROM_ADDRESS: "noreply@rciam.local"
       RCIAM_EMAIL__FROM_NAME: "rCIAM"
@@ -116,6 +118,7 @@ services:
       RUST_LOG: "info,rciam_server=info"
     ports:
       - "${RCIAM_EXTERNAL_PORT:-8080}:8080"
+      - "127.0.0.1:${RCIAM_METRICS_PORT:-9090}:9090"
     volumes:
       - ./config/admin-bootstrap.yaml:/app/config/bootstrap.d/01-admin-bootstrap.yaml:ro,Z
       - ./local/bootstrap.d:/app/local/bootstrap.d:ro,Z

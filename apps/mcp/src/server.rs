@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 
 use crate::schemas::{
     ExtendSessionToolInput, SetClientAssignmentsToolInput, TestContractToolInput,
-    UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateTenantSettingsToolInput,
-    UpsertClientToolInput, UpsertContractToolInput, UpsertGlobalContractToolInput,
-    UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
+    UnlockUserToolInput, UpdateClientSecretRotationToolInput, UpdateGroupToolInput,
+    UpdateTenantSettingsToolInput, UpsertClientToolInput, UpsertContractToolInput,
+    UpsertGlobalContractToolInput, UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
 };
 use rciam_client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
 
@@ -44,6 +44,8 @@ const ALLOWED_TENANT_SETTINGS_KEYS: &[&str] = &[
     "dcr",
     "self_registration",
     "password_policy",
+    "lockout_policy",
+    "breached_password_policy",
     "session_policy",
     "client_secret_rotation",
     "branding",
@@ -622,6 +624,12 @@ impl RciamMcpServer {
                     Self::write_annotations(false, true),
                 ),
                 Self::make_tool(
+                    "unlock_user",
+                    "Unlock a locked user account and reset persisted failed login counters.",
+                    tool_schema::<UnlockUserToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
                     "revoke_session",
                     "Revoke an active user session by UUID.",
                     json!({
@@ -1092,6 +1100,14 @@ impl RciamMcpServer {
                     .client
                     .build_tenant_url(&tenant, &["admin", "sessions", &session_id, "extend"])?;
                 self.client.post_json(&url, auth, &payload).await
+            }
+            "unlock_user" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "unlock"])?;
+                self.client.post_json(&url, auth, &json!({})).await
             }
             "upsert_contract" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
@@ -2376,5 +2392,72 @@ mod tests {
         assert_eq!(info.server_info.name, "rciam-mcp");
         assert!(info.capabilities.tools.is_some());
         assert!(info.capabilities.resources.is_some());
+    }
+
+    #[test]
+    fn unlock_user_and_threat_protection_settings_are_gated_and_allowlisted() {
+        let ro_server = test_server(Some("dev"), false);
+        assert!(
+            !ro_server
+                .build_tools()
+                .iter()
+                .any(|t| t.name == "unlock_user")
+        );
+
+        let rw_server = test_server(Some("dev"), true);
+        assert!(
+            rw_server
+                .build_tools()
+                .iter()
+                .any(|t| t.name == "unlock_user")
+        );
+        assert!(ALLOWED_TENANT_SETTINGS_KEYS.contains(&"lockout_policy"));
+        assert!(ALLOWED_TENANT_SETTINGS_KEYS.contains(&"breached_password_policy"));
+    }
+
+    #[tokio::test]
+    async fn unlock_user_rejects_invalid_uuid_and_calls_unlock_endpoint() {
+        use axum::Json;
+        use axum::extract::Path;
+        use axum::routing::post;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured.clone();
+        let app = axum::Router::new().route(
+            "/t/{tenant}/admin/users/{user_id}/unlock",
+            post(move |Path((tenant, user_id)): Path<(String, String)>| {
+                let captured = captured_clone.clone();
+                async move {
+                    captured.lock().await.push(format!("{tenant}:{user_id}"));
+                    Json(json!({ "id": user_id, "locked": false, "failed_login_attempts": 0 }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RciamClient::new(format!("http://{addr}"), None).unwrap();
+        let server = RciamMcpServer::new(client, Some("dev".into()), true);
+
+        let bad_args: JsonObject =
+            serde_json::from_value(json!({ "user_id": "not-a-uuid" })).unwrap();
+        assert!(
+            server
+                .dispatch_tool("unlock_user", Some(&bad_args), &ForwardedAuth::default())
+                .await
+                .is_err()
+        );
+
+        let uid = "11111111-2222-3333-4444-555555555555";
+        let ok_args: JsonObject = serde_json::from_value(json!({ "user_id": uid })).unwrap();
+        let res = server
+            .dispatch_tool("unlock_user", Some(&ok_args), &ForwardedAuth::default())
+            .await
+            .unwrap();
+        assert_eq!(res["locked"], false);
+        assert_eq!(*captured.lock().await, vec![format!("dev:{uid}")]);
     }
 }

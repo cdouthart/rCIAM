@@ -376,6 +376,12 @@ pub enum AuditEventType {
     HookRejected,
     #[serde(rename = "RateLimit.Exceeded")]
     RateLimitExceeded,
+    #[serde(rename = "Account.Locked")]
+    AccountLocked,
+    #[serde(rename = "Account.Unlocked")]
+    AccountUnlocked,
+    #[serde(rename = "Password.BreachDetected")]
+    PasswordBreachDetected,
 }
 
 impl AuditEventType {
@@ -465,6 +471,9 @@ impl AuditEventType {
             Self::RecoveryStateEntered => "RecoveryState.Entered",
             Self::HookRejected => "Hook.Rejected",
             Self::RateLimitExceeded => "RateLimit.Exceeded",
+            Self::AccountLocked => "Account.Locked",
+            Self::AccountUnlocked => "Account.Unlocked",
+            Self::PasswordBreachDetected => "Password.BreachDetected",
         }
     }
 
@@ -562,7 +571,11 @@ impl AuditEventType {
 
             Self::EmailChangeInitiated | Self::EmailChangeCompleted => AuditCategory::Identity,
 
-            Self::HookRejected | Self::RateLimitExceeded => AuditCategory::Security,
+            Self::HookRejected
+            | Self::RateLimitExceeded
+            | Self::AccountLocked
+            | Self::AccountUnlocked
+            | Self::PasswordBreachDetected => AuditCategory::Security,
         }
     }
 }
@@ -965,6 +978,22 @@ pub enum AuditDetails {
         route_group: String,
         principal_hash: String,
     },
+    AccountLocked {
+        user_id: UserId,
+        failed_attempts: u32,
+        locked_until: DateTime<Utc>,
+    },
+    AccountUnlocked {
+        user_id: UserId,
+        reason: String,
+    },
+    PasswordBreachDetected {
+        user_id: Option<UserId>,
+        principal_hash: Option<String>,
+        flow: String,
+        mode: String,
+        breach_count: u64,
+    },
     AuthenticatorRenamed {
         user_id: UserId,
         authenticator_id: Uuid,
@@ -1098,6 +1127,9 @@ impl AuditDetails {
             Self::MfaRecoveryCodeUsed { .. } => AuditEventType::MfaRecoveryCodeUsed,
             Self::HookRejected { .. } => AuditEventType::HookRejected,
             Self::RateLimitExceeded { .. } => AuditEventType::RateLimitExceeded,
+            Self::AccountLocked { .. } => AuditEventType::AccountLocked,
+            Self::AccountUnlocked { .. } => AuditEventType::AccountUnlocked,
+            Self::PasswordBreachDetected { .. } => AuditEventType::PasswordBreachDetected,
             Self::AuthenticatorRenamed { .. } => AuditEventType::AuthenticatorRenamed,
             Self::AuthenticatorSuspended { .. } => AuditEventType::AuthenticatorSuspended,
             Self::AuthenticatorReactivated { .. } => AuditEventType::AuthenticatorReactivated,
@@ -1521,9 +1553,25 @@ mod tests {
                 route_group: "oauth_token".into(),
                 principal_hash: "hmac-sha256:cafebabe".into(),
             },
+            AuditDetails::AccountLocked {
+                user_id,
+                failed_attempts: 5,
+                locked_until: now,
+            },
+            AuditDetails::AccountUnlocked {
+                user_id,
+                reason: "admin_unlock".into(),
+            },
+            AuditDetails::PasswordBreachDetected {
+                user_id: Some(user_id),
+                principal_hash: None,
+                flow: "registration".into(),
+                mode: "block".into(),
+                breach_count: 42,
+            },
         ];
 
-        assert_eq!(all_details.len(), 61);
+        assert_eq!(all_details.len(), 64);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(

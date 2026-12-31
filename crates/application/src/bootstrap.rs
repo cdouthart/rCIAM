@@ -120,6 +120,10 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_policy: Option<PasswordPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockout_policy: Option<rciam_domain::models::tenant::LockoutPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breached_password_policy: Option<rciam_domain::models::tenant::BreachedPasswordPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_policy: Option<rciam_domain::models::tenant::SessionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticators: Option<AuthenticatorPolicy>,
@@ -177,6 +181,10 @@ impl BootstrapTenantSettings {
             par: base.par,
             self_registration: self.self_registration.unwrap_or(base.self_registration),
             password_policy: self.password_policy.unwrap_or(base.password_policy),
+            lockout_policy: self.lockout_policy.unwrap_or(base.lockout_policy),
+            breached_password_policy: self
+                .breached_password_policy
+                .unwrap_or(base.breached_password_policy),
             session_policy: self.session_policy.unwrap_or(base.session_policy),
             authenticators: self.authenticators.unwrap_or(base.authenticators),
             client_secret_rotation: self
@@ -214,6 +222,8 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             dcr: Some(s.dcr),
             self_registration: Some(s.self_registration),
             password_policy: Some(s.password_policy),
+            lockout_policy: Some(s.lockout_policy),
+            breached_password_policy: Some(s.breached_password_policy),
             session_policy: Some(s.session_policy),
             authenticators: Some(s.authenticators),
             client_secret_rotation: Some(s.client_secret_rotation),
@@ -703,6 +713,11 @@ impl AdminService {
                     attributes: u.attributes,
                     tags: u.tags,
                     enabled: u.enabled,
+                    failed_login_attempts: existing
+                        .as_ref()
+                        .map_or(0, |ex| ex.failed_login_attempts),
+                    last_failed_login_at: existing.as_ref().and_then(|ex| ex.last_failed_login_at),
+                    locked_until: existing.as_ref().and_then(|ex| ex.locked_until),
                     created_at: existing.map_or(now, |ex| ex.created_at),
                     updated_at: now,
                 };

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::tenant::Tenant;
-use rciam_domain::ports::repositories::TenantRepository;
+use rciam_domain::ports::repositories::{CacheTopic, TenantRepository};
 use rciam_domain::values::ids::TenantId;
 use rciam_domain::values::web::{IssuerUrl, TenantSlug};
 
@@ -147,8 +147,16 @@ impl TenantService {
     pub fn new(repo: Arc<dyn TenantRepository>) -> Self {
         Self {
             repo,
-            by_slug: TtlCache::new(TENANT_CACHE_TTL, TENANT_CACHE_MAX_ENTRIES),
-            by_issuer: TtlCache::new(TENANT_CACHE_TTL, TENANT_CACHE_MAX_ENTRIES),
+            by_slug: TtlCache::with_topic(
+                TENANT_CACHE_TTL,
+                TENANT_CACHE_MAX_ENTRIES,
+                CacheTopic::Tenant.as_str(),
+            ),
+            by_issuer: TtlCache::with_topic(
+                TENANT_CACHE_TTL,
+                TENANT_CACHE_MAX_ENTRIES,
+                CacheTopic::Tenant.as_str(),
+            ),
         }
     }
 

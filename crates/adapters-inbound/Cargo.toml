@@ -11,10 +11,12 @@ workspace = true
 [dependencies]
 rciam-application = { path = "../application", version = "0.1.0" }
 rciam-domain = { path = "../domain", version = "0.1.0" }
+async-trait.workspace = true
 axum.workspace = true
 axum-extra.workspace = true
 base64.workspace = true
 chrono.workspace = true
+metrics.workspace = true
 minijinja.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -26,8 +28,9 @@ utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+metrics-exporter-prometheus.workspace = true
 rciam-adapters-outbound = { path = "../adapters-outbound", version = "0.1.0", features = ["test-utils"] }
-async-trait.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 totp-rs.workspace = true

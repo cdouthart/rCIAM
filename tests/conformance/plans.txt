@@ -5,12 +5,12 @@
 
 oidcc-config-certification-test-plan
 oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]
+oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]
+oidcc-backchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client] | rciam-backchannel-logout.json
+oidcc-frontchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client] | rciam-frontchannel-logout.json
+oidcc-dynamic-certification-test-plan[response_type=code]
 
 # Future profiles (enable once the corresponding features land):
 # oidcc-implicit-certification-test-plan[server_metadata=discovery][client_registration=static_client]
 # oidcc-hybrid-certification-test-plan[server_metadata=discovery][client_registration=static_client]
 # oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]
-# oidcc-dynamic-certification-test-plan
-# OP-side RP-Initiated and Back-Channel Logout are implemented; enable once live OIDF suite runs:
-# oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]
-# oidcc-backchannel-logout-certification-test-plan[response_type=code][client_registration=static_client]

@@ -250,6 +250,8 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Token contracts and claim fulfillment](docs/token-contracts.md)
 - [Admin Console user guide](docs/user-guide/README.md)
 - [Architecture and security notes](docs/security.md)
+- [Threat model and external pentest scope](docs/threat-model.md)
+- [Observability (Prometheus and OpenTelemetry)](docs/observability.md)
 - [Agentic authorization flows](docs/agentic-flows.md)
 - [Audit event design](docs/audit-events.md)
 - [MCP server guide](docs/mcp.md)

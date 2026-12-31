@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::header::RETRY_AFTER;
@@ -13,11 +14,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rciam_application::audit::HmacPiiHasher;
+use rciam_domain::error::DomainError;
 use rciam_domain::models::audit::{
     ActorRef, ActorType, AuditDetails, AuditEventDraft, AuditOutcome, TenantRef,
 };
 use rciam_domain::models::tenant::ip_matches_cidr;
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
+use rciam_domain::ports::repositories::{RateLimitDecision, RateLimitStore};
 
 use crate::error::ErrorResponseBody;
 
@@ -155,10 +158,101 @@ pub fn extract_trusted_client_ip(
     peer_addr.map(|peer| peer.ip().to_canonical())
 }
 
-/// Lightweight in-memory fixed-window rate limiter.
+/// Bounded in-memory fixed-window [`RateLimitStore`] used for single-node dev and as a
+/// transient fallback when a distributed store (e.g., Valkey) errors.
+#[derive(Clone)]
+pub struct InMemoryRateLimitStore {
+    buckets: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
+    max_keys: usize,
+}
+
+impl InMemoryRateLimitStore {
+    #[must_use]
+    pub fn new(max_keys: usize) -> Self {
+        Self {
+            buckets: Arc::new(RwLock::new(HashMap::new())),
+            max_keys: max_keys.max(1),
+        }
+    }
+
+    fn check_key(&self, key: &str, max_requests: u32, window: Duration) -> Result<u32, Duration> {
+        let now = Instant::now();
+        let mut map = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+
+        if let Some((count, window_start)) = map.get_mut(key) {
+            let elapsed = now.saturating_duration_since(*window_start);
+            if elapsed >= window {
+                if max_requests == 0 {
+                    return Err(window);
+                }
+                *count = 1;
+                *window_start = now;
+                return Ok(max_requests.saturating_sub(1));
+            }
+            if *count < max_requests {
+                *count += 1;
+                return Ok(max_requests.saturating_sub(*count));
+            }
+            return Err(window.saturating_sub(elapsed));
+        }
+
+        if max_requests == 0 {
+            return Err(window);
+        }
+
+        if map.len() >= self.max_keys {
+            map.retain(|_, (_, start)| now.saturating_duration_since(*start) < window);
+            if map.len() >= self.max_keys
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, start))| *start)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        map.insert(key.to_owned(), (1, now));
+        Ok(max_requests.saturating_sub(1))
+    }
+}
+
+#[async_trait]
+impl RateLimitStore for InMemoryRateLimitStore {
+    async fn check_and_record(
+        &self,
+        tenant_scope: &str,
+        bucket: &str,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<RateLimitDecision, DomainError> {
+        let composite = format!("{tenant_scope}:{bucket}:{key}");
+        let window = Duration::from_secs(window_secs.max(1));
+        match self.check_key(&composite, max_requests, window) {
+            Ok(remaining) => Ok(RateLimitDecision {
+                allowed: true,
+                retry_after_secs: 0,
+                remaining,
+            }),
+            Err(retry_after) => {
+                let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
+                Ok(RateLimitDecision {
+                    allowed: false,
+                    retry_after_secs: secs.max(1),
+                    remaining: 0,
+                })
+            }
+        }
+    }
+}
+
+/// HTTP rate limiter backed by a pluggable distributed [`RateLimitStore`] with a bounded
+/// in-memory fallback when the distributed backend encounters a transient error.
 #[derive(Clone)]
 pub struct RateLimiter {
-    buckets: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
+    fallback: Arc<InMemoryRateLimitStore>,
+    store: Arc<dyn RateLimitStore>,
     max_requests: u32,
     window: Duration,
     max_keys: usize,
@@ -190,15 +284,27 @@ impl RateLimiter {
     /// Creates a new fixed-window rate limiter with a custom key capacity.
     #[must_use]
     pub fn with_max_keys(max_requests: u32, window: Duration, max_keys: usize) -> Self {
+        let bounded = max_keys.max(1);
+        let fallback = Arc::new(InMemoryRateLimitStore::new(bounded));
+        let store: Arc<dyn RateLimitStore> = fallback.clone();
         Self {
-            buckets: Arc::new(RwLock::new(HashMap::new())),
+            fallback,
+            store,
             max_requests,
             window,
-            max_keys: max_keys.max(1),
+            max_keys: bounded,
             trusted_proxies: Arc::from([]),
             audit: None,
             pii_hasher: None,
         }
+    }
+
+    /// Replaces the backing store with a distributed [`RateLimitStore`] (e.g., Valkey),
+    /// keeping the bounded in-memory store as a transient error fallback.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+        self.store = store;
+        self
     }
 
     /// Configures the allowlist of reverse-proxy CIDRs trusted to set `X-Forwarded-For` / `X-Real-Ip`.
@@ -229,49 +335,110 @@ impl RateLimiter {
         self
     }
 
-    /// Checks and increments the counter for `key`.
+    /// Checks and increments the counter for `key` using the local in-memory limiter.
     ///
     /// Returns `Ok(())` if the request is permitted, or `Err(retry_after)` with
     /// the remaining duration until the current window resets.
     pub fn check(&self, key: &str) -> Result<(), Duration> {
-        let now = Instant::now();
-        let mut map = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+        self.fallback
+            .check_key(key, self.max_requests, self.window)
+            .map(|_| ())
+    }
 
-        if let Some((count, window_start)) = map.get_mut(key) {
-            let elapsed = now.saturating_duration_since(*window_start);
-            if elapsed >= self.window {
-                if self.max_requests == 0 {
-                    return Err(self.window);
+    /// Checks and records a rate-limit hit against the configured [`RateLimitStore`],
+    /// falling back to the local bounded in-memory store on transient store errors.
+    pub async fn check_async(
+        &self,
+        tenant_scope: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(), Duration> {
+        let window_secs = self.window.as_secs().max(1);
+        match self
+            .store
+            .check_and_record(tenant_scope, bucket, key, self.max_requests, window_secs)
+            .await
+        {
+            Ok(decision) if decision.allowed => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "allowed")
+                    .increment(1);
+                Ok(())
+            }
+            Ok(decision) => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "limited")
+                    .increment(1);
+                Err(Duration::from_secs(decision.retry_after_secs.max(1)))
+            }
+            Err(err) => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "fallback")
+                    .increment(1);
+                if should_log_fallback() {
+                    tracing::warn!(
+                        error = %err,
+                        "distributed rate limit store failed; falling back to per-node in-memory limiter (limits are now per-node and not shared across the cluster); further occurrences are suppressed for {}s",
+                        FALLBACK_LOG_INTERVAL_SECS
+                    );
                 }
-                *count = 1;
-                *window_start = now;
-                return Ok(());
-            }
-            if *count < self.max_requests {
-                *count += 1;
-                return Ok(());
-            }
-            return Err(self.window.saturating_sub(elapsed));
-        }
-
-        if self.max_requests == 0 {
-            return Err(self.window);
-        }
-
-        if map.len() >= self.max_keys {
-            map.retain(|_, (_, start)| now.saturating_duration_since(*start) < self.window);
-            if map.len() >= self.max_keys
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, (_, start))| *start)
-                    .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+                let composite = format!("{tenant_scope}:{bucket}:{key}");
+                self.fallback
+                    .check_key(&composite, self.max_requests, self.window)
+                    .map(|_| ())
             }
         }
+    }
+}
 
-        map.insert(key.to_owned(), (1, now));
-        Ok(())
+const FALLBACK_LOG_INTERVAL_SECS: u64 = 30;
+
+/// Returns `true` at most once per [`FALLBACK_LOG_INTERVAL_SECS`] so a Valkey outage cannot
+/// flood logs with one warning per request.
+fn should_log_fallback() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= FALLBACK_LOG_INTERVAL_SECS
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Upper bounds keeping attacker-chosen paths from creating unbounded/oversized limiter keys.
+const MAX_BUCKET_SEGMENTS: usize = 6;
+const MAX_BUCKET_SEGMENT_LEN: usize = 32;
+const MAX_BUCKET_LEN: usize = MAX_BUCKET_SEGMENTS * (MAX_BUCKET_SEGMENT_LEN + 1);
+
+/// Normalizes a request path into a low-cardinality rate-limit bucket by stripping any
+/// `/t/{tenant_slug}` prefix and collapsing UUID path segments to `:id`.
+#[must_use]
+pub fn normalize_rate_limit_bucket(path: &str) -> String {
+    let without_tenant = match path.strip_prefix("/t/") {
+        Some(rest) => match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        },
+        None => path,
+    };
+    let mut normalized = String::with_capacity(without_tenant.len().min(MAX_BUCKET_LEN));
+    for seg in without_tenant
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .take(MAX_BUCKET_SEGMENTS)
+    {
+        normalized.push('/');
+        if uuid::Uuid::parse_str(seg).is_ok() {
+            normalized.push_str(":id");
+        } else {
+            normalized.extend(seg.chars().take(MAX_BUCKET_SEGMENT_LEN));
+        }
+    }
+    if normalized.is_empty() {
+        "/".to_owned()
+    } else {
+        normalized
     }
 }
 
@@ -287,7 +454,7 @@ fn extract_client_ip(req: &Request, trusted_proxies: &[String]) -> String {
 fn extract_tenant_slug_from_path(path: &str) -> Option<String> {
     path.strip_prefix("/t/")
         .and_then(|rest| rest.split('/').next())
-        .filter(|s| !s.is_empty())
+        .filter(|s| rciam_domain::values::web::TenantSlug::parse(*s).is_ok())
         .map(str::to_owned)
 }
 
@@ -299,9 +466,11 @@ pub async fn rate_limit_middleware(
 ) -> Response {
     let client_ip = extract_client_ip(&req, &limiter.trusted_proxies);
     let path_prefix = req.uri().path().to_owned();
-    let key = format!("{client_ip}:{path_prefix}");
+    let tenant_slug = extract_tenant_slug_from_path(&path_prefix);
+    let tenant_scope = tenant_slug.as_deref().unwrap_or("default");
+    let bucket = normalize_rate_limit_bucket(&path_prefix);
 
-    match limiter.check(&key) {
+    match limiter.check_async(tenant_scope, &bucket, &client_ip).await {
         Ok(()) => next.run(req).await,
         Err(retry_after) => {
             let audit = limiter
@@ -317,7 +486,7 @@ pub async fn rate_limit_middleware(
                         || HmacPiiHasher::ephemeral().hash_principal(&client_ip),
                         |hasher| hasher.hash_principal(&client_ip),
                     );
-                let tenant = TenantRef::new(None, extract_tenant_slug_from_path(&path_prefix));
+                let tenant = TenantRef::new(None, tenant_slug);
                 audit.publish(AuditEventDraft::new(
                     AuditOutcome::Denied,
                     tenant,
@@ -559,7 +728,7 @@ mod tests {
         assert!(limiter.check("k3").is_ok());
         assert!(limiter.check("k4").is_ok());
 
-        let len = limiter.buckets.read().unwrap().len();
+        let len = limiter.fallback.buckets.read().unwrap().len();
         assert!(len <= 3);
     }
 
@@ -569,7 +738,7 @@ mod tests {
         for i in 0..10_050 {
             assert!(limiter.check(&format!("ip-{i}:/oauth/token")).is_ok());
         }
-        let len = limiter.buckets.read().unwrap().len();
+        let len = limiter.fallback.buckets.read().unwrap().len();
         assert_eq!(len, 10_000);
     }
 
@@ -627,5 +796,103 @@ mod tests {
                 principal_hash,
             } if route_group == "/t/acme/oauth/token" && principal_hash.starts_with("hmac-sha256:")
         ));
+    }
+
+    #[test]
+    fn extract_tenant_slug_rejects_invalid_slugs() {
+        assert_eq!(
+            extract_tenant_slug_from_path("/t/acme/oauth/token").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(extract_tenant_slug_from_path("/t/ACME/oauth/token"), None);
+        assert_eq!(extract_tenant_slug_from_path("/t/a_b/x"), None);
+        let long = format!("/t/{}/x", "a".repeat(200));
+        assert_eq!(extract_tenant_slug_from_path(&long), None);
+    }
+
+    #[test]
+    fn normalize_rate_limit_bucket_bounds_segments_and_length() {
+        let path = format!("/{}", vec!["x".repeat(500); 20].join("/"));
+        let bucket = normalize_rate_limit_bucket(&path);
+        assert!(bucket.len() <= MAX_BUCKET_LEN);
+        assert_eq!(bucket.matches('/').count(), MAX_BUCKET_SEGMENTS);
+    }
+
+    #[test]
+    fn normalize_rate_limit_bucket_strips_tenant_and_collapses_uuids() {
+        assert_eq!(
+            normalize_rate_limit_bucket(
+                "/t/acme/auth/flow/550e8400-e29b-41d4-a716-446655440000/step"
+            ),
+            "/auth/flow/:id/step"
+        );
+        assert_eq!(normalize_rate_limit_bucket("/oauth/token"), "/oauth/token");
+        assert_eq!(normalize_rate_limit_bucket("/t/dev"), "/");
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_delegates_to_custom_store_and_falls_back_on_error() {
+        struct CountingStore {
+            fail: bool,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RateLimitStore for CountingStore {
+            async fn check_and_record(
+                &self,
+                _tenant_scope: &str,
+                _bucket: &str,
+                _key: &str,
+                _max_requests: u32,
+                _window_secs: u64,
+            ) -> Result<RateLimitDecision, DomainError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if self.fail {
+                    return Err(DomainError::Internal("valkey down".into()));
+                }
+                Ok(RateLimitDecision {
+                    allowed: n == 1,
+                    retry_after_secs: if n == 1 { 0 } else { 42 },
+                    remaining: 0,
+                })
+            }
+        }
+
+        let store = Arc::new(CountingStore {
+            fail: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let limiter = RateLimiter::new(10, Duration::from_secs(60)).with_store(store.clone());
+        assert!(
+            limiter
+                .check_async("acme", "/oauth/token", "1.2.3.4")
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            limiter.check_async("acme", "/oauth/token", "1.2.3.4").await,
+            Err(Duration::from_secs(42))
+        );
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // When the distributed store errors, falls back cleanly to local in-memory limiting.
+        let failing = Arc::new(CountingStore {
+            fail: true,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fb_limiter = RateLimiter::new(1, Duration::from_secs(30)).with_store(failing);
+        assert!(
+            fb_limiter
+                .check_async("acme", "/auth/login", "5.6.7.8")
+                .await
+                .is_ok()
+        );
+        assert!(
+            fb_limiter
+                .check_async("acme", "/auth/login", "5.6.7.8")
+                .await
+                .is_err()
+        );
     }
 }

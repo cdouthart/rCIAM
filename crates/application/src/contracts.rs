@@ -15,7 +15,7 @@ use rciam_domain::models::token_contract::{
     TokenTarget,
 };
 use rciam_domain::models::user::User;
-use rciam_domain::ports::repositories::TokenContractRepository;
+use rciam_domain::ports::repositories::{CacheTopic, TokenContractRepository};
 use rciam_domain::values::ids::TenantId;
 
 use crate::cache::TtlCache;
@@ -67,7 +67,11 @@ impl TokenContractService {
     pub fn new(repo: Arc<dyn TokenContractRepository>) -> Self {
         Self {
             repo,
-            cache: TtlCache::new(Duration::from_secs(300), 1024),
+            cache: TtlCache::with_topic(
+                Duration::from_secs(300),
+                1024,
+                CacheTopic::TokenContracts.as_str(),
+            ),
         }
     }
 

@@ -15,6 +15,43 @@ use crate::audit::NoopAuditPublisher;
 pub const JWT_BEARER_ASSERTION_TYPE: &str =
     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
+/// Extracts an **unverified** candidate [`rciam_domain::values::ids::ClientId`] from an
+/// RFC 7523 `private_key_jwt` assertion so callers can omit the redundant `client_id`
+/// form parameter during client lookup.
+///
+/// Security: The returned ID MUST only be used to look up the client record before
+/// full cryptographic signature, `iss == sub == client_id`, `aud`, `exp`/`nbf`, and
+/// `jti` replay verification in [`authenticate_client_with_options`].
+#[must_use]
+pub fn extract_unverified_client_id_from_jwt_assertion(
+    client_assertion_type: Option<&str>,
+    client_assertion: Option<&str>,
+) -> Option<rciam_domain::values::ids::ClientId> {
+    use base64::Engine as _;
+
+    if client_assertion_type != Some(JWT_BEARER_ASSERTION_TYPE) {
+        return None;
+    }
+    let jwt = client_assertion?.trim();
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.is_empty() || payload_b64.len() > 16_384 {
+        return None;
+    }
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let sub = payload.get("sub").and_then(serde_json::Value::as_str)?;
+    let iss = payload.get("iss").and_then(serde_json::Value::as_str)?;
+    if sub.is_empty() || sub != iss {
+        return None;
+    }
+    rciam_domain::values::ids::ClientId::parse(sub).ok()
+}
+
 fn auth_method_label(method: &ClientAuthMethod) -> &'static str {
     match method {
         ClientAuthMethod::None => "none",
@@ -1116,5 +1153,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn extracts_unverified_client_id_from_jwt_assertion_when_iss_matches_sub() {
+        use base64::Engine as _;
+        let payload = serde_json::json!({ "iss": "dcr_abc123", "sub": "dcr_abc123" });
+        let enc =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+        let jwt = format!("e30.{enc}.c2ln");
+        assert_eq!(
+            extract_unverified_client_id_from_jwt_assertion(
+                Some(JWT_BEARER_ASSERTION_TYPE),
+                Some(&jwt),
+            )
+            .map(|id| id.as_str().to_owned()),
+            Some("dcr_abc123".to_owned())
+        );
+
+        // Reject wrong assertion type.
+        assert!(
+            extract_unverified_client_id_from_jwt_assertion(Some("wrong"), Some(&jwt)).is_none()
+        );
+
+        // Reject structurally invalid / hostile assertions (no panic, no lookup candidate).
+        for bad in [
+            "".to_owned(),
+            "only.two".to_owned(),
+            "a.b.c.d".to_owned(),
+            format!("e30.{}.c2ln", "A".repeat(20_000)),
+            "e30.!!!notbase64!!!.c2ln".to_owned(),
+        ] {
+            assert!(
+                extract_unverified_client_id_from_jwt_assertion(
+                    Some(JWT_BEARER_ASSERTION_TYPE),
+                    Some(&bad),
+                )
+                .is_none(),
+                "{bad:.20}"
+            );
+        }
+        // Non-string / empty sub must not yield a client id.
+        for payload in [
+            serde_json::json!({ "iss": 1, "sub": 1 }),
+            serde_json::json!({ "iss": "", "sub": "" }),
+            serde_json::json!({ "sub": "dcr_abc123" }),
+        ] {
+            let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(payload.to_string().as_bytes());
+            let jwt = format!("e30.{enc}.c2ln");
+            assert!(
+                extract_unverified_client_id_from_jwt_assertion(
+                    Some(JWT_BEARER_ASSERTION_TYPE),
+                    Some(&jwt),
+                )
+                .is_none()
+            );
+        }
+
+        // Reject mismatched iss/sub.
+        let mismatch = serde_json::json!({ "iss": "client_a", "sub": "client_b" });
+        let mismatch_enc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(mismatch.to_string().as_bytes());
+        let mismatch_jwt = format!("e30.{mismatch_enc}.c2ln");
+        assert!(
+            extract_unverified_client_id_from_jwt_assertion(
+                Some(JWT_BEARER_ASSERTION_TYPE),
+                Some(&mismatch_jwt),
+            )
+            .is_none()
+        );
     }
 }

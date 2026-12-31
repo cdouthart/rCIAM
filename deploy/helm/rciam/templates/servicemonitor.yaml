@@ -1,0 +1,30 @@
+{{- if and .Values.server.metrics.enabled .Values.server.config.observability.metricsEnabled .Values.server.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "rciam.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "rciam.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+    {{- with .Values.server.metrics.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "rciam.componentSelectorLabels" (dict "root" . "component" "server") | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: {{ .Values.server.metrics.path }}
+      interval: {{ .Values.server.metrics.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.server.metrics.serviceMonitor.scrapeTimeout }}
+      {{- with .Values.server.metrics.serviceMonitor.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.metrics.serviceMonitor.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

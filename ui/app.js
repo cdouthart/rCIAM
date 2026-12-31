@@ -186,6 +186,7 @@ import {
   toggleClientAssignedUser,
   toggleSelectAllUsers,
   toggleSelectedUser,
+  unlockUser,
   updateUsersBulkBar,
   usersNextPage,
   usersPrevPage,
@@ -4017,6 +4018,9 @@ function handleDelegatedClick(event) {
       break;
     case "edit-user":
       openUserModal(target.dataset.userId);
+      break;
+    case "unlock-user":
+      unlockUser(target.dataset.userId, target);
       break;
     case "open-user-groups":
       openUserGroupsModal(target.dataset.userId);

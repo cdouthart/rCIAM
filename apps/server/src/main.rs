@@ -119,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let shutdown = CancellationToken::new();
-    let (audit_publisher, pii_hasher, audit_workers) =
+    let (audit_publisher, pii_hasher, audit_workers, webhook_service) =
         build_audit_pipeline(&cfg, &pool, &secret_cipher).await?;
 
     let email_sender = build_email_sender(&cfg)?;
@@ -208,6 +208,7 @@ async fn main() -> anyhow::Result<()> {
         secret_cipher.clone(),
         cfg.security.allow_localhost_outbound_http,
         cfg.security.hibp_api_base_url.as_deref(),
+        Some(webhook_service),
     );
     state
         .admin_service
@@ -329,13 +330,27 @@ async fn build_audit_pipeline(
     Arc<dyn AuditPublisher>,
     Arc<dyn PiiHasher>,
     Option<AuditWorkerConfig>,
+    WebhookService,
 )> {
     if !cfg.audit.enabled {
         tracing::info!("audit event pipeline disabled");
+        let noop_audit: Arc<dyn AuditPublisher> = Arc::new(NoopAuditPublisher);
+        let webhook_service = WebhookService::new(
+            Arc::new(
+                PostgresWebhookRepository::new(pool.clone()).with_cipher(secret_cipher.clone()),
+            ),
+            Arc::new(
+                HttpEventWebhookDispatcher::new()
+                    .with_allow_localhost(cfg.security.allow_localhost_outbound_http),
+            ),
+            noop_audit.clone(),
+            cfg.security.allow_localhost_outbound_http,
+        );
         return Ok((
-            Arc::new(NoopAuditPublisher),
+            noop_audit,
             Arc::new(HmacPiiHasher::ephemeral()),
             None,
+            webhook_service,
         ));
     }
 
@@ -439,14 +454,19 @@ async fn build_audit_pipeline(
         consumer_transport: wiring.consumer,
         consumer_group: cfg.audit.valkey.consumer_group.clone(),
         webhook_consumer_transport: wiring.webhook_consumer,
-        webhook_service: Some(webhook_service),
+        webhook_service: Some(webhook_service.clone()),
         consumer_name: build_audit_consumer_name(
             std::env::var("HOSTNAME").ok().as_deref(),
             std::process::id(),
         ),
     };
 
-    Ok((audit_publisher, pii_hasher, Some(audit_workers)))
+    Ok((
+        audit_publisher,
+        pii_hasher,
+        Some(audit_workers),
+        webhook_service,
+    ))
 }
 
 fn build_audit_consumer_name(hostname: Option<&str>, pid: u32) -> String {

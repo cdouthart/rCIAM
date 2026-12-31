@@ -1786,7 +1786,7 @@
             <button type="button" class="btn" data-action="open-webhook-modal">+ Add Webhook</button>
           </div>
 
-          <div id="webhookSecretBanner" class="card mb-4 hidden" style="display:none;border-left:4px solid var(--accent, #2563eb);" role="alert">
+          <div id="webhookSecretBanner" class="card mb-4 hidden" style="border-left:4px solid var(--accent, #2563eb);" role="alert">
             <div class="flex-row" style="justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
               <div>
                 <strong id="webhookSecretLabel">Signing secret (shown once — store it securely):</strong>
@@ -2887,7 +2887,12 @@
           <tbody id="webhookDeliveriesTableBody"></tbody>
         </table>
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer" style="justify-content:space-between;align-items:center;">
+        <div id="webhookDeliveriesPagination" class="flex-row gap-2" style="align-items:center;">
+          <button id="webhookDeliveriesPrevBtn" type="button" class="btn btn-sm btn-secondary" data-action="prev-webhook-deliveries" disabled>Prev</button>
+          <span id="webhookDeliveriesPageInfo" class="text-xs text-muted"></span>
+          <button id="webhookDeliveriesNextBtn" type="button" class="btn btn-sm btn-secondary" data-action="next-webhook-deliveries" disabled>Next</button>
+        </div>
         <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="webhookDeliveriesModal">Close</button>
       </div>
     </div>

@@ -216,7 +216,7 @@ pub fn matches_event_types(patterns: &[String], event_type: &str) -> bool {
 /// Validates a human-readable webhook subscription name.
 pub fn validate_webhook_name(name: &str) -> Result<String, DomainError> {
     let trimmed = name.trim();
-    if trimmed.len() > MAX_WEBHOOK_NAME_LEN {
+    if trimmed.chars().count() > MAX_WEBHOOK_NAME_LEN {
         return Err(DomainError::Validation(format!(
             "webhook name must not exceed {MAX_WEBHOOK_NAME_LEN} characters"
         )));
@@ -252,7 +252,8 @@ pub fn validate_webhook_timeout_ms(value: i32) -> Result<i32, DomainError> {
 /// Validates an explicit caller-supplied webhook HMAC signing secret.
 pub fn validate_webhook_signing_secret(secret: &str) -> Result<String, DomainError> {
     let trimmed = secret.trim();
-    if !(MIN_WEBHOOK_SECRET_LEN..=MAX_WEBHOOK_SECRET_LEN).contains(&trimmed.len()) {
+    let char_count = trimmed.chars().count();
+    if !(MIN_WEBHOOK_SECRET_LEN..=MAX_WEBHOOK_SECRET_LEN).contains(&char_count) {
         return Err(DomainError::Validation(format!(
             "signing_secret must be between {MIN_WEBHOOK_SECRET_LEN} and {MAX_WEBHOOK_SECRET_LEN} characters"
         )));
@@ -315,6 +316,12 @@ mod tests {
 
         assert!(validate_webhook_signing_secret("short").is_err());
         assert!(validate_webhook_signing_secret("whsec_0123456789abcdef").is_ok());
+
+        // Multi-byte UTF-8 characters are counted by scalar value, not byte length.
+        let multibyte_ok = "é".repeat(MAX_WEBHOOK_NAME_LEN);
+        assert!(validate_webhook_name(&multibyte_ok).is_ok());
+        let multibyte_too_long = "é".repeat(MAX_WEBHOOK_NAME_LEN + 1);
+        assert!(validate_webhook_name(&multibyte_too_long).is_err());
 
         let sub = WebhookSubscription {
             id: Uuid::nil(),

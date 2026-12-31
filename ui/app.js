@@ -120,6 +120,7 @@ import {
   loadWebhooks,
   openWebhookDeliveries,
   openWebhookModal,
+  paginateWebhookDeliveries,
   redriveWebhookDelivery,
   submitWebhookForm,
   testWebhookById,
@@ -3874,7 +3875,13 @@ function handleDelegatedClick(event) {
       openWebhookDeliveries(target.dataset.id);
       break;
     case "filter-webhook-deliveries":
-      loadWebhookDeliveries();
+      loadWebhookDeliveries(state.deliveriesWebhookId, 0);
+      break;
+    case "prev-webhook-deliveries":
+      paginateWebhookDeliveries(-1);
+      break;
+    case "next-webhook-deliveries":
+      paginateWebhookDeliveries(1);
       break;
     case "redrive-webhook-delivery":
       redriveWebhookDelivery(target.dataset.webhookId, target.dataset.deliveryId);
@@ -4388,7 +4395,7 @@ function handleDelegatedChange(event) {
       syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
       break;
     case "filter-webhook-deliveries":
-      loadWebhookDeliveries();
+      loadWebhookDeliveries(state.deliveriesWebhookId, 0);
       break;
     case "toggle-dpop-alg":
       toggleDpopAlgCheckbox(target.dataset.alg, target.checked);
@@ -4516,9 +4523,6 @@ function handleDelegatedInput(event) {
       break;
     case "sync-webhook-secret-clear":
       syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
-      break;
-    case "filter-webhook-deliveries":
-      loadWebhookDeliveries();
       break;
     case "update-stage-condition-field":
       updateStageConditionField(Number(target.dataset.stageIdx), target.dataset.field, target.value);

@@ -1319,6 +1319,7 @@ pub trait WebhookRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Option<WebhookSubscription>, DomainError>;
 
+    /// Persists a new webhook subscription, enforcing `MAX_WEBHOOKS_PER_TENANT` atomically.
     async fn create_subscription(
         &self,
         sub: &WebhookSubscription,
@@ -1367,6 +1368,9 @@ pub trait WebhookRepository: Send + Sync {
         job_id: Uuid,
         http_status: i32,
     ) -> Result<(), DomainError>;
+
+    /// Marks the underlying background job as `'done'` without modifying the delivery row.
+    async fn complete_delivery_job(&self, job_id: Uuid) -> Result<(), DomainError>;
 
     async fn mark_delivery_retry_or_dead_letter(
         &self,

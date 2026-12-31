@@ -338,33 +338,52 @@ async fn process_email_job(
 }
 
 /// Spawns a cluster-safe asynchronous webhook delivery worker draining
-/// `deliver_webhook` jobs from PostgreSQL `background_jobs`.
+/// `deliver_webhook` jobs from PostgreSQL `background_jobs` with bounded concurrency
+/// so a slow endpoint cannot stall unrelated tenants.
 pub fn spawn_webhook_delivery_worker(
     pool: PgPool,
     webhook_service: WebhookService,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    const MAX_IN_FLIGHT: usize = 8;
     let job_types = [rciam_adapters_outbound::JOB_TYPE_DELIVER_WEBHOOK];
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
 
     tokio::spawn(async move {
-        let interval = tokio::time::interval(Duration::from_secs(1));
-        run_periodically(interval, shutdown, || {
-            let pool = pool.clone();
-            let service = webhook_service.clone();
-            async move {
-                loop {
-                    let job = match rciam_adapters_outbound::claim_next_job_of_types(
-                        &pool, &job_types,
-                    )
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            while tasks.try_join_next().is_some() {}
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    break;
+                };
+                let job = match rciam_adapters_outbound::claim_next_job_of_types(&pool, &job_types)
                     .await
-                    {
-                        Ok(Some(j)) => j,
-                        Ok(None) => break,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "webhook delivery job claim failed");
-                            break;
-                        }
-                    };
+                {
+                    Ok(Some(j)) => j,
+                    Ok(None) => {
+                        drop(permit);
+                        break;
+                    }
+                    Err(e) => {
+                        drop(permit);
+                        tracing::warn!(error = %e, "webhook delivery job claim failed");
+                        break;
+                    }
+                };
+                let pool = pool.clone();
+                let service = webhook_service.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
                     let delivery_id = job
                         .payload
                         .get("delivery_id")
@@ -382,7 +401,7 @@ pub fn spawn_webhook_delivery_worker(
                             1,
                         )
                         .await;
-                        continue;
+                        return;
                     };
                     match service.process_delivery_job(job.id, delivery_id).await {
                         Ok(()) => {}
@@ -403,10 +422,10 @@ pub fn spawn_webhook_delivery_worker(
                             .await;
                         }
                     }
-                }
+                });
             }
-        })
-        .await;
+        }
+        while tasks.join_next().await.is_some() {}
     })
 }
 

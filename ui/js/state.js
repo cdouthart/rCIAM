@@ -192,6 +192,8 @@ export const state = {
   webhookWildcardPrefixes: [],
   editingWebhookId: null,
   deliveriesWebhookId: null,
+  deliveriesOffset: 0,
+  deliveriesTotal: 0,
   lastWebhookSigningSecret: null,
   refreshSeq: 0,
   refreshAbortController: null,
@@ -239,6 +241,8 @@ export function resetTenantContextState() {
   state.webhookWildcardPrefixes = [];
   state.editingWebhookId = null;
   state.deliveriesWebhookId = null;
+  state.deliveriesOffset = 0;
+  state.deliveriesTotal = 0;
   state.lastWebhookSigningSecret = null;
   if (state.idpDryRunPollTimer) {
     clearTimeout(state.idpDryRunPollTimer);

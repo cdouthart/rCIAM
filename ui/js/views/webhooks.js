@@ -36,6 +36,10 @@ export function formatDeliveryStatusBadge(status) {
   }
 }
 
+const DELIVERIES_PAGE_SIZE = 50;
+let webhooksLoadSeq = 0;
+let deliveriesLoadSeq = 0;
+
 function showWebhookSecretBanner(secret, contextLabel) {
   state.lastWebhookSigningSecret = secret;
   const banner = document.getElementById("webhookSecretBanner");
@@ -49,7 +53,6 @@ function showWebhookSecretBanner(secret, contextLabel) {
   }
   if (banner) {
     banner.classList.remove("hidden");
-    banner.style.display = "block";
   }
 }
 
@@ -60,7 +63,6 @@ export function dismissWebhookSecretBanner() {
   if (valueEl) valueEl.textContent = "";
   if (banner) {
     banner.classList.add("hidden");
-    banner.style.display = "none";
   }
 }
 
@@ -106,6 +108,7 @@ export function addWebhookEventPattern(pattern) {
 export async function loadWebhooks() {
   const tbody = document.getElementById("webhooksTableBody");
   if (!tbody) return;
+  const seq = ++webhooksLoadSeq;
   tbody.innerHTML = '<tr><td colspan="6" class="text-muted">Loading webhooks...</td></tr>';
   try {
     const [subs, catalog] = await Promise.all([
@@ -117,6 +120,7 @@ export async function loadWebhooks() {
           })
         : api("/webhooks/event-types"),
     ]);
+    if (seq !== webhooksLoadSeq) return;
     state.webhooks = Array.isArray(subs) ? subs : [];
     state.webhookEventTypes = Array.isArray(catalog?.event_types) ? catalog.event_types : [];
     state.webhookWildcardPrefixes = Array.isArray(catalog?.wildcard_prefixes)
@@ -125,6 +129,7 @@ export async function loadWebhooks() {
     renderWebhooksTable(state.webhooks);
     renderEventTypePresets();
   } catch (err) {
+    if (seq !== webhooksLoadSeq) return;
     tbody.innerHTML = `<tr><td colspan="6" class="text-danger">Failed to load webhooks: ${esc(err.message || String(err))}</td></tr>`;
   }
 }
@@ -214,6 +219,10 @@ export async function submitWebhookForm() {
   }
   if (!eventTypes.length) {
     toast("At least one event type pattern is required.", true);
+    return;
+  }
+  if (state.editingWebhookId && signingSecret && rotateSecret) {
+    toast("Choose either a custom signing secret or Rotate signing secret, not both.", true);
     return;
   }
 
@@ -311,6 +320,8 @@ export async function testWebhookById(id) {
 
 export async function openWebhookDeliveries(id) {
   state.deliveriesWebhookId = id;
+  state.deliveriesOffset = 0;
+  state.deliveriesTotal = 0;
   const hook = (state.webhooks || []).find((w) => w.id === id);
   const titleEl = document.getElementById("webhookDeliveriesModalTitle");
   if (titleEl) {
@@ -319,20 +330,53 @@ export async function openWebhookDeliveries(id) {
   const filterEl = document.getElementById("webhookDeliveriesStatusFilter");
   if (filterEl) filterEl.value = "";
   openModal("webhookDeliveriesModal");
-  await loadWebhookDeliveries(id);
+  await loadWebhookDeliveries(id, 0);
 }
 
-export async function loadWebhookDeliveries(id = state.deliveriesWebhookId) {
+export function paginateWebhookDeliveries(direction) {
+  const nextOffset = Math.max(0, (state.deliveriesOffset || 0) + direction * DELIVERIES_PAGE_SIZE);
+  if (direction > 0 && nextOffset >= (state.deliveriesTotal || 0)) return;
+  loadWebhookDeliveries(state.deliveriesWebhookId, nextOffset);
+}
+
+function updateDeliveriesPaginationControls(offset, total, rowCount) {
+  const prevBtn = document.getElementById("webhookDeliveriesPrevBtn");
+  const nextBtn = document.getElementById("webhookDeliveriesNextBtn");
+  const infoEl = document.getElementById("webhookDeliveriesPageInfo");
+  if (prevBtn) prevBtn.disabled = offset <= 0;
+  if (nextBtn) nextBtn.disabled = offset + DELIVERIES_PAGE_SIZE >= total;
+  if (infoEl) {
+    infoEl.textContent =
+      total > 0 && rowCount > 0
+        ? `Showing ${offset + 1}–${Math.min(offset + rowCount, total)} of ${total}`
+        : `0 deliveries`;
+  }
+}
+
+export async function loadWebhookDeliveries(
+  id = state.deliveriesWebhookId,
+  offset = state.deliveriesOffset || 0,
+) {
   if (!id) return;
   const tbody = document.getElementById("webhookDeliveriesTableBody");
   if (!tbody) return;
+  const seq = ++deliveriesLoadSeq;
+  const safeOffset = Math.max(0, offset);
+  state.deliveriesOffset = safeOffset;
   tbody.innerHTML = '<tr><td colspan="8" class="text-muted">Loading deliveries...</td></tr>';
   const statusFilter = document.getElementById("webhookDeliveriesStatusFilter")?.value || "";
-  const params = new URLSearchParams({ limit: "50", offset: "0" });
+  const params = new URLSearchParams({
+    limit: String(DELIVERIES_PAGE_SIZE),
+    offset: String(safeOffset),
+  });
   if (statusFilter) params.set("status", statusFilter);
   try {
     const page = await api(`/webhooks/${encodeURIComponent(id)}/deliveries?${params.toString()}`);
+    if (seq !== deliveriesLoadSeq) return;
     const rows = Array.isArray(page?.deliveries) ? page.deliveries : [];
+    const total = Number.isFinite(page?.total) ? page.total : rows.length;
+    state.deliveriesTotal = total;
+    updateDeliveriesPaginationControls(safeOffset, total, rows.length);
     if (!rows.length) {
       tbody.innerHTML =
         '<tr><td colspan="8" class="text-muted">No webhook deliveries match the current filter.</td></tr>';
@@ -359,6 +403,8 @@ export async function loadWebhookDeliveries(id = state.deliveriesWebhookId) {
       })
       .join("");
   } catch (err) {
+    if (seq !== deliveriesLoadSeq) return;
+    updateDeliveriesPaginationControls(0, 0, 0);
     tbody.innerHTML = `<tr><td colspan="8" class="text-danger">Failed to load deliveries: ${esc(err.message || String(err))}</td></tr>`;
   }
 }

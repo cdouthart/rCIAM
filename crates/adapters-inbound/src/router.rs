@@ -17072,6 +17072,10 @@ tenants:
             Ok(())
         }
 
+        async fn complete_delivery_job(&self, _job_id: uuid::Uuid) -> Result<(), DomainError> {
+            Ok(())
+        }
+
         async fn mark_delivery_retry_or_dead_letter(
             &self,
             _delivery_id: uuid::Uuid,

@@ -14,11 +14,10 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::client::validate_webhook_url_with_options;
 use rciam_domain::models::security::RequestContext;
 use rciam_domain::models::webhook::{
-    DEFAULT_WEBHOOK_MAX_RETRIES, DEFAULT_WEBHOOK_TIMEOUT_MS, MAX_WEBHOOKS_PER_TENANT,
-    WEBHOOK_TEST_EVENT_TYPE, WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus,
-    WebhookSubscription, matches_event_types, validate_event_type_patterns,
-    validate_webhook_max_retries, validate_webhook_name, validate_webhook_signing_secret,
-    validate_webhook_timeout_ms,
+    DEFAULT_WEBHOOK_MAX_RETRIES, DEFAULT_WEBHOOK_TIMEOUT_MS, WEBHOOK_TEST_EVENT_TYPE,
+    WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus, WebhookSubscription,
+    matches_event_types, validate_event_type_patterns, validate_webhook_max_retries,
+    validate_webhook_name, validate_webhook_signing_secret, validate_webhook_timeout_ms,
 };
 use rciam_domain::ports::audit::{AuditEventHandler, AuditPublisher, AuditTransportPublisher};
 use rciam_domain::ports::repositories::WebhookRepository;
@@ -193,13 +192,6 @@ impl WebhookService {
         ctx: &RequestContext,
         input: CreateWebhookInput,
     ) -> Result<(WebhookSubscription, String), DomainError> {
-        let existing = self.repo.list_subscriptions(ctx.tenant.id).await?;
-        if existing.len() >= MAX_WEBHOOKS_PER_TENANT {
-            return Err(DomainError::Validation(format!(
-                "maximum of {MAX_WEBHOOKS_PER_TENANT} webhook subscriptions per tenant reached"
-            )));
-        }
-
         let name = validate_webhook_name(&input.name)?;
         let url = input.url.trim().to_owned();
         validate_webhook_url_with_options(&url, self.allow_localhost_outbound_http)
@@ -274,6 +266,17 @@ impl WebhookService {
         }
         if let Some(timeout_ms) = input.timeout_ms {
             current.timeout_ms = validate_webhook_timeout_ms(timeout_ms)?;
+        }
+
+        let has_explicit_secret = input
+            .signing_secret
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_secret && input.rotate_signing_secret {
+            return Err(DomainError::Validation(
+                "cannot specify both signing_secret and rotate_signing_secret".into(),
+            ));
         }
 
         let rotated_secret = if let Some(explicit) = input
@@ -495,13 +498,7 @@ impl WebhookService {
         };
 
         if delivery.status == WebhookDeliveryStatus::Delivered {
-            self.repo
-                .mark_delivery_succeeded(
-                    delivery.id,
-                    job_id,
-                    delivery.last_http_status.unwrap_or(200),
-                )
-                .await?;
+            self.repo.complete_delivery_job(job_id).await?;
             return Ok(());
         }
 
@@ -668,6 +665,7 @@ mod tests {
     use rciam_domain::models::audit::{CorrelationContext, UserCreationSource};
     use rciam_domain::models::security::PrincipalClaims;
     use rciam_domain::models::tenant::{Tenant, TenantSettings};
+    use rciam_domain::models::webhook::MAX_WEBHOOKS_PER_TENANT;
     use rciam_domain::ports::webhook::EventWebhookDeliveryOutcome;
     use rciam_domain::values::ids::UserId;
     use rciam_domain::values::web::{IssuerUrl, TenantSlug};
@@ -721,7 +719,17 @@ mod tests {
             &self,
             sub: &WebhookSubscription,
         ) -> Result<WebhookSubscription, DomainError> {
-            self.subs.lock().unwrap().insert(sub.id, sub.clone());
+            let mut guard = self.subs.lock().unwrap();
+            let count = guard
+                .values()
+                .filter(|s| s.tenant_id == sub.tenant_id)
+                .count();
+            if count >= MAX_WEBHOOKS_PER_TENANT {
+                return Err(DomainError::Validation(format!(
+                    "maximum of {MAX_WEBHOOKS_PER_TENANT} webhook subscriptions per tenant reached"
+                )));
+            }
+            guard.insert(sub.id, sub.clone());
             Ok(sub.clone())
         }
 
@@ -829,6 +837,10 @@ mod tests {
                 d.delivered_at = Some(Utc::now());
                 d.next_retry_at = None;
             }
+            Ok(())
+        }
+
+        async fn complete_delivery_job(&self, _job_id: Uuid) -> Result<(), DomainError> {
             Ok(())
         }
 
@@ -1063,5 +1075,95 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::Conflict(_)));
+
+        // Replaying a job for an already-delivered row must not increment attempt_count.
+        let before = repo
+            .find_delivery_by_id(delivery_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let before_attempts = before.attempt_count;
+        service
+            .process_delivery_job(Uuid::now_v7(), delivery_id)
+            .await
+            .unwrap();
+        let after = repo
+            .find_delivery_by_id(delivery_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.attempt_count, before_attempts);
+
+        // Specifying both explicit signing_secret and rotate_signing_secret is rejected.
+        let conflict_update = service
+            .update_subscription(
+                &ctx,
+                sub.id,
+                UpdateWebhookInput {
+                    name: None,
+                    url: None,
+                    event_types: None,
+                    enabled: None,
+                    max_retries: None,
+                    timeout_ms: None,
+                    signing_secret: Some("whsec_0123456789abcdef".into()),
+                    rotate_signing_secret: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict_update, DomainError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn create_subscription_enforces_max_webhooks_per_tenant() {
+        let tenant_id = TenantId::from_uuid(Uuid::now_v7());
+        let repo = Arc::new(MemWebhookRepo::default());
+        let service = WebhookService::new(
+            repo,
+            Arc::new(StubDispatcher {
+                outcome: Mutex::new(EventWebhookDeliveryOutcome {
+                    http_status: Some(200),
+                    error: None,
+                }),
+                calls: Mutex::new(Vec::new()),
+            }),
+            Arc::new(NoopAuditPublisher),
+            false,
+        );
+        let ctx = test_ctx(tenant_id);
+        for i in 0..MAX_WEBHOOKS_PER_TENANT {
+            service
+                .create_subscription(
+                    &ctx,
+                    CreateWebhookInput {
+                        name: format!("Hook {i}"),
+                        url: "https://hooks.example.com/rciam".into(),
+                        event_types: vec!["User.Created".into()],
+                        enabled: Some(true),
+                        max_retries: None,
+                        timeout_ms: None,
+                        signing_secret: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let err = service
+            .create_subscription(
+                &ctx,
+                CreateWebhookInput {
+                    name: "Overflow".into(),
+                    url: "https://hooks.example.com/rciam".into(),
+                    event_types: vec!["User.Created".into()],
+                    enabled: Some(true),
+                    max_retries: None,
+                    timeout_ms: None,
+                    signing_secret: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
     }
 }

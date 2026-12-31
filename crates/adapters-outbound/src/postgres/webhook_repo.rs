@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use rciam_domain::error::DomainError;
 use rciam_domain::models::webhook::{
-    WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus, WebhookSubscription,
+    MAX_WEBHOOKS_PER_TENANT, WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus,
+    WebhookSubscription,
 };
 use rciam_domain::ports::repositories::WebhookRepository;
 use rciam_domain::values::ids::TenantId;
@@ -202,6 +203,30 @@ impl WebhookRepository for PostgresWebhookRepository {
             sub.signing_secret.expose_secret(),
         )?;
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        // Serialize concurrent subscription creation per tenant without decrypting existing secrets.
+        sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+            .bind(sub.tenant_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| DomainError::NotFound("tenant not found".into()))?;
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM webhook_subscriptions WHERE tenant_id = $1",
+        )
+        .bind(sub.tenant_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if count >= MAX_WEBHOOKS_PER_TENANT as i64 {
+            return Err(DomainError::Validation(format!(
+                "maximum of {MAX_WEBHOOKS_PER_TENANT} webhook subscriptions per tenant reached"
+            )));
+        }
+
         let row: SubscriptionRow = sqlx::query_as(
             "INSERT INTO webhook_subscriptions \
                 (id, tenant_id, name, url, signing_secret_enc, event_types, enabled, \
@@ -221,10 +246,11 @@ impl WebhookRepository for PostgresWebhookRepository {
         .bind(sub.timeout_ms)
         .bind(sub.created_at)
         .bind(sub.updated_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
 
+        tx.commit().await.map_err(db_err)?;
         decode_subscription(row, &self.cipher)
     }
 
@@ -518,6 +544,19 @@ impl WebhookRepository for PostgresWebhookRepository {
         Ok(())
     }
 
+    async fn complete_delivery_job(&self, job_id: Uuid) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE background_jobs \
+             SET status = 'done', locked_at = NULL \
+             WHERE id = $1",
+        )
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn mark_delivery_retry_or_dead_letter(
         &self,
         delivery_id: Uuid,
@@ -619,6 +658,7 @@ impl WebhookRepository for PostgresWebhookRepository {
              SET status = 'pending', \
                  attempt_count = 0, \
                  next_retry_at = NOW(), \
+                 last_http_status = NULL, \
                  last_error = NULL, \
                  updated_at = NOW() \
              WHERE id = $1 \

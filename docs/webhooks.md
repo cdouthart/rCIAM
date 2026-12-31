@@ -140,7 +140,8 @@ export function verifyRciamWebhook({ secret, timestamp, rawBody, signatureHeader
   - Setting `max_retries: 0` performs exactly 1 initial attempt and moves straight to `dead_letter` on failure.
   - Once retries are exhausted, the delivery enters `dead_letter` and the job is marked `failed`.
 - Remote HTTP response bodies are **never** stored in `last_error` or exposed through API responses.
-- Operators can redrive a `dead_letter` delivery via `POST .../deliveries/{delivery_id}/redrive`, the Admin Console (**Customization → Webhooks → Deliveries**), or `rciam webhook redrive <webhook_id> <delivery_id>`.
+- Operators can redrive a `dead_letter` delivery via `POST .../deliveries/{delivery_id}/redrive`, the Admin Console (**Customization → Webhooks → Deliveries**), or `rciam webhook redrive <webhook_id> <delivery_id>`. Redrive clears `last_http_status` and `last_error`, resets `attempt_count` to `0`, and preserves the original `X-rCIAM-Delivery-Id`.
+- Background GC automatically reaps stale `running` `deliver_webhook` jobs older than 2 minutes back to `pending`, prunes terminal (`delivered`/`dead_letter`) deliveries after 30 days, and prunes terminal (`done`/`failed`) `background_jobs` rows after 7 days.
 
 ---
 

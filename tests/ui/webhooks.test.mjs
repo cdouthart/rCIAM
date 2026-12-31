@@ -25,13 +25,47 @@ describe("Event Webhooks Admin Console UI", () => {
     assert.match(app, /\/js\/views\/webhooks\.js/);
     assert.match(app, /case "open-webhook-modal":/);
     assert.match(app, /case "redrive-webhook-delivery":/);
+    assert.match(app, /case "prev-webhook-deliveries":/);
+    assert.match(app, /case "next-webhook-deliveries":/);
+    assert.match(html, /id="webhookDeliveriesPagination"/);
+    assert.doesNotMatch(html, /id="webhookSecretBanner"[^>]*display:\s*none/);
   });
 
-  it("parses event patterns and formats delivery statuses safely", () => {
+  it("parses event patterns and formats delivery statuses safely", async () => {
     const viewSrc = fs.readFileSync(path.join(repoRoot, "ui/js/views/webhooks.js"), "utf8");
-    // Verify pure helper implementations are exported and escape HTML via esc().
-    assert.match(viewSrc, /export function parseWebhookEventPatterns/);
-    assert.match(viewSrc, /export function formatDeliveryStatusBadge/);
+    const pureSrc = viewSrc.replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
+    const mod = await import(
+      `data:text/javascript;base64,${Buffer.from(pureSrc, "utf8").toString("base64")}`
+    );
+
+    assert.deepEqual(mod.parseWebhookEventPatterns(""), []);
+    assert.deepEqual(mod.parseWebhookEventPatterns(null), []);
+    assert.deepEqual(
+      mod.parseWebhookEventPatterns(" User.Created, Login.*\nUser.Created ,  , * "),
+      ["User.Created", "Login.*", "*"],
+    );
+
+    assert.deepEqual(mod.formatDeliveryStatusBadge("delivered"), {
+      className: "badge-green",
+      label: "delivered",
+    });
+    assert.deepEqual(mod.formatDeliveryStatusBadge("retrying"), {
+      className: "badge-amber",
+      label: "retrying",
+    });
+    assert.deepEqual(mod.formatDeliveryStatusBadge("dead_letter"), {
+      className: "badge-red",
+      label: "dead_letter",
+    });
+    assert.deepEqual(mod.formatDeliveryStatusBadge("pending"), {
+      className: "badge-slate",
+      label: "pending",
+    });
+    assert.deepEqual(mod.formatDeliveryStatusBadge(undefined), {
+      className: "badge-slate",
+      label: "pending",
+    });
+
     assert.match(viewSrc, /esc\(w\.url\)/);
     assert.match(viewSrc, /esc\(d\.last_error/);
   });

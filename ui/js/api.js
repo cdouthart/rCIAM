@@ -155,10 +155,15 @@ export async function apiWithMeta(path, options = {}) {
   const rawTotal = typeof res.headers?.get === "function" ? res.headers.get("X-Total-Count") : null;
   const parsedTotal = rawTotal !== null && rawTotal !== "" ? Number(rawTotal) : NaN;
   const totalCount = Number.isFinite(parsedTotal) && parsedTotal >= 0 ? parsedTotal : null;
-  const data =
-    res.status === 204
-      ? null
-      : await res.json().catch(() => null);
+  let data = null;
+  if (res.status !== 204) {
+    if (typeof res.text === "function") {
+      const text = await res.text();
+      data = text.trim() ? JSON.parse(text) : null;
+    } else if (typeof res.json === "function") {
+      data = await res.json();
+    }
+  }
   return {
     data,
     totalCount,

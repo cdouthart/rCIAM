@@ -151,6 +151,7 @@ impl AppState {
             SecretCipher::noop(),
             false,
             None,
+            None,
         )
     }
 
@@ -172,6 +173,7 @@ impl AppState {
         secret_cipher: SecretCipher,
         allow_localhost_outbound_http: bool,
         hibp_api_base_url: Option<&str>,
+        webhook_service_override: Option<WebhookService>,
     ) -> Self {
         let base_url_repo = BaseUrlTenantRepository::new(
             Arc::new(
@@ -570,15 +572,17 @@ impl AppState {
         .with_dpop_nonce_secret(dpop_nonce_secret)
         .with_audit_publisher(audit_publisher.clone());
 
-        let webhook_service = WebhookService::new(
-            Arc::new(PostgresWebhookRepository::new(pool).with_cipher(secret_cipher)),
-            Arc::new(
-                HttpEventWebhookDispatcher::new()
-                    .with_allow_localhost(allow_localhost_outbound_http),
-            ),
-            audit_publisher,
-            allow_localhost_outbound_http,
-        );
+        let webhook_service = webhook_service_override.unwrap_or_else(|| {
+            WebhookService::new(
+                Arc::new(PostgresWebhookRepository::new(pool).with_cipher(secret_cipher)),
+                Arc::new(
+                    HttpEventWebhookDispatcher::new()
+                        .with_allow_localhost(allow_localhost_outbound_http),
+                ),
+                audit_publisher,
+                allow_localhost_outbound_http,
+            )
+        });
 
         Self {
             tenant_service,

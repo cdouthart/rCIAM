@@ -187,6 +187,12 @@ export const state = {
   editingClientSecretRotationId: null,
   activeClientSecretRotationStatus: null,
   lastRotatedClientSecret: null,
+  webhooks: [],
+  webhookEventTypes: [],
+  webhookWildcardPrefixes: [],
+  editingWebhookId: null,
+  deliveriesWebhookId: null,
+  lastWebhookSigningSecret: null,
   refreshSeq: 0,
   refreshAbortController: null,
 };
@@ -228,6 +234,12 @@ export function resetTenantContextState() {
   state.editingClientSecretRotationId = null;
   state.activeClientSecretRotationStatus = null;
   state.lastRotatedClientSecret = null;
+  state.webhooks = [];
+  state.webhookEventTypes = [];
+  state.webhookWildcardPrefixes = [];
+  state.editingWebhookId = null;
+  state.deliveriesWebhookId = null;
+  state.lastWebhookSigningSecret = null;
   if (state.idpDryRunPollTimer) {
     clearTimeout(state.idpDryRunPollTimer);
     state.idpDryRunPollTimer = null;

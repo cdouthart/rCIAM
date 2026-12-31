@@ -15,7 +15,7 @@ use rciam_application::{
     DeviceAuthorizationService, DynamicClientRegistrationService, EmailOtpService,
     FederationService, KeyManagerService, MfaService, RegistrationService,
     SelfServiceAuthenticatorService, TenantService, TokenService, UserStoreService,
-    WebAuthnService,
+    WebAuthnService, WebhookService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
@@ -71,7 +71,7 @@ use crate::handlers::webauthn::{
 };
 use crate::handlers::{
     admin, admin_authenticators, auth_flow, auth_ui, discovery, email_otp, federation, health,
-    jwks, oauth, recovery, registration, self_service, user_stores, webauthn,
+    jwks, oauth, recovery, registration, self_service, user_stores, webauthn, webhooks,
 };
 use crate::templates::TemplateEngine;
 
@@ -222,6 +222,15 @@ impl Modify for SecurityAddon {
         user_stores::update_user_store,
         user_stores::delete_user_store,
         user_stores::test_user_store,
+        webhooks::list_webhook_event_types,
+        webhooks::list_webhooks,
+        webhooks::create_webhook,
+        webhooks::get_webhook,
+        webhooks::update_webhook,
+        webhooks::delete_webhook,
+        webhooks::test_webhook,
+        webhooks::list_webhook_deliveries,
+        webhooks::redrive_webhook_delivery,
         recovery::password_reset_api,
         recovery::password_reset_confirm_api,
         recovery::forgot_username_api,
@@ -344,6 +353,14 @@ impl Modify for SecurityAddon {
         user_stores::UpsertUserStoreRequest,
         user_stores::TestUserStoreRequest,
         user_stores::UserStoreTestResponseDto,
+        webhooks::WebhookSubscriptionDto,
+        webhooks::CreateWebhookRequest,
+        webhooks::WebhookSubscriptionCreatedDto,
+        webhooks::UpdateWebhookRequest,
+        webhooks::WebhookSubscriptionUpdatedDto,
+        webhooks::WebhookDeliveryDto,
+        webhooks::WebhookDeliveriesPageDto,
+        webhooks::WebhookEventTypesDto,
         recovery::PasswordResetRequestBody,
         recovery::PasswordResetConfirmBody,
         recovery::ForgotUsernameBody,
@@ -403,6 +420,7 @@ where
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
+    WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
     build_router_with_options(state, RouterOptions::default())
@@ -429,6 +447,7 @@ where
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
+    WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
     let trusted_proxies: Arc<[String]> = options.trusted_proxies.into();
@@ -915,6 +934,32 @@ where
             post(user_stores::test_user_store),
         )
         .route(
+            "/admin/webhooks/event-types",
+            get(webhooks::list_webhook_event_types),
+        )
+        .route(
+            "/admin/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route(
+            "/admin/webhooks/{webhook_id}",
+            get(webhooks::get_webhook)
+                .put(webhooks::update_webhook)
+                .delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/admin/webhooks/{webhook_id}/test",
+            post(webhooks::test_webhook),
+        )
+        .route(
+            "/admin/webhooks/{webhook_id}/deliveries",
+            get(webhooks::list_webhook_deliveries),
+        )
+        .route(
+            "/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/redrive",
+            post(webhooks::redrive_webhook_delivery),
+        )
+        .route(
             "/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
         )
@@ -1220,6 +1265,32 @@ where
             post(user_stores::test_user_store),
         )
         .route(
+            "/t/{tenant_slug}/admin/webhooks/event-types",
+            get(webhooks::list_webhook_event_types),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/webhooks/{webhook_id}",
+            get(webhooks::get_webhook)
+                .put(webhooks::update_webhook)
+                .delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/webhooks/{webhook_id}/test",
+            post(webhooks::test_webhook),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/webhooks/{webhook_id}/deliveries",
+            get(webhooks::list_webhook_deliveries),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/redrive",
+            post(webhooks::redrive_webhook_delivery),
+        )
+        .route(
             "/t/{tenant_slug}/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
         )
@@ -1498,6 +1569,7 @@ mod tests {
         registration: RegistrationService,
         user_store_service: UserStoreService,
         recovery_service: AccountRecoveryService,
+        webhook_service: WebhookService,
         templates: TemplateEngine,
     }
 
@@ -3960,6 +4032,7 @@ mod tests {
             registration,
             user_store_service,
             recovery_service,
+            webhook_service: new_test_webhook_service(),
             templates: TemplateEngine::new(None),
         };
         (state, tenant, crypto, client_repo, email_sender)
@@ -12539,6 +12612,7 @@ tenants:
             registration,
             user_store_service,
             recovery_service,
+            webhook_service: new_test_webhook_service(),
             templates: TemplateEngine::new(None),
         });
 
@@ -16825,5 +16899,532 @@ tenants:
         .await
         .unwrap_err();
         assert!(matches!(err_unavail, DomainError::Validation(_)));
+    }
+
+    #[derive(Default)]
+    struct InMemoryWebhookRepo {
+        subs: std::sync::Mutex<
+            std::collections::HashMap<
+                uuid::Uuid,
+                rciam_domain::models::webhook::WebhookSubscription,
+            >,
+        >,
+        deliveries: std::sync::Mutex<
+            std::collections::HashMap<uuid::Uuid, rciam_domain::models::webhook::WebhookDelivery>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::WebhookRepository for InMemoryWebhookRepo {
+        async fn list_subscriptions(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+        ) -> Result<Vec<rciam_domain::models::webhook::WebhookSubscription>, DomainError> {
+            Ok(self
+                .subs
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+
+        async fn list_enabled_subscriptions(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+        ) -> Result<Vec<rciam_domain::models::webhook::WebhookSubscription>, DomainError> {
+            Ok(self
+                .subs
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.tenant_id == tenant_id && s.enabled)
+                .cloned()
+                .collect())
+        }
+
+        async fn find_subscription(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+            id: uuid::Uuid,
+        ) -> Result<Option<rciam_domain::models::webhook::WebhookSubscription>, DomainError>
+        {
+            Ok(self
+                .subs
+                .lock()
+                .unwrap()
+                .get(&id)
+                .filter(|s| s.tenant_id == tenant_id)
+                .cloned())
+        }
+
+        async fn create_subscription(
+            &self,
+            sub: &rciam_domain::models::webhook::WebhookSubscription,
+        ) -> Result<rciam_domain::models::webhook::WebhookSubscription, DomainError> {
+            self.subs.lock().unwrap().insert(sub.id, sub.clone());
+            Ok(sub.clone())
+        }
+
+        async fn update_subscription(
+            &self,
+            sub: &rciam_domain::models::webhook::WebhookSubscription,
+        ) -> Result<Option<rciam_domain::models::webhook::WebhookSubscription>, DomainError>
+        {
+            let mut guard = self.subs.lock().unwrap();
+            if guard
+                .get(&sub.id)
+                .is_some_and(|s| s.tenant_id == sub.tenant_id)
+            {
+                guard.insert(sub.id, sub.clone());
+                Ok(Some(sub.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn delete_subscription(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+            id: uuid::Uuid,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.subs.lock().unwrap();
+            if guard.get(&id).is_some_and(|s| s.tenant_id == tenant_id) {
+                guard.remove(&id);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        async fn enqueue_delivery(
+            &self,
+            delivery: &rciam_domain::models::webhook::WebhookDelivery,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.deliveries.lock().unwrap();
+            if guard.values().any(|d| {
+                d.subscription_id == delivery.subscription_id && d.event_id == delivery.event_id
+            }) {
+                return Ok(false);
+            }
+            guard.insert(delivery.id, delivery.clone());
+            Ok(true)
+        }
+
+        async fn record_completed_delivery(
+            &self,
+            delivery: &rciam_domain::models::webhook::WebhookDelivery,
+        ) -> Result<rciam_domain::models::webhook::WebhookDelivery, DomainError> {
+            self.deliveries
+                .lock()
+                .unwrap()
+                .insert(delivery.id, delivery.clone());
+            Ok(delivery.clone())
+        }
+
+        async fn find_delivery(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+            subscription_id: uuid::Uuid,
+            delivery_id: uuid::Uuid,
+        ) -> Result<Option<rciam_domain::models::webhook::WebhookDelivery>, DomainError> {
+            Ok(self
+                .deliveries
+                .lock()
+                .unwrap()
+                .get(&delivery_id)
+                .filter(|d| d.tenant_id == tenant_id && d.subscription_id == subscription_id)
+                .cloned())
+        }
+
+        async fn find_delivery_by_id(
+            &self,
+            delivery_id: uuid::Uuid,
+        ) -> Result<Option<rciam_domain::models::webhook::WebhookDelivery>, DomainError> {
+            Ok(self.deliveries.lock().unwrap().get(&delivery_id).cloned())
+        }
+
+        async fn list_deliveries(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+            subscription_id: uuid::Uuid,
+            filter: &rciam_domain::models::webhook::WebhookDeliveryFilter,
+        ) -> Result<(Vec<rciam_domain::models::webhook::WebhookDelivery>, i64), DomainError>
+        {
+            let guard = self.deliveries.lock().unwrap();
+            let items: Vec<_> = guard
+                .values()
+                .filter(|d| d.tenant_id == tenant_id && d.subscription_id == subscription_id)
+                .filter(|d| filter.status.is_none_or(|st| d.status == st))
+                .cloned()
+                .collect();
+            let total = items.len() as i64;
+            Ok((items, total))
+        }
+
+        async fn mark_delivery_succeeded(
+            &self,
+            _delivery_id: uuid::Uuid,
+            _job_id: uuid::Uuid,
+            _http_status: i32,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+
+        async fn mark_delivery_retry_or_dead_letter(
+            &self,
+            _delivery_id: uuid::Uuid,
+            _job_id: uuid::Uuid,
+            _http_status: Option<i32>,
+            _error: &str,
+            _next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<rciam_domain::models::webhook::WebhookDeliveryStatus, DomainError> {
+            Ok(rciam_domain::models::webhook::WebhookDeliveryStatus::DeadLetter)
+        }
+
+        async fn redrive_delivery(
+            &self,
+            tenant_id: rciam_domain::values::ids::TenantId,
+            subscription_id: uuid::Uuid,
+            delivery_id: uuid::Uuid,
+        ) -> Result<rciam_domain::models::webhook::WebhookDelivery, DomainError> {
+            let mut guard = self.deliveries.lock().unwrap();
+            let d = guard
+                .get_mut(&delivery_id)
+                .filter(|d| d.tenant_id == tenant_id && d.subscription_id == subscription_id)
+                .ok_or_else(|| DomainError::NotFound("webhook delivery not found".into()))?;
+            if d.status != rciam_domain::models::webhook::WebhookDeliveryStatus::DeadLetter {
+                return Err(DomainError::Conflict(
+                    "only dead-letter deliveries can be redriven".into(),
+                ));
+            }
+            d.status = rciam_domain::models::webhook::WebhookDeliveryStatus::Pending;
+            d.attempt_count = 0;
+            d.last_error = None;
+            Ok(d.clone())
+        }
+
+        async fn resolve_tenant_id_by_slug(
+            &self,
+            _slug: &str,
+        ) -> Result<Option<rciam_domain::values::ids::TenantId>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct StubEventWebhookDispatcher;
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::webhook::EventWebhookDispatcher for StubEventWebhookDispatcher {
+        async fn deliver(
+            &self,
+            url: &str,
+            _signing_secret: &secrecy::SecretString,
+            _delivery_id: uuid::Uuid,
+            _event_type: &str,
+            _payload: &serde_json::Value,
+            _timeout: std::time::Duration,
+        ) -> rciam_domain::ports::webhook::EventWebhookDeliveryOutcome {
+            if url.contains("fail") {
+                rciam_domain::ports::webhook::EventWebhookDeliveryOutcome {
+                    http_status: Some(500),
+                    error: Some("webhook endpoint returned HTTP 500".into()),
+                }
+            } else {
+                rciam_domain::ports::webhook::EventWebhookDeliveryOutcome {
+                    http_status: Some(200),
+                    error: None,
+                }
+            }
+        }
+    }
+
+    fn new_test_webhook_service() -> WebhookService {
+        WebhookService::new(
+            Arc::new(InMemoryWebhookRepo::default()),
+            Arc::new(StubEventWebhookDispatcher),
+            Arc::new(rciam_application::audit::NoopAuditPublisher),
+            false,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_webhooks_crud_secret_redaction_ssrf_test_and_redrive() {
+        let h = setup_security_harness().await;
+        let app = h.app.clone();
+        let slug = h.tenant.slug.as_str();
+        let now_ts = Utc::now().timestamp();
+        let key_primary = h.keys.ensure_active_key(h.tenant.id).await.unwrap();
+        let admin_tok = h
+            .crypto
+            .sign_jwt(
+                &key_primary,
+                &serde_json::json!({
+                    "iss": h.tenant.issuer.as_str(),
+                    "sub": "admin-1",
+                    "aud": h.tenant.issuer.as_str(),
+                    "tenant_id": h.tenant.id.as_uuid().to_string(),
+                    "tenant_slug": slug,
+                    "scope": "openid rciam:admin",
+                    "iat": now_ts,
+                    "exp": now_ts + 300,
+                }),
+            )
+            .await
+            .unwrap();
+        let key_other = h.keys.ensure_active_key(h.other_tenant.id).await.unwrap();
+        let other_tok = h
+            .crypto
+            .sign_jwt(
+                &key_other,
+                &serde_json::json!({
+                    "iss": h.other_tenant.issuer.as_str(),
+                    "sub": "admin-2",
+                    "aud": h.other_tenant.issuer.as_str(),
+                    "tenant_id": h.other_tenant.id.as_uuid().to_string(),
+                    "tenant_slug": h.other_tenant.slug.as_str(),
+                    "scope": "openid rciam:admin",
+                    "iat": now_ts,
+                    "exp": now_ts + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 1. Event types catalog works.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/{slug}/admin/webhooks/event-types"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let types_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            types_json["event_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "User.Created")
+        );
+
+        // 2. SSRF target is rejected with 400.
+        let ssrf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/webhooks"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "bad",
+                            "url": "http://169.254.169.254/latest/meta-data",
+                            "event_types": ["User.*"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Create returns 201 with signing_secret once.
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/webhooks"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Primary",
+                            "url": "https://hooks.example.com/ok",
+                            "event_types": ["User.*"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let webhook_id = created["id"].as_str().unwrap();
+        assert!(
+            created["signing_secret"]
+                .as_str()
+                .unwrap()
+                .starts_with("whsec_")
+        );
+
+        // 4. GET never leaks signing_secret.
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/t/{slug}/admin/webhooks/{webhook_id}"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let fetched: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(fetched.get("signing_secret").is_none());
+        assert_eq!(fetched["has_signing_secret"], true);
+
+        // 5. Cross-tenant isolation returns 404.
+        let cross_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/t/{}/admin/webhooks/{webhook_id}",
+                        h.other_tenant.slug.as_str()
+                    ))
+                    .header("Authorization", format!("Bearer {other_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_res.status(), StatusCode::NOT_FOUND);
+
+        // 6. Test delivery succeeds & redriving a delivered record returns 409.
+        let test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/webhooks/{webhook_id}/test"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_res.status(), StatusCode::OK);
+        let delivery: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(test_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ok_delivery_id = delivery["id"].as_str().unwrap();
+        assert_eq!(delivery["status"], "delivered");
+
+        let redrive_ok_err = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/t/{slug}/admin/webhooks/{webhook_id}/deliveries/{ok_delivery_id}/redrive"
+                    ))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redrive_ok_err.status(), StatusCode::CONFLICT);
+
+        // 7. Failing URL records dead_letter, and redrive returns 202.
+        let upd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/{slug}/admin/webhooks/{webhook_id}"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "url": "https://hooks.example.com/fail" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_res.status(), StatusCode::OK);
+
+        let fail_test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/webhooks/{webhook_id}/test"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_test_res.status(), StatusCode::OK);
+        let fail_deliv: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(fail_test_res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let fail_id = fail_deliv["id"].as_str().unwrap();
+        assert_eq!(fail_deliv["status"], "dead_letter");
+
+        let redrive_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/t/{slug}/admin/webhooks/{webhook_id}/deliveries/{fail_id}/redrive"
+                    ))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redrive_res.status(), StatusCode::ACCEPTED);
+
+        // 8. Delete returns 204.
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/t/{slug}/admin/webhooks/{webhook_id}"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
     }
 }

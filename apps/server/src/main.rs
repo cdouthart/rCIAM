@@ -13,13 +13,15 @@ use tower_http::trace::TraceLayer;
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
 use rciam_adapters_outbound::{
-    InMemoryAuditTransport, LoggingEmailSender, PgChainedAuditTee, PostgresAuditEventRepository,
-    SecretCipher, SmtpEmailConfig, SmtpEmailSender, SmtpTlsMode, ValkeyFederationStateRepository,
-    ValkeyStreamsConfig, ValkeyStreamsTransport,
+    HttpEventWebhookDispatcher, InMemoryAuditTransport, LoggingEmailSender, PgChainedAuditTee,
+    PostgresAuditEventRepository, PostgresWebhookRepository, SecretCipher, SmtpEmailConfig,
+    SmtpEmailSender, SmtpTlsMode, ValkeyFederationStateRepository, ValkeyStreamsConfig,
+    ValkeyStreamsTransport,
 };
 use rciam_application::audit::{
     AsyncAuditPublisher, AuditDispatcher, HmacPiiHasher, NoopAuditPublisher,
 };
+use rciam_application::{WebhookDirectEnqueueTee, WebhookService};
 use rciam_domain::ports::audit::{
     AuditPublisher, AuditTransportConsumer, AuditTransportPublisher, PiiHasher,
 };
@@ -94,8 +96,31 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("skipping startup database migrations (database.run_migrations = false)");
     }
 
+    let secret_cipher = match cfg.security.effective_master_key() {
+        Some(raw_key) => {
+            let mut cipher = SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
+                .context(
+                    "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
+                )?;
+            for (retired_id, retired_key) in &cfg.security.retired_master_keys {
+                cipher = cipher
+                    .with_retired_key(retired_id, retired_key)
+                    .with_context(|| {
+                        format!("invalid security.retired_master_keys entry '{retired_id}'")
+                    })?;
+            }
+            cipher
+        }
+        None => {
+            tracing::warn!(
+                "security.master_key (RCIAM_SECURITY__MASTER_KEY) is unset; secrets at rest in PostgreSQL are stored without envelope encryption"
+            );
+            SecretCipher::noop()
+        }
+    };
     let shutdown = CancellationToken::new();
-    let (audit_publisher, pii_hasher, audit_workers) = build_audit_pipeline(&cfg, &pool).await?;
+    let (audit_publisher, pii_hasher, audit_workers) =
+        build_audit_pipeline(&cfg, &pool, &secret_cipher).await?;
 
     let email_sender = build_email_sender(&cfg)?;
     let write_valkey_state = cfg.federation_state.backend == FederationStateBackend::Valkey;
@@ -129,28 +154,6 @@ async fn main() -> anyhow::Result<()> {
             None
         }
         None => None,
-    };
-    let secret_cipher = match cfg.security.effective_master_key() {
-        Some(raw_key) => {
-            let mut cipher = SecretCipher::from_master_key(&cfg.security.master_key_id, &raw_key)
-                .context(
-                    "invalid security.master_key (RCIAM_SECURITY__MASTER_KEY / RCIAM_CRYPTO__MASTER_KEY)",
-                )?;
-            for (retired_id, retired_key) in &cfg.security.retired_master_keys {
-                cipher = cipher
-                    .with_retired_key(retired_id, retired_key)
-                    .with_context(|| {
-                        format!("invalid security.retired_master_keys entry '{retired_id}'")
-                    })?;
-            }
-            cipher
-        }
-        None => {
-            tracing::warn!(
-                "security.master_key (RCIAM_SECURITY__MASTER_KEY) is unset; secrets at rest in PostgreSQL are stored without envelope encryption"
-            );
-            SecretCipher::noop()
-        }
     };
     let rate_limit_valkey_url = cfg
         .rate_limit
@@ -231,6 +234,11 @@ async fn main() -> anyhow::Result<()> {
         pool.clone(),
         email_sender,
         secret_cipher,
+        shutdown.clone(),
+    ));
+    worker_handles.push(workers::spawn_webhook_delivery_worker(
+        pool.clone(),
+        state.webhook_service.clone(),
         shutdown.clone(),
     ));
     if cfg.observability.metrics_enabled {
@@ -316,6 +324,7 @@ fn build_email_sender(cfg: &AppConfig) -> anyhow::Result<Arc<dyn EmailSender>> {
 async fn build_audit_pipeline(
     cfg: &AppConfig,
     pool: &sqlx::PgPool,
+    secret_cipher: &SecretCipher,
 ) -> anyhow::Result<(
     Arc<dyn AuditPublisher>,
     Arc<dyn PiiHasher>,
@@ -343,17 +352,34 @@ async fn build_audit_pipeline(
         AsyncAuditPublisher::new(cfg.audit.channel_capacity, pii_hasher.clone());
     let audit_publisher: Arc<dyn AuditPublisher> = Arc::new(publisher);
 
-    let (transport_pub, consumer_transport): (
-        Arc<dyn AuditTransportPublisher>,
-        Option<Arc<dyn AuditTransportConsumer>>,
-    ) = match cfg.audit.transport {
+    let webhook_service = WebhookService::new(
+        Arc::new(PostgresWebhookRepository::new(pool.clone()).with_cipher(secret_cipher.clone())),
+        Arc::new(
+            HttpEventWebhookDispatcher::new()
+                .with_allow_localhost(cfg.security.allow_localhost_outbound_http),
+        ),
+        audit_publisher.clone(),
+        cfg.security.allow_localhost_outbound_http,
+    );
+
+    struct AuditTransportWiring {
+        publisher: Arc<dyn AuditTransportPublisher>,
+        consumer: Option<Arc<dyn AuditTransportConsumer>>,
+        webhook_consumer: Option<Arc<dyn AuditTransportConsumer>>,
+    }
+
+    let wiring = match cfg.audit.transport {
         AuditTransportKind::InMemory => {
             let transport = Arc::new(InMemoryAuditTransport::new(cfg.audit.channel_capacity));
             let consumer = cfg
                 .audit
                 .built_in_consumer_enabled
                 .then(|| transport.clone() as Arc<dyn AuditTransportConsumer>);
-            (transport, consumer)
+            AuditTransportWiring {
+                publisher: transport,
+                consumer,
+                webhook_consumer: None,
+            }
         }
         AuditTransportKind::ValkeyStreams => {
             let valkey_cfg = ValkeyStreamsConfig {
@@ -361,13 +387,31 @@ async fn build_audit_pipeline(
                 max_len: cfg.audit.valkey.max_len,
                 ..ValkeyStreamsConfig::default()
             };
-            let transport =
+            let transport = Arc::new(
+                ValkeyStreamsTransport::connect(&cfg.audit.valkey.url, valkey_cfg.clone()).await?,
+            );
+            if cfg.audit.built_in_consumer_enabled {
+                transport
+                    .ensure_consumer_group(&cfg.audit.valkey.consumer_group)
+                    .await
+                    .context("failed to pre-create audit log Valkey consumer group")?;
+            }
+            // Dedicated connection for webhook consumer so blocking XREADGROUP never shares read_conn.
+            let webhook_transport =
                 Arc::new(ValkeyStreamsTransport::connect(&cfg.audit.valkey.url, valkey_cfg).await?);
+            webhook_transport
+                .ensure_consumer_group("rciam-webhooks")
+                .await
+                .context("failed to pre-create rciam-webhooks Valkey consumer group")?;
             let consumer = cfg
                 .audit
                 .built_in_consumer_enabled
                 .then(|| transport.clone() as Arc<dyn AuditTransportConsumer>);
-            (transport, consumer)
+            AuditTransportWiring {
+                publisher: transport,
+                consumer,
+                webhook_consumer: Some(webhook_transport as Arc<dyn AuditTransportConsumer>),
+            }
         }
     };
 
@@ -378,16 +422,24 @@ async fn build_audit_pipeline(
         "audit event pipeline configured"
     );
 
-    let transport_pub: Arc<dyn AuditTransportPublisher> = Arc::new(PgChainedAuditTee::new(
-        transport_pub,
+    let mut transport_pub: Arc<dyn AuditTransportPublisher> = Arc::new(PgChainedAuditTee::new(
+        wiring.publisher,
         Arc::new(PostgresAuditEventRepository::new(pool.clone())),
     ));
+    if cfg.audit.transport == AuditTransportKind::InMemory {
+        transport_pub = Arc::new(WebhookDirectEnqueueTee::new(
+            transport_pub,
+            webhook_service.clone(),
+        ));
+    }
 
     let dispatcher = AuditDispatcher::new(receiver, transport_pub);
     let audit_workers = AuditWorkerConfig {
         dispatcher,
-        consumer_transport,
+        consumer_transport: wiring.consumer,
         consumer_group: cfg.audit.valkey.consumer_group.clone(),
+        webhook_consumer_transport: wiring.webhook_consumer,
+        webhook_service: Some(webhook_service),
         consumer_name: build_audit_consumer_name(
             std::env::var("HOSTNAME").ok().as_deref(),
             std::process::id(),

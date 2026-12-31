@@ -127,6 +127,12 @@ pub enum Command {
         command: UserStoreCommand,
     },
 
+    /// Manage general-purpose event webhook subscriptions and deliveries
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCommand,
+    },
+
     /// Inspect and discover upstream identity providers
     Idp {
         #[command(subcommand)]
@@ -451,6 +457,59 @@ pub enum UserStoreCommand {
         /// Optional username or email to test lookup & group resolution
         #[arg(long)]
         identifier: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WebhookCommand {
+    /// List available event types and wildcard prefixes supported by webhooks
+    EventTypes,
+    /// List event webhook subscriptions for the tenant (signing secrets redacted)
+    List,
+    /// Get a single event webhook subscription by UUID
+    Get { webhook_id: String },
+    /// Create a webhook subscription from a JSON payload file or stdin (`-`)
+    Create {
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Update a webhook subscription from a JSON payload file or stdin (`-`)
+    Update {
+        webhook_id: String,
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Delete a webhook subscription by UUID (requires `--yes`)
+    Delete {
+        webhook_id: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Execute a synchronous synthetic `Webhook.Test` delivery
+    Test { webhook_id: String },
+    /// List paginated delivery history for a webhook subscription
+    Deliveries {
+        webhook_id: String,
+        /// Optional status filter (`pending`, `delivered`, `retrying`, `dead_letter`)
+        #[arg(long)]
+        status: Option<String>,
+        /// Optional exact event type filter (e.g. `User.Created`)
+        #[arg(long)]
+        event_type: Option<String>,
+        /// Maximum number of deliveries to return (1..=200)
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Pagination offset (>= 0)
+        #[arg(long)]
+        offset: Option<i64>,
+    },
+    /// Redrive a dead-letter delivery keeping its original `X-rCIAM-Delivery-Id`
+    Redrive {
+        webhook_id: String,
+        delivery_id: String,
     },
 }
 

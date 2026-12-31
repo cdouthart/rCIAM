@@ -52,9 +52,13 @@ pub use postgres::token_contract_repo::PostgresTokenContractRepository;
 pub use postgres::token_repo::PostgresTokenRepository;
 pub use postgres::user_repo::PostgresUserRepository;
 pub use postgres::user_store_repo::PostgresUserStoreRepository;
+pub use postgres::webhook_repo::{
+    AAD_WEBHOOK_SIGNING_SECRET, JOB_TYPE_DELIVER_WEBHOOK, PostgresWebhookRepository,
+};
 pub use scripting::{HttpRestHookClient, QuickJsScriptEngine};
 pub use secret_cipher::SecretCipher;
 pub use user_stores::{CompositeUserStoreProvider, ExternalPostgresUserStore, LdapUserStore};
 pub use webhook::{
-    HttpBackchannelLogoutDispatcher, HttpWebhookDispatcher, compute_webhook_signature,
+    HttpBackchannelLogoutDispatcher, HttpEventWebhookDispatcher, HttpWebhookDispatcher,
+    compute_webhook_signature,
 };

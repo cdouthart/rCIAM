@@ -32,6 +32,9 @@ use crate::models::user::{
     EmailVerificationToken, FailedLoginResult, Group, MfaRecoveryCode, PasswordResetToken, User,
 };
 use crate::models::user_store::UserStore;
+use crate::models::webhook::{
+    WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus, WebhookSubscription,
+};
 use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
 use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
@@ -1295,4 +1298,91 @@ pub trait RegistrationIntentRepository: Send + Sync {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
+}
+
+/// Persistence port for general-purpose event webhook subscriptions and deliveries.
+#[async_trait]
+pub trait WebhookRepository: Send + Sync {
+    async fn list_subscriptions(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<WebhookSubscription>, DomainError>;
+
+    async fn list_enabled_subscriptions(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<WebhookSubscription>, DomainError>;
+
+    async fn find_subscription(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<WebhookSubscription>, DomainError>;
+
+    async fn create_subscription(
+        &self,
+        sub: &WebhookSubscription,
+    ) -> Result<WebhookSubscription, DomainError>;
+
+    async fn update_subscription(
+        &self,
+        sub: &WebhookSubscription,
+    ) -> Result<Option<WebhookSubscription>, DomainError>;
+
+    async fn delete_subscription(&self, tenant_id: TenantId, id: Uuid)
+    -> Result<bool, DomainError>;
+
+    /// Persists a pending delivery row and enqueues a matching `background_jobs` entry
+    /// atomically. Returns `Ok(false)` when `(subscription_id, event_id)` already exists.
+    async fn enqueue_delivery(&self, delivery: &WebhookDelivery) -> Result<bool, DomainError>;
+
+    /// Persists an already-completed delivery row (used by synchronous `/test` deliveries).
+    async fn record_completed_delivery(
+        &self,
+        delivery: &WebhookDelivery,
+    ) -> Result<WebhookDelivery, DomainError>;
+
+    async fn find_delivery(
+        &self,
+        tenant_id: TenantId,
+        subscription_id: Uuid,
+        delivery_id: Uuid,
+    ) -> Result<Option<WebhookDelivery>, DomainError>;
+
+    async fn find_delivery_by_id(
+        &self,
+        delivery_id: Uuid,
+    ) -> Result<Option<WebhookDelivery>, DomainError>;
+
+    async fn list_deliveries(
+        &self,
+        tenant_id: TenantId,
+        subscription_id: Uuid,
+        filter: &WebhookDeliveryFilter,
+    ) -> Result<(Vec<WebhookDelivery>, i64), DomainError>;
+
+    async fn mark_delivery_succeeded(
+        &self,
+        delivery_id: Uuid,
+        job_id: Uuid,
+        http_status: i32,
+    ) -> Result<(), DomainError>;
+
+    async fn mark_delivery_retry_or_dead_letter(
+        &self,
+        delivery_id: Uuid,
+        job_id: Uuid,
+        http_status: Option<i32>,
+        error: &str,
+        next_retry_at: Option<DateTime<Utc>>,
+    ) -> Result<WebhookDeliveryStatus, DomainError>;
+
+    async fn redrive_delivery(
+        &self,
+        tenant_id: TenantId,
+        subscription_id: Uuid,
+        delivery_id: Uuid,
+    ) -> Result<WebhookDelivery, DomainError>;
+
+    async fn resolve_tenant_id_by_slug(&self, slug: &str) -> Result<Option<TenantId>, DomainError>;
 }

@@ -13,16 +13,16 @@ use rciam_adapters_outbound::postgres::auth_flow_repo::{
 use rciam_adapters_outbound::{
     CompositeUserStoreProvider, CryptoProvider, HibpKAnonymityChecker,
     HttpBackchannelLogoutDispatcher, HttpCaptchaVerifier, HttpCimdResolver, HttpClientJwksFetcher,
-    HttpOidcFederationClient, HttpRestHookClient, HttpWebhookDispatcher, LoggingEmailSender,
-    PostgresAuditEventRepository, PostgresAuthenticatorRepository, PostgresCacheInvalidator,
-    PostgresClientRepository, PostgresConsentRepository, PostgresEmailJobDispatcher,
-    PostgresEmailVerificationRepository, PostgresFederationRepository,
-    PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
-    PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresPasswordResetRepository,
-    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
-    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
-    PostgresUserStoreRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
-    WebAuthnPasskeyProvider,
+    HttpEventWebhookDispatcher, HttpOidcFederationClient, HttpRestHookClient,
+    HttpWebhookDispatcher, LoggingEmailSender, PostgresAuditEventRepository,
+    PostgresAuthenticatorRepository, PostgresCacheInvalidator, PostgresClientRepository,
+    PostgresConsentRepository, PostgresEmailJobDispatcher, PostgresEmailVerificationRepository,
+    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
+    PostgresKeyRepository, PostgresMfaRecoveryCodeRepository, PostgresMfaRepository,
+    PostgresPasswordResetRepository, PostgresResourceRepository, PostgresSessionRepository,
+    PostgresTenantRepository, PostgresTokenContractRepository, PostgresTokenRepository,
+    PostgresUserRepository, PostgresUserStoreRepository, PostgresWebhookRepository,
+    QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter, WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -33,7 +33,7 @@ use rciam_application::{
     HookPipeline, InMemoryOtpRateLimitStore, JwtBearerGrantHandler, KeyManagerService, MfaService,
     RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
     SelfServiceAuthenticatorService, TenantService, TokenContractService,
-    TokenExchangeGrantHandler, TokenService, UserStoreService, WebAuthnService,
+    TokenExchangeGrantHandler, TokenService, UserStoreService, WebAuthnService, WebhookService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 use rciam_domain::ports::mfa::EmailSender;
@@ -65,6 +65,7 @@ pub struct AppState {
     pub token_contract_service: TokenContractService,
     pub user_store_service: UserStoreService,
     pub recovery_service: AccountRecoveryService,
+    pub webhook_service: WebhookService,
     pub templates: TemplateEngine,
     #[from_ref(skip)]
     hooks: HookPipeline,
@@ -567,7 +568,17 @@ impl AppState {
         .with_global_scopes(global_scope_repo)
         .with_tokens(token_repo)
         .with_dpop_nonce_secret(dpop_nonce_secret)
-        .with_audit_publisher(audit_publisher);
+        .with_audit_publisher(audit_publisher.clone());
+
+        let webhook_service = WebhookService::new(
+            Arc::new(PostgresWebhookRepository::new(pool).with_cipher(secret_cipher)),
+            Arc::new(
+                HttpEventWebhookDispatcher::new()
+                    .with_allow_localhost(allow_localhost_outbound_http),
+            ),
+            audit_publisher,
+            allow_localhost_outbound_http,
+        );
 
         Self {
             tenant_service,
@@ -589,6 +600,7 @@ impl AppState {
             token_contract_service,
             user_store_service,
             recovery_service,
+            webhook_service,
             templates: TemplateEngine::default(),
             hooks,
         }

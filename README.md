@@ -254,6 +254,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Observability (Prometheus and OpenTelemetry)](docs/observability.md)
 - [Agentic authorization flows](docs/agentic-flows.md)
 - [Audit event design](docs/audit-events.md)
+- [General-purpose event webhooks](docs/webhooks.md)
 - [MCP server guide](docs/mcp.md)
 - [CLI user guide](docs/cli.md)
 - [Competitive analysis and feature gap assessment](docs/competitive-analysis.md)

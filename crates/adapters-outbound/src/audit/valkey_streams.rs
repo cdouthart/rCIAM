@@ -105,7 +105,12 @@ impl ValkeyStreamsTransport {
         }
     }
 
-    async fn ensure_consumer_group(&self, group: &str) -> Result<(), DomainError> {
+    /// Creates the consumer group on the stream if it does not already exist.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Internal`] if Valkey rejects the command for a reason
+    /// other than `BUSYGROUP`.
+    pub async fn ensure_consumer_group(&self, group: &str) -> Result<(), DomainError> {
         let mut conn = self.conn.clone();
         let result: redis::RedisResult<Value> = redis::cmd("XGROUP")
             .arg("CREATE")

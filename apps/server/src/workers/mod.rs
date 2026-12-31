@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use rciam_adapters_outbound::{
     StructuredAuditLogConsumer, cleanup_expired_records, with_secret_rotation_lock,
 };
-use rciam_application::ClientSecretRotationService;
 use rciam_application::audit::AuditDispatcher;
+use rciam_application::{ClientSecretRotationService, WebhookAuditConsumer, WebhookService};
 use rciam_domain::ports::audit::AuditTransportConsumer;
 
 /// Audit background worker components to spawn alongside cluster workers.
@@ -18,6 +18,8 @@ pub struct AuditWorkerConfig {
     pub dispatcher: AuditDispatcher,
     pub consumer_transport: Option<Arc<dyn AuditTransportConsumer>>,
     pub consumer_group: String,
+    pub webhook_consumer_transport: Option<Arc<dyn AuditTransportConsumer>>,
+    pub webhook_service: Option<WebhookService>,
     pub consumer_name: String,
 }
 
@@ -117,8 +119,8 @@ pub fn spawn_workers(
 
         if let Some(consumer_transport) = audit_cfg.consumer_transport {
             let group = audit_cfg.consumer_group;
-            let consumer_name = audit_cfg.consumer_name;
-            let consumer_shutdown = shutdown;
+            let consumer_name = audit_cfg.consumer_name.clone();
+            let consumer_shutdown = shutdown.clone();
             handles.push(tokio::spawn(async move {
                 let handler = Arc::new(StructuredAuditLogConsumer::new());
                 if let Err(e) = consumer_transport
@@ -135,6 +137,33 @@ pub fn spawn_workers(
                         consumer = %consumer_name,
                         error = %e,
                         "built-in audit log consumer exited with error"
+                    );
+                }
+            }));
+        }
+
+        if let (Some(webhook_transport), Some(webhook_service)) = (
+            audit_cfg.webhook_consumer_transport,
+            audit_cfg.webhook_service,
+        ) {
+            let consumer_name = audit_cfg.consumer_name;
+            let webhook_shutdown = shutdown;
+            handles.push(tokio::spawn(async move {
+                let handler = Arc::new(WebhookAuditConsumer::new(webhook_service));
+                if let Err(e) = webhook_transport
+                    .run(
+                        "rciam-webhooks",
+                        &consumer_name,
+                        handler,
+                        Box::pin(webhook_shutdown.cancelled_owned()),
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        group = "rciam-webhooks",
+                        consumer = %consumer_name,
+                        error = %e,
+                        "webhook audit consumer exited with error"
                     );
                 }
             }));
@@ -306,6 +335,79 @@ async fn process_email_job(
         }
         _ => Ok(()),
     }
+}
+
+/// Spawns a cluster-safe asynchronous webhook delivery worker draining
+/// `deliver_webhook` jobs from PostgreSQL `background_jobs`.
+pub fn spawn_webhook_delivery_worker(
+    pool: PgPool,
+    webhook_service: WebhookService,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    let job_types = [rciam_adapters_outbound::JOB_TYPE_DELIVER_WEBHOOK];
+
+    tokio::spawn(async move {
+        let interval = tokio::time::interval(Duration::from_secs(1));
+        run_periodically(interval, shutdown, || {
+            let pool = pool.clone();
+            let service = webhook_service.clone();
+            async move {
+                loop {
+                    let job = match rciam_adapters_outbound::claim_next_job_of_types(
+                        &pool, &job_types,
+                    )
+                    .await
+                    {
+                        Ok(Some(j)) => j,
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "webhook delivery job claim failed");
+                            break;
+                        }
+                    };
+                    let delivery_id = job
+                        .payload
+                        .get("delivery_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+                    let Some(delivery_id) = delivery_id else {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            "malformed deliver_webhook job payload missing valid delivery_id; failing job"
+                        );
+                        let _ = rciam_adapters_outbound::retry_or_fail_job(
+                            &pool,
+                            job.id,
+                            "missing or invalid delivery_id",
+                            1,
+                        )
+                        .await;
+                        continue;
+                    };
+                    match service.process_delivery_job(job.id, delivery_id).await {
+                        Ok(()) => {}
+                        Err(rciam_domain::error::DomainError::NotFound(_)) => {
+                            let _ = rciam_adapters_outbound::mark_job_done(&pool, job.id).await;
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            tracing::warn!(
+                                job_id = %job.id,
+                                delivery_id = %delivery_id,
+                                error = %err_msg,
+                                "webhook delivery job processing failed; scheduling retry"
+                            );
+                            let _ = rciam_adapters_outbound::retry_or_fail_job(
+                                &pool, job.id, &err_msg, 5,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    })
 }
 
 /// Spawns a periodic sampler that updates SQLx PostgreSQL pool gauges.

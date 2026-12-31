@@ -14,6 +14,7 @@ pub mod token;
 pub mod token_contract;
 pub mod user;
 pub mod user_store;
+pub mod webhook;
 
 use std::collections::BTreeMap;
 

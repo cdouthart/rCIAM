@@ -337,6 +337,10 @@ mod prom {
             "Total admin authenticator actions bridged from rciam::metrics."
         );
         metrics::describe_counter!(
+            "rciam_webhook_deliveries_total",
+            "Total event webhook delivery lifecycle events bridged from rciam::metrics."
+        );
+        metrics::describe_counter!(
             "rciam_events_total",
             "Fallback counter for uncategorized rciam::metrics structured tracing events."
         );
@@ -529,6 +533,13 @@ mod prom {
                         "action" => action,
                     )
                     .increment(count);
+                }
+                "webhook.delivery" => {
+                    metrics::counter!(
+                        "rciam_webhook_deliveries_total",
+                        "outcome" => outcome,
+                    )
+                    .increment(1);
                 }
                 other => {
                     metrics::counter!(
@@ -762,6 +773,31 @@ mod tests {
             requests[0].starts_with("POST /v1/traces "),
             "unexpected request line: {}",
             requests[0]
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn metrics_bridge_records_webhook_delivery_counter() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let subscriber = tracing_subscriber::registry().with(super::RciamMetricsBridgeLayer);
+        metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!(
+                    target: "rciam::metrics",
+                    metric = "webhook.delivery",
+                    outcome = "delivered",
+                    "webhook metric"
+                );
+            });
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"rciam_webhook_deliveries_total{outcome="delivered"} 1"#),
+            "missing webhook delivery counter in:\n{rendered}"
         );
     }
 }

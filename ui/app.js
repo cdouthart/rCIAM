@@ -111,6 +111,20 @@ import {
   testUserStoreBySlug,
 } from "/js/views/user-stores.js";
 import {
+  addWebhookEventPattern,
+  copyWebhookSecret,
+  deleteWebhookById,
+  dismissWebhookSecretBanner,
+  editWebhookById,
+  loadWebhookDeliveries,
+  loadWebhooks,
+  openWebhookDeliveries,
+  openWebhookModal,
+  redriveWebhookDelivery,
+  submitWebhookForm,
+  testWebhookById,
+} from "/js/views/webhooks.js";
+import {
   addCustomScope,
   addGlobalScope,
   clearAllBrandColors,
@@ -3837,7 +3851,42 @@ function handleDelegatedClick(event) {
       switchView(target.dataset.view);
       if (target.dataset.view === "user-stores") {
         loadUserStores();
+      } else if (target.dataset.view === "webhooks") {
+        loadWebhooks();
       }
+      break;
+    case "open-webhook-modal":
+      openWebhookModal();
+      break;
+    case "edit-webhook":
+      editWebhookById(target.dataset.id);
+      break;
+    case "submit-webhook":
+      submitWebhookForm();
+      break;
+    case "delete-webhook":
+      deleteWebhookById(target.dataset.id);
+      break;
+    case "test-webhook":
+      testWebhookById(target.dataset.id);
+      break;
+    case "open-webhook-deliveries":
+      openWebhookDeliveries(target.dataset.id);
+      break;
+    case "filter-webhook-deliveries":
+      loadWebhookDeliveries();
+      break;
+    case "redrive-webhook-delivery":
+      redriveWebhookDelivery(target.dataset.webhookId, target.dataset.deliveryId);
+      break;
+    case "copy-webhook-secret":
+      copyWebhookSecret();
+      break;
+    case "dismiss-webhook-secret":
+      dismissWebhookSecretBanner();
+      break;
+    case "add-webhook-event-pattern":
+      addWebhookEventPattern(target.dataset.pattern);
       break;
     case "edit-user-store":
       editUserStoreBySlug(target.dataset.slug);
@@ -4338,6 +4387,9 @@ function handleDelegatedChange(event) {
     case "sync-webhook-secret-clear":
       syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
       break;
+    case "filter-webhook-deliveries":
+      loadWebhookDeliveries();
+      break;
     case "toggle-dpop-alg":
       toggleDpopAlgCheckbox(target.dataset.alg, target.checked);
       break;
@@ -4464,6 +4516,9 @@ function handleDelegatedInput(event) {
       break;
     case "sync-webhook-secret-clear":
       syncWebhookSecretClearState(target.dataset.secretId, target.dataset.clearId, target.dataset.source);
+      break;
+    case "filter-webhook-deliveries":
+      loadWebhookDeliveries();
       break;
     case "update-stage-condition-field":
       updateStageConditionField(Number(target.dataset.stageIdx), target.dataset.field, target.value);
@@ -4622,6 +4677,7 @@ function applyHashRoute({ fallbackToDashboard = false } = {}) {
     if (route.param) selectPolicyTab(route.param);
   } else {
     switchView(route.view, { updateHash: false });
+    if (route.view === "webhooks") loadWebhooks();
   }
 }
 

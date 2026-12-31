@@ -10,13 +10,13 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::tenant::{BreachedPasswordMode, Tenant};
 use rciam_domain::models::user::{FailedLoginResult, User};
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
-use rciam_domain::ports::crypto::{BreachCheckResult, PasswordBreachChecker};
+use rciam_domain::ports::crypto::{BreachCheckResult, PasswordBreachChecker, SecretHasher};
 use rciam_domain::ports::repositories::UserRepository;
 use rciam_domain::values::ids::UserId;
 
 /// Returns `Err(AccessDenied)` if `tenant.settings.lockout_policy.enabled` and `user`
 /// is currently locked, emitting a `Login.Failure` audit event with `reason_code = "account_locked"`.
-pub fn check_account_locked(
+fn check_account_locked(
     tenant: &Tenant,
     user: &User,
     audit: &dyn AuditPublisher,
@@ -40,13 +40,41 @@ pub fn check_account_locked(
                 method: LoginMethod::Password,
             },
         ));
+        // The externally visible error is deliberately identical to a wrong-password failure
+        // (see `enforce_not_locked`); the lock reason is only recorded in the audit log.
         return Err(DomainError::OAuth {
             code: OAuthErrorCode::AccessDenied,
-            description: "account is temporarily locked due to too many failed login attempts"
-                .into(),
+            description: String::new(),
         });
     }
     Ok(())
+}
+
+/// Rejects `user` when currently locked, without revealing the lock to the caller.
+///
+/// To avoid an account-enumeration oracle, the returned error is identical to the generic
+/// invalid-credentials error (`invalid_description`) and, when a stored hash exists, a password
+/// verification is still performed so locked and unlocked accounts take comparable time. The
+/// real reason (`account_locked`) is only written to the audit log.
+pub async fn enforce_not_locked(
+    tenant: &Tenant,
+    user: &User,
+    audit: &dyn AuditPublisher,
+    hasher: &dyn SecretHasher,
+    password: &SecretString,
+    stored_hash: Option<&SecretString>,
+    invalid_description: &str,
+) -> Result<(), DomainError> {
+    if check_account_locked(tenant, user, audit).is_ok() {
+        return Ok(());
+    }
+    if let Some(hash) = stored_hash {
+        let _ = hasher.verify_secret(password, hash).await;
+    }
+    Err(DomainError::OAuth {
+        code: OAuthErrorCode::AccessDenied,
+        description: invalid_description.to_owned(),
+    })
 }
 
 /// Atomically records a failed password attempt and emits `Account.Locked` if the attempt

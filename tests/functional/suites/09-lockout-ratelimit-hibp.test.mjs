@@ -163,7 +163,8 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     });
     assert.equal(lockedRes.status, 403);
     const lockedBody = await lockedRes.text();
-    assert.match(lockedBody.toLowerCase(), /locked/);
+    // Locked accounts must be indistinguishable from wrong-password failures (no oracle).
+    assert.doesNotMatch(lockedBody.toLowerCase(), /locked/);
 
     // Verify Admin API reports locked=true and failed_login_attempts >= 3.
     const getUser = await bffApi(

@@ -372,12 +372,13 @@ impl RateLimiter {
             Err(err) => {
                 metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "fallback")
                     .increment(1);
-                tracing::warn!(
-                    tenant_scope = %tenant_scope,
-                    bucket = %bucket,
-                    error = %err,
-                    "distributed rate limit store failed; falling back to local in-memory limiter"
-                );
+                if should_log_fallback() {
+                    tracing::warn!(
+                        error = %err,
+                        "distributed rate limit store failed; falling back to per-node in-memory limiter (limits are now per-node and not shared across the cluster); further occurrences are suppressed for {}s",
+                        FALLBACK_LOG_INTERVAL_SECS
+                    );
+                }
                 let composite = format!("{tenant_scope}:{bucket}:{key}");
                 self.fallback
                     .check_key(&composite, self.max_requests, self.window)
@@ -386,6 +387,29 @@ impl RateLimiter {
         }
     }
 }
+
+const FALLBACK_LOG_INTERVAL_SECS: u64 = 30;
+
+/// Returns `true` at most once per [`FALLBACK_LOG_INTERVAL_SECS`] so a Valkey outage cannot
+/// flood logs with one warning per request.
+fn should_log_fallback() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= FALLBACK_LOG_INTERVAL_SECS
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Upper bounds keeping attacker-chosen paths from creating unbounded/oversized limiter keys.
+const MAX_BUCKET_SEGMENTS: usize = 6;
+const MAX_BUCKET_SEGMENT_LEN: usize = 32;
+const MAX_BUCKET_LEN: usize = MAX_BUCKET_SEGMENTS * (MAX_BUCKET_SEGMENT_LEN + 1);
 
 /// Normalizes a request path into a low-cardinality rate-limit bucket by stripping any
 /// `/t/{tenant_slug}` prefix and collapsing UUID path segments to `:id`.
@@ -398,13 +422,17 @@ pub fn normalize_rate_limit_bucket(path: &str) -> String {
         },
         None => path,
     };
-    let mut normalized = String::with_capacity(without_tenant.len());
-    for seg in without_tenant.split('/').filter(|s| !s.is_empty()) {
+    let mut normalized = String::with_capacity(without_tenant.len().min(MAX_BUCKET_LEN));
+    for seg in without_tenant
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .take(MAX_BUCKET_SEGMENTS)
+    {
         normalized.push('/');
         if uuid::Uuid::parse_str(seg).is_ok() {
             normalized.push_str(":id");
         } else {
-            normalized.push_str(seg);
+            normalized.extend(seg.chars().take(MAX_BUCKET_SEGMENT_LEN));
         }
     }
     if normalized.is_empty() {
@@ -426,7 +454,7 @@ fn extract_client_ip(req: &Request, trusted_proxies: &[String]) -> String {
 fn extract_tenant_slug_from_path(path: &str) -> Option<String> {
     path.strip_prefix("/t/")
         .and_then(|rest| rest.split('/').next())
-        .filter(|s| !s.is_empty())
+        .filter(|s| rciam_domain::values::web::TenantSlug::parse(*s).is_ok())
         .map(str::to_owned)
 }
 
@@ -768,6 +796,26 @@ mod tests {
                 principal_hash,
             } if route_group == "/t/acme/oauth/token" && principal_hash.starts_with("hmac-sha256:")
         ));
+    }
+
+    #[test]
+    fn extract_tenant_slug_rejects_invalid_slugs() {
+        assert_eq!(
+            extract_tenant_slug_from_path("/t/acme/oauth/token").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(extract_tenant_slug_from_path("/t/ACME/oauth/token"), None);
+        assert_eq!(extract_tenant_slug_from_path("/t/a_b/x"), None);
+        let long = format!("/t/{}/x", "a".repeat(200));
+        assert_eq!(extract_tenant_slug_from_path(&long), None);
+    }
+
+    #[test]
+    fn normalize_rate_limit_bucket_bounds_segments_and_length() {
+        let path = format!("/{}", vec!["x".repeat(500); 20].join("/"));
+        let bucket = normalize_rate_limit_bucket(&path);
+        assert!(bucket.len() <= MAX_BUCKET_LEN);
+        assert_eq!(bucket.matches('/').count(), MAX_BUCKET_SEGMENTS);
     }
 
     #[test]

@@ -443,11 +443,16 @@ impl UserStoreService {
                 if !existing.enabled {
                     return Ok(None);
                 }
-                crate::threat_protection::check_account_locked(
+                crate::threat_protection::enforce_not_locked(
                     tenant,
                     &existing,
                     self.audit.as_ref(),
-                )?;
+                    self.hasher.as_ref(),
+                    password,
+                    None,
+                    "invalid username/email or password",
+                )
+                .await?;
                 let lookup_id = existing.username.as_deref().unwrap_or(trimmed);
                 let Some(store_user) = self
                     .provider
@@ -490,11 +495,16 @@ impl UserStoreService {
 
             // Local unlinked user: verify locally if local store is allowed.
             if allow_local && existing.enabled {
-                crate::threat_protection::check_account_locked(
+                crate::threat_protection::enforce_not_locked(
                     tenant,
                     &existing,
                     self.audit.as_ref(),
-                )?;
+                    self.hasher.as_ref(),
+                    password,
+                    existing.password_hash.as_ref(),
+                    "invalid username/email or password",
+                )
+                .await?;
                 if let Some(ref hash) = existing.password_hash {
                     if self.hasher.verify_secret(password, hash).await? {
                         crate::threat_protection::clear_failed_password_attempts(

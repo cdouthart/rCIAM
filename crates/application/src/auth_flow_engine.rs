@@ -624,11 +624,16 @@ impl AuthFlowEngine {
                         .map_err(StepExecutionError::Other)?;
                     match found {
                         Some(u) if u.enabled => {
-                            crate::threat_protection::check_account_locked(
+                            crate::threat_protection::enforce_not_locked(
                                 tenant,
                                 &u,
                                 self.audit.as_ref(),
+                                self.hasher.as_ref(),
+                                &password,
+                                u.password_hash.as_ref(),
+                                "invalid username/email or password",
                             )
+                            .await
                             .map_err(StepExecutionError::VerificationFailed)?;
                             if let Some(ref hash) = u.password_hash {
                                 if self
@@ -885,8 +890,17 @@ impl AuthFlowEngine {
                         description: "password login not enabled for user".into(),
                     }));
                 };
-                crate::threat_protection::check_account_locked(tenant, &user, self.audit.as_ref())
-                    .map_err(StepExecutionError::VerificationFailed)?;
+                crate::threat_protection::enforce_not_locked(
+                    tenant,
+                    &user,
+                    self.audit.as_ref(),
+                    self.hasher.as_ref(),
+                    &password,
+                    Some(stored_hash),
+                    "invalid username/email or password",
+                )
+                .await
+                .map_err(StepExecutionError::VerificationFailed)?;
                 if !self
                     .hasher
                     .verify_secret(&password, stored_hash)

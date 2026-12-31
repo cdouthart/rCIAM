@@ -495,42 +495,58 @@ impl Default for SsrfHttpClient {
     }
 }
 
-fn load_ssl_cert_file_certs() -> Vec<Certificate> {
-    let Ok(path) = std::env::var("SSL_CERT_FILE") else {
-        return Vec::new();
+/// Environment variable naming a PEM bundle of *additional* trusted root CAs for outbound
+/// SSRF-guarded traffic (federation, HIBP, webhooks). Intended only for private PKI and the
+/// OIDF conformance harness; unset in normal deployments. The generic `SSL_CERT_FILE` variable
+/// is intentionally **not** honored so ambient host configuration cannot widen trust.
+pub const EXTRA_CA_FILE_ENV: &str = "RCIAM_HTTP_EXTRA_CA_FILE";
+
+/// Validates `RCIAM_HTTP_EXTRA_CA_FILE` (when set) so startup can abort on a bad bundle.
+///
+/// # Errors
+/// Returns a description when the file is unreadable, unparsable, or contains no certificates.
+pub fn validate_extra_ca_config() -> Result<(), String> {
+    load_extra_ca_certs().map(|_| ())
+}
+
+fn load_extra_ca_certs() -> Result<Vec<Certificate>, String> {
+    let Ok(path) = std::env::var(EXTRA_CA_FILE_ENV) else {
+        return Ok(Vec::new());
     };
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let bytes = match std::fs::read(trimmed) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                path = trimmed,
-                error = %err,
-                "failed to read SSL_CERT_FILE for SsrfHttpClient; using default root certificates"
-            );
-            return Vec::new();
-        }
-    };
-    match Certificate::from_pem_bundle(&bytes) {
-        Ok(certs) => certs,
-        Err(err) => {
-            tracing::warn!(
-                path = trimmed,
-                error = %err,
-                "failed to parse PEM bundle from SSL_CERT_FILE; using default root certificates"
-            );
-            Vec::new()
-        }
+    let bytes = std::fs::read(trimmed)
+        .map_err(|e| format!("cannot read {EXTRA_CA_FILE_ENV}={trimmed}: {e}"))?;
+    let certs = Certificate::from_pem_bundle(&bytes)
+        .map_err(|e| format!("cannot parse PEM bundle {EXTRA_CA_FILE_ENV}={trimmed}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "{EXTRA_CA_FILE_ENV}={trimmed} contains no certificates"
+        ));
     }
+    tracing::warn!(
+        path = trimmed,
+        count = certs.len(),
+        "SsrfHttpClient trusting additional root CAs from {EXTRA_CA_FILE_ENV}"
+    );
+    Ok(certs)
 }
 
 impl SsrfHttpClient {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_extra_root_certs(load_ssl_cert_file_certs())
+        // `new()` is infallible; an unusable bundle falls back to the default root store (strictly
+        // less trust) and is logged. Binaries should call [`validate_extra_ca_config`] at
+        // startup to fail fast instead.
+        match load_extra_ca_certs() {
+            Ok(certs) => Self::with_extra_root_certs(certs),
+            Err(msg) => {
+                tracing::error!(error = %msg, "invalid outbound HTTP CA configuration; using default roots only");
+                Self::with_extra_root_certs(Vec::new())
+            }
+        }
     }
 
     /// Creates an [`SsrfHttpClient`] trusting the supplied additional PEM/DER root certificates

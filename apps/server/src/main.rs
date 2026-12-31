@@ -46,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = AppConfig::load()?;
     validate_observability_config(&cfg.server, &cfg.observability)?;
+    rciam_adapters_outbound::http_ssrf::validate_extra_ca_config()
+        .map_err(|msg| anyhow::anyhow!("invalid outbound HTTP CA configuration: {msg}"))?;
     let obs_runtime = observability::init_observability(&cfg, !migrate_only)?;
 
     if migrate_only {

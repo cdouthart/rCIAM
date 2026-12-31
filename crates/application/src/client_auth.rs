@@ -1176,6 +1176,41 @@ mod tests {
             extract_unverified_client_id_from_jwt_assertion(Some("wrong"), Some(&jwt)).is_none()
         );
 
+        // Reject structurally invalid / hostile assertions (no panic, no lookup candidate).
+        for bad in [
+            "".to_owned(),
+            "only.two".to_owned(),
+            "a.b.c.d".to_owned(),
+            format!("e30.{}.c2ln", "A".repeat(20_000)),
+            "e30.!!!notbase64!!!.c2ln".to_owned(),
+        ] {
+            assert!(
+                extract_unverified_client_id_from_jwt_assertion(
+                    Some(JWT_BEARER_ASSERTION_TYPE),
+                    Some(&bad),
+                )
+                .is_none(),
+                "{bad:.20}"
+            );
+        }
+        // Non-string / empty sub must not yield a client id.
+        for payload in [
+            serde_json::json!({ "iss": 1, "sub": 1 }),
+            serde_json::json!({ "iss": "", "sub": "" }),
+            serde_json::json!({ "sub": "dcr_abc123" }),
+        ] {
+            let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(payload.to_string().as_bytes());
+            let jwt = format!("e30.{enc}.c2ln");
+            assert!(
+                extract_unverified_client_id_from_jwt_assertion(
+                    Some(JWT_BEARER_ASSERTION_TYPE),
+                    Some(&jwt),
+                )
+                .is_none()
+            );
+        }
+
         // Reject mismatched iss/sub.
         let mismatch = serde_json::json!({ "iss": "client_a", "sub": "client_b" });
         let mismatch_enc = base64::engine::general_purpose::URL_SAFE_NO_PAD

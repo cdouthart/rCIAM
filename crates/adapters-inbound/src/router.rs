@@ -16623,7 +16623,9 @@ tenants:
                 .to_vec(),
         )
         .unwrap();
-        assert!(locked_body.contains("locked"));
+        // No lockout oracle: identical to a wrong-password failure.
+        assert!(!locked_body.contains("locked"));
+        assert!(locked_body.contains("invalid email or password"));
 
         // Admin API reports locked=true and failed_login_attempts=3.
         let get_res = env

@@ -150,6 +150,8 @@ server:
     annotations: {}
 
   # Dedicated internal Prometheus /metrics listener (never exposed via public Ingress).
+  # WARNING: unauthenticated. Binding 0.0.0.0 is safe only with a NetworkPolicy limiting ingress
+  # to the Prometheus namespace (networkPolicy.metricsNamespaceSelector); do not expose via Ingress.
   metrics:
     enabled: true
     bindAddr: "0.0.0.0:9090"

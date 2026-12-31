@@ -172,36 +172,83 @@ fn extract_uuid(details: &serde_json::Value, key: &str) -> Option<Uuid> {
 #[derive(Clone)]
 pub struct PostgresAuditEventRepository {
     pool: PgPool,
+    slug_cache: std::sync::Arc<std::sync::Mutex<SlugCache>>,
 }
+
+const SLUG_CACHE_MAX: usize = 1024;
+const SLUG_CACHE_HIT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const SLUG_CACHE_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+type SlugCache = std::collections::HashMap<String, (Option<Uuid>, std::time::Instant)>;
 
 impl PostgresAuditEventRepository {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            slug_cache: std::sync::Arc::new(std::sync::Mutex::new(SlugCache::new())),
+        }
+    }
+
+    /// Resolves a tenant slug taken from an unauthenticated URL path to a tenant id.
+    ///
+    /// Syntactically invalid slugs are rejected without touching the database, and both hits
+    /// and misses are cached in a bounded map so attacker-chosen slugs cannot amplify DB load.
+    async fn resolve_slug(&self, slug: &str) -> Result<Option<TenantId>, DomainError> {
+        if rciam_domain::values::web::TenantSlug::parse(slug).is_err() {
+            return Ok(None);
+        }
+        let now = std::time::Instant::now();
+        if let Ok(cache) = self.slug_cache.lock()
+            && let Some((id, at)) = cache.get(slug)
+        {
+            let ttl = if id.is_some() {
+                SLUG_CACHE_HIT_TTL
+            } else {
+                SLUG_CACHE_MISS_TTL
+            };
+            if now.saturating_duration_since(*at) < ttl {
+                return Ok(id.map(TenantId::from_uuid));
+            }
+        }
+        let row: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tenants WHERE slug = $1 LIMIT 1")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        if let Ok(mut cache) = self.slug_cache.lock() {
+            if cache.len() >= SLUG_CACHE_MAX {
+                cache.retain(|_, (id, at)| {
+                    let ttl = if id.is_some() {
+                        SLUG_CACHE_HIT_TTL
+                    } else {
+                        SLUG_CACHE_MISS_TTL
+                    };
+                    now.saturating_duration_since(*at) < ttl
+                });
+                if cache.len() >= SLUG_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            cache.insert(slug.to_owned(), (row, now));
+        }
+        Ok(row.map(TenantId::from_uuid))
     }
 }
 
 #[async_trait]
 impl AuditEventRepository for PostgresAuditEventRepository {
     async fn append_chained(&self, event: &AuditEvent) -> Result<StoredAuditEvent, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-
         // Resolve tenant_slug -> tenant_id for pre-extractor events (e.g. HTTP rate limiting)
         // so they land in the tenant's hash chain and appear in /admin/audit/events queries.
         let resolved_tenant_id: Option<TenantId> =
             match (event.tenant.tenant_id, event.tenant.tenant_slug.as_deref()) {
                 (Some(tid), _) => Some(tid),
-                (None, Some(slug)) => {
-                    let row: Option<Uuid> =
-                        sqlx::query_scalar("SELECT id FROM tenants WHERE slug = $1 LIMIT 1")
-                            .bind(slug)
-                            .fetch_optional(&mut *tx)
-                            .await
-                            .map_err(db_err)?;
-                    row.map(TenantId::from_uuid)
-                }
+                (None, Some(slug)) => self.resolve_slug(slug).await?,
                 (None, None) => None,
             };
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
 
         let lock_key = resolved_tenant_id.map_or_else(|| "global".to_owned(), |id| id.to_string());
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")

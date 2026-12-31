@@ -236,7 +236,16 @@ impl MfaService {
             });
         };
 
-        crate::threat_protection::check_account_locked(tenant, &user, self.audit.as_ref())?;
+        crate::threat_protection::enforce_not_locked(
+            tenant,
+            &user,
+            self.audit.as_ref(),
+            self.hasher.as_ref(),
+            password,
+            Some(stored_hash),
+            "invalid email or password",
+        )
+        .await?;
 
         if !self.hasher.verify_secret(password, stored_hash).await? {
             let _ = crate::threat_protection::record_failed_password_attempt(

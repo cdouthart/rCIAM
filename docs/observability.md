@@ -115,3 +115,6 @@ increase(rciam_authenticator_webauthn_verify_total{outcome="counter_anomaly"}[5m
 # Distributed rate-limit store fallback active
 increase(rciam_rate_limit_decisions_total{outcome="fallback"}[5m]) > 0
 ```
+
+> [!WARNING]
+> `/metrics` is unauthenticated. The Helm default `server.metrics.bindAddr: 0.0.0.0:9090` is only safe when the pod network is restricted: enable `networkPolicy` and set `networkPolicy.metricsNamespaceSelector` to your Prometheus namespace, never route port 9090 through an Ingress or public Service, and prefer `ServiceMonitor` scraping inside the cluster.

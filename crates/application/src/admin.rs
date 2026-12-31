@@ -224,7 +224,7 @@ impl AdminService {
             invalidator,
             audit: Arc::new(NoopAuditPublisher),
             audit_events: None,
-            discovery_cache: TtlCache::new(StdDuration::from_secs(30), 1024),
+            discovery_cache: TtlCache::with_topic(StdDuration::from_secs(30), 1024, "discovery"),
             dpop_nonce_secret: crate::grants::generate_dpop_nonce_secret(),
         }
     }

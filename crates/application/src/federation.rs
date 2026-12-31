@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use url::Url;
@@ -67,6 +68,29 @@ pub struct OidcCallbackInput {
     pub error_description: Option<String>,
     pub error_uri: Option<String>,
     pub extra_params: BTreeMap<String, String>,
+}
+
+fn record_federation_metric(
+    protocol: &'static str,
+    operation: &'static str,
+    started: Instant,
+    ok: bool,
+) {
+    let outcome = if ok { "success" } else { "error" };
+    metrics::counter!(
+        "rciam_federation_requests_total",
+        "protocol" => protocol,
+        "operation" => operation,
+        "outcome" => outcome,
+    )
+    .increment(1);
+    metrics::histogram!(
+        "rciam_federation_duration_seconds",
+        "protocol" => protocol,
+        "operation" => operation,
+        "outcome" => outcome,
+    )
+    .record(started.elapsed().as_secs_f64());
 }
 
 /// Orchestrates upstream OIDC Relying Party and SAML 2.0 Service Provider login flows.
@@ -357,6 +381,7 @@ impl FederationService {
             Vec::new()
         };
 
+        let fed_started = Instant::now();
         let ident = match self
             .oidc_client
             .exchange_code_with_nonce(
@@ -369,8 +394,12 @@ impl FederationService {
             )
             .await
         {
-            Ok(ident) => ident,
+            Ok(ident) => {
+                record_federation_metric("oidc", "code_exchange", fed_started, true);
+                ident
+            }
             Err(err) => {
+                record_federation_metric("oidc", "code_exchange", fed_started, false);
                 self.audit.publish(AuditEventDraft::new(
                     AuditOutcome::Failure,
                     TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -549,13 +578,18 @@ impl FederationService {
             expected_acs_url: Some(&acs_url),
             expected_in_response_to: auth_state.nonce.as_deref(),
         };
+        let fed_started = Instant::now();
         let ident = match self
             .saml_client
             .parse_saml_response_with_context(saml_response_b64, &cfg, &validation_ctx)
             .await
         {
-            Ok(ident) => ident,
+            Ok(ident) => {
+                record_federation_metric("saml2", "acs_verify", fed_started, true);
+                ident
+            }
             Err(err) => {
+                record_federation_metric("saml2", "acs_verify", fed_started, false);
                 self.audit.publish(AuditEventDraft::new(
                     AuditOutcome::Failure,
                     TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
@@ -1196,10 +1230,18 @@ impl FederationService {
                 description: "back-channel logout is not enabled for this identity provider".into(),
             });
         }
-        let claims = self
+        let fed_started = Instant::now();
+        let claims_res = self
             .oidc_client
             .verify_logout_token(&cfg, logout_token)
-            .await?;
+            .await;
+        record_federation_metric(
+            "oidc",
+            "backchannel_logout",
+            fed_started,
+            claims_res.is_ok(),
+        );
+        let claims = claims_res?;
         let jti = claims
             .jti
             .as_deref()
@@ -1324,11 +1366,14 @@ impl FederationService {
             let expected_slo_url = tenant
                 .issuer
                 .endpoint(&format!("/federation/saml/{}/slo", idp.slug));
-            let data = self.saml_client.verify_and_parse_saml_logout_request(
+            let fed_started = Instant::now();
+            let data_res = self.saml_client.verify_and_parse_saml_logout_request(
                 req_b64,
                 &cfg,
                 Some(&expected_slo_url),
-            )?;
+            );
+            record_federation_metric("saml2", "slo_verify", fed_started, data_res.is_ok());
+            let data = data_res?;
             if let Some(cookie_sid) = cookie_session_id {
                 crate::session::revoke_session_and_tokens(
                     self.sessions.as_ref(),

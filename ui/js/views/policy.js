@@ -881,6 +881,29 @@ export async function saveCimdPolicy(btn = null, successMessage = "CIMD policy u
   return Boolean(result);
 }
 
+function applyThreatProtectionPolicies(base) {
+  const loEnabledEl = document.getElementById("polLockoutEnabled");
+  if (loEnabledEl) {
+    base.lockout_policy = {
+      enabled: loEnabledEl.checked,
+      max_failed_attempts: Number(document.getElementById("polLockoutMaxAttempts")?.value) || 5,
+      base_lockout_secs: Number(document.getElementById("polLockoutBaseSecs")?.value) || 300,
+      max_lockout_secs: Number(document.getElementById("polLockoutMaxSecs")?.value) || 3600,
+      exponential_backoff: document.getElementById("polLockoutExponential")?.checked ?? true,
+      reset_window_secs: Number(document.getElementById("polLockoutResetWindowSecs")?.value) || 900,
+    };
+  }
+  const bpEnabledEl = document.getElementById("polBreachEnabled");
+  if (bpEnabledEl) {
+    base.breached_password_policy = {
+      enabled: bpEnabledEl.checked,
+      mode: document.getElementById("polBreachMode")?.value || "block",
+      timeout_ms: Number(document.getElementById("polBreachTimeoutMs")?.value) || 2000,
+      fail_open: document.getElementById("polBreachFailOpen")?.checked ?? true,
+    };
+  }
+}
+
 export async function saveRegistrationPolicy(btn = null, successMessage = "User registration policy updated.") {
   const regVerifTtl = readDurationField("polRegVerifTtl", { min: 60, defaultValue: 86400, label: "Verification Token TTL" });
   if (!regVerifTtl.ok) return false;
@@ -914,6 +937,7 @@ export async function saveRegistrationPolicy(btn = null, successMessage = "User 
         block_suspicious_user_agents: document.getElementById("polRegBotUa").checked,
       },
     };
+    applyThreatProtectionPolicies(base);
     await api("/tenant/settings", { method: "PUT", body: JSON.stringify(base) });
     toast(successMessage);
     await refreshAll();
@@ -1079,26 +1103,7 @@ export async function saveTenantSettingsPolicy(successMessage = "Tenant settings
     disallow_email_substring: document.getElementById("polPwNoEmail").checked,
     forbidden_passwords: document.getElementById("polPwForbidden").value.split(",").map((s) => s.trim()).filter(Boolean),
   };
-  const loEnabledEl = document.getElementById("polLockoutEnabled");
-  if (loEnabledEl) {
-    base.lockout_policy = {
-      enabled: loEnabledEl.checked,
-      max_failed_attempts: Number(document.getElementById("polLockoutMaxAttempts")?.value) || 5,
-      base_lockout_secs: Number(document.getElementById("polLockoutBaseSecs")?.value) || 300,
-      max_lockout_secs: Number(document.getElementById("polLockoutMaxSecs")?.value) || 3600,
-      exponential_backoff: document.getElementById("polLockoutExponential")?.checked ?? true,
-      reset_window_secs: Number(document.getElementById("polLockoutResetWindowSecs")?.value) || 900,
-    };
-  }
-  const bpEnabledEl = document.getElementById("polBreachEnabled");
-  if (bpEnabledEl) {
-    base.breached_password_policy = {
-      enabled: bpEnabledEl.checked,
-      mode: document.getElementById("polBreachMode")?.value || "block",
-      timeout_ms: Number(document.getElementById("polBreachTimeoutMs")?.value) || 2000,
-      fail_open: document.getElementById("polBreachFailOpen")?.checked ?? true,
-    };
-  }
+  applyThreatProtectionPolicies(base);
 
   await api("/tenant/settings", { method: "PUT", body: JSON.stringify(base) });
   toast(successMessage);

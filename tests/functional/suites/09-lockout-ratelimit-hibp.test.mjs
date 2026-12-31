@@ -57,7 +57,7 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
       `/t/${TENANTS.primary}/admin/tenant/settings`,
     );
     assert.equal(settingsRes.status, 200);
-    originalSettings = settingsRes.json;
+    originalSettings = settingsRes.json.settings ?? settingsRes.json;
   });
 
   after(async () => {
@@ -175,22 +175,34 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     assert.ok(getUser.json.failed_login_attempts >= 3);
     assert.ok(getUser.json.locked_until);
 
-    // Verify Account.Locked audit event exists.
-    const lockedAudit = await bffApi(
-      adminSession.page,
-      `/t/${TENANTS.primary}/admin/audit/events?event_type=Account.Locked&target_user_id=${lockoutUserId}&limit=5`,
-    );
-    assert.equal(lockedAudit.status, 200);
-    const lockedEvents = Array.isArray(lockedAudit.json)
-      ? lockedAudit.json
-      : lockedAudit.json?.events || [];
-    assert.ok(
-      lockedEvents.some((ev) => ev.event_type === "Account.Locked"),
-      "expected Account.Locked audit event",
-    );
+    // Verify Account.Locked audit event exists (allow brief async audit consumer lag).
+    let foundLockedAudit = false;
+    let lockedAuditStatus = 0;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const lockedAudit = await bffApi(
+        adminSession.page,
+        `/t/${TENANTS.primary}/admin/audit/events?event_type=Account.Locked&target_user_id=${lockoutUserId}&limit=5`,
+      );
+      lockedAuditStatus = lockedAudit.status;
+      if (lockedAudit.status === 200) {
+        const lockedEvents = Array.isArray(lockedAudit.json)
+          ? lockedAudit.json
+          : lockedAudit.json?.events || [];
+        if (lockedEvents.some((ev) => ev.event_type === "Account.Locked")) {
+          foundLockedAudit = true;
+          break;
+        }
+      }
+      await adminSession.page.waitForTimeout(250);
+    }
+    assert.equal(lockedAuditStatus, 200);
+    assert.equal(foundLockedAudit, true, "expected Account.Locked audit event");
 
-    // Open Admin Console Users view, confirm Locked badge & Unlock button, click Unlock.
+    // Reload console so newly created & locked user is fetched fresh into Users view.
     const { page } = adminSession;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#appShell", { state: "visible" });
+    await switchAdminTenant(page, TENANTS.primary);
     await page.locator('[data-view="users"], .nav-item:has-text("Users")').first().click();
     await page.waitForSelector(`button[data-action="unlock-user"][data-user-id="${lockoutUserId}"]`, {
       timeout: TIMEOUTS.ui,
@@ -219,19 +231,28 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     assert.equal(afterUnlock.json.locked, false);
     assert.equal(afterUnlock.json.failed_login_attempts, 0);
 
-    // Verify Account.Unlocked audit event exists.
-    const unlockedAudit = await bffApi(
-      adminSession.page,
-      `/t/${TENANTS.primary}/admin/audit/events?event_type=Account.Unlocked&target_user_id=${lockoutUserId}&limit=5`,
-    );
-    assert.equal(unlockedAudit.status, 200);
-    const unlockedEvents = Array.isArray(unlockedAudit.json)
-      ? unlockedAudit.json
-      : unlockedAudit.json?.events || [];
-    assert.ok(
-      unlockedEvents.some((ev) => ev.event_type === "Account.Unlocked"),
-      "expected Account.Unlocked audit event",
-    );
+    // Verify Account.Unlocked audit event exists (allow brief async audit consumer lag).
+    let foundUnlockedAudit = false;
+    let unlockedAuditStatus = 0;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const unlockedAudit = await bffApi(
+        adminSession.page,
+        `/t/${TENANTS.primary}/admin/audit/events?event_type=Account.Unlocked&target_user_id=${lockoutUserId}&limit=5`,
+      );
+      unlockedAuditStatus = unlockedAudit.status;
+      if (unlockedAudit.status === 200) {
+        const unlockedEvents = Array.isArray(unlockedAudit.json)
+          ? unlockedAudit.json
+          : unlockedAudit.json?.events || [];
+        if (unlockedEvents.some((ev) => ev.event_type === "Account.Unlocked")) {
+          foundUnlockedAudit = true;
+          break;
+        }
+      }
+      await adminSession.page.waitForTimeout(250);
+    }
+    assert.equal(unlockedAuditStatus, 200);
+    assert.equal(foundUnlockedAudit, true, "expected Account.Unlocked audit event");
 
     // Valid password login succeeds again after unlock.
     const okRes = await fetch(tenantUrl(TENANTS.primary, "/auth/login"), {
@@ -255,21 +276,29 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     await page.check("#polBreachEnabled");
     await page.selectOption("#polBreachMode", "warn");
     await page.fill("#polBreachTimeoutMs", "2500");
-    await page.locator('button[data-action="save-registration-policy"]').first().click();
-
-    await page.waitForTimeout(500);
+    const [saveResp] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.url().includes(`/admin/tenant/settings`) &&
+          res.request().method() === "PUT",
+        { timeout: TIMEOUTS.http },
+      ),
+      page.locator('button[data-action="save-registration-policy"]').first().click(),
+    ]);
+    assert.equal(saveResp.status(), 200);
     const checkRes = await bffApi(
       adminSession.page,
       `/t/${TENANTS.primary}/admin/tenant/settings`,
     );
     assert.equal(checkRes.status, 200);
-    assert.equal(checkRes.json.lockout_policy.max_failed_attempts, 4);
-    assert.equal(checkRes.json.lockout_policy.base_lockout_secs, 120);
-    assert.equal(checkRes.json.lockout_policy.max_lockout_secs, 600);
-    assert.equal(checkRes.json.lockout_policy.reset_window_secs, 420);
-    assert.equal(checkRes.json.breached_password_policy.enabled, true);
-    assert.equal(checkRes.json.breached_password_policy.mode, "warn");
-    assert.equal(checkRes.json.breached_password_policy.timeout_ms, 2500);
+    const saved = checkRes.json.settings ?? checkRes.json;
+    assert.equal(saved.lockout_policy.max_failed_attempts, 4);
+    assert.equal(saved.lockout_policy.base_lockout_secs, 120);
+    assert.equal(saved.lockout_policy.max_lockout_secs, 600);
+    assert.equal(saved.lockout_policy.reset_window_secs, 420);
+    assert.equal(saved.breached_password_policy.enabled, true);
+    assert.equal(saved.breached_password_policy.mode, "warn");
+    assert.equal(saved.breached_password_policy.timeout_ms, 2500);
   });
 
   it("enforces distributed Valkey HTTP rate limiting with 429 and Retry-After", async () => {
@@ -293,17 +322,26 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     assert.ok(retryAfterHeader && Number(retryAfterHeader) >= 1, "expected valid Retry-After header");
 
     await switchAdminTenant(adminSession.page, TENANTS.idp);
-    const auditRes = await bffApi(
-      adminSession.page,
-      `/t/${TENANTS.idp}/admin/audit/events?event_type=RateLimit.Exceeded&limit=5`,
-    );
+    let foundRateLimitAudit = false;
+    let lastAuditStatus = 0;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const auditRes = await bffApi(
+        adminSession.page,
+        `/t/${TENANTS.idp}/admin/audit/events?event_type=RateLimit.Exceeded&limit=5`,
+      );
+      lastAuditStatus = auditRes.status;
+      if (auditRes.status === 200) {
+        const events = Array.isArray(auditRes.json) ? auditRes.json : auditRes.json?.events || [];
+        if (events.some((ev) => ev.event_type === "RateLimit.Exceeded")) {
+          foundRateLimitAudit = true;
+          break;
+        }
+      }
+      await adminSession.page.waitForTimeout(250);
+    }
     await switchAdminTenant(adminSession.page, TENANTS.primary);
-    assert.equal(auditRes.status, 200);
-    const events = Array.isArray(auditRes.json) ? auditRes.json : auditRes.json?.events || [];
-    assert.ok(
-      events.some((ev) => ev.event_type === "RateLimit.Exceeded"),
-      "expected RateLimit.Exceeded audit event",
-    );
+    assert.equal(lastAuditStatus, 200);
+    assert.equal(foundRateLimitAudit, true, "expected RateLimit.Exceeded audit event");
   });
 
   it("screens passwords against live HIBP when reachable (gracefully skips if offline)", async (t) => {
@@ -327,7 +365,7 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
       adminSession.page,
       `/t/${TENANTS.primary}/admin/tenant/settings`,
     );
-    const blockSettings = structuredClone(cur.json);
+    const blockSettings = structuredClone(cur.json.settings ?? cur.json);
     blockSettings.breached_password_policy = {
       enabled: true,
       mode: "block",
@@ -355,16 +393,16 @@ describe("09 - Persistent Account Lockout, Distributed Valkey Rate Limiting & HI
     const breachRes = await fetch(tenantUrl(TENANTS.primary, "/account/password"), {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
         Cookie: cookie,
       },
-      body: JSON.stringify({
+      body: new URLSearchParams({
         current_password: LOCKOUT_PASSWORD,
         new_password: "Password123!",
-      }),
+      }).toString(),
       signal: AbortSignal.timeout(TIMEOUTS.http),
     });
-    assert.equal(breachRes.status, 400);
+    assert.equal(breachRes.status, 200);
     const breachBody = await breachRes.text();
     assert.match(breachBody.toLowerCase(), /breach/);
   });

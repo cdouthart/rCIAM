@@ -21,12 +21,19 @@ pub struct TtlCache<K, V> {
     state: Arc<RwLock<CacheState<K, V>>>,
     ttl: Duration,
     max_entries: usize,
+    topic: &'static str,
 }
 
 impl<K, V> TtlCache<K, V> {
     /// Creates a new `TtlCache` with the given `ttl` and `max_entries` capacity.
     #[must_use]
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self::with_topic(ttl, max_entries, "unspecified")
+    }
+
+    /// Creates a new `TtlCache` labeled with a low-cardinality Prometheus `topic`.
+    #[must_use]
+    pub fn with_topic(ttl: Duration, max_entries: usize, topic: &'static str) -> Self {
         Self {
             state: Arc::new(RwLock::new(CacheState {
                 entries: HashMap::new(),
@@ -34,6 +41,7 @@ impl<K, V> TtlCache<K, V> {
             })),
             ttl,
             max_entries,
+            topic,
         }
     }
 
@@ -70,8 +78,16 @@ where
             .filter(|entry| entry.expires_at > now)
             .map(|entry| entry.value.clone());
         drop(state);
+        let result_label = if value.is_some() { "hit" } else { "miss" };
+        metrics::counter!(
+            "rciam_cache_lookups_total",
+            "topic" => self.topic,
+            "result" => result_label,
+        )
+        .increment(1);
         tracing::debug!(
             cache = std::any::type_name::<V>(),
+            topic = self.topic,
             hit = value.is_some(),
             "cache lookup"
         );

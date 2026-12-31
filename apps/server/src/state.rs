@@ -704,7 +704,16 @@ fn spawn_state_cache_invalidation_listener(
                 };
                 match serde_json::from_str::<CacheInvalidationPayload>(notif.payload()) {
                     Ok(payload) => {
-                        match CacheTopic::from_wire(&payload.topic) {
+                        let parsed_topic = CacheTopic::from_wire(&payload.topic);
+                        #[cfg(feature = "metrics")]
+                        if let Some(topic) = parsed_topic {
+                            metrics::counter!(
+                                "rciam_cache_invalidations_total",
+                                "topic" => topic.as_str(),
+                            )
+                            .increment(1);
+                        }
+                        match parsed_topic {
                             Some(CacheTopic::Tenant) => {
                                 if let Err(err) = admin_service.reload_global_settings().await {
                                     tracing::warn!(error = %err, "failed to reload global settings");

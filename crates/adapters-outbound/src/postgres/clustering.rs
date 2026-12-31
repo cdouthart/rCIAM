@@ -683,4 +683,51 @@ mod tests {
         assert!(curr.ends_with(":100"));
         assert!(prev.ends_with(":99"));
     }
+
+    #[tokio::test]
+    #[ignore = "requires live Valkey Cluster (set RCIAM_TEST_VALKEY_CLUSTER_URL)"]
+    async fn valkey_rate_limit_store_cluster_sliding_window_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("RCIAM_TEST_VALKEY_CLUSTER_URL")?;
+        let store = ValkeyRateLimitStore::connect(&url, true).await?;
+        let run_id = uuid::Uuid::now_v7();
+
+        for idx in 0..3 {
+            let tenant = format!("cluster-rl-t{idx}-{run_id}");
+            let bucket = format!("/oauth/token-{idx}");
+            let key = format!("203.0.113.{}", idx + 1);
+
+            let d1 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(d1.allowed, "first request for {tenant} should be allowed");
+            assert_eq!(d1.remaining, 1);
+
+            let d2 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(d2.allowed, "second request for {tenant} should be allowed");
+            assert_eq!(d2.remaining, 0);
+
+            let d3 = store
+                .check_and_record(&tenant, &bucket, &key, 2, 60)
+                .await?;
+            assert!(!d3.allowed, "third request for {tenant} should be limited");
+            assert!(d3.retry_after_secs >= 1);
+        }
+
+        // Distinct key in same tenant/bucket must have an independent counter.
+        let other = store
+            .check_and_record(
+                &format!("cluster-rl-t0-{run_id}"),
+                "/oauth/token-0",
+                "203.0.113.99",
+                2,
+                60,
+            )
+            .await?;
+        assert!(other.allowed);
+        assert_eq!(other.remaining, 1);
+        Ok(())
+    }
 }

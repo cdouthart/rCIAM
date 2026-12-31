@@ -8,7 +8,7 @@ use rciam_domain::error::DomainError;
 use rciam_domain::models::key::{EncryptionAlgorithm, EncryptionKey, SigningAlgorithm, SigningKey};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::ports::crypto::TokenSigner;
-use rciam_domain::ports::repositories::KeyRepository;
+use rciam_domain::ports::repositories::{CacheTopic, KeyRepository};
 use rciam_domain::values::ids::{KeyId, TenantId};
 
 use crate::cache::TtlCache;
@@ -37,8 +37,16 @@ impl KeyManagerService {
         Self {
             keys,
             signer,
-            active_key_cache: TtlCache::new(KEY_CACHE_TTL, KEY_CACHE_MAX_ENTRIES),
-            jwks_cache: TtlCache::new(KEY_CACHE_TTL, KEY_CACHE_MAX_ENTRIES),
+            active_key_cache: TtlCache::with_topic(
+                KEY_CACHE_TTL,
+                KEY_CACHE_MAX_ENTRIES,
+                CacheTopic::Jwks.as_str(),
+            ),
+            jwks_cache: TtlCache::with_topic(
+                KEY_CACHE_TTL,
+                KEY_CACHE_MAX_ENTRIES,
+                CacheTopic::Jwks.as_str(),
+            ),
         }
     }
 

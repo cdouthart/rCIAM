@@ -26,6 +26,8 @@ pub fn check_account_locked(
     }
     let now = Utc::now();
     if user.is_locked_at(now) {
+        metrics::counter!("rciam_account_lockouts_total", "outcome" => "blocked_while_locked")
+            .increment(1);
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Denied,
@@ -62,6 +64,7 @@ pub async fn record_failed_password_attempt(
     if result.newly_locked
         && let Some(locked_until) = result.locked_until
     {
+        metrics::counter!("rciam_account_lockouts_total", "outcome" => "locked").increment(1);
         let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
         audit.publish(AuditEventDraft::new(
             AuditOutcome::Denied,
@@ -104,12 +107,16 @@ pub async fn enforce_breached_password_policy(
     }
     let timeout = Duration::from_millis(policy.timeout_ms.clamp(100, 15_000));
     match checker.check_password(password, timeout).await {
-        BreachCheckResult::NotBreached => Ok(()),
+        BreachCheckResult::NotBreached => {
+            metrics::counter!("rciam_hibp_checks_total", "outcome" => "clean").increment(1);
+            Ok(())
+        }
         BreachCheckResult::Breached { count } => {
-            let (outcome, mode_str) = match policy.mode {
-                BreachedPasswordMode::Block => (AuditOutcome::Denied, "block"),
-                BreachedPasswordMode::Warn => (AuditOutcome::Success, "warn"),
+            let (outcome, mode_str, metric_outcome) = match policy.mode {
+                BreachedPasswordMode::Block => (AuditOutcome::Denied, "block", "breached_blocked"),
+                BreachedPasswordMode::Warn => (AuditOutcome::Success, "warn", "breached_warned"),
             };
+            metrics::counter!("rciam_hibp_checks_total", "outcome" => metric_outcome).increment(1);
             let principal_hash = principal_hint
                 .and_then(|hint| pii_hasher.map(|hasher| hasher.hash_principal(hint)));
             let actor = user_id.map(ActorRef::user);
@@ -137,8 +144,12 @@ pub async fn enforce_breached_password_policy(
         }
         BreachCheckResult::Unavailable => {
             if policy.fail_open {
+                metrics::counter!("rciam_hibp_checks_total", "outcome" => "error_fail_open")
+                    .increment(1);
                 Ok(())
             } else {
+                metrics::counter!("rciam_hibp_checks_total", "outcome" => "error_fail_closed")
+                    .increment(1);
                 Err(DomainError::Validation(
                     "Password breach verification service is temporarily unavailable; please try again"
                         .into(),

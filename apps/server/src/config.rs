@@ -23,6 +23,94 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ObservabilityConfig {
+    /// Enable the internal Prometheus `/metrics` listener and metrics bridge layer.
+    /// Env override: `RCIAM_OBSERVABILITY__METRICS_ENABLED`.
+    pub metrics_enabled: bool,
+    /// Interval in seconds between periodic PostgreSQL pool gauge snapshots.
+    /// Env override: `RCIAM_OBSERVABILITY__DB_POOL_SAMPLE_INTERVAL_SECS`.
+    pub db_pool_sample_interval_secs: u64,
+    /// OpenTelemetry OTLP trace export configuration.
+    pub otel: OtelConfig,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            metrics_enabled: true,
+            db_pool_sample_interval_secs: 15,
+            otel: OtelConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct OtelConfig {
+    /// Enable OpenTelemetry OTLP HTTP/protobuf trace export.
+    /// Env override: `RCIAM_OBSERVABILITY__OTEL__ENABLED`.
+    pub enabled: bool,
+    /// Optional OTLP HTTP traces endpoint URL. Falls back to
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, or
+    /// `http://127.0.0.1:4318/v1/traces`.
+    /// Env override: `RCIAM_OBSERVABILITY__OTEL__ENDPOINT`.
+    #[serde(default, deserialize_with = "deserialize_optional_non_empty_string")]
+    pub endpoint: Option<String>,
+    /// OpenTelemetry `service.name` resource attribute.
+    /// Env override: `RCIAM_OBSERVABILITY__OTEL__SERVICE_NAME`.
+    pub service_name: String,
+    /// Parent-based head trace sampling ratio in `[0.0, 1.0]`.
+    /// Env override: `RCIAM_OBSERVABILITY__OTEL__SAMPLE_RATIO`.
+    pub sample_ratio: f64,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: None,
+            service_name: "rciam-server".to_owned(),
+            sample_ratio: 1.0,
+        }
+    }
+}
+
+impl OtelConfig {
+    /// Resolves the effective OTLP HTTP traces endpoint URL.
+    #[must_use]
+    pub fn effective_endpoint(&self) -> String {
+        if let Some(ep) = self
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ep.to_owned();
+        }
+        if let Ok(ep) = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Ok(ep) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                return if trimmed.ends_with("/v1/traces") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{}/v1/traces", trimmed.trim_end_matches('/'))
+                };
+            }
+        }
+        "http://127.0.0.1:4318/v1/traces".to_owned()
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -72,6 +160,15 @@ impl std::fmt::Debug for RateLimitConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
+    /// Dedicated internal bind address for the Prometheus `/metrics` endpoint.
+    /// Defaults to `127.0.0.1:9090`. Empty/whitespace disables the dedicated listener.
+    /// Never expose this listener on public ingress.
+    /// Env override: `RCIAM_SERVER__METRICS_BIND_ADDR`.
+    #[serde(
+        default = "default_metrics_bind_addr",
+        deserialize_with = "deserialize_optional_socket_addr"
+    )]
+    pub metrics_bind_addr: Option<SocketAddr>,
     /// Optional externally reachable server base URL (`scheme://host[:port]`, no path),
     /// e.g. `http://localhost:8081` or `https://auth.example.com`.
     /// Env override: `RCIAM_SERVER__BASE_URL`.
@@ -94,6 +191,31 @@ pub struct ServerConfig {
 
 fn default_global_admin_tenant() -> Option<String> {
     Some("admin".to_owned())
+}
+
+fn default_metrics_bind_addr() -> Option<SocketAddr> {
+    Some(SocketAddr::from(([127, 0, 0, 1], 9090)))
+}
+
+fn deserialize_optional_socket_addr<'de, D>(deserializer: D) -> Result<Option<SocketAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<SocketAddr>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
 }
 
 fn deserialize_optional_non_empty_string<'de, D>(
@@ -435,6 +557,43 @@ pub fn validate_trusted_proxies(trusted_proxies: &[String]) -> anyhow::Result<()
                 "invalid server.trusted_proxies entry '{cidr}' (RCIAM_SERVER__TRUSTED_PROXIES): {msg}"
             )
         })?;
+    }
+    Ok(())
+}
+
+/// Validates observability listener, sampling interval, and OTLP exporter configuration.
+pub fn validate_observability_config(
+    server: &ServerConfig,
+    obs: &ObservabilityConfig,
+) -> anyhow::Result<()> {
+    if obs.metrics_enabled && server.metrics_bind_addr == Some(server.bind_addr) {
+        anyhow::bail!(
+            "server.metrics_bind_addr ({}) must differ from server.bind_addr ({}) so /metrics is never exposed on the public listener",
+            server.bind_addr,
+            server.bind_addr
+        );
+    }
+    if obs.db_pool_sample_interval_secs == 0 {
+        anyhow::bail!(
+            "observability.db_pool_sample_interval_secs must be >= 1 (RCIAM_OBSERVABILITY__DB_POOL_SAMPLE_INTERVAL_SECS)"
+        );
+    }
+    if !obs.otel.sample_ratio.is_finite() || !(0.0..=1.0).contains(&obs.otel.sample_ratio) {
+        anyhow::bail!(
+            "observability.otel.sample_ratio ({}) must be a finite number between 0.0 and 1.0",
+            obs.otel.sample_ratio
+        );
+    }
+    if obs.otel.enabled {
+        let endpoint = obs.otel.effective_endpoint();
+        let parsed = url::Url::parse(&endpoint)
+            .with_context(|| format!("invalid observability.otel.endpoint URL '{endpoint}'"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("observability.otel.endpoint '{endpoint}' must use http:// or https://");
+        }
+        if obs.otel.service_name.trim().is_empty() {
+            anyhow::bail!("observability.otel.service_name must not be empty");
+        }
     }
     Ok(())
 }
@@ -931,6 +1090,7 @@ max_connections = 10
         let cfg = AppConfig {
             server: ServerConfig {
                 bind_addr: "127.0.0.1:8080".parse().unwrap(),
+                metrics_bind_addr: Some("127.0.0.1:9090".parse().unwrap()),
                 base_url: None,
                 global_admin_tenant: Some("admin".into()),
                 trusted_proxies: vec!["10.0.0.0/8".into()],
@@ -972,6 +1132,7 @@ max_connections = 10
                 hibp_api_base_url: None,
             },
             rate_limit: RateLimitConfig::default(),
+            observability: ObservabilityConfig::default(),
         };
         let dbg = format!("{cfg:?}");
         for secret in [
@@ -1031,5 +1192,67 @@ master_key = "primary-key-value"
             cfg.security.effective_master_key().as_deref(),
             Some("primary-key-value")
         );
+    }
+
+    #[test]
+    fn observability_config_defaults_and_validation() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let mut cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            cfg.server.metrics_bind_addr,
+            Some("127.0.0.1:9090".parse().unwrap())
+        );
+        assert!(cfg.observability.metrics_enabled);
+        assert_eq!(cfg.observability.db_pool_sample_interval_secs, 15);
+        assert!(!cfg.observability.otel.enabled);
+        assert_eq!(cfg.observability.otel.service_name, "rciam-server");
+        validate_observability_config(&cfg.server, &cfg.observability).unwrap();
+
+        // Reject metrics listener colliding with public listener.
+        cfg.server.metrics_bind_addr = Some(cfg.server.bind_addr);
+        assert!(validate_observability_config(&cfg.server, &cfg.observability).is_err());
+
+        // Reject invalid sample ratio.
+        cfg.server.metrics_bind_addr = Some("127.0.0.1:9090".parse().unwrap());
+        cfg.observability.otel.sample_ratio = 1.5;
+        assert!(validate_observability_config(&cfg.server, &cfg.observability).is_err());
+
+        // Reject invalid OTLP endpoint scheme when enabled.
+        cfg.observability.otel.sample_ratio = 0.5;
+        cfg.observability.otel.enabled = true;
+        cfg.observability.otel.endpoint = Some("ftp://collector:4318/v1/traces".into());
+        assert!(validate_observability_config(&cfg.server, &cfg.observability).is_err());
+
+        // Accept valid HTTPS OTLP endpoint.
+        cfg.observability.otel.endpoint = Some("https://collector.example:4318/v1/traces".into());
+        validate_observability_config(&cfg.server, &cfg.observability).unwrap();
+    }
+
+    #[test]
+    fn metrics_bind_addr_empty_string_disables_listener() {
+        let toml_str = r#"
+[server]
+bind_addr = "127.0.0.1:8080"
+metrics_bind_addr = ""
+
+[database]
+url = "postgres://postgres:postgres@localhost:5432/rciam"
+max_connections = 10
+"#;
+        let cfg: AppConfig = Figment::new()
+            .merge(Toml::string(toml_str))
+            .extract()
+            .unwrap();
+        assert_eq!(cfg.server.metrics_bind_addr, None);
     }
 }

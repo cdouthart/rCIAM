@@ -3,5 +3,20 @@
     "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
     "variant": "*",
     "configuration-filename": "*rciam.json"
+  },
+  {
+    "test-name": "oidcc-idtoken-unsigned",
+    "variant": "*",
+    "configuration-filename": "*rciam.json"
+  },
+  {
+    "test-name": "oidcc-registration-sector-uri",
+    "variant": "*",
+    "configuration-filename": "*rciam.json"
+  },
+  {
+    "test-name": "oidcc-registration-sector-bad",
+    "variant": "*",
+    "configuration-filename": "*rciam.json"
   }
 ]

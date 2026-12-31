@@ -18,6 +18,11 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.server.metrics.enabled .Values.server.config.observability.metricsEnabled .Values.server.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.server.metrics.port | quote }}
+        prometheus.io/path: {{ .Values.server.metrics.path | quote }}
+        {{- end }}
         {{- with .Values.commonAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -90,6 +95,11 @@ spec:
             - name: http
               containerPort: {{ .Values.server.service.targetPort }}
               protocol: TCP
+            {{- if and .Values.server.metrics.enabled .Values.server.config.observability.metricsEnabled }}
+            - name: metrics
+              containerPort: {{ .Values.server.metrics.port }}
+              protocol: TCP
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "rciam.fullname" . }}-server-config
@@ -207,6 +217,12 @@ spec:
       port: {{ .Values.server.service.port }}
       targetPort: http
       protocol: TCP
+    {{- if and .Values.server.metrics.enabled .Values.server.config.observability.metricsEnabled }}
+    - name: metrics
+      port: {{ .Values.server.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
 {{- if .Values.server.podDisruptionBudget.enabled }}
 ---
 apiVersion: policy/v1

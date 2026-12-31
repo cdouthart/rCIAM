@@ -92,6 +92,8 @@ if [[ "${#SUITE_ARGS[@]}" -eq 0 ]]; then
     "$SCRIPT_DIR/suites/06-live-session.test.mjs"
     "$SCRIPT_DIR/suites/08-oidc-single-logout.test.mjs"
     "$SCRIPT_DIR/suites/09-lockout-ratelimit-hibp.test.mjs"
+    "$SCRIPT_DIR/suites/10-observability-metrics.test.mjs"
+    "$SCRIPT_DIR/suites/11-webauthn-passkey.test.mjs"
   )
 else
   SUITES=("${SUITE_ARGS[@]}")

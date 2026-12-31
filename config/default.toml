@@ -1,5 +1,9 @@
 [server]
 bind_addr = "127.0.0.1:8080"
+# Dedicated internal bind address for Prometheus /metrics scraping.
+# Never expose this port on public ingress. Set to "" to disable the listener.
+# Env override: RCIAM_SERVER__METRICS_BIND_ADDR
+metrics_bind_addr = "127.0.0.1:9090"
 # Optional externally reachable base URL (`scheme://host[:port]`, no path).
 # Env override: RCIAM_SERVER__BASE_URL
 # base_url = "http://localhost:8080"
@@ -87,4 +91,27 @@ window_secs = 60
 # Enable Valkey Cluster mode for rate_limit.valkey_url.
 # Env override: RCIAM_RATE_LIMIT__VALKEY_CLUSTER
 valkey_cluster = false
+
+[observability]
+# Enable Prometheus metrics recorder, rciam::metrics bridge layer, and /metrics listener.
+# Env override: RCIAM_OBSERVABILITY__METRICS_ENABLED
+metrics_enabled = true
+# Interval in seconds for periodic PostgreSQL connection pool gauge snapshots.
+# Env override: RCIAM_OBSERVABILITY__DB_POOL_SAMPLE_INTERVAL_SECS
+db_pool_sample_interval_secs = 15
+
+[observability.otel]
+# Enable OpenTelemetry OTLP HTTP/protobuf trace export.
+# Env override: RCIAM_OBSERVABILITY__OTEL__ENABLED
+enabled = false
+# Optional OTLP HTTP traces endpoint URL (falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+# OTEL_EXPORTER_OTLP_ENDPOINT, or http://127.0.0.1:4318/v1/traces).
+# Env override: RCIAM_OBSERVABILITY__OTEL__ENDPOINT
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# OpenTelemetry service.name resource attribute.
+# Env override: RCIAM_OBSERVABILITY__OTEL__SERVICE_NAME
+service_name = "rciam-server"
+# Parent-based head sampling ratio in [0.0, 1.0].
+# Env override: RCIAM_OBSERVABILITY__OTEL__SAMPLE_RATIO
+sample_ratio = 1.0
 

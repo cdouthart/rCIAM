@@ -359,9 +359,19 @@ impl RateLimiter {
             .check_and_record(tenant_scope, bucket, key, self.max_requests, window_secs)
             .await
         {
-            Ok(decision) if decision.allowed => Ok(()),
-            Ok(decision) => Err(Duration::from_secs(decision.retry_after_secs.max(1))),
+            Ok(decision) if decision.allowed => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "allowed")
+                    .increment(1);
+                Ok(())
+            }
+            Ok(decision) => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "limited")
+                    .increment(1);
+                Err(Duration::from_secs(decision.retry_after_secs.max(1)))
+            }
             Err(err) => {
+                metrics::counter!("rciam_rate_limit_decisions_total", "outcome" => "fallback")
+                    .increment(1);
                 tracing::warn!(
                     tenant_scope = %tenant_scope,
                     bucket = %bucket,

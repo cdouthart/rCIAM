@@ -1353,6 +1353,9 @@ where
         .route("/openapi.yaml", get(openapi_yaml))
         .route("/rapidoc", get(rapidoc_ui))
         .with_state(state)
+        .route_layer(axum::middleware::from_fn(
+            crate::metrics::http_metrics_middleware,
+        ))
         .layer(Extension(crate::rate_limit::TrustedProxies(
             trusted_proxies,
         )))

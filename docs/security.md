@@ -230,6 +230,8 @@ Migration `0012_unified_authenticators_and_audit.sql` unifies TOTP, passkeys, ro
 
 ## 9. Key Files Reference
 
+See also [threat-model.md](threat-model.md) for the formal threat model, prioritized abuse paths, and external penetration test scope.
+
 - `crates/domain/src/models/security.rs` — `SecurityPolicy`, `TenantIsolation`, `PrincipalClaims`, `RequestContext`, `TENANT_ADMIN_POLICY`, `GLOBAL_ADMIN_POLICY`
 - `crates/application/src/admin.rs` — `AdminService::authorize_with_dpop` and downstream `RequestContext` usage (`list_clients`, `upsert_client`)
 - `crates/adapters-inbound/src/security.rs` — `SecuritySpec`, `TenantAdmin`, `GlobalAdmin`, `Authorized<S>`, `require_security_policy`

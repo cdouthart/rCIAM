@@ -15,6 +15,7 @@ base64.workspace = true
 chrono.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+metrics.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

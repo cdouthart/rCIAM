@@ -149,6 +149,21 @@ server:
     targetPort: 8080
     annotations: {}
 
+  # Dedicated internal Prometheus /metrics listener (never exposed via public Ingress).
+  metrics:
+    enabled: true
+    bindAddr: "0.0.0.0:9090"
+    port: 9090
+    path: /metrics
+    podAnnotations: true
+    serviceMonitor:
+      enabled: false
+      interval: 30s
+      scrapeTimeout: 10s
+      additionalLabels: {}
+      metricRelabelings: []
+      relabelings: []
+
   config:
     bindAddr: "0.0.0.0:8080"
     # Externally reachable base URL (scheme://host[:port], no path).
@@ -191,6 +206,14 @@ server:
     security:
       masterKeyId: "k1"
       allowLocalhostOutboundHttp: false
+    observability:
+      metricsEnabled: true
+      dbPoolSampleIntervalSecs: 15
+      otel:
+        enabled: false
+        endpoint: ""
+        serviceName: "rciam-server"
+        sampleRatio: 1.0
     bootstrap:
       enabled: false
       dir: "/app/config/bootstrap.d"
@@ -433,6 +456,8 @@ networkPolicy:
   ingressNamespaceSelector:
     matchLabels:
       rciam.io/allow-ingress: "true"
+  # Optional namespace selector allowed to scrape server internal Prometheus /metrics port.
+  metricsNamespaceSelector: {}
   # Namespace selector for CloudNativePG operator control-plane probes/management (port 8000).
   cnpgOperatorNamespaceSelector:
     matchLabels:

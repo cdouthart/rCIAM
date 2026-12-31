@@ -1,4 +1,5 @@
 mod config;
+mod observability;
 mod state;
 mod workers;
 
@@ -8,7 +9,6 @@ use anyhow::Context;
 use sqlx::postgres::PgPoolOptions;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
-use tracing_subscriber::EnvFilter;
 
 use rciam_adapters_inbound::{RouterOptions, build_router_with_options, openapi_json_pretty};
 use rciam_adapters_outbound::postgres::clustering::ValkeyRegistrationChallengeStore;
@@ -29,25 +29,10 @@ use secrecy::SecretString;
 
 use crate::config::{
     AppConfig, AuditTransportKind, EmailTransportKind, FederationStateBackend, SmtpTlsModeConfig,
-    load_bootstrap_manifests_from_spec, validate_trusted_proxies,
+    load_bootstrap_manifests_from_spec, validate_observability_config, validate_trusted_proxies,
 };
 use crate::state::AppState;
 use crate::workers::AuditWorkerConfig;
-
-fn init_tracing() {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let format = std::env::var("RCIAM_LOG_FORMAT")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if format == "json" {
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .json()
-            .init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter(env_filter).init();
-    }
-}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -59,15 +44,17 @@ async fn main() -> anyhow::Result<()> {
     }
     let migrate_only = args.iter().any(|arg| arg == "--migrate-only");
 
-    init_tracing();
-
     let cfg = AppConfig::load()?;
+    validate_observability_config(&cfg.server, &cfg.observability)?;
+    let obs_runtime = observability::init_observability(&cfg, !migrate_only)?;
+
     if migrate_only {
         tracing::info!("running database migrations in --migrate-only mode");
         let pool =
             connect_with_retry(&cfg.database.url, cfg.database.max_connections.min(4)).await?;
         sqlx::migrate!("../../migrations").run(&pool).await?;
         tracing::info!("database migrations applied; exiting");
+        let _ = tokio::task::spawn_blocking(move || obs_runtime.shutdown()).await;
         return Ok(());
     }
     validate_trusted_proxies(&cfg.server.trusted_proxies)?;
@@ -229,8 +216,8 @@ async fn main() -> anyhow::Result<()> {
         seed_bootstrap(&state, &bootstrap.dir).await?;
     }
 
-    let app =
-        build_router_with_options(state.clone(), router_options).layer(TraceLayer::new_for_http());
+    let app = build_router_with_options(state.clone(), router_options)
+        .layer(TraceLayer::new_for_http().make_span_with(observability::make_http_span));
     let listener = tokio::net::TcpListener::bind(cfg.server.bind_addr).await?;
     let mut worker_handles = workers::spawn_workers(
         pool.clone(),
@@ -244,6 +231,24 @@ async fn main() -> anyhow::Result<()> {
         secret_cipher,
         shutdown.clone(),
     ));
+    if cfg.observability.metrics_enabled {
+        worker_handles.push(workers::spawn_db_pool_metrics_worker(
+            pool.clone(),
+            cfg.observability.db_pool_sample_interval_secs,
+            shutdown.clone(),
+        ));
+    }
+    if let (Some(metrics_addr), Some(prom_handle)) = (
+        cfg.server.metrics_bind_addr,
+        obs_runtime.prometheus_handle.clone(),
+    ) {
+        worker_handles.push(observability::spawn_metrics_server(
+            metrics_addr,
+            prom_handle,
+            pool.clone(),
+            shutdown.clone(),
+        )?);
+    }
     worker_handles.push(state.spawn_cache_invalidation_listener(pool, shutdown.clone()));
     tracing::info!(addr = %cfg.server.bind_addr, "listening for HTTP requests");
 
@@ -264,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %err, "background worker task panicked");
         }
     }
+    let _ = tokio::task::spawn_blocking(move || obs_runtime.shutdown()).await;
     Ok(())
 }
 

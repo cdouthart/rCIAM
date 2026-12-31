@@ -16723,8 +16723,14 @@ tenants:
         let addr = listener.local_addr().unwrap();
         let mode_flag = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=ok with breach, 1=500
         let mode_clone = mode_flag.clone();
-        // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
-        let suffix = "1E4C9B93F3F0682250B6CF8331B7EE68FD8".to_owned();
+        // Per-run throwaway inputs; the mock serves the SHA-1 suffix of `breached_raw`.
+        let breached_raw = format!("breached-{}", uuid::Uuid::new_v4());
+        let suffix = {
+            use sha1::Digest as _;
+            let digest = sha1::Sha1::digest(breached_raw.as_bytes());
+            let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
+            hex[5..].to_owned()
+        };
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 2048];
@@ -16764,7 +16770,7 @@ tenants:
                 fail_open: false,
             };
 
-        let breached_pw = SecretString::from("password".to_owned());
+        let breached_pw = SecretString::from(breached_raw.clone());
 
         // Block mode rejects breached password and emits Password.BreachDetected (Denied).
         let err = rciam_application::threat_protection::enforce_breached_password_policy(
@@ -16805,7 +16811,7 @@ tenants:
 
         // Fail-closed rejects when HIBP returns 500 for an uncached password prefix.
         mode_flag.store(1, std::sync::atomic::Ordering::SeqCst);
-        let uncached_pw = SecretString::from("TotallyDifferent!88".to_owned());
+        let uncached_pw = SecretString::from(format!("uncached-{}", uuid::Uuid::new_v4()));
         let err_unavail = rciam_application::threat_protection::enforce_breached_password_policy(
             &tenant,
             &uncached_pw,

@@ -72,6 +72,10 @@ impl HibpKAnonymityChecker {
         self
     }
 
+    /// SHA-1 here is mandated by the Have I Been Pwned Pwned Passwords range API, which is keyed
+    /// by the SHA-1 of the password. It is **not** used for password storage or authentication
+    /// (those use Argon2); only the 5-char prefix ever leaves the process (k-anonymity), and the
+    /// digest is never persisted or logged.
     fn sha1_upper_hex(input: &str) -> String {
         let digest = Sha1::digest(input.as_bytes());
         digest.iter().fold(String::with_capacity(40), |mut acc, b| {
@@ -210,6 +214,11 @@ mod tests {
 
     use super::*;
 
+    /// Unique throwaway test input; never a fixed credential.
+    fn test_password(label: &str) -> String {
+        format!("{label}-{}", uuid::Uuid::new_v4())
+    }
+
     async fn spawn_mock_hibp(
         status: &str,
         body: String,
@@ -250,13 +259,21 @@ mod tests {
 
     #[tokio::test]
     async fn hibp_checks_k_anonymity_prefix_padding_and_caches_responses() {
-        // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
-        let target_hex = HibpKAnonymityChecker::sha1_upper_hex("password");
-        assert_eq!(target_hex, "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8");
+        // Fixed SHA-1 test vector (public, well-known): SHA-1("abc") = A9993E36...D89D.
+        assert_eq!(
+            HibpKAnonymityChecker::sha1_upper_hex("abc"),
+            "A9993E364706816ABA3E25717850C26C9CD0D89D"
+        );
 
-        let zero_pad_hex = HibpKAnonymityChecker::sha1_upper_hex("padding-only-test");
+        // Passwords are generated per run so no credential-like literal appears in tests.
+        let breached = test_password("breached");
+        let target_hex = HibpKAnonymityChecker::sha1_upper_hex(&breached);
+        let prefix = target_hex[..5].to_owned();
+
+        let zero_pad_hex = HibpKAnonymityChecker::sha1_upper_hex(&test_password("padding"));
         let body = format!(
-            "1E4C9B93F3F0682250B6CF8331B7EE68FD8:987654\r\n{}:0\r\n",
+            "{}:987654\r\n{}:0\r\n",
+            &target_hex[5..],
             &zero_pad_hex[5..]
         );
         let (base_url, hits, reqs) = spawn_mock_hibp("200 OK", body, Duration::ZERO).await;
@@ -268,14 +285,14 @@ mod tests {
         // First call hits the mock server with only 5-char prefix and Add-Padding: true.
         let res = checker
             .check_password(
-                &SecretString::from("password".to_owned()),
+                &SecretString::from(breached.clone()),
                 Duration::from_secs(2),
             )
             .await;
         assert_eq!(res, BreachCheckResult::Breached { count: 987_654 });
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let captured = reqs.lock().await;
-        assert!(captured[0].starts_with("GET /range/5BAA6 "));
+        assert!(captured[0].starts_with(&format!("GET /range/{prefix} ")));
         assert!(
             captured[0]
                 .to_ascii_lowercase()
@@ -287,7 +304,7 @@ mod tests {
         // Second call with the same prefix uses the in-memory cache.
         let res2 = checker
             .check_password(
-                &SecretString::from("password".to_owned()),
+                &SecretString::from(breached.clone()),
                 Duration::from_secs(2),
             )
             .await;
@@ -297,7 +314,7 @@ mod tests {
         // Clean password is not breached.
         let clean = checker
             .check_password(
-                &SecretString::from("A-very-unique-passphrase-2026!".to_owned()),
+                &SecretString::from(test_password("clean")),
                 Duration::from_secs(2),
             )
             .await;
@@ -306,7 +323,8 @@ mod tests {
 
     #[tokio::test]
     async fn hibp_ignores_zero_count_padding_entries() {
-        let hex = HibpKAnonymityChecker::sha1_upper_hex("UniquePadTest!99");
+        let pw = test_password("padtest");
+        let hex = HibpKAnonymityChecker::sha1_upper_hex(&pw);
         let body = format!("{}:0\r\n", &hex[5..]);
         let (base_url, _, _) = spawn_mock_hibp("200 OK", body, Duration::ZERO).await;
 
@@ -314,10 +332,7 @@ mod tests {
             .with_base_url(base_url)
             .with_allow_localhost(true);
         let res = checker
-            .check_password(
-                &SecretString::from("UniquePadTest!99".to_owned()),
-                Duration::from_secs(2),
-            )
+            .check_password(&SecretString::from(pw.clone()), Duration::from_secs(2))
             .await;
         assert_eq!(res, BreachCheckResult::NotBreached);
     }
@@ -332,7 +347,7 @@ mod tests {
         assert_eq!(
             checker
                 .check_password(
-                    &SecretString::from("SomePass123!".to_owned()),
+                    &SecretString::from(test_password("unavailable")),
                     Duration::from_secs(2),
                 )
                 .await,
@@ -347,7 +362,7 @@ mod tests {
         assert_eq!(
             slow_checker
                 .check_password(
-                    &SecretString::from("SomePass123!".to_owned()),
+                    &SecretString::from(test_password("unavailable")),
                     Duration::from_millis(80),
                 )
                 .await,

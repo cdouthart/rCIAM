@@ -30,6 +30,7 @@ uuid.workspace = true
 [dev-dependencies]
 metrics-exporter-prometheus.workspace = true
 rciam-adapters-outbound = { path = "../adapters-outbound", version = "0.1.0", features = ["test-utils"] }
+sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 totp-rs.workspace = true

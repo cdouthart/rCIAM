@@ -314,7 +314,7 @@ describe("13 - B2B Organizations & Email-Domain HRD (E2E)", () => {
 
     await adminPage.waitForSelector('#organizationsTable tr:has-text("acme-b2b")');
 
-    // Duplicate verified domain is rejected with 400.
+    // Duplicate verified domain is rejected with 409 Conflict.
     const dupRes = await bffApi(adminPage, `/t/${TENANTS.primary}/admin/organizations`, {
       method: "POST",
       body: JSON.stringify({
@@ -323,7 +323,7 @@ describe("13 - B2B Organizations & Email-Domain HRD (E2E)", () => {
         verified_domains: ["ACME-B2B.TEST"],
       }),
     });
-    assert.equal(dupRes.status, 400, `expected 400 on duplicate domain, got ${JSON.stringify(dupRes)}`);
+    assert.equal(dupRes.status, 409, `expected 409 on duplicate domain, got ${JSON.stringify(dupRes)}`);
 
     // Open org detail, add USERS.local with roles, and create invitation.
     await adminPage.click('#organizationsTable tr:has-text("acme-b2b") button[data-action="open-org-detail"]');

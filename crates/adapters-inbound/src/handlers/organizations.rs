@@ -1,7 +1,7 @@
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::http::StatusCode;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use chrono::{DateTime, Utc};
@@ -1027,10 +1027,11 @@ pub async fn accept_invitation_submit(
     State(auth): State<AuthService>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    req: Request,
 ) -> Result<Response, AppError> {
-    let wants_json = headers
+    let (parts, raw_body) = req.into_parts();
+    let wants_json = parts
+        .headers
         .get(ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"));
@@ -1051,16 +1052,20 @@ pub async fn accept_invitation_submit(
         Ok((status, Html(html)).into_response())
     };
 
-    if body.len() > MAX_INVITATION_BODY_BYTES {
-        let err = DomainError::Validation("invitation request body is too large".into());
-        return if wants_json {
-            Err(AppError(err))
-        } else {
-            render_error(StatusCode::PAYLOAD_TOO_LARGE, err.to_string())
-        };
-    }
+    let body = match axum::body::to_bytes(raw_body, MAX_INVITATION_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            let err = DomainError::Validation("invitation request body is too large".into());
+            return if wants_json {
+                Err(AppError(err))
+            } else {
+                render_error(StatusCode::PAYLOAD_TOO_LARGE, err.to_string())
+            };
+        }
+    };
 
-    let content_type = headers
+    let content_type = parts
+        .headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|ct| {
@@ -1072,9 +1077,15 @@ pub async fn accept_invitation_submit(
         });
 
     let token_res: Result<String, DomainError> = match content_type.as_deref() {
-        Some("application/json") => serde_json::from_slice::<AcceptInvitationForm>(&body)
-            .map(|f| f.token)
-            .map_err(|_| DomainError::Validation("invalid JSON invitation token payload".into())),
+        Some("application/json") => {
+            let json_req = Request::from_parts(parts, axum::body::Body::from(body));
+            Json::<AcceptInvitationForm>::from_request(json_req, &())
+                .await
+                .map(|Json(f)| f.token)
+                .map_err(|_| {
+                    DomainError::Validation("invalid JSON invitation token payload".into())
+                })
+        }
         Some("application/x-www-form-urlencoded") | None => url::form_urlencoded::parse(&body)
             .find(|(k, _)| k == "token")
             .map(|(_, v)| v.into_owned())

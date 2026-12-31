@@ -14,9 +14,12 @@ Welcome to the **rCIAM Admin Console** user guide. This guide covers every admin
 8. [Security & Token Policy, Scopes & Protected Resources](08-tokens-scopes-and-resources.md) — Tabbed Security & Token Policy with diff-based review, global/tenant scopes, and RFC 8707 resource servers.
 9. [Token Contracts & Lifecycle Hooks](09-token-contracts-and-hooks.md) — Native `path` & CEL token contracts, 2-row rule cards, dry-run testing, external REST API connections, and QuickJS lifecycle hooks.
 10. [Event Webhooks](10-event-webhooks.md) — Asynchronous HMAC-signed event subscriptions, wildcard event patterns, one-time signing secret reveal, synchronous testing, delivery history inspection, and dead-letter redrive.
+11. [Organizations & Email-Domain HRD](11-organizations-and-hrd.md) — B2B multi-organization tenancy, verified email domains, per-organization branding overrides, member roles, IdP bindings with auto-redirect, invitations, client `organization_mode`, and Home-Realm Discovery (HRD).
 
 ### Operations & Security References
+- [B2B Organizations & Email-Domain HRD Reference](../organizations.md) — Architecture, OAuth `organization` & PAR rules, `AuthContext.org`, refresh-token re-verification, HRD resolution, invitation security, and REST API reference.
 - [General-Purpose Event Webhooks Reference](../webhooks.md) — REST API schemas, canonical JSON envelope, HMAC-SHA256 verification, Valkey Streams vs. PostgreSQL fallback, and SSRF hardening.
+- [Observability (Prometheus & OpenTelemetry)](../observability.md) — Internal `/metrics` listener, Prometheus alert rules, SQLx pool gauges, OTLP HTTP tracing, and Helm `ServiceMonitor`.
 - [Authenticator Operations Runbook](../authenticator-runbook.md) — Metrics/alerts, incident playbooks, RP ID guidance, migration rollback, staged tenant rollout, and WebAuthn manual test matrix.
 
 ---
@@ -50,14 +53,14 @@ Authentication uses a confidential OIDC Backend-for-Frontend (`rciam-bff`) with 
 
 Once signed in, the console layout consists of:
 
-- **Left Sidebar**: Consolidated into six focused sections (16 top-level items):
+- **Left Sidebar**: Consolidated into six focused sections (17 top-level items):
   - **Overview**: Dashboard
-  - **Directory**: Users, Groups, Active Sessions, Self-Registration
+  - **Directory**: Users, Groups, Organizations, Active Sessions, Self-Registration
   - **Applications**: Clients *(sub-tabs: Directory · Dynamic Registration (DCR) · CIMD Policy)*, Protected Resources
   - **Auth & Security**: Authentication Flows, Identity Providers, User Stores, Signing Keys, Security & Token Policy
   - **Customization**: Branding & Theme, Scopes & Contracts *(sub-tabs: Scopes · Token Contracts)*, Lifecycle Hooks & APIs, Webhooks
   - **Platform** *(global-only)*: Tenants, Server Settings
-- **URL Hash Routing & Breadcrumbs**: Navigation syncs with `location.hash` (e.g., `#/clients`, `#/clients/dcr`, `#/users/<id>`, `#/groups/<id>`, `#/policies/<tab>`, `#/webhooks`), supporting browser Back/Forward, deep linking, and refresh persistence. Detail views keep their parent sidebar item highlighted and render a breadcrumb trail.
+- **URL Hash Routing & Breadcrumbs**: Navigation syncs with `location.hash` (e.g., `#/clients`, `#/clients/dcr`, `#/users/<id>`, `#/groups/<id>`, `#/organizations`, `#/organizations/<id>`, `#/policies/<tab>`, `#/webhooks`), supporting browser Back/Forward, deep linking, and refresh persistence. Detail views keep their parent sidebar item highlighted and render a breadcrumb trail.
 - **Topbar**:
   - **Active Tenant** badge, **Global / Tenant** mode pill, and **Tenant Switcher** dropdown (Global mode)
   - **Developer Tools** dropdown containing **OIDC Discovery** (`/t/{tenant}/.well-known/openid-configuration`), **OpenAPI 3.1 (RapiDoc)** (`/rapidoc`), and **User Guide Docs**

@@ -427,6 +427,7 @@ impl HttpCimdResolver {
             obo_policy: ClientOboPolicy::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,

@@ -34,6 +34,8 @@ pub struct StartFlowRequest {
     pub required_tags: BTreeMap<String, String>,
     #[serde(default)]
     pub return_to: Option<String>,
+    #[serde(default)]
+    pub organization: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -187,6 +189,7 @@ pub async fn start_flow(
                 acr_values: req.acr_values,
                 required_tags: req.required_tags,
                 return_to: req.return_to,
+                organization: req.organization,
             },
         )
         .await?;

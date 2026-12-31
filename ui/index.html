@@ -43,6 +43,7 @@
         <div class="nav-section">Directory</div>
         <button type="button" class="nav-item" data-view="users" data-action="switch-view">Users</button>
         <button type="button" class="nav-item" data-view="groups" data-action="switch-view">Groups</button>
+        <button type="button" class="nav-item" data-view="organizations" data-action="switch-view">Organizations</button>
         <button type="button" class="nav-item" data-view="sessions" data-action="switch-view">Active Sessions</button>
         <button type="button" class="nav-item" data-view="registration" data-action="switch-view">Self-Registration</button>
 
@@ -815,6 +816,146 @@
               </thead>
               <tbody id="gdMembersTable"></tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- Organizations -->
+        <section id="view-organizations" class="view hidden">
+          <div class="view-header">
+            <h2>Organizations</h2>
+            <div class="toolbar">
+              <input id="orgSearch" class="search-input" type="text" placeholder="Search slug or name..." data-action="search-orgs" aria-label="Search organizations" />
+              <button type="button" class="btn" data-action="open-org-modal">+ New Organization</button>
+            </div>
+          </div>
+          <p class="text-muted text-sm mt-0">
+            Manage B2B customer organizations, verified email domains for Home-Realm Discovery (HRD), per-organization branding overrides, members, bound enterprise IdPs, and invitations.
+          </p>
+          <div class="card table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Organization</th>
+                  <th>Verified Domains</th>
+                  <th>Status</th>
+                  <th class="actions-col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="organizationsTable"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Organization Details -->
+        <section id="view-organization-detail" class="view hidden">
+          <nav class="breadcrumb" aria-label="Breadcrumb">
+            <button type="button" class="link-btn" data-action="switch-view" data-view="organizations">Organizations</button>
+            <span class="breadcrumb-sep" aria-hidden="true">/</span>
+            <span id="odBreadcrumbCurrent" class="breadcrumb-current">Organization Details</span>
+          </nav>
+          <div class="view-header">
+            <div>
+              <h2 id="odTitle" class="m-0">Organization Details</h2>
+              <p class="subtitle mt-1 mb-0" id="odSubtitle"></p>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-secondary" data-action="edit-current-org">Edit Organization</button>
+            </div>
+          </div>
+
+          <div id="orgInviteSecretBanner" class="callout callout-warning hidden mb-4" role="status">
+            <div id="orgInviteSecretNote" class="font-semibold mb-1">Copy this invitation token/URL now — it will not be shown again.</div>
+            <div class="text-xs mb-1"><strong>Token:</strong> <code id="orgInviteSecretToken"></code></div>
+            <div class="text-xs mb-2"><strong>Accept URL:</strong> <code id="orgInviteSecretUrl"></code></div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-secondary btn-sm" data-action="copy-org-invite-url">Copy Accept URL</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="dismiss-org-invite-banner">Dismiss</button>
+            </div>
+          </div>
+
+          <div class="card mb-4">
+            <h3 class="mt-0">Members</h3>
+            <div class="form-grid mb-3">
+              <div>
+                <label for="odAddMemberUser">User</label>
+                <select id="odAddMemberUser"></select>
+              </div>
+              <div>
+                <label for="odAddMemberRoles">Roles (comma-separated, optional)</label>
+                <input id="odAddMemberRoles" type="text" placeholder="org_admin, billing" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm mb-3" data-action="add-org-member">Add Member</button>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Roles</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="odMembersTable"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card mb-4">
+            <h3 class="mt-0">Bound Identity Providers (HRD &amp; SSO)</h3>
+            <div class="form-grid mb-3">
+              <div>
+                <label for="odBindIdpSelect">Identity Provider</label>
+                <select id="odBindIdpSelect"></select>
+              </div>
+              <div class="flex-row mt-4">
+                <label class="checkbox-item m-0">
+                  <input id="odBindIdpAutoRedirect" type="checkbox" />
+                  <span>Auto-Redirect matching email domains</span>
+                </label>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm mb-3" data-action="bind-org-idp">Bind Identity Provider</button>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Identity Provider</th>
+                    <th>Routing</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="odIdpsTable"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="mt-0">Invitations</h3>
+            <div class="form-grid mb-3">
+              <div>
+                <label for="odInviteEmail">Email Address</label>
+                <input id="odInviteEmail" type="email" placeholder="colleague@acme.com" />
+              </div>
+              <div>
+                <label for="odInviteRoles">Roles (comma-separated, optional)</label>
+                <input id="odInviteRoles" type="text" placeholder="member, viewer" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm mb-3" data-action="create-org-invitation">Send Invitation</button>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Email</th>
+                    <th>Roles</th>
+                    <th>Status</th>
+                    <th>Expires</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="odInvitationsTable"></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -2027,6 +2168,14 @@
             </select>
           </div>
         </div>
+        <div class="mt-3">
+          <label for="cOrganizationMode">Organization Mode (B2B)</label>
+          <select id="cOrganizationMode">
+            <option value="disabled">Disabled (reject organization parameter)</option>
+            <option value="optional">Optional (enforce membership when supplied)</option>
+            <option value="required">Required (require organization or HRD discovery)</option>
+          </select>
+        </div>
       </div>
 
       <div class="client-modal-panel hidden" data-client-panel="credentials">
@@ -2805,6 +2954,83 @@
       <div class="modal-footer af-modal-sticky-foot">
         <button class="btn btn-secondary" data-action="close-modal" data-modal="authFlowModal">Cancel</button>
         <button class="btn" data-action="submit-auth-flow">Save Flow</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create / Edit Organization Modal -->
+  <div id="orgModal" class="modal-backdrop">
+    <div class="modal modal-lg" role="document">
+      <div class="modal-header">
+        <h3 id="orgModalTitle">New Organization</h3>
+        <button type="button" class="btn-icon" aria-label="Close dialog" data-action="close-modal" data-modal="orgModal">✕</button>
+      </div>
+      <div id="orgModalError" class="field-error hidden mb-2" role="alert"></div>
+      <div class="form-grid">
+        <div>
+          <label for="orgSlug">Slug</label>
+          <input id="orgSlug" type="text" placeholder="acme-corp" maxlength="64" />
+        </div>
+        <div>
+          <label for="orgDisplayName">Display Name</label>
+          <input id="orgDisplayName" type="text" placeholder="Acme Corp" maxlength="200" />
+        </div>
+      </div>
+      <label for="orgVerifiedDomains" class="mt-3">Verified Email Domains (comma- or newline-separated)</label>
+      <input id="orgVerifiedDomains" type="text" placeholder="acme.com, acme.test" />
+      <label class="checkbox-item mt-3">
+        <input id="orgEnabled" type="checkbox" checked />
+        <span>Organization Enabled</span>
+      </label>
+      <details class="advanced-settings mt-3">
+        <summary>Branding Override (optional)</summary>
+        <div class="advanced-settings-body mt-2">
+          <div class="form-grid">
+            <div>
+              <label for="orgBrandDisplayName">Display Name Override</label>
+              <input id="orgBrandDisplayName" type="text" placeholder="Acme Portal" />
+            </div>
+            <div>
+              <label for="orgBrandTagline">Tagline Override</label>
+              <input id="orgBrandTagline" type="text" placeholder="Sign in to Acme" />
+            </div>
+            <div>
+              <label for="orgBrandLogoUrl">Logo URL Override</label>
+              <input id="orgBrandLogoUrl" type="url" placeholder="https://acme.com/logo.png" />
+            </div>
+            <div>
+              <label for="orgBrandPrimaryColor">Primary Color (#RRGGBB)</label>
+              <input id="orgBrandPrimaryColor" type="text" placeholder="#0f766e" />
+            </div>
+            <div>
+              <label for="orgBrandAccentColor">Accent Color (#RRGGBB)</label>
+              <input id="orgBrandAccentColor" type="text" placeholder="#14b8a6" />
+            </div>
+            <div>
+              <label for="orgBrandColorMode">Color Mode Override</label>
+              <select id="orgBrandColorMode">
+                <option value="">Inherit Tenant</option>
+                <option value="auto">Auto</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </div>
+            <div>
+              <label for="orgBrandLayout">Layout Override</label>
+              <select id="orgBrandLayout">
+                <option value="">Inherit Tenant</option>
+                <option value="centered">Centered Card</option>
+                <option value="split_screen">Split Screen</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </details>
+      <label for="orgMetadata" class="mt-3">Metadata (JSON object, optional)</label>
+      <textarea id="orgMetadata" rows="3" class="textarea-mono" placeholder='{"plan": "enterprise"}'></textarea>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="orgModal">Cancel</button>
+        <button type="button" class="btn" data-action="submit-org">Save Organization</button>
       </div>
     </div>
   </div>

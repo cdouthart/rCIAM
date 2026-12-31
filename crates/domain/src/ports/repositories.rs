@@ -21,6 +21,10 @@ use crate::models::mfa::{
     RegistrationIntent, TotpEnrollment, WebAuthnCeremonyKind, WebAuthnCeremonyState,
     WebAuthnChallenge, WebAuthnCredential,
 };
+use crate::models::organization::{
+    Organization, OrganizationIdpBinding, OrganizationInvitation, OrganizationMember,
+    OrganizationMemberDetail,
+};
 use crate::models::resource::Resource;
 use crate::models::session::{Session, SessionClientParticipant};
 use crate::models::tenant::{LockoutPolicy, ScopeDefinition, SessionPolicy, Tenant};
@@ -35,7 +39,7 @@ use crate::models::user_store::UserStore;
 use crate::models::webhook::{
     WebhookDelivery, WebhookDeliveryFilter, WebhookDeliveryStatus, WebhookSubscription,
 };
-use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
+use crate::values::ids::{ClientId, GroupId, KeyId, OrganizationId, SessionId, TenantId, UserId};
 use crate::values::web::{EmailAddress, IssuerUrl, TenantSlug};
 
 /// Outbound persistence port for tenant aggregates.
@@ -1389,4 +1393,161 @@ pub trait WebhookRepository: Send + Sync {
     ) -> Result<WebhookDelivery, DomainError>;
 
     async fn resolve_tenant_id_by_slug(&self, slug: &str) -> Result<Option<TenantId>, DomainError>;
+}
+
+/// Persistence port for B2B organizations, memberships, IdP bindings, and invitations.
+#[async_trait]
+pub trait OrganizationRepository: Send + Sync {
+    async fn count(&self, tenant_id: TenantId) -> Result<i64, DomainError>;
+
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        search: Option<&str>,
+    ) -> Result<Vec<Organization>, DomainError>;
+
+    async fn find_by_id(
+        &self,
+        tenant_id: TenantId,
+        id: OrganizationId,
+    ) -> Result<Option<Organization>, DomainError>;
+
+    async fn find_by_slug(
+        &self,
+        tenant_id: TenantId,
+        slug: &str,
+    ) -> Result<Option<Organization>, DomainError>;
+
+    async fn find_by_slug_or_id(
+        &self,
+        tenant_id: TenantId,
+        identifier: &str,
+    ) -> Result<Option<Organization>, DomainError>;
+
+    async fn find_by_verified_domain(
+        &self,
+        tenant_id: TenantId,
+        domain: &str,
+    ) -> Result<Option<Organization>, DomainError>;
+
+    async fn has_domain_conflict(
+        &self,
+        tenant_id: TenantId,
+        domains: &[String],
+        exclude_org_id: Option<OrganizationId>,
+    ) -> Result<Option<String>, DomainError>;
+
+    async fn create(&self, org: &Organization) -> Result<Organization, DomainError>;
+
+    async fn update(&self, org: &Organization) -> Result<Option<Organization>, DomainError>;
+
+    async fn delete(&self, tenant_id: TenantId, id: OrganizationId) -> Result<bool, DomainError>;
+
+    async fn list_members(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<OrganizationMemberDetail>, i64), DomainError>;
+
+    async fn find_member(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        user_id: UserId,
+    ) -> Result<Option<OrganizationMember>, DomainError>;
+
+    async fn upsert_member(
+        &self,
+        member: &OrganizationMember,
+    ) -> Result<OrganizationMember, DomainError>;
+
+    async fn remove_member(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        user_id: UserId,
+    ) -> Result<bool, DomainError>;
+
+    async fn list_user_organizations(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<(Organization, Vec<String>)>, DomainError>;
+
+    async fn list_idps(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+    ) -> Result<Vec<OrganizationIdpBinding>, DomainError>;
+
+    async fn bind_idp(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        idp_id: Uuid,
+        auto_redirect: bool,
+    ) -> Result<OrganizationIdpBinding, DomainError>;
+
+    async fn unbind_idp(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        idp_id: Uuid,
+    ) -> Result<bool, DomainError>;
+
+    async fn create_invitation(
+        &self,
+        inv: &OrganizationInvitation,
+    ) -> Result<OrganizationInvitation, DomainError>;
+
+    async fn find_invitation_by_id(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        invitation_id: Uuid,
+    ) -> Result<Option<OrganizationInvitation>, DomainError>;
+
+    async fn find_invitation_by_token_hash(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<OrganizationInvitation>, DomainError>;
+
+    async fn list_invitations(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+    ) -> Result<Vec<OrganizationInvitation>, DomainError>;
+
+    /// Atomically marks a pending, unexpired invitation as accepted.
+    async fn mark_invitation_accepted(
+        &self,
+        tenant_id: TenantId,
+        invitation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+
+    /// Atomically marks a pending invitation as accepted and upserts the organization membership
+    /// with merged roles in a single transaction. Returns `Ok(None)` if the invitation is no
+    /// longer pending or has expired/been revoked.
+    async fn accept_invitation_atomic(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        invitation_id: Uuid,
+        user_id: UserId,
+        invite_roles: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Option<OrganizationMember>, DomainError>;
+
+    async fn revoke_invitation(
+        &self,
+        tenant_id: TenantId,
+        org_id: OrganizationId,
+        invitation_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
 }

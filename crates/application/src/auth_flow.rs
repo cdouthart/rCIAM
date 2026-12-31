@@ -14,6 +14,7 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::client::{Client, ClientKind};
 use rciam_domain::models::consent::{ConsentDecision, UserConsent};
+use rciam_domain::models::organization::Organization;
 use rciam_domain::models::session::Session;
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::token::{AuthorizationCode, PushedAuthorizationRequest};
@@ -25,13 +26,14 @@ use rciam_domain::ports::repositories::{
     TokenRepository, UserRepository,
 };
 use rciam_domain::ports::webhook::BackchannelLogoutDispatcher;
-use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, OrganizationId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{GrantType, PkceChallenge, ScopeSet};
 use rciam_domain::values::web::{EmailAddress, RedirectUri};
 
 use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
+use crate::organization::OrganizationService;
 use crate::resources::ResourcePolicyService;
 
 /// Input for `GET /oauth/authorize`.
@@ -47,6 +49,8 @@ pub struct AuthorizeInput {
     pub resources: Vec<String>,
     pub request_uri: Option<String>,
     pub max_age: Option<i64>,
+    pub organization: Option<String>,
+    pub organization_id: Option<OrganizationId>,
 }
 
 /// Input for `POST /oauth/par` (RFC 9126).
@@ -65,6 +69,7 @@ pub struct PushAuthRequestInput {
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
     pub prompt: Option<String>,
+    pub organization: Option<String>,
     pub request_uri_present: bool,
     pub extra_params: BTreeMap<String, String>,
 }
@@ -96,6 +101,9 @@ pub struct ConsentPrompt {
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
     pub request_uri: Option<String>,
+    pub organization: Option<String>,
+    pub organization_name: Option<String>,
+    pub branding_override: Option<rciam_domain::models::tenant::OrganizationBrandingOverride>,
 }
 
 /// Input parameters for OIDC RP-Initiated Logout 1.0 (`GET`/`POST /oauth/logout`).
@@ -129,6 +137,7 @@ pub struct AuthService {
     tokens: Arc<dyn TokenRepository>,
     consents: Option<Arc<dyn ConsentRepository>>,
     resources: Option<Arc<dyn ResourceRepository>>,
+    organizations: Option<OrganizationService>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
@@ -162,6 +171,7 @@ impl AuthService {
             tokens,
             consents: None,
             resources: None,
+            organizations: None,
             keys,
             signer,
             hasher,
@@ -211,6 +221,59 @@ impl AuthService {
     pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
         self.resources = Some(resources);
         self
+    }
+
+    #[must_use]
+    pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
+        self.organizations = Some(organizations);
+        self
+    }
+
+    /// Validates and touches an active session cookie for hosted self-service flows.
+    pub async fn get_active_session(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<Option<Session>, DomainError> {
+        crate::session::validate_and_touch_session(
+            self.sessions.as_ref(),
+            Some(self.tokens.as_ref()),
+            tenant,
+            session_id,
+        )
+        .await
+    }
+
+    /// Validates `organization` and `client.organization_mode` before redirecting to login.
+    ///
+    /// When `client.organization_mode == Required` and no `organization` was supplied,
+    /// allows continuing to interactive login if the resolved flow has an `Identifier` step
+    /// (so Email-Domain HRD can discover the organization) and `prompt_none` is false.
+    pub async fn validate_pre_login_organization(
+        &self,
+        tenant: &Tenant,
+        client_id: &ClientId,
+        raw_org: Option<&str>,
+        par_org_id: Option<OrganizationId>,
+        flow_has_identifier_step: bool,
+        prompt_none: bool,
+    ) -> Result<Option<Organization>, DomainError> {
+        let Some(ref orgs) = self.organizations else {
+            return Ok(None);
+        };
+        let client = self.resolve_client(tenant, client_id).await?;
+        let param = raw_org.map(str::trim).filter(|s| !s.is_empty());
+        if client.organization_mode
+            == rciam_domain::models::client::ClientOrganizationMode::Required
+            && param.is_none()
+            && par_org_id.is_none()
+            && flow_has_identifier_step
+            && !prompt_none
+        {
+            return Ok(None);
+        }
+        orgs.resolve_org_for_oauth(tenant, &client, param, par_org_id)
+            .await
     }
 
     #[must_use]
@@ -919,6 +982,18 @@ impl AuthService {
             .await?
             .identifiers;
 
+        let resolved_org = if let Some(ref orgs) = self.organizations {
+            let param = input
+                .organization
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            orgs.resolve_org_for_oauth(tenant, &client, param, None)
+                .await?
+        } else {
+            None
+        };
+
         let request_uri = format!(
             "urn:ietf:params:oauth:request_uri:{}{}",
             Uuid::new_v4().simple(),
@@ -932,6 +1007,7 @@ impl AuthService {
             request_uri_hash,
             tenant_id: tenant.id,
             client_id: client.id,
+            organization_id: resolved_org.as_ref().map(|o| o.id),
             redirect_uri,
             scope: input.scope,
             state: input.state,
@@ -1185,6 +1261,23 @@ impl AuthService {
                 });
             }
         }
+        let resolved_org = if let Some(ref orgs) = self.organizations {
+            let org = orgs
+                .resolve_org_for_oauth(
+                    tenant,
+                    &client,
+                    input.organization.as_deref(),
+                    input.organization_id,
+                )
+                .await?;
+            if let Some(ref o) = org {
+                let _ = orgs.authorize_org_access(tenant, o, &session).await?;
+            }
+            org
+        } else {
+            None
+        };
+
         let validated_resources = self
             .resource_policy()
             .validate_request(
@@ -1198,6 +1291,14 @@ impl AuthService {
             .identifiers;
         let input = AuthorizeInput {
             resources: validated_resources.clone(),
+            organization_id: resolved_org
+                .as_ref()
+                .map(|o| o.id)
+                .or(input.organization_id),
+            organization: resolved_org
+                .as_ref()
+                .map(|o| o.slug.clone())
+                .or(input.organization),
             ..input
         };
 
@@ -1228,6 +1329,9 @@ impl AuthService {
                     dpop_jkt: input.dpop_jkt,
                     resources: validated_resources,
                     request_uri: input.request_uri,
+                    organization: resolved_org.as_ref().map(|o| o.slug.clone()),
+                    organization_name: resolved_org.as_ref().map(|o| o.display_name.clone()),
+                    branding_override: resolved_org.and_then(|o| o.branding_override),
                 })));
             }
         }
@@ -1337,6 +1441,22 @@ impl AuthService {
                 });
             }
         }
+        let resolved_org = if let Some(ref orgs) = self.organizations {
+            let org = orgs
+                .resolve_org_for_oauth(
+                    tenant,
+                    &client,
+                    input.organization.as_deref(),
+                    input.organization_id,
+                )
+                .await?;
+            if approved && let Some(ref o) = org {
+                let _ = orgs.authorize_org_access(tenant, o, &session).await?;
+            }
+            org
+        } else {
+            None
+        };
         let validated_resources = self
             .resource_policy()
             .validate_request(
@@ -1350,6 +1470,14 @@ impl AuthService {
             .identifiers;
         let input = AuthorizeInput {
             resources: validated_resources,
+            organization_id: resolved_org
+                .as_ref()
+                .map(|o| o.id)
+                .or(input.organization_id),
+            organization: resolved_org
+                .as_ref()
+                .map(|o| o.slug.clone())
+                .or(input.organization),
             ..input
         };
 
@@ -1434,6 +1562,7 @@ impl AuthService {
             client_id: client.id.clone(),
             user_id,
             session_id,
+            organization_id: input.organization_id,
             redirect_uri: input.redirect_uri.clone(),
             scope: input.scope,
             code_challenge: input.code_challenge,
@@ -2366,6 +2495,7 @@ mod tests {
             obo_policy: ClientOboPolicy::default(),
             resource_policy: ClientResourcePolicy::default(),
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             token_contract: None,
             software_id: None,
             admin_email: None,
@@ -2422,6 +2552,7 @@ mod tests {
             dpop_jkt: None,
             resources: vec![],
             prompt: None,
+            organization: None,
             request_uri_present: false,
             extra_params: BTreeMap::new(),
         }
@@ -2498,6 +2629,8 @@ mod tests {
             resources: resolved.resources.clone(),
             request_uri: Some(outcome.request_uri.clone()),
             max_age: None,
+            organization: None,
+            organization_id: None,
         };
 
         let first = block_on(svc.authorize(&tenant, session.id, auth_input.clone())).unwrap();
@@ -2592,6 +2725,8 @@ mod tests {
             resources: vec![],
             request_uri: None,
             max_age: None,
+            organization: None,
+            organization_id: None,
         };
         let err = block_on(svc.authorize(&tenant, SessionId::new(), input)).unwrap_err();
         assert!(matches!(

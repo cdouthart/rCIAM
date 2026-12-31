@@ -58,6 +58,10 @@ macro_rules! uuid_newtype {
 uuid_newtype!(TenantId, "Unique tenant identifier.");
 uuid_newtype!(UserId, "Unique user identifier (scoped to a tenant).");
 uuid_newtype!(GroupId, "Unique group identifier (scoped to a tenant).");
+uuid_newtype!(
+    OrganizationId,
+    "Unique organization identifier (scoped to a tenant)."
+);
 uuid_newtype!(SessionId, "Unique server-side session identifier.");
 
 /// Validated OAuth 2.0 `client_id` (supports standard IDs and `https://` CIMD URLs).

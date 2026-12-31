@@ -10,15 +10,16 @@ use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::audit::{
     ActorRef, AuditDetails, AuditEventDraft, AuditOutcome, LoginMethod, MfaFactor, TenantRef,
 };
-use rciam_domain::models::auth_context::{AuthContext, HookStage};
+use rciam_domain::models::auth_context::{AuthContext, HookStage, OrgContext};
 use rciam_domain::models::auth_flow::{
     AuthFlow, AuthFlowSession, AuthenticatorConfig, AuthenticatorKind, FlowCondition, FlowNode,
     MfaEnforcement, PromptField, ScriptStepConfig, StepRequirement,
 };
 use rciam_domain::models::federation::FederationProtocol;
 use rciam_domain::models::mfa::{MfaMethod, TotpEnrollment};
+use rciam_domain::models::organization::extract_email_domain;
 use rciam_domain::models::session::Session;
-use rciam_domain::models::tenant::Tenant;
+use rciam_domain::models::tenant::{Tenant, TenantBranding};
 use rciam_domain::models::token_contract::ClaimType;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
@@ -28,19 +29,21 @@ use rciam_domain::ports::repositories::{
     AuthFlowRepository, AuthFlowSessionRepository, ClientRepository, MfaRepository,
     PasskeyRepository, SessionRepository, UserRepository,
 };
-use rciam_domain::values::ids::{ClientId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, OrganizationId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
 
 use crate::audit::{HmacPiiHasher, NoopAuditPublisher};
 use crate::cel::{compile_cel, eval_cel};
 use crate::federation::{FederationCallbackResult, FederationService};
 use crate::hooks::HookPipeline;
+use crate::organization::OrganizationService;
 use crate::recovery::AccountRecoveryService;
 use crate::user_stores::UserStoreService;
 
 pub const BUILTIN_BROWSER_DEFAULT: &str = "browser-default";
 pub const BUILTIN_LOCAL_MFA_REQUIRED: &str = "local-mfa-required";
 pub const BUILTIN_FEDERATED_ONLY: &str = "federated-only";
+pub const BUILTIN_IDENTIFIER_FIRST_HRD: &str = "identifier-first-hrd";
 pub const MAX_FLOW_FAILED_ATTEMPTS: u32 = 5;
 
 /// Input to start a new authentication flow session.
@@ -50,6 +53,7 @@ pub struct StartFlowInput {
     pub acr_values: Option<String>,
     pub required_tags: BTreeMap<String, String>,
     pub return_to: Option<String>,
+    pub organization: Option<String>,
 }
 
 /// Summary of an enabled Identity Provider offered in an `IdentityProvider` step.
@@ -163,6 +167,7 @@ pub struct AuthFlowEngine {
     pii_hasher: Arc<dyn PiiHasher>,
     user_stores: Option<UserStoreService>,
     recovery: Option<AccountRecoveryService>,
+    organizations: Option<OrganizationService>,
 }
 
 impl AuthFlowEngine {
@@ -203,7 +208,87 @@ impl AuthFlowEngine {
             pii_hasher: Arc::new(HmacPiiHasher::ephemeral()),
             user_stores: None,
             recovery: None,
+            organizations: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
+        self.organizations = Some(organizations);
+        self
+    }
+
+    /// Returns `true` if the resolved authentication flow contains an `Identifier` step.
+    pub async fn flow_has_identifier_step(
+        &self,
+        tenant: &Tenant,
+        client_id: Option<&ClientId>,
+        acr_values: Option<&str>,
+    ) -> Result<bool, DomainError> {
+        let flow = self.resolve_flow(tenant, client_id, acr_values).await?;
+        Ok(node_contains_identifier(&flow.root))
+    }
+
+    /// Resolves effective UI branding using an active flow session's organization or an explicit hint.
+    pub async fn effective_branding_for_flow(
+        &self,
+        tenant: &Tenant,
+        flow_session_id: Option<Uuid>,
+        org_hint: Option<&str>,
+    ) -> TenantBranding {
+        let Some(ref orgs) = self.organizations else {
+            return tenant.settings.branding.clone();
+        };
+        if let Some(fid) = flow_session_id
+            && let Ok(sess) = self.load_active_session(tenant.id, fid).await
+            && let Some(org_id) = sess.organization_id
+            && let Ok(org) = orgs.get_organization(tenant.id, org_id).await
+        {
+            return OrganizationService::effective_branding(tenant, Some(&org));
+        }
+        if let Some(hint) = org_hint.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(Some(org)) = orgs.resolve_enabled_by_slug_or_id(tenant.id, hint).await
+        {
+            return OrganizationService::effective_branding(tenant, Some(&org));
+        }
+        tenant.settings.branding.clone()
+    }
+
+    /// Returns the organization slug associated with an active flow session, if any.
+    pub async fn organization_slug_for_flow(
+        &self,
+        tenant: &Tenant,
+        flow_session_id: Uuid,
+    ) -> Option<String> {
+        let orgs = self.organizations.as_ref()?;
+        let sess = self
+            .load_active_session(tenant.id, flow_session_id)
+            .await
+            .ok()?;
+        let org_id = sess.organization_id?;
+        orgs.get_organization(tenant.id, org_id)
+            .await
+            .ok()
+            .map(|o| o.slug)
+    }
+
+    /// Resolves effective UI branding using an explicit organization slug or ID.
+    pub async fn effective_branding_for_org(
+        &self,
+        tenant: &Tenant,
+        org_hint: Option<&str>,
+    ) -> TenantBranding {
+        self.effective_branding_for_flow(tenant, None, org_hint)
+            .await
+    }
+
+    /// Resolves an organization slug from an active flow session's `custom_data` (survives flow deletion on completion).
+    #[must_use]
+    pub fn org_slug_from_return_to(return_to: &str) -> Option<String> {
+        let (_, query) = return_to.split_once('?')?;
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(k, v)| k == "organization" && !v.trim().is_empty())
+            .map(|(_, v)| v.into_owned())
     }
 
     #[must_use]
@@ -343,6 +428,33 @@ impl AuthFlowEngine {
             .filter_defined_tags(tenant.id, &input.required_tags)
             .await?;
 
+        let resolved_org = if let Some(ref orgs) = self.organizations
+            && let Some(raw_org) = input
+                .organization
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            Some(
+                orgs.resolve_enabled_by_slug_or_id(tenant.id, raw_org)
+                    .await?
+                    .ok_or_else(|| DomainError::OAuth {
+                        code: OAuthErrorCode::InvalidRequest,
+                        description: format!("organization '{raw_org}' not found or disabled"),
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let mut initial_custom_data = serde_json::Map::new();
+        if let Some(ref org) = resolved_org {
+            initial_custom_data.insert(
+                "hrd_organization_slug".into(),
+                serde_json::Value::String(org.slug.clone()),
+            );
+        }
+
         let now = Utc::now();
         let mut flow_session = AuthFlowSession {
             id: Uuid::new_v4(),
@@ -357,12 +469,13 @@ impl AuthFlowEngine {
             acr: flow.acr_value.clone(),
             required_tags: filtered_tags,
             client_id: input.client_id,
+            organization_id: resolved_org.as_ref().map(|o| o.id),
             return_to: input.return_to,
             federation_idp_slug: None,
             federation_session_index: None,
             federation_raw_id_token: None,
             user_store_slug: None,
-            custom_data: serde_json::Map::new(),
+            custom_data: initial_custom_data,
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),
             failed_attempts: 0,
@@ -381,6 +494,29 @@ impl AuthFlowEngine {
                 client_id: flow_session.client_id.clone(),
             },
         ));
+
+        // If an explicit organization was passed and it has an enabled auto-redirect IdP,
+        // redirect straight to that IdP before rendering any prompt.
+        if let (Some(orgs), Some(org)) = (&self.organizations, &resolved_org)
+            && node_has_idp_or_identifier(&flow.root)
+            && let Ok(bindings) = orgs.list_idps(tenant.id, org.id).await
+            && let Some(auto_idp) = bindings
+                .into_iter()
+                .find(|b| b.auto_redirect && b.idp_enabled)
+        {
+            let redirect_url = self
+                .federation
+                .start_idp_login_for_flow(
+                    tenant,
+                    &auto_idp.idp_slug,
+                    flow_session.return_to.clone(),
+                    &flow_session.required_tags,
+                    Some(flow_session.id),
+                )
+                .await?;
+            return Ok(FlowStepOutcome::Redirect(redirect_url));
+        }
+
         self.advance_or_finalize(tenant, &flow, &mut flow_session, serde_json::Map::new())
             .await
     }
@@ -530,6 +666,21 @@ impl AuthFlowEngine {
 
         match submission {
             StepSubmission::IdentifierLogin { identifier } => {
+                let (hrd_has_bound_idps, auto_redirect_url) = self
+                    .try_apply_email_domain_hrd(
+                        tenant,
+                        tenant_ref,
+                        flow_session,
+                        target_id,
+                        target_config,
+                        &identifier,
+                        &mut metadata,
+                    )
+                    .await?;
+                if let Some(redirect_url) = auto_redirect_url {
+                    return Ok(StepExecutionOutcome::Redirect(redirect_url));
+                }
+
                 let db_found = if let Some(ref store_svc) = self.user_stores {
                     store_svc
                         .lookup_identifier(tenant, &identifier, &target_config.user_store_slugs)
@@ -569,6 +720,20 @@ impl AuthFlowEngine {
                     flow_session.custom_data.insert(
                         "user_store".into(),
                         serde_json::Value::String(matched_store),
+                    );
+                    flow_session.custom_data.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(identifier.clone()),
+                    );
+                    metadata.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(identifier),
+                    );
+                } else if hrd_has_bound_idps {
+                    // Proceed to the next step so the org's bound enterprise IdPs are offered.
+                    metadata.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(identifier),
                     );
                 } else if let Some(ref store_svc) = self.user_stores
                     && let Some((_, store)) = store_svc
@@ -767,30 +932,55 @@ impl AuthFlowEngine {
                 flow_session.record_amr("mfa");
             }
             StepSubmission::Identifier { email } => {
-                let user = self
+                let (hrd_has_bound_idps, auto_redirect_url) = self
+                    .try_apply_email_domain_hrd(
+                        tenant,
+                        tenant_ref,
+                        flow_session,
+                        target_id,
+                        target_config,
+                        email.as_str(),
+                        &mut metadata,
+                    )
+                    .await?;
+                if let Some(redirect_url) = auto_redirect_url {
+                    return Ok(StepExecutionOutcome::Redirect(redirect_url));
+                }
+
+                let found_user = self
                     .users
                     .find_by_email(tenant.id, &email)
                     .await
-                    .map_err(StepExecutionError::Other)?
-                    .ok_or_else(|| {
-                        StepExecutionError::Other(DomainError::OAuth {
+                    .map_err(StepExecutionError::Other)?;
+                if let Some(user) = found_user {
+                    if !self
+                        .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
+                        .await
+                        .map_err(StepExecutionError::Other)?
+                    {
+                        return Err(StepExecutionError::Other(DomainError::OAuth {
                             code: OAuthErrorCode::AccessDenied,
                             description: "user not found".into(),
-                        })
-                    })?;
-                if !self
-                    .is_user_assigned(tenant.id, flow_session.client_id.as_ref(), Some(user.id))
-                    .await
-                    .map_err(StepExecutionError::Other)?
-                {
+                        }));
+                    }
+                    ensure_user_eligible(&user, &flow_session.required_tags)
+                        .map_err(StepExecutionError::Other)?;
+                    flow_session.user_id = Some(user.id);
+                    metadata.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(email.as_str().to_owned()),
+                    );
+                } else if hrd_has_bound_idps {
+                    metadata.insert(
+                        "login_identifier".into(),
+                        serde_json::Value::String(email.as_str().to_owned()),
+                    );
+                } else {
                     return Err(StepExecutionError::Other(DomainError::OAuth {
                         code: OAuthErrorCode::AccessDenied,
                         description: "user not found".into(),
                     }));
                 }
-                ensure_user_eligible(&user, &flow_session.required_tags)
-                    .map_err(StepExecutionError::Other)?;
-                flow_session.user_id = Some(user.id);
             }
             StepSubmission::Password { email, password } => {
                 let Some(user) = self
@@ -1372,17 +1562,30 @@ impl AuthFlowEngine {
                 .insert("upstream_subject".into(), serde_json::Value::String(sub));
         }
 
-        if let Some(node_id) = flow_session.current_node_id.clone() {
+        if let Some(node_id) = flow_session.current_node_id.take()
+            && !flow_session.completed_nodes.iter().any(|c| c == &node_id)
+        {
             flow_session.mark_completed(&node_id);
         } else {
-            let frontier = self
-                .collect_frontier(tenant, &flow.root, &flow_session)
-                .await?;
-            if let Some(idp_node) = frontier
-                .iter()
-                .find(|n| n.kind == AuthenticatorKind::IdentityProvider)
-            {
-                flow_session.mark_completed(&idp_node.id);
+            // Advance past any uncompleted Identifier step (e.g. explicit ?organization=
+            // auto-redirect from start_flow on identifier-first-hrd) so we locate and
+            // complete the IdentityProvider step.
+            for _ in 0..4 {
+                let frontier = self
+                    .collect_frontier(tenant, &flow.root, &flow_session)
+                    .await?;
+                if let Some(idp_node) = frontier
+                    .iter()
+                    .find(|n| n.kind == AuthenticatorKind::IdentityProvider)
+                {
+                    flow_session.mark_completed(&idp_node.id);
+                    break;
+                }
+                if frontier.len() == 1 && frontier[0].kind == AuthenticatorKind::Identifier {
+                    flow_session.mark_completed(&frontier[0].id);
+                    continue;
+                }
+                break;
             }
         }
 
@@ -1615,6 +1818,33 @@ impl AuthFlowEngine {
             Vec::new()
         };
 
+        // Empty org bindings intentionally inherit all tenant IdPs; lookup errors fail closed.
+        let org_idp_slugs: Option<Vec<String>> = if let Some(org_id) = flow_session.organization_id
+            && let Some(ref orgs) = self.organizations
+        {
+            match orgs.list_idps(tenant.id, org_id).await {
+                Ok(bindings) if !bindings.is_empty() => Some(
+                    bindings
+                        .into_iter()
+                        .filter(|b| b.idp_enabled)
+                        .map(|b| b.idp_slug)
+                        .collect(),
+                ),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant.id,
+                        org_id = %org_id,
+                        error = %err,
+                        "failed to load organization IdP bindings; failing closed"
+                    );
+                    Some(Vec::new())
+                }
+            }
+        } else {
+            None
+        };
+
         for node in frontier {
             let available_idps = if node.kind == AuthenticatorKind::IdentityProvider {
                 enabled_idps
@@ -1622,6 +1852,11 @@ impl AuthFlowEngine {
                     .filter(|idp| {
                         node.config.idp_slugs.is_empty()
                             || node.config.idp_slugs.iter().any(|s| s == &idp.slug)
+                    })
+                    .filter(|idp| {
+                        org_idp_slugs
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.iter().any(|s| s == &idp.slug))
                     })
                     .map(|idp| IdpSummary {
                         slug: idp.slug.clone(),
@@ -1811,6 +2046,20 @@ impl AuthFlowEngine {
             FlowCondition::UserStoreIs { slug } => {
                 Ok(flow_session.user_store_slug.as_deref() == Some(slug.as_str()))
             }
+            FlowCondition::HasOrganization => Ok(flow_session.organization_id.is_some()),
+            FlowCondition::OrganizationIs { slug } => {
+                if let Some(org_id) = flow_session.organization_id
+                    && let Some(ref orgs) = self.organizations
+                    && let Ok(org) = orgs.get_organization(tenant.id, org_id).await
+                {
+                    return Ok(org.slug.eq_ignore_ascii_case(slug));
+                }
+                Ok(flow_session
+                    .custom_data
+                    .get("hrd_organization_slug")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(slug)))
+            }
             FlowCondition::TagMatches { key, value } => {
                 if let Some(uid) = flow_session.user_id
                     && let Some(user) = self.users.find_by_id(tenant.id, uid).await?
@@ -1847,6 +2096,8 @@ impl AuthFlowEngine {
                     tenant,
                     flow_session,
                     user.as_ref(),
+                    self.resolve_org_context_for_flow(tenant, flow_session)
+                        .await,
                     HookStage::PostAuth,
                 );
                 if let Some(ref fed) = flow_session.federated_identity
@@ -1973,8 +2224,14 @@ impl AuthFlowEngine {
         } else {
             None
         };
-        let mut ctx =
-            build_flow_auth_context(tenant, flow_session, user.as_ref(), script_cfg.hook_stage);
+        let mut ctx = build_flow_auth_context(
+            tenant,
+            flow_session,
+            user.as_ref(),
+            self.resolve_org_context_for_flow(tenant, flow_session)
+                .await,
+            script_cfg.hook_stage,
+        );
         if !flow_session.custom_data.is_empty() {
             ctx.upstream_claims = Some(flow_session.custom_data.clone());
         } else if let Some(ref fed) = flow_session.federated_identity
@@ -2127,10 +2384,173 @@ fn ensure_user_eligible(
     Ok(())
 }
 
+/// Appends `organization=<org_slug>` to an `/oauth/authorize` `return_to` URL if not already present.
+#[must_use]
+pub fn append_org_to_authorize_return_to(return_to: &str, org_slug: &str) -> String {
+    let trimmed = return_to.trim();
+    if trimmed.is_empty() || org_slug.trim().is_empty() {
+        return return_to.to_owned();
+    }
+    let (path, existing_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+    if !path.contains("/oauth/authorize") {
+        return return_to.to_owned();
+    }
+    if let Some(q) = existing_query
+        && url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "organization")
+    {
+        return return_to.to_owned();
+    }
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("organization", org_slug.trim())
+        .finish();
+    match existing_query {
+        Some(q) if !q.is_empty() => format!("{path}?{q}&{encoded}"),
+        _ => format!("{path}?{encoded}"),
+    }
+}
+
+fn node_contains_identifier(node: &FlowNode) -> bool {
+    match node {
+        FlowNode::Authenticator { kind, .. } => *kind == AuthenticatorKind::Identifier,
+        FlowNode::SubFlow { steps, .. } => steps.iter().any(node_contains_identifier),
+    }
+}
+
+fn node_has_idp_or_identifier(node: &FlowNode) -> bool {
+    match node {
+        FlowNode::Authenticator { kind, .. } => {
+            matches!(
+                kind,
+                AuthenticatorKind::Identifier | AuthenticatorKind::IdentityProvider
+            )
+        }
+        FlowNode::SubFlow { steps, .. } => steps.iter().any(node_has_idp_or_identifier),
+    }
+}
+
+impl AuthFlowEngine {
+    /// Applies Email-Domain HRD matching for an `Identifier` step.
+    ///
+    /// Returns `(has_enabled_bound_idps, Some(redirect_url))` when auto-redirecting to a bound
+    /// enterprise IdP (after marking `target_id` completed and persisting `flow_session`).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_apply_email_domain_hrd(
+        &self,
+        tenant: &Tenant,
+        tenant_ref: &TenantRef,
+        flow_session: &mut AuthFlowSession,
+        target_id: &str,
+        target_config: &AuthenticatorConfig,
+        identifier: &str,
+        metadata: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(bool, Option<String>), StepExecutionError> {
+        if !target_config.enable_email_domain_hrd || flow_session.organization_id.is_some() {
+            return Ok((false, None));
+        }
+        let Some(ref orgs) = self.organizations else {
+            return Ok((false, None));
+        };
+        let Some((org, bindings)) = orgs
+            .resolve_hrd_for_email(tenant, identifier)
+            .await
+            .map_err(StepExecutionError::Other)?
+        else {
+            return Ok((false, None));
+        };
+        let domain = extract_email_domain(identifier).unwrap_or_default();
+        flow_session.organization_id = Some(org.id);
+        if let Some(ref rt) = flow_session.return_to {
+            let updated = append_org_to_authorize_return_to(rt, &org.slug);
+            flow_session.return_to = Some(updated.clone());
+            metadata.insert("return_to".into(), serde_json::Value::String(updated));
+        }
+        flow_session.custom_data.insert(
+            "hrd_organization_slug".into(),
+            serde_json::Value::String(org.slug.clone()),
+        );
+        flow_session.custom_data.insert(
+            "login_identifier".into(),
+            serde_json::Value::String(identifier.to_owned()),
+        );
+        metadata.insert(
+            "login_identifier".into(),
+            serde_json::Value::String(identifier.to_owned()),
+        );
+        metadata.insert(
+            "organization_slug".into(),
+            serde_json::Value::String(org.slug.clone()),
+        );
+        let enabled_bindings: Vec<_> = bindings.into_iter().filter(|b| b.idp_enabled).collect();
+        let has_bound_idps = !enabled_bindings.is_empty();
+        let auto_idp = enabled_bindings.iter().find(|b| b.auto_redirect);
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref.clone(),
+            None,
+            AuditDetails::OrganizationHrdMatched {
+                organization_id: org.id,
+                organization_slug: org.slug.clone(),
+                domain,
+                auto_redirect: auto_idp.is_some(),
+                idp_slug: auto_idp.map(|b| b.idp_slug.clone()),
+            },
+        ));
+        if let Some(idp) = auto_idp {
+            flow_session.mark_completed(target_id);
+            flow_session.current_node_id = None;
+            self.flow_sessions
+                .update(flow_session)
+                .await
+                .map_err(StepExecutionError::Other)?;
+            let redirect_url = self
+                .federation
+                .start_idp_login_for_flow(
+                    tenant,
+                    &idp.idp_slug,
+                    flow_session.return_to.clone(),
+                    &flow_session.required_tags,
+                    Some(flow_session.id),
+                )
+                .await
+                .map_err(StepExecutionError::Other)?;
+            return Ok((has_bound_idps, Some(redirect_url)));
+        }
+        Ok((has_bound_idps, None))
+    }
+
+    async fn resolve_org_context_for_flow(
+        &self,
+        tenant: &Tenant,
+        flow_session: &AuthFlowSession,
+    ) -> Option<OrgContext> {
+        let org_id: OrganizationId = flow_session.organization_id?;
+        let orgs = self.organizations.as_ref()?;
+        let org = orgs.get_organization(tenant.id, org_id).await.ok()?;
+        let roles = if let Some(user_id) = flow_session.user_id {
+            orgs.get_member_roles(tenant.id, org_id, user_id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some(OrgContext {
+            id: org.id.as_uuid().to_string(),
+            slug: org.slug,
+            display_name: org.display_name,
+            roles,
+            metadata: org.metadata,
+        })
+    }
+}
+
 fn build_flow_auth_context(
     tenant: &Tenant,
     flow_session: &AuthFlowSession,
     user: Option<&User>,
+    org: Option<OrgContext>,
     stage: HookStage,
 ) -> AuthContext {
     let client_id_str = flow_session
@@ -2138,7 +2558,7 @@ fn build_flow_auth_context(
         .as_ref()
         .map(|c| c.as_str().to_owned())
         .unwrap_or_default();
-    HookPipeline::build_context(
+    let mut ctx = HookPipeline::build_context(
         tenant,
         stage,
         &client_id_str,
@@ -2146,7 +2566,9 @@ fn build_flow_auth_context(
         Vec::new(),
         user,
         Vec::new(),
-    )
+    );
+    ctx.org = org;
+    ctx
 }
 
 /// Returns all built-in authentication flows for a tenant.
@@ -2156,6 +2578,7 @@ pub fn list_builtin_flows(tenant_id: TenantId) -> Vec<AuthFlow> {
         builtin_browser_default(tenant_id),
         builtin_local_mfa_required(tenant_id),
         builtin_federated_only(tenant_id),
+        builtin_identifier_first_hrd(tenant_id),
     ]
 }
 
@@ -2166,7 +2589,96 @@ pub fn builtin_flow(tenant_id: TenantId, slug: &str) -> Option<AuthFlow> {
         BUILTIN_BROWSER_DEFAULT => Some(builtin_browser_default(tenant_id)),
         BUILTIN_LOCAL_MFA_REQUIRED => Some(builtin_local_mfa_required(tenant_id)),
         BUILTIN_FEDERATED_ONLY => Some(builtin_federated_only(tenant_id)),
+        BUILTIN_IDENTIFIER_FIRST_HRD => Some(builtin_identifier_first_hrd(tenant_id)),
         _ => None,
+    }
+}
+
+fn builtin_identifier_first_hrd(tenant_id: TenantId) -> AuthFlow {
+    let epoch = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    AuthFlow {
+        id: Uuid::from_u128(4),
+        tenant_id,
+        slug: BUILTIN_IDENTIFIER_FIRST_HRD.into(),
+        display_name: "Identifier First (Email-Domain HRD)".into(),
+        description: Some(
+            "Prompts for email first and routes verified organization domains to their bound enterprise IdP"
+                .into(),
+        ),
+        acr_value: Some("urn:rciam:loa:hrd".into()),
+        root: FlowNode::SubFlow {
+            id: "root".into(),
+            name: "Identifier First (HRD)".into(),
+            requirement: StepRequirement::Required,
+            condition: None,
+            steps: vec![
+                FlowNode::SubFlow {
+                    id: "identify".into(),
+                    name: "Identify User".into(),
+                    requirement: StepRequirement::Required,
+                    condition: None,
+                    steps: vec![FlowNode::Authenticator {
+                        id: "identifier".into(),
+                        kind: AuthenticatorKind::Identifier,
+                        requirement: StepRequirement::Required,
+                        condition: None,
+                        config: AuthenticatorConfig {
+                            enable_email_domain_hrd: true,
+                            ..AuthenticatorConfig::default()
+                        },
+                    }],
+                },
+                FlowNode::SubFlow {
+                    id: "primary".into(),
+                    name: "Primary Authentication".into(),
+                    requirement: StepRequirement::Required,
+                    condition: None,
+                    steps: vec![
+                        FlowNode::Authenticator {
+                            id: "password".into(),
+                            kind: AuthenticatorKind::Password,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                        FlowNode::Authenticator {
+                            id: "passkey".into(),
+                            kind: AuthenticatorKind::Passkey,
+                            requirement: StepRequirement::Alternative,
+                            condition: None,
+                            config: AuthenticatorConfig::default(),
+                        },
+                        FlowNode::Authenticator {
+                            id: "idp".into(),
+                            kind: AuthenticatorKind::IdentityProvider,
+                            requirement: StepRequirement::Conditional,
+                            condition: Some(FlowCondition::HasRegisteredIdps),
+                            config: AuthenticatorConfig::default(),
+                        },
+                    ],
+                },
+                FlowNode::SubFlow {
+                    id: "mfa".into(),
+                    name: "Multi-Factor Authentication".into(),
+                    requirement: StepRequirement::Conditional,
+                    condition: Some(FlowCondition::UserHasMfaEnrolled),
+                    steps: vec![FlowNode::Authenticator {
+                        id: "totp".into(),
+                        kind: AuthenticatorKind::Totp,
+                        requirement: StepRequirement::Required,
+                        condition: None,
+                        config: AuthenticatorConfig {
+                            mfa_enforcement: MfaEnforcement::IfEnrolled,
+                            ..AuthenticatorConfig::default()
+                        },
+                    }],
+                },
+            ],
+        },
+        is_builtin: true,
+        enabled: true,
+        created_at: epoch,
+        updated_at: epoch,
     }
 }
 
@@ -3247,6 +3759,7 @@ mod tests {
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
             auth_flow_slug: Some(BUILTIN_LOCAL_MFA_REQUIRED.into()),
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             token_contract: None,
             software_id: None,
             admin_email: None,
@@ -3502,6 +4015,7 @@ mod tests {
             acr: None,
             required_tags: BTreeMap::from([("env".into(), "prod".into())]),
             client_id: None,
+            organization_id: None,
             return_to: None,
             federation_idp_slug: None,
             federation_session_index: None,
@@ -3741,6 +4255,7 @@ mod tests {
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             token_contract: None,
             software_id: None,
             admin_email: None,

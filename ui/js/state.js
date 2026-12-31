@@ -195,6 +195,15 @@ export const state = {
   deliveriesOffset: 0,
   deliveriesTotal: 0,
   lastWebhookSigningSecret: null,
+  organizations: [],
+  selectedOrgId: null,
+  currentOrgDetail: null,
+  orgMembers: [],
+  orgIdpBindings: [],
+  orgInvitations: [],
+  editingOrgId: null,
+  lastOrgInvitationToken: null,
+  lastOrgInvitationUrl: null,
   refreshSeq: 0,
   refreshAbortController: null,
 };
@@ -244,6 +253,15 @@ export function resetTenantContextState() {
   state.deliveriesOffset = 0;
   state.deliveriesTotal = 0;
   state.lastWebhookSigningSecret = null;
+  state.organizations = [];
+  state.selectedOrgId = null;
+  state.currentOrgDetail = null;
+  state.orgMembers = [];
+  state.orgIdpBindings = [];
+  state.orgInvitations = [];
+  state.editingOrgId = null;
+  state.lastOrgInvitationToken = null;
+  state.lastOrgInvitationUrl = null;
   if (state.idpDryRunPollTimer) {
     clearTimeout(state.idpDryRunPollTimer);
     state.idpDryRunPollTimer = null;

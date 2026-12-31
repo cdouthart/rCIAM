@@ -218,6 +218,17 @@ pub struct ClientContext {
     pub software_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgContext {
+    pub id: String,
+    pub slug: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Coherent, serializable authorization context exposed to embedded JS hooks and token contracts.
 /// Mutations to `access_token_claims`, `id_token_claims`, `groups`, and `denied_reason`
 /// are persisted back to downstream token/session components.
@@ -230,6 +241,8 @@ pub struct AuthContext {
     pub tenant: TenantHookContext,
     #[serde(default)]
     pub client: Option<ClientContext>,
+    #[serde(default)]
+    pub org: Option<OrgContext>,
     pub request: RequestMetadata,
     #[serde(default)]
     pub user: Option<UserContext>,

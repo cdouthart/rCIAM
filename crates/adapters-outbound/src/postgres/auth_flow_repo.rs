@@ -8,7 +8,7 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::auth_flow::{AuthFlow, AuthFlowSession, FlowNode};
 use rciam_domain::ports::repositories::{AuthFlowRepository, AuthFlowSessionRepository};
-use rciam_domain::values::ids::{ClientId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, OrganizationId, TenantId, UserId};
 
 fn db_err(e: sqlx::Error) -> DomainError {
     DomainError::Internal(format!("database error: {e}"))
@@ -207,6 +207,7 @@ struct AuthFlowSessionRow {
     acr: Option<String>,
     required_tags: serde_json::Value,
     client_id: Option<String>,
+    organization_id: Option<Uuid>,
     return_to: Option<String>,
     federation_idp_slug: Option<String>,
     federation_session_index: Option<String>,
@@ -248,6 +249,7 @@ impl TryFrom<AuthFlowSessionRow> for AuthFlowSession {
             acr: row.acr,
             required_tags,
             client_id,
+            organization_id: row.organization_id.map(OrganizationId::from_uuid),
             return_to: row.return_to,
             federation_idp_slug: row.federation_idp_slug,
             federation_session_index: row.federation_session_index,
@@ -296,9 +298,9 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         sqlx::query(
             "INSERT INTO auth_flow_sessions \
              (id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
-              required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
+              required_tags, client_id, organization_id, return_to, federation_idp_slug, federation_session_index, \
               federation_raw_id_token, custom_data, access_token_claims, id_token_claims, failed_attempts, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
         )
         .bind(session.id)
         .bind(session.tenant_id.as_uuid())
@@ -312,6 +314,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         .bind(&session.acr)
         .bind(required_tags)
         .bind(session.client_id.as_ref().map(ClientId::as_str))
+        .bind(session.organization_id.map(|o| o.as_uuid()))
         .bind(&session.return_to)
         .bind(&session.federation_idp_slug)
         .bind(&session.federation_session_index)
@@ -336,7 +339,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
     ) -> Result<Option<AuthFlowSession>, DomainError> {
         let row: Option<AuthFlowSessionRow> = sqlx::query_as(
             "SELECT id, tenant_id, flow_id, flow_slug, user_id, federated_identity, current_node_id, completed_nodes, amr, acr, \
-                    required_tags, client_id, return_to, federation_idp_slug, federation_session_index, \
+                    required_tags, client_id, organization_id, return_to, federation_idp_slug, federation_session_index, \
                     federation_raw_id_token, custom_data, access_token_claims, id_token_claims, failed_attempts, expires_at, created_at \
              FROM auth_flow_sessions WHERE tenant_id = $1 AND id = $2",
         )
@@ -365,9 +368,9 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         sqlx::query(
             "UPDATE auth_flow_sessions \
              SET flow_id = $3, flow_slug = $4, user_id = $5, federated_identity = $6, current_node_id = $7, completed_nodes = $8, \
-                 amr = $9, acr = $10, required_tags = $11, client_id = $12, return_to = $13, \
-                 federation_idp_slug = $14, federation_session_index = $15, federation_raw_id_token = $16, \
-                 custom_data = $17, access_token_claims = $18, id_token_claims = $19, failed_attempts = $20, expires_at = $21 \
+                 amr = $9, acr = $10, required_tags = $11, client_id = $12, organization_id = $13, return_to = $14, \
+                 federation_idp_slug = $15, federation_session_index = $16, federation_raw_id_token = $17, \
+                 custom_data = $18, access_token_claims = $19, id_token_claims = $20, failed_attempts = $21, expires_at = $22 \
              WHERE tenant_id = $1 AND id = $2",
         )
         .bind(session.tenant_id.as_uuid())
@@ -382,6 +385,7 @@ impl AuthFlowSessionRepository for PostgresAuthFlowSessionRepository {
         .bind(&session.acr)
         .bind(required_tags)
         .bind(session.client_id.as_ref().map(ClientId::as_str))
+        .bind(session.organization_id.map(|o| o.as_uuid()))
         .bind(&session.return_to)
         .bind(&session.federation_idp_slug)
         .bind(&session.federation_session_index)

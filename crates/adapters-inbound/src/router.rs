@@ -13,7 +13,7 @@ use utoipa::{Modify, OpenApi};
 use rciam_application::{
     AccountRecoveryService, AdminAuthenticatorService, AdminService, AuthFlowEngine, AuthService,
     DeviceAuthorizationService, DynamicClientRegistrationService, EmailOtpService,
-    FederationService, KeyManagerService, MfaService, RegistrationService,
+    FederationService, KeyManagerService, MfaService, OrganizationService, RegistrationService,
     SelfServiceAuthenticatorService, TenantService, TokenService, UserStoreService,
     WebAuthnService, WebhookService,
 };
@@ -71,7 +71,8 @@ use crate::handlers::webauthn::{
 };
 use crate::handlers::{
     admin, admin_authenticators, auth_flow, auth_ui, discovery, email_otp, federation, health,
-    jwks, oauth, recovery, registration, self_service, user_stores, webauthn, webhooks,
+    jwks, oauth, organizations, recovery, registration, self_service, user_stores, webauthn,
+    webhooks,
 };
 use crate::templates::TemplateEngine;
 
@@ -231,6 +232,21 @@ impl Modify for SecurityAddon {
         webhooks::test_webhook,
         webhooks::list_webhook_deliveries,
         webhooks::redrive_webhook_delivery,
+        organizations::list_organizations,
+        organizations::create_organization,
+        organizations::get_organization,
+        organizations::update_organization,
+        organizations::delete_organization,
+        organizations::list_organization_members,
+        organizations::add_organization_member,
+        organizations::update_organization_member,
+        organizations::remove_organization_member,
+        organizations::list_organization_idps,
+        organizations::bind_organization_idp,
+        organizations::unbind_organization_idp,
+        organizations::list_organization_invitations,
+        organizations::create_organization_invitation,
+        organizations::revoke_organization_invitation,
         recovery::password_reset_api,
         recovery::password_reset_confirm_api,
         recovery::forgot_username_api,
@@ -361,6 +377,20 @@ impl Modify for SecurityAddon {
         webhooks::WebhookDeliveryDto,
         webhooks::WebhookDeliveriesPageDto,
         webhooks::WebhookEventTypesDto,
+        organizations::OrganizationDto,
+        organizations::CreateOrganizationRequest,
+        organizations::UpdateOrganizationRequest,
+        organizations::OrganizationMemberDto,
+        organizations::OrganizationMemberDetailDto,
+        organizations::OrganizationMembersPageDto,
+        organizations::AddOrganizationMemberRequest,
+        organizations::UpdateOrganizationMemberRequest,
+        organizations::OrganizationIdpBindingDto,
+        organizations::BindOrganizationIdpRequest,
+        organizations::OrganizationInvitationDto,
+        organizations::CreateOrganizationInvitationRequest,
+        organizations::OrganizationInvitationCreatedDto,
+        organizations::AcceptedInvitationDto,
         recovery::PasswordResetRequestBody,
         recovery::PasswordResetConfirmBody,
         recovery::ForgotUsernameBody,
@@ -420,6 +450,7 @@ where
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
+    OrganizationService: FromRef<S>,
     WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
@@ -447,6 +478,7 @@ where
     RegistrationService: FromRef<S>,
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
+    OrganizationService: FromRef<S>,
     WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
@@ -542,6 +574,11 @@ where
         .route(
             "/auth/verify-email/resend",
             post(registration::resend_verification_form),
+        )
+        .route(
+            "/auth/invitations/accept",
+            get(organizations::accept_invitation_page)
+                .post(organizations::accept_invitation_submit),
         )
         .route(
             "/auth/password-reset",
@@ -704,6 +741,11 @@ where
         .route(
             "/t/{tenant_slug}/auth/verify-email/resend",
             post(registration::resend_verification_form),
+        )
+        .route(
+            "/t/{tenant_slug}/auth/invitations/accept",
+            get(organizations::accept_invitation_page)
+                .post(organizations::accept_invitation_submit),
         )
         .route(
             "/t/{tenant_slug}/auth/password-reset",
@@ -958,6 +1000,43 @@ where
         .route(
             "/admin/webhooks/{webhook_id}/deliveries/{delivery_id}/redrive",
             post(webhooks::redrive_webhook_delivery),
+        )
+        .route(
+            "/admin/organizations",
+            get(organizations::list_organizations).post(organizations::create_organization),
+        )
+        .route(
+            "/admin/organizations/{org_id}",
+            get(organizations::get_organization)
+                .put(organizations::update_organization)
+                .delete(organizations::delete_organization),
+        )
+        .route(
+            "/admin/organizations/{org_id}/members",
+            get(organizations::list_organization_members)
+                .post(organizations::add_organization_member),
+        )
+        .route(
+            "/admin/organizations/{org_id}/members/{user_id}",
+            axum::routing::put(organizations::update_organization_member)
+                .delete(organizations::remove_organization_member),
+        )
+        .route(
+            "/admin/organizations/{org_id}/idps",
+            get(organizations::list_organization_idps).post(organizations::bind_organization_idp),
+        )
+        .route(
+            "/admin/organizations/{org_id}/idps/{idp_id}",
+            axum::routing::delete(organizations::unbind_organization_idp),
+        )
+        .route(
+            "/admin/organizations/{org_id}/invitations",
+            get(organizations::list_organization_invitations)
+                .post(organizations::create_organization_invitation),
+        )
+        .route(
+            "/admin/organizations/{org_id}/invitations/{invitation_id}",
+            axum::routing::delete(organizations::revoke_organization_invitation),
         )
         .route(
             "/admin/hooks",
@@ -1291,6 +1370,43 @@ where
             post(webhooks::redrive_webhook_delivery),
         )
         .route(
+            "/t/{tenant_slug}/admin/organizations",
+            get(organizations::list_organizations).post(organizations::create_organization),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}",
+            get(organizations::get_organization)
+                .put(organizations::update_organization)
+                .delete(organizations::delete_organization),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/members",
+            get(organizations::list_organization_members)
+                .post(organizations::add_organization_member),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/members/{user_id}",
+            axum::routing::put(organizations::update_organization_member)
+                .delete(organizations::remove_organization_member),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/idps",
+            get(organizations::list_organization_idps).post(organizations::bind_organization_idp),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/idps/{idp_id}",
+            axum::routing::delete(organizations::unbind_organization_idp),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/invitations",
+            get(organizations::list_organization_invitations)
+                .post(organizations::create_organization_invitation),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/organizations/{org_id}/invitations/{invitation_id}",
+            axum::routing::delete(organizations::revoke_organization_invitation),
+        )
+        .route(
             "/t/{tenant_slug}/admin/hooks",
             get(admin::get_hooks).put(admin::update_hooks),
         )
@@ -1569,6 +1685,7 @@ mod tests {
         registration: RegistrationService,
         user_store_service: UserStoreService,
         recovery_service: AccountRecoveryService,
+        organization_service: OrganizationService,
         webhook_service: WebhookService,
         templates: TemplateEngine,
     }
@@ -3667,6 +3784,7 @@ mod tests {
             obo_policy: Default::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -3716,6 +3834,7 @@ mod tests {
             obo_policy: Default::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -3825,6 +3944,11 @@ mod tests {
         .with_keys(keys.clone())
         .with_resources(resource_repo.clone());
         let consent_repo = Arc::new(InMemoryConsentRepo::default());
+        let org_service = OrganizationService::new(
+            Arc::new(InMemoryOrganizationRepo::default()),
+            user_repo.clone(),
+            fed_repo.clone(),
+        );
         let auth = AuthService::new(
             user_repo.clone(),
             session_repo.clone(),
@@ -3837,7 +3961,8 @@ mod tests {
             hooks.clone(),
         )
         .with_consents(consent_repo.clone())
-        .with_resources(resource_repo.clone());
+        .with_resources(resource_repo.clone())
+        .with_organizations(org_service.clone());
         let device = DeviceAuthorizationService::new(
             client_repo.clone(),
             session_repo.clone(),
@@ -4024,6 +4149,7 @@ mod tests {
             webauthn: webauthn.clone(),
             self_service: self_service.clone(),
             admin_authenticators: admin_authenticators.clone(),
+            organization_service: org_service.clone(),
             device,
             federation,
             auth_flow_engine,
@@ -4139,6 +4265,7 @@ mod tests {
             obo_policy: Default::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -8499,6 +8626,7 @@ tenants:
             client_id: ClientId::parse("dev-spa").unwrap(),
             user_id: None,
             session_id: Some(session.id),
+            organization_id: None,
             scope: ScopeSet::default(),
             dpop_jkt: None,
             resources: vec![],
@@ -12313,6 +12441,7 @@ tenants:
             obo_policy: Default::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -12386,6 +12515,11 @@ tenants:
         ))
         .with_token_issuer(keys.clone(), crypto.clone());
 
+        let org_service = OrganizationService::new(
+            Arc::new(InMemoryOrganizationRepo::default()),
+            user_repo.clone(),
+            fed_repo.clone(),
+        );
         let auth_code_handler = AuthorizationCodeGrantHandler::new(
             token_repo.clone(),
             user_repo.clone(),
@@ -12393,14 +12527,16 @@ tenants:
             crypto.clone(),
             hooks.clone(),
         )
-        .with_sessions(session_repo.clone());
+        .with_sessions(session_repo.clone())
+        .with_organizations(org_service.clone());
         let refresh_handler = RefreshTokenGrantHandler::new(
             token_repo.clone(),
             user_repo.clone(),
             keys.clone(),
             crypto.clone(),
         )
-        .with_sessions(session_repo.clone());
+        .with_sessions(session_repo.clone())
+        .with_organizations(org_service.clone());
         let device_handler = DeviceCodeGrantHandler::new(
             token_repo.clone(),
             user_repo.clone(),
@@ -12438,7 +12574,8 @@ tenants:
             hooks.clone(),
         )
         .with_consents(consent_repo.clone())
-        .with_resources(resource_repo.clone());
+        .with_resources(resource_repo.clone())
+        .with_organizations(org_service.clone());
 
         let device = DeviceAuthorizationService::new(
             client_repo.clone(),
@@ -12603,6 +12740,7 @@ tenants:
             email_otp: email_otp.clone(),
             webauthn: webauthn.clone(),
             self_service: self_service.clone(),
+            organization_service: org_service.clone(),
             device,
             federation,
             auth_flow_engine,
@@ -12681,6 +12819,7 @@ tenants:
             client_id: env.client.id.clone(),
             user_id: Some(env.user.id),
             session_id: None,
+            organization_id: None,
             scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
             dpop_jkt: None,
             resources: Vec::new(),
@@ -13029,6 +13168,7 @@ tenants:
                 client_id: env.client.id.clone(),
                 user_id: Some(env.user.id),
                 session_id: Some(session.id),
+                organization_id: None,
                 scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
                 dpop_jkt: None,
                 resources: Vec::new(),
@@ -13101,6 +13241,7 @@ tenants:
                 client_id: env.client.id.clone(),
                 user_id: Some(env.user.id),
                 session_id: Some(fresh_session.id),
+                organization_id: None,
                 redirect_uri: RedirectUri::parse("http://localhost:3000/callback").unwrap(),
                 scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
                 code_challenge: Some(pkce_challenge),
@@ -13139,6 +13280,7 @@ tenants:
                 client_id: env.client.id.clone(),
                 user_id: Some(env.user.id),
                 session_id: Some(fresh_session.id),
+                organization_id: None,
                 scope: ScopeSet::from_scopes([Scope::parse("openid").unwrap()]),
                 dpop_jkt: None,
                 resources: Vec::new(),
@@ -13210,6 +13352,8 @@ tenants:
                     resources: Vec::new(),
                     request_uri: None,
                     max_age: None,
+                    organization: None,
+                    organization_id: None,
                 },
             )
             .await
@@ -13557,6 +13701,7 @@ tenants:
             obo_policy: rciam_domain::models::client::ClientOboPolicy::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -17430,5 +17575,697 @@ tenants:
             .await
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    type InMemoryIdpBindingRow = (
+        TenantId,
+        rciam_domain::values::ids::OrganizationId,
+        Uuid,
+        bool,
+        chrono::DateTime<Utc>,
+    );
+
+    #[derive(Default)]
+    struct InMemoryOrganizationRepo {
+        orgs: std::sync::Mutex<Vec<rciam_domain::models::organization::Organization>>,
+        members: std::sync::Mutex<Vec<rciam_domain::models::organization::OrganizationMember>>,
+        idps: std::sync::Mutex<Vec<InMemoryIdpBindingRow>>,
+        invitations:
+            std::sync::Mutex<Vec<rciam_domain::models::organization::OrganizationInvitation>>,
+    }
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::OrganizationRepository for InMemoryOrganizationRepo {
+        async fn count(&self, tenant_id: TenantId) -> Result<i64, DomainError> {
+            Ok(i64::try_from(
+                self.orgs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| o.tenant_id == tenant_id)
+                    .count(),
+            )
+            .unwrap())
+        }
+        async fn list(
+            &self,
+            tenant_id: TenantId,
+            search: Option<&str>,
+        ) -> Result<Vec<rciam_domain::models::organization::Organization>, DomainError> {
+            let pat = search.map(|s| s.to_ascii_lowercase());
+            Ok(self
+                .orgs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| o.tenant_id == tenant_id)
+                .filter(|o| {
+                    pat.as_ref().is_none_or(|p| {
+                        o.slug.contains(p) || o.display_name.to_ascii_lowercase().contains(p)
+                    })
+                })
+                .cloned()
+                .collect())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: rciam_domain::values::ids::OrganizationId,
+        ) -> Result<Option<rciam_domain::models::organization::Organization>, DomainError> {
+            Ok(self
+                .orgs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|o| o.tenant_id == tenant_id && o.id == id)
+                .cloned())
+        }
+        async fn find_by_slug(
+            &self,
+            tenant_id: TenantId,
+            slug: &str,
+        ) -> Result<Option<rciam_domain::models::organization::Organization>, DomainError> {
+            let s = slug.to_ascii_lowercase();
+            Ok(self
+                .orgs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|o| o.tenant_id == tenant_id && o.slug == s)
+                .cloned())
+        }
+        async fn find_by_slug_or_id(
+            &self,
+            tenant_id: TenantId,
+            identifier: &str,
+        ) -> Result<Option<rciam_domain::models::organization::Organization>, DomainError> {
+            if let Ok(uuid) = Uuid::parse_str(identifier.trim()) {
+                self.find_by_id(
+                    tenant_id,
+                    rciam_domain::values::ids::OrganizationId::from_uuid(uuid),
+                )
+                .await
+            } else {
+                self.find_by_slug(tenant_id, identifier.trim()).await
+            }
+        }
+        async fn find_by_verified_domain(
+            &self,
+            tenant_id: TenantId,
+            domain: &str,
+        ) -> Result<Option<rciam_domain::models::organization::Organization>, DomainError> {
+            let d = domain.to_ascii_lowercase();
+            Ok(self
+                .orgs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|o| o.tenant_id == tenant_id && o.enabled && o.verified_domains.contains(&d))
+                .cloned())
+        }
+        async fn has_domain_conflict(
+            &self,
+            tenant_id: TenantId,
+            domains: &[String],
+            exclude_org_id: Option<rciam_domain::values::ids::OrganizationId>,
+        ) -> Result<Option<String>, DomainError> {
+            for o in self.orgs.lock().unwrap().iter() {
+                if o.tenant_id != tenant_id || exclude_org_id == Some(o.id) {
+                    continue;
+                }
+                for d in domains {
+                    if o.verified_domains.contains(d) {
+                        return Ok(Some(d.clone()));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        async fn create(
+            &self,
+            org: &rciam_domain::models::organization::Organization,
+        ) -> Result<rciam_domain::models::organization::Organization, DomainError> {
+            self.orgs.lock().unwrap().push(org.clone());
+            Ok(org.clone())
+        }
+        async fn update(
+            &self,
+            org: &rciam_domain::models::organization::Organization,
+        ) -> Result<Option<rciam_domain::models::organization::Organization>, DomainError> {
+            let mut guard = self.orgs.lock().unwrap();
+            let Some(pos) = guard
+                .iter()
+                .position(|o| o.tenant_id == org.tenant_id && o.id == org.id)
+            else {
+                return Ok(None);
+            };
+            guard[pos] = org.clone();
+            Ok(Some(org.clone()))
+        }
+        async fn delete(
+            &self,
+            tenant_id: TenantId,
+            id: rciam_domain::values::ids::OrganizationId,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.orgs.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|o| !(o.tenant_id == tenant_id && o.id == id));
+            Ok(guard.len() < before)
+        }
+        async fn list_members(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            _search: Option<&str>,
+            limit: i64,
+            offset: i64,
+        ) -> Result<
+            (
+                Vec<rciam_domain::models::organization::OrganizationMemberDetail>,
+                i64,
+            ),
+            DomainError,
+        > {
+            let items: Vec<_> = self
+                .members
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.tenant_id == tenant_id && m.organization_id == org_id)
+                .map(
+                    |m| rciam_domain::models::organization::OrganizationMemberDetail {
+                        organization_id: m.organization_id,
+                        user_id: m.user_id,
+                        email: format!("{}@test.local", m.user_id),
+                        display_name: None,
+                        roles: m.roles.clone(),
+                        created_at: m.created_at,
+                        updated_at: m.updated_at,
+                    },
+                )
+                .collect();
+            let total = i64::try_from(items.len()).unwrap();
+            let page = items
+                .into_iter()
+                .skip(usize::try_from(offset.max(0)).unwrap_or(0))
+                .take(usize::try_from(limit.max(1)).unwrap_or(50))
+                .collect();
+            Ok((page, total))
+        }
+        async fn find_member(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            user_id: UserId,
+        ) -> Result<Option<rciam_domain::models::organization::OrganizationMember>, DomainError>
+        {
+            Ok(self
+                .members
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| {
+                    m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+                })
+                .cloned())
+        }
+        async fn upsert_member(
+            &self,
+            member: &rciam_domain::models::organization::OrganizationMember,
+        ) -> Result<rciam_domain::models::organization::OrganizationMember, DomainError> {
+            let mut guard = self.members.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|m| {
+                m.organization_id == member.organization_id && m.user_id == member.user_id
+            }) {
+                guard[pos] = member.clone();
+            } else {
+                guard.push(member.clone());
+            }
+            Ok(member.clone())
+        }
+        async fn remove_member(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            user_id: UserId,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.members.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|m| {
+                !(m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id)
+            });
+            Ok(guard.len() < before)
+        }
+        async fn list_user_organizations(
+            &self,
+            _tenant_id: TenantId,
+            _user_id: UserId,
+        ) -> Result<
+            Vec<(
+                rciam_domain::models::organization::Organization,
+                Vec<String>,
+            )>,
+            DomainError,
+        > {
+            Ok(Vec::new())
+        }
+        async fn list_idps(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+        ) -> Result<Vec<rciam_domain::models::organization::OrganizationIdpBinding>, DomainError>
+        {
+            Ok(self
+                .idps
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, o, ..)| *t == tenant_id && *o == org_id)
+                .map(|(t, o, idp_id, auto_redirect, created_at)| {
+                    rciam_domain::models::organization::OrganizationIdpBinding {
+                        tenant_id: *t,
+                        organization_id: *o,
+                        idp_id: *idp_id,
+                        idp_slug: "idp".into(),
+                        idp_display_name: "IdP".into(),
+                        idp_enabled: true,
+                        auto_redirect: *auto_redirect,
+                        created_at: *created_at,
+                    }
+                })
+                .collect())
+        }
+        async fn bind_idp(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            idp_id: Uuid,
+            auto_redirect: bool,
+        ) -> Result<rciam_domain::models::organization::OrganizationIdpBinding, DomainError>
+        {
+            let now = Utc::now();
+            self.idps
+                .lock()
+                .unwrap()
+                .push((tenant_id, org_id, idp_id, auto_redirect, now));
+            Ok(rciam_domain::models::organization::OrganizationIdpBinding {
+                tenant_id,
+                organization_id: org_id,
+                idp_id,
+                idp_slug: "idp".into(),
+                idp_display_name: "IdP".into(),
+                idp_enabled: true,
+                auto_redirect,
+                created_at: now,
+            })
+        }
+        async fn unbind_idp(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            idp_id: Uuid,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.idps.lock().unwrap();
+            let before = guard.len();
+            guard.retain(|(t, o, i, ..)| !(*t == tenant_id && *o == org_id && *i == idp_id));
+            Ok(guard.len() < before)
+        }
+        async fn create_invitation(
+            &self,
+            inv: &rciam_domain::models::organization::OrganizationInvitation,
+        ) -> Result<rciam_domain::models::organization::OrganizationInvitation, DomainError>
+        {
+            self.invitations.lock().unwrap().push(inv.clone());
+            Ok(inv.clone())
+        }
+        async fn find_invitation_by_id(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            invitation_id: Uuid,
+        ) -> Result<Option<rciam_domain::models::organization::OrganizationInvitation>, DomainError>
+        {
+            Ok(self
+                .invitations
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|i| {
+                    i.tenant_id == tenant_id && i.organization_id == org_id && i.id == invitation_id
+                })
+                .cloned())
+        }
+        async fn find_invitation_by_token_hash(
+            &self,
+            tenant_id: TenantId,
+            token_hash: &str,
+        ) -> Result<Option<rciam_domain::models::organization::OrganizationInvitation>, DomainError>
+        {
+            Ok(self
+                .invitations
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|i| i.tenant_id == tenant_id && i.token_hash == token_hash)
+                .cloned())
+        }
+        async fn list_invitations(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+        ) -> Result<Vec<rciam_domain::models::organization::OrganizationInvitation>, DomainError>
+        {
+            Ok(self
+                .invitations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|i| i.tenant_id == tenant_id && i.organization_id == org_id)
+                .cloned()
+                .collect())
+        }
+        async fn mark_invitation_accepted(
+            &self,
+            tenant_id: TenantId,
+            invitation_id: Uuid,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.invitations.lock().unwrap();
+            let Some(inv) = guard
+                .iter_mut()
+                .find(|i| i.tenant_id == tenant_id && i.id == invitation_id)
+            else {
+                return Ok(false);
+            };
+            if !inv.is_pending_at(now) {
+                return Ok(false);
+            }
+            inv.accepted_at = Some(now);
+            Ok(true)
+        }
+        async fn accept_invitation_atomic(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            invitation_id: Uuid,
+            user_id: UserId,
+            invite_roles: &[String],
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<rciam_domain::models::organization::OrganizationMember>, DomainError>
+        {
+            let mut invs = self.invitations.lock().unwrap();
+            let Some(inv) = invs.iter_mut().find(|i| {
+                i.tenant_id == tenant_id && i.organization_id == org_id && i.id == invitation_id
+            }) else {
+                return Ok(None);
+            };
+            if !inv.is_pending_at(now) {
+                return Ok(None);
+            }
+            let mut members = self.members.lock().unwrap();
+            let mut merged: std::collections::BTreeSet<String> = members
+                .iter()
+                .find(|m| {
+                    m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+                })
+                .map(|m| m.roles.iter().cloned().collect())
+                .unwrap_or_default();
+            merged.extend(invite_roles.iter().cloned());
+            if merged.len() > rciam_domain::models::organization::MAX_ROLES_PER_MEMBER {
+                return Err(DomainError::Validation(format!(
+                    "at most {} roles may be assigned per organization member",
+                    rciam_domain::models::organization::MAX_ROLES_PER_MEMBER
+                )));
+            }
+            inv.accepted_at = Some(now);
+            let roles: Vec<String> = merged.into_iter().collect();
+            let member = if let Some(existing) = members.iter_mut().find(|m| {
+                m.tenant_id == tenant_id && m.organization_id == org_id && m.user_id == user_id
+            }) {
+                existing.roles = roles;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let m = rciam_domain::models::organization::OrganizationMember {
+                    tenant_id,
+                    organization_id: org_id,
+                    user_id,
+                    roles,
+                    created_at: now,
+                    updated_at: now,
+                };
+                members.push(m.clone());
+                m
+            };
+            Ok(Some(member))
+        }
+        async fn revoke_invitation(
+            &self,
+            tenant_id: TenantId,
+            org_id: rciam_domain::values::ids::OrganizationId,
+            invitation_id: Uuid,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<bool, DomainError> {
+            let mut guard = self.invitations.lock().unwrap();
+            let Some(inv) = guard.iter_mut().find(|i| {
+                i.tenant_id == tenant_id && i.organization_id == org_id && i.id == invitation_id
+            }) else {
+                return Ok(false);
+            };
+            if inv.accepted_at.is_some() || inv.revoked_at.is_some() {
+                return Ok(false);
+            }
+            inv.revoked_at = Some(now);
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_organizations_crud_members_invitations_and_oauth_modes() {
+        let h = setup_security_harness().await;
+        let app = h.app.clone();
+        let slug = h.tenant.slug.as_str();
+        let now_ts = Utc::now().timestamp();
+        let key_primary = h.keys.ensure_active_key(h.tenant.id).await.unwrap();
+        let admin_tok = h
+            .crypto
+            .sign_jwt(
+                &key_primary,
+                &serde_json::json!({
+                    "iss": h.tenant.issuer.as_str(),
+                    "sub": "admin-1",
+                    "aud": h.tenant.issuer.as_str(),
+                    "tenant_id": h.tenant.id.as_uuid().to_string(),
+                    "tenant_slug": slug,
+                    "scope": "openid rciam:admin",
+                    "iat": now_ts,
+                    "exp": now_ts + 300,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 1. Create org with verified domain & partial branding override.
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/organizations"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "acme-b2b",
+                            "display_name": "Acme B2B",
+                            "verified_domains": ["Acme-B2B.TEST"],
+                            "branding_override": {
+                                "display_name": "Acme Portal",
+                                "primary_color": "#0f766e"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let org_id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            created["verified_domains"],
+            serde_json::json!(["acme-b2b.test"])
+        );
+
+        // 2. Duplicate verified domain rejected (400).
+        let dup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/organizations"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "slug": "acme-dup",
+                            "display_name": "Dup",
+                            "verified_domains": ["acme-b2b.test"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+
+        // 3. Add member with roles.
+        let add_mem_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/t/{slug}/admin/organizations/{org_id}/members"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_id": h.user.id.as_uuid(),
+                            "roles": ["org_admin", "billing"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_mem_res.status(), StatusCode::CREATED);
+
+        // 4. Create invitation (one-time token) and confirm GET redacts token/token_hash.
+        let inv_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/t/{slug}/admin/organizations/{org_id}/invitations"
+                    ))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "newbie@acme-b2b.test",
+                            "roles": ["viewer"],
+                            "send_email": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv_res.status(), StatusCode::CREATED);
+        let inv_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(inv_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(inv_body["token"].as_str().unwrap().starts_with("orginv_"));
+
+        let list_inv_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/t/{slug}/admin/organizations/{org_id}/invitations"
+                    ))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_inv_res.status(), StatusCode::OK);
+        let inv_list: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_inv_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(inv_list[0].get("token").is_none());
+        assert!(inv_list[0].get("token_hash").is_none());
+
+        // 5. Disable org and verify admin can still GET & DELETE by slug.
+        let upd_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/t/{slug}/admin/organizations/acme-b2b"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "enabled": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_res.status(), StatusCode::OK);
+
+        let get_disabled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/t/{slug}/admin/organizations/acme-b2b"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_disabled.status(), StatusCode::OK);
+
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/t/{slug}/admin/organizations/acme-b2b"))
+                    .header("Authorization", format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        // 6. Client with default organization_mode=disabled rejects ?organization=...
+        let disabled_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/t/{slug}/oauth/authorize?response_type=code&client_id={}&redirect_uri=http://localhost:3000/callback&scope=openid&organization=acme-b2b",
+                        h.client.id.as_str()
+                    ))
+                    .header("Accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_auth.status(), StatusCode::BAD_REQUEST);
     }
 }

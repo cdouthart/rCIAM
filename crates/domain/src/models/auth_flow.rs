@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::models::auth_context::{HookStage, RestHookEndpoint};
 use crate::models::mfa::MfaMethod;
-use crate::values::ids::{ClientId, TenantId, UserId};
+use crate::values::ids::{ClientId, OrganizationId, TenantId, UserId};
 
 /// Execution requirement for a stage or authenticator node within an `AuthFlow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -97,7 +97,7 @@ impl Default for ScriptStepConfig {
 }
 
 /// Step-specific configuration attached to an `Authenticator` node.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthenticatorConfig {
     /// Optional list of IDP slugs to offer; empty means all enabled tag-matching IDPs.
     #[serde(default)]
@@ -115,6 +115,22 @@ pub struct AuthenticatorConfig {
     /// Empty means all enabled stores in priority order (including the built-in `local` store).
     #[serde(default)]
     pub user_store_slugs: Vec<String>,
+    /// Enables email-domain Home-Realm Discovery (HRD) on `Identifier` steps.
+    #[serde(default = "default_true")]
+    pub enable_email_domain_hrd: bool,
+}
+
+impl Default for AuthenticatorConfig {
+    fn default() -> Self {
+        Self {
+            idp_slugs: Vec::new(),
+            mfa_enforcement: MfaEnforcement::default(),
+            allowed_mfa_methods: Vec::new(),
+            script_config: None,
+            user_store_slugs: Vec::new(),
+            enable_email_domain_hrd: true,
+        }
+    }
 }
 
 /// Typed and CEL-extensible predicates governing `Conditional` flow nodes.
@@ -129,6 +145,10 @@ pub enum FlowCondition {
     UserStoreIs {
         slug: String,
     },
+    OrganizationIs {
+        slug: String,
+    },
+    HasOrganization,
     TagMatches {
         key: String,
         #[serde(default)]
@@ -244,6 +264,8 @@ pub struct AuthFlowSession {
     pub required_tags: BTreeMap<String, String>,
     #[serde(default)]
     pub client_id: Option<ClientId>,
+    #[serde(default)]
+    pub organization_id: Option<OrganizationId>,
     #[serde(default)]
     pub return_to: Option<String>,
     #[serde(default)]

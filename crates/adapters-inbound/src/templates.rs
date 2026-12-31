@@ -822,7 +822,7 @@ const LOGIN_HTML: &str = r#"{% extends "base.html" %}
 <form method="post" action="/t/{{ tenant_slug }}/auth/login/form">
   <input type="hidden" name="return_to" value="{{ return_to | default('') }}" />
   <label for="email">Username or Email</label>
-  <input id="email" name="email" type="text" required autocomplete="username webauthn" placeholder="jdoe or you@example.com" />
+  <input id="email" name="email" type="text" required autocomplete="username webauthn" placeholder="jdoe or you@example.com" value="{{ login_identifier | default('') }}" />
   <label for="password">Password</label>
   <div class="rciam-pw-wrap">
     <input id="password" name="password" type="password" required autocomplete="current-password" />
@@ -1402,12 +1402,52 @@ const DEVICE_HTML: &str = r#"{% extends "base.html" %}
 {% endblock %}
 "#;
 
+const INVITATION_ACCEPT_HTML: &str = r#"{% extends "base.html" %}
+{% block title %}{{ tenant_name }} — Organization Invitation{% endblock %}
+{% block content %}
+<h1>Organization Invitation</h1>
+{% if org_name %}
+<p class="rciam-subtitle">
+  You have been invited to join <strong>{{ org_name }}</strong>
+  {% if org_slug %}(<code>{{ org_slug }}</code>){% endif %} on <strong>{{ tenant_name }}</strong>.
+</p>
+{% endif %}
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if message %}
+<div class="ok" role="status">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+  <span>{{ message }}</span>
+</div>
+{% endif %}
+{% if can_accept %}
+{% if invite_email %}
+<p class="rciam-subtitle">Invited email: <code>{{ invite_email }}</code></p>
+{% endif %}
+<form method="post" action="/t/{{ tenant_slug }}/auth/invitations/accept">
+  <input type="hidden" name="token" value="{{ token | default('') }}" />
+  <button type="submit">Accept Invitation</button>
+</form>
+{% elif not accepted and not error and login_url %}
+<p class="rciam-subtitle">Sign in with your verified account (<code>{{ invite_email }}</code>) to accept this invitation.</p>
+<a href="{{ login_url }}" class="rciam-idp-btn">Sign in to Accept Invitation</a>
+{% endif %}
+<p class="rciam-text-center" style="margin-top:1rem;">
+  <a href="/t/{{ tenant_slug }}/account/security" class="rciam-link">Go to Account Security</a>
+</p>
+{% endblock %}
+"#;
+
 const CONSENT_HTML: &str = r#"{% extends "base.html" %}
 {% block content %}
 <h1>Authorize {{ client_name }}</h1>
 <p class="rciam-subtitle">
   <strong>{{ client_name }}</strong> (<code>{{ client_id }}</code>) is requesting access to your
-  <strong>{{ tenant_name }}</strong> account.
+  <strong>{{ tenant_name }}</strong>{% if organization_name %} (<strong>{{ organization_name }}</strong>){% endif %} account.
 </p>
 <ul class="rciam-scope-list">
   {% for sc in scopes %}
@@ -1426,6 +1466,8 @@ const CONSENT_HTML: &str = r#"{% extends "base.html" %}
   {% if code_challenge %}<input type="hidden" name="code_challenge" value="{{ code_challenge }}" />{% endif %}
   {% if dpop_jkt %}<input type="hidden" name="dpop_jkt" value="{{ dpop_jkt }}" />{% endif %}
   {% if resources_joined %}<input type="hidden" name="resources" value="{{ resources_joined }}" />{% endif %}
+  {% if organization %}<input type="hidden" name="organization" value="{{ organization }}" />{% endif %}
+  {% if request_uri %}<input type="hidden" name="request_uri" value="{{ request_uri }}" />{% endif %}
   <div class="rciam-btn-row">
     <button type="submit" name="decision" value="deny" class="secondary">Deny</button>
     <button type="submit" name="decision" value="approve">Allow</button>
@@ -1892,6 +1934,7 @@ impl TemplateEngine {
                 FEDERATION_DRY_RUN_COMPLETE_HTML,
             ),
             ("logout.html", LOGOUT_HTML),
+            ("invitation_accept.html", INVITATION_ACCEPT_HTML),
         ];
 
         for (name, default_src) in builtins {

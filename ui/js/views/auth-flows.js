@@ -19,6 +19,12 @@ export function describeCondition(cond) {
       return "user already has MFA enrolled";
     case "auth_method_is":
       return `auth method is "${cond.method || ""}"`;
+    case "user_store_is":
+      return `user store is "${cond.slug || ""}"`;
+    case "organization_is":
+      return `organization is "${cond.slug || ""}"`;
+    case "has_organization":
+      return "has organization context";
     case "tag_matches":
       return cond.value
         ? `tag "${cond.key || ""}" = "${cond.value}"`
@@ -446,6 +452,12 @@ function createDefaultCondition(condType) {
       return { type: "user_has_mfa_enrolled" };
     case "auth_method_is":
       return { type: "auth_method_is", method: "pwd" };
+    case "user_store_is":
+      return { type: "user_store_is", slug: "" };
+    case "organization_is":
+      return { type: "organization_is", slug: "" };
+    case "has_organization":
+      return { type: "has_organization" };
     case "tag_matches":
       return { type: "tag_matches", key: "", value: null };
     case "cel":
@@ -490,6 +502,13 @@ export function toggleStepAllowedMfaMethod(stageIdx, stepIdx, method, checked) {
   if (checked) set.add(method);
   else set.delete(method);
   step.config.allowed_mfa_methods = Array.from(set);
+  updateFlowLiveSummary();
+}
+
+export function updateStepHrdEnabled(stageIdx, stepIdx, checked) {
+  const step = state.flowBuilderStages[stageIdx].steps[stepIdx];
+  step.config = step.config || {};
+  step.config.enable_email_domain_hrd = Boolean(checked);
   updateFlowLiveSummary();
 }
 
@@ -584,7 +603,7 @@ export function removePromptField(stageIdx, stepIdx, fIdx) {
 
 export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
   const t = cond?.type || "has_registered_idps";
-  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "user_store_is", "tag_matches", "cel"].includes(t);
+  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "user_store_is", "organization_is", "has_organization", "tag_matches", "cel"].includes(t);
   const typeAction = target === "stage" ? "update-stage-condition-type" : "update-step-condition-type";
   const fieldAction = target === "stage" ? "update-stage-condition-field" : "update-step-condition-field";
   const stepAttr = target === "stage" ? "" : ` data-step-idx="${stepIdx}"`;
@@ -597,6 +616,11 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
   } else if (t === "user_store_is") {
     extra = `<label>User Store Slug (e.g. local, corp-ldap)</label>
       <input type="text" value="${esc(cond?.slug || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="slug" />`;
+  } else if (t === "organization_is") {
+    extra = `<label>Organization Slug (e.g. acme-corp)</label>
+      <input type="text" value="${esc(cond?.slug || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="slug" />`;
+  } else if (t === "has_organization") {
+    extra = "";
   } else if (t === "tag_matches") {
     extra = `<div class="row-2" style="margin-top:0.4rem;">
       <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="key" /></div>
@@ -617,6 +641,8 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
         <option value="user_has_mfa_enrolled" ${t === "user_has_mfa_enrolled" ? "selected" : ""}>User already has MFA enrolled</option>
         <option value="auth_method_is" ${t === "auth_method_is" ? "selected" : ""}>Primary auth method matches</option>
         <option value="user_store_is" ${t === "user_store_is" ? "selected" : ""}>User store slug matches</option>
+        <option value="organization_is" ${t === "organization_is" ? "selected" : ""}>Organization slug matches</option>
+        <option value="has_organization" ${t === "has_organization" ? "selected" : ""}>Has organization context</option>
         <option value="tag_matches" ${t === "tag_matches" ? "selected" : ""}>Required tag matches</option>
         <option value="cel" ${t === "cel" ? "selected" : ""}>Custom CEL expression</option>
       </select>
@@ -628,10 +654,15 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
 export function renderStepOptionsHtml(stageIdx, stepIdx, step) {
   if (step.kind === "password" || step.kind === "identifier") {
     const storeSlugs = (step.config?.user_store_slugs || []).join(", ");
+    const hrdChecked = step.config?.enable_email_domain_hrd !== false ? "checked" : "";
+    const hrdToggle = step.kind === "identifier"
+      ? `<label class="checkbox-item mt-2"><input type="checkbox" ${hrdChecked} data-action="update-step-hrd-enabled" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" /> <span>Enable Email-Domain Home-Realm Discovery (HRD)</span></label>`
+      : "";
     return `
       <div class="flow-step-subbox">
         <label style="margin-top:0;">Allowed User Stores (comma-separated slugs; empty = all enabled)</label>
         <input type="text" value="${esc(storeSlugs)}" placeholder="local, corp-ldap" data-action="update-step-user-store-slugs" data-stage-idx="${stageIdx}" data-step-idx="${stepIdx}" />
+        ${hrdToggle}
       </div>
     `;
   }

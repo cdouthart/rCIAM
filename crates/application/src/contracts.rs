@@ -117,6 +117,7 @@ impl TokenContractService {
                     .collect(),
                 software_id: client.software_id.clone(),
             }),
+            org: None,
             request: RequestMetadata {
                 client_id: client.id.as_str().to_owned(),
                 grant_type: grant_type.map(str::to_owned),
@@ -498,6 +499,7 @@ mod tests {
             tenant_slug: "acme".into(),
             tenant: TenantHookContext::default(),
             client: None,
+            org: None,
             request: RequestMetadata {
                 client_id: "c1".into(),
                 grant_type: Some("authorization_code".into()),
@@ -593,6 +595,7 @@ mod tests {
             tenant_slug: "acme".into(),
             tenant: TenantHookContext::default(),
             client: None,
+            org: None,
             request: RequestMetadata {
                 client_id: "c1".into(),
                 grant_type: Some("client_credentials".into()),

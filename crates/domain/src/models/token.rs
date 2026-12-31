@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::values::ids::{ClientId, SessionId, TenantId, UserId};
+use crate::values::ids::{ClientId, OrganizationId, SessionId, TenantId, UserId};
 use crate::values::oauth::{PkceChallenge, ScopeSet};
 use crate::values::web::RedirectUri;
 
@@ -14,6 +14,7 @@ pub struct AuthorizationCode {
     pub client_id: ClientId,
     pub user_id: Option<UserId>,
     pub session_id: Option<SessionId>,
+    pub organization_id: Option<OrganizationId>,
     pub redirect_uri: RedirectUri,
     pub scope: ScopeSet,
     pub code_challenge: Option<PkceChallenge>,
@@ -36,6 +37,7 @@ pub struct RefreshTokenRecord {
     pub client_id: ClientId,
     pub user_id: Option<UserId>,
     pub session_id: Option<SessionId>,
+    pub organization_id: Option<OrganizationId>,
     pub scope: ScopeSet,
     pub dpop_jkt: Option<String>,
     pub resources: Vec<String>,
@@ -104,6 +106,7 @@ pub struct PushedAuthorizationRequest {
     pub request_uri_hash: String,
     pub tenant_id: TenantId,
     pub client_id: ClientId,
+    pub organization_id: Option<OrganizationId>,
     pub redirect_uri: RedirectUri,
     pub scope: ScopeSet,
     pub state: Option<String>,

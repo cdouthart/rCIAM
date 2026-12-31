@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::values::ids::{ClientId, GroupId, KeyId, SessionId, TenantId, UserId};
+use crate::values::ids::{ClientId, GroupId, KeyId, OrganizationId, SessionId, TenantId, UserId};
 
 /// High-level functional category for an audit event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -348,6 +348,31 @@ pub enum AuditEventType {
     WebhookTested,
     #[serde(rename = "Webhook.DeliveryRedriven")]
     WebhookDeliveryRedriven,
+    // B2B Organizations
+    #[serde(rename = "Organization.Created")]
+    OrganizationCreated,
+    #[serde(rename = "Organization.Updated")]
+    OrganizationUpdated,
+    #[serde(rename = "Organization.Deleted")]
+    OrganizationDeleted,
+    #[serde(rename = "Organization.MemberAdded")]
+    OrganizationMemberAdded,
+    #[serde(rename = "Organization.MemberUpdated")]
+    OrganizationMemberUpdated,
+    #[serde(rename = "Organization.MemberRemoved")]
+    OrganizationMemberRemoved,
+    #[serde(rename = "Organization.IdpBound")]
+    OrganizationIdpBound,
+    #[serde(rename = "Organization.IdpUnbound")]
+    OrganizationIdpUnbound,
+    #[serde(rename = "Organization.InvitationCreated")]
+    OrganizationInvitationCreated,
+    #[serde(rename = "Organization.InvitationAccepted")]
+    OrganizationInvitationAccepted,
+    #[serde(rename = "Organization.InvitationRevoked")]
+    OrganizationInvitationRevoked,
+    #[serde(rename = "Organization.HrdMatched")]
+    OrganizationHrdMatched,
     #[serde(rename = "PasswordReset.Requested")]
     PasswordResetRequested,
     #[serde(rename = "PasswordReset.Completed")]
@@ -475,6 +500,19 @@ impl AuditEventType {
         Self::WebhookDeleted,
         Self::WebhookTested,
         Self::WebhookDeliveryRedriven,
+        // B2B Organizations
+        Self::OrganizationCreated,
+        Self::OrganizationUpdated,
+        Self::OrganizationDeleted,
+        Self::OrganizationMemberAdded,
+        Self::OrganizationMemberUpdated,
+        Self::OrganizationMemberRemoved,
+        Self::OrganizationIdpBound,
+        Self::OrganizationIdpUnbound,
+        Self::OrganizationInvitationCreated,
+        Self::OrganizationInvitationAccepted,
+        Self::OrganizationInvitationRevoked,
+        Self::OrganizationHrdMatched,
         // Identity recovery & email change
         Self::PasswordResetRequested,
         Self::PasswordResetCompleted,
@@ -595,6 +633,18 @@ impl AuditEventType {
             Self::WebhookDeleted => "Webhook.Deleted",
             Self::WebhookTested => "Webhook.Tested",
             Self::WebhookDeliveryRedriven => "Webhook.DeliveryRedriven",
+            Self::OrganizationCreated => "Organization.Created",
+            Self::OrganizationUpdated => "Organization.Updated",
+            Self::OrganizationDeleted => "Organization.Deleted",
+            Self::OrganizationMemberAdded => "Organization.MemberAdded",
+            Self::OrganizationMemberUpdated => "Organization.MemberUpdated",
+            Self::OrganizationMemberRemoved => "Organization.MemberRemoved",
+            Self::OrganizationIdpBound => "Organization.IdpBound",
+            Self::OrganizationIdpUnbound => "Organization.IdpUnbound",
+            Self::OrganizationInvitationCreated => "Organization.InvitationCreated",
+            Self::OrganizationInvitationAccepted => "Organization.InvitationAccepted",
+            Self::OrganizationInvitationRevoked => "Organization.InvitationRevoked",
+            Self::OrganizationHrdMatched => "Organization.HrdMatched",
             Self::PasswordResetRequested => "PasswordReset.Requested",
             Self::PasswordResetCompleted => "PasswordReset.Completed",
             Self::UsernameReminderRequested => "UsernameReminder.Requested",
@@ -698,7 +748,20 @@ impl AuditEventType {
             | Self::WebhookUpdated
             | Self::WebhookDeleted
             | Self::WebhookTested
-            | Self::WebhookDeliveryRedriven => AuditCategory::Admin,
+            | Self::WebhookDeliveryRedriven
+            | Self::OrganizationCreated
+            | Self::OrganizationUpdated
+            | Self::OrganizationDeleted
+            | Self::OrganizationMemberAdded
+            | Self::OrganizationMemberUpdated
+            | Self::OrganizationMemberRemoved
+            | Self::OrganizationIdpBound
+            | Self::OrganizationIdpUnbound
+            | Self::OrganizationInvitationCreated
+            | Self::OrganizationInvitationAccepted
+            | Self::OrganizationInvitationRevoked => AuditCategory::Admin,
+
+            Self::OrganizationHrdMatched => AuditCategory::Authentication,
 
             Self::PasswordResetRequested
             | Self::PasswordResetCompleted
@@ -1209,6 +1272,59 @@ pub enum AuditDetails {
         webhook_id: Uuid,
         delivery_id: Uuid,
     },
+    OrganizationCreated {
+        organization_id: OrganizationId,
+        slug: String,
+    },
+    OrganizationUpdated {
+        organization_id: OrganizationId,
+        slug: String,
+    },
+    OrganizationDeleted {
+        organization_id: OrganizationId,
+        slug: String,
+    },
+    OrganizationMemberAdded {
+        organization_id: OrganizationId,
+        user_id: UserId,
+    },
+    OrganizationMemberUpdated {
+        organization_id: OrganizationId,
+        user_id: UserId,
+    },
+    OrganizationMemberRemoved {
+        organization_id: OrganizationId,
+        user_id: UserId,
+    },
+    OrganizationIdpBound {
+        organization_id: OrganizationId,
+        idp_id: Uuid,
+        auto_redirect: bool,
+    },
+    OrganizationIdpUnbound {
+        organization_id: OrganizationId,
+        idp_id: Uuid,
+    },
+    OrganizationInvitationCreated {
+        organization_id: OrganizationId,
+        invitation_id: Uuid,
+    },
+    OrganizationInvitationAccepted {
+        organization_id: OrganizationId,
+        invitation_id: Uuid,
+        user_id: UserId,
+    },
+    OrganizationInvitationRevoked {
+        organization_id: OrganizationId,
+        invitation_id: Uuid,
+    },
+    OrganizationHrdMatched {
+        organization_id: OrganizationId,
+        organization_slug: String,
+        domain: String,
+        auto_redirect: bool,
+        idp_slug: Option<String>,
+    },
 }
 
 impl AuditDetails {
@@ -1310,6 +1426,24 @@ impl AuditDetails {
             Self::WebhookDeleted { .. } => AuditEventType::WebhookDeleted,
             Self::WebhookTested { .. } => AuditEventType::WebhookTested,
             Self::WebhookDeliveryRedriven { .. } => AuditEventType::WebhookDeliveryRedriven,
+            Self::OrganizationCreated { .. } => AuditEventType::OrganizationCreated,
+            Self::OrganizationUpdated { .. } => AuditEventType::OrganizationUpdated,
+            Self::OrganizationDeleted { .. } => AuditEventType::OrganizationDeleted,
+            Self::OrganizationMemberAdded { .. } => AuditEventType::OrganizationMemberAdded,
+            Self::OrganizationMemberUpdated { .. } => AuditEventType::OrganizationMemberUpdated,
+            Self::OrganizationMemberRemoved { .. } => AuditEventType::OrganizationMemberRemoved,
+            Self::OrganizationIdpBound { .. } => AuditEventType::OrganizationIdpBound,
+            Self::OrganizationIdpUnbound { .. } => AuditEventType::OrganizationIdpUnbound,
+            Self::OrganizationInvitationCreated { .. } => {
+                AuditEventType::OrganizationInvitationCreated
+            }
+            Self::OrganizationInvitationAccepted { .. } => {
+                AuditEventType::OrganizationInvitationAccepted
+            }
+            Self::OrganizationInvitationRevoked { .. } => {
+                AuditEventType::OrganizationInvitationRevoked
+            }
+            Self::OrganizationHrdMatched { .. } => AuditEventType::OrganizationHrdMatched,
         }
     }
 }
@@ -1754,9 +1888,62 @@ mod tests {
                 webhook_id: Uuid::nil(),
                 delivery_id: Uuid::nil(),
             },
+            AuditDetails::OrganizationCreated {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                slug: "acme".into(),
+            },
+            AuditDetails::OrganizationUpdated {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                slug: "acme".into(),
+            },
+            AuditDetails::OrganizationDeleted {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                slug: "acme".into(),
+            },
+            AuditDetails::OrganizationMemberAdded {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                user_id: UserId::from_uuid(Uuid::nil()),
+            },
+            AuditDetails::OrganizationMemberUpdated {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                user_id: UserId::from_uuid(Uuid::nil()),
+            },
+            AuditDetails::OrganizationMemberRemoved {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                user_id: UserId::from_uuid(Uuid::nil()),
+            },
+            AuditDetails::OrganizationIdpBound {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                idp_id: Uuid::nil(),
+                auto_redirect: true,
+            },
+            AuditDetails::OrganizationIdpUnbound {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                idp_id: Uuid::nil(),
+            },
+            AuditDetails::OrganizationInvitationCreated {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                invitation_id: Uuid::nil(),
+            },
+            AuditDetails::OrganizationInvitationAccepted {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                invitation_id: Uuid::nil(),
+                user_id: UserId::from_uuid(Uuid::nil()),
+            },
+            AuditDetails::OrganizationInvitationRevoked {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                invitation_id: Uuid::nil(),
+            },
+            AuditDetails::OrganizationHrdMatched {
+                organization_id: OrganizationId::from_uuid(Uuid::nil()),
+                organization_slug: "acme".into(),
+                domain: "acme.test".into(),
+                auto_redirect: true,
+                idp_slug: Some("okta".into()),
+            },
         ];
 
-        assert_eq!(all_details.len(), 69);
+        assert_eq!(all_details.len(), 81);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(

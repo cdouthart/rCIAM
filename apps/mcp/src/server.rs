@@ -15,8 +15,10 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::schemas::{
-    ExtendSessionToolInput, SetClientAssignmentsToolInput, TestContractToolInput,
-    UnlockUserToolInput, UpdateClientSecretRotationToolInput, UpdateGroupToolInput,
+    AddOrganizationMemberToolInput, BindOrganizationIdpToolInput, CreateOrganizationToolInput,
+    ExtendSessionToolInput, RemoveOrganizationMemberToolInput, SetClientAssignmentsToolInput,
+    TestContractToolInput, UnbindOrganizationIdpToolInput, UnlockUserToolInput,
+    UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateOrganizationToolInput,
     UpdateTenantSettingsToolInput, UpsertClientToolInput, UpsertContractToolInput,
     UpsertGlobalContractToolInput, UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
 };
@@ -470,6 +472,73 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_organizations",
+                "List B2B organizations configured in a tenant.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "q": { "type": "string", "description": "Optional search filter matching slug, display name, or verified domain" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_organization",
+                "Get a B2B organization by UUID or slug.",
+                json!({
+                    "type": "object",
+                    "required": ["org_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "org_id": { "type": "string", "description": "Organization UUID or slug" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_organization_members",
+                "List paginated member users and roles assigned to an organization.",
+                json!({
+                    "type": "object",
+                    "required": ["org_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "org_id": { "type": "string", "description": "Organization UUID or slug" },
+                        "q": { "type": "string", "description": "Optional email or display name filter" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "offset": { "type": "integer", "minimum": 0 }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_organization_idps",
+                "List upstream identity providers bound to an organization (including auto_redirect flag).",
+                json!({
+                    "type": "object",
+                    "required": ["org_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "org_id": { "type": "string", "description": "Organization UUID or slug" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_organization_invitations",
+                "List organization invitations and their statuses (raw invitation tokens are never returned).",
+                json!({
+                    "type": "object",
+                    "required": ["org_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "org_id": { "type": "string", "description": "Organization UUID or slug" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
@@ -707,6 +776,42 @@ impl RciamMcpServer {
                     "Update tenant policy settings (merges caller-provided top-level policy keys onto existing settings; 'hooks' and 'external_apis' are excluded by safety policy).",
                     tool_schema::<UpdateTenantSettingsToolInput>(),
                     Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "create_organization",
+                    "Create a B2B organization in a tenant.",
+                    tool_schema::<CreateOrganizationToolInput>(),
+                    Self::write_annotations(false, false),
+                ),
+                Self::make_tool(
+                    "update_organization",
+                    "Update an existing B2B organization's display name, verified domains, branding override, metadata, or enabled state.",
+                    tool_schema::<UpdateOrganizationToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "add_organization_member",
+                    "Add a local tenant user as a member of an organization with optional org-scoped roles.",
+                    tool_schema::<AddOrganizationMemberToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "remove_organization_member",
+                    "Remove a user from an organization by UUID.",
+                    tool_schema::<RemoveOrganizationMemberToolInput>(),
+                    Self::write_annotations(true, true),
+                ),
+                Self::make_tool(
+                    "bind_organization_idp",
+                    "Bind an existing tenant upstream Identity Provider to an organization (at most one auto_redirect IdP per org).",
+                    tool_schema::<BindOrganizationIdpToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "unbind_organization_idp",
+                    "Unbind an upstream Identity Provider from an organization by IdP UUID.",
+                    tool_schema::<UnbindOrganizationIdpToolInput>(),
+                    Self::write_annotations(true, true),
                 ),
             ]);
         }
@@ -964,6 +1069,78 @@ impl RciamMcpServer {
                 let url = self
                     .client
                     .build_tenant_url(&tenant, &["admin", "webhooks", "event-types"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_organizations" => {
+                let tenant = self.resolve_tenant(args)?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid organizations URL: {e}"))?;
+                if let Some(q) = Self::optional_string(args, "q")? {
+                    parsed.query_pairs_mut().append_pair("q", &q);
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "get_organization" => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_organization_members" => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id, "members"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid organization members URL: {e}"))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(q) = Self::optional_string(args, "q")? {
+                        qp.append_pair("q", &q);
+                    }
+                    if let Some(limit) = Self::optional_u64(args, "limit")? {
+                        if !(1..=200).contains(&limit) {
+                            return Err("invalid limit: must be between 1 and 200".into());
+                        }
+                        qp.append_pair("limit", &limit.to_string());
+                    }
+                    if let Some(offset) = Self::optional_u64(args, "offset")? {
+                        qp.append_pair("offset", &offset.to_string());
+                    }
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "list_organization_idps" => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id, "idps"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_organization_invitations" => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let url = self.client.build_tenant_url(
+                    &tenant,
+                    &["admin", "organizations", &org_id, "invitations"],
+                )?;
                 self.client.get_json(&url, auth).await
             }
             "list_groups" => {
@@ -1231,6 +1408,61 @@ impl RciamMcpServer {
                     .client
                     .build_tenant_url(&tenant, &["admin", "global-contracts", &slug])?;
                 self.client.put_json(&url, auth, &payload).await
+            }
+            "create_organization" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations"])?;
+                self.client.post_json(&url, auth, &payload).await
+            }
+            "update_organization" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id])?;
+                self.client.put_json(&url, auth, &payload).await
+            }
+            "add_organization_member" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id, "members"])?;
+                self.client.post_json(&url, auth, &payload).await
+            }
+            "remove_organization_member" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let url = self.client.build_tenant_url(
+                    &tenant,
+                    &["admin", "organizations", &org_id, "members", &user_id],
+                )?;
+                self.client.delete_json(&url, auth).await
+            }
+            "bind_organization_idp" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "organizations", &org_id, "idps"])?;
+                self.client.post_json(&url, auth, &payload).await
+            }
+            "unbind_organization_idp" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let org_id = Self::require_slug(args, "org_id")?;
+                let idp_id = Self::require_uuid(args, "idp_id")?;
+                let url = self.client.build_tenant_url(
+                    &tenant,
+                    &["admin", "organizations", &org_id, "idps", &idp_id],
+                )?;
+                self.client.delete_json(&url, auth).await
             }
             "update_tenant_settings" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
@@ -2702,5 +2934,325 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_res[0]["has_signing_secret"], true);
+    }
+
+    #[tokio::test]
+    async fn organization_tools_respect_write_gating_and_validate_inputs() {
+        use axum::Json;
+        use axum::extract::{Path, Query};
+        use axum::routing::{delete, get, post};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let c1 = calls.clone();
+        let c2 = calls.clone();
+        let c3 = calls.clone();
+        let c4 = calls.clone();
+        let c5 = calls.clone();
+        let c6 = calls.clone();
+        let c7 = calls.clone();
+
+        let app =
+            axum::Router::new()
+                .route(
+                    "/t/{tenant}/admin/organizations",
+                    get(|Query(q): Query<HashMap<String, String>>| async move {
+                        Json(json!([{ "slug": "acme-b2b", "query": q.get("q") }]))
+                    })
+                    .post(
+                        move |Path(_t): Path<String>, Json(body): Json<Value>| {
+                            let c = c1.clone();
+                            async move {
+                                c.lock().await.push(format!("POST org {}", body["slug"]));
+                                Json(body)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}",
+                    get(|Path((_t, id)): Path<(String, String)>| async move {
+                        Json(json!({ "slug": id }))
+                    })
+                    .put(
+                        move |Path((_t, id)): Path<(String, String)>, Json(body): Json<Value>| {
+                            let c = c2.clone();
+                            async move {
+                                c.lock().await.push(format!("PUT org {id}"));
+                                Json(body)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}/members",
+                    get(|Path((_t, id)): Path<(String, String)>| async move {
+                        Json(
+                            json!({ "items": [], "total": 0, "limit": 50, "offset": 0, "org": id }),
+                        )
+                    })
+                    .post(
+                        move |Path((_t, id)): Path<(String, String)>, Json(body): Json<Value>| {
+                            let c = c3.clone();
+                            async move {
+                                c.lock()
+                                    .await
+                                    .push(format!("POST member {id} {}", body["user_id"]));
+                                Json(body)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}/members/{user_id}",
+                    delete(
+                        move |Path((_t, org_id, uid)): Path<(String, String, String)>| {
+                            let c = c4.clone();
+                            async move {
+                                c.lock().await.push(format!("DELETE member {org_id} {uid}"));
+                                Json(json!({ "removed": true }))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}/idps",
+                    get(|| async { Json(json!([])) }).post(
+                        move |Path((_t, id)): Path<(String, String)>, Json(body): Json<Value>| {
+                            let c = c5.clone();
+                            async move {
+                                c.lock()
+                                    .await
+                                    .push(format!("POST idp {id} {}", body["idp_id"]));
+                                Json(body)
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}/idps/{idp_id}",
+                    delete(
+                        move |Path((_t, org_id, idp_id)): Path<(String, String, String)>| {
+                            let c = c6.clone();
+                            async move {
+                                c.lock().await.push(format!("DELETE idp {org_id} {idp_id}"));
+                                Json(json!({ "removed": true }))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/t/{tenant}/admin/organizations/{org_id}/invitations",
+                    get(|| async { Json(json!([])) }),
+                )
+                .route(
+                    "/t/{tenant}/admin/clients",
+                    post(move |Json(body): Json<Value>| {
+                        let c = c7.clone();
+                        async move {
+                            c.lock().await.push(format!(
+                                "POST client org_mode={}",
+                                body["organization_mode"]
+                            ));
+                            Json(body)
+                        }
+                    }),
+                );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = RciamClient::new(format!("http://{addr}"), None).unwrap();
+        let ro = RciamMcpServer::new(client.clone(), Some("dev".into()), false);
+        let ro_names: Vec<_> = ro
+            .build_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        for expected in [
+            "list_organizations",
+            "get_organization",
+            "list_organization_members",
+            "list_organization_idps",
+            "list_organization_invitations",
+        ] {
+            assert!(
+                ro_names.contains(&expected.to_owned()),
+                "missing read tool {expected}"
+            );
+        }
+        for excluded in [
+            "create_organization",
+            "update_organization",
+            "add_organization_member",
+            "remove_organization_member",
+            "bind_organization_idp",
+            "unbind_organization_idp",
+            "delete_organization",
+            "create_organization_invitation",
+            "revoke_organization_invitation",
+        ] {
+            assert!(
+                !ro_names.contains(&excluded.to_owned()),
+                "unexpected tool in ro mode: {excluded}"
+            );
+        }
+
+        // Reject path traversal
+        let bad: JsonObject = serde_json::from_value(json!({ "org_id": "../secret" })).unwrap();
+        assert!(
+            ro.dispatch_tool("get_organization", Some(&bad), &ForwardedAuth::default())
+                .await
+                .is_err()
+        );
+
+        let rw = RciamMcpServer::new(client, Some("dev".into()), true);
+        let rw_names: Vec<_> = rw
+            .build_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        for expected in [
+            "create_organization",
+            "update_organization",
+            "add_organization_member",
+            "remove_organization_member",
+            "bind_organization_idp",
+            "unbind_organization_idp",
+        ] {
+            assert!(
+                rw_names.contains(&expected.to_owned()),
+                "missing write tool {expected}"
+            );
+        }
+        for excluded in [
+            "delete_organization",
+            "create_organization_invitation",
+            "revoke_organization_invitation",
+        ] {
+            assert!(
+                !rw_names.contains(&excluded.to_owned()),
+                "excluded tool must not appear: {excluded}"
+            );
+        }
+
+        let uid = "11111111-2222-3333-4444-555555555555";
+        let idp_id = "22222222-3333-4444-5555-666666666666";
+        let auth = ForwardedAuth::default();
+        let listed = ro
+            .dispatch_tool(
+                "list_organizations",
+                Some(&serde_json::from_value(json!({ "q": "acme" })).unwrap()),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed[0]["query"], "acme");
+        assert!(
+            ro.dispatch_tool(
+                "list_organization_members",
+                Some(&serde_json::from_value(json!({ "org_id": "acme-b2b" })).unwrap()),
+                &auth
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            ro.dispatch_tool(
+                "list_organization_idps",
+                Some(&serde_json::from_value(json!({ "org_id": "acme-b2b" })).unwrap()),
+                &auth
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            ro.dispatch_tool(
+                "list_organization_invitations",
+                Some(&serde_json::from_value(json!({ "org_id": "acme-b2b" })).unwrap()),
+                &auth
+            )
+            .await
+            .is_ok()
+        );
+
+        rw.dispatch_tool(
+            "create_organization",
+            Some(
+                &serde_json::from_value(
+                    json!({ "payload": { "slug": "acme-b2b", "display_name": "Acme" } }),
+                )
+                .unwrap(),
+            ),
+            &auth,
+        )
+        .await
+        .unwrap();
+        rw.dispatch_tool(
+            "update_organization",
+            Some(
+                &serde_json::from_value(
+                    json!({ "org_id": "acme-b2b", "payload": { "display_name": "Acme Updated" } }),
+                )
+                .unwrap(),
+            ),
+            &auth,
+        )
+        .await
+        .unwrap();
+        rw.dispatch_tool("add_organization_member", Some(&serde_json::from_value(json!({ "org_id": "acme-b2b", "payload": { "user_id": uid, "roles": ["org_admin"] } })).unwrap()), &auth).await.unwrap();
+        rw.dispatch_tool(
+            "remove_organization_member",
+            Some(&serde_json::from_value(json!({ "org_id": "acme-b2b", "user_id": uid })).unwrap()),
+            &auth,
+        )
+        .await
+        .unwrap();
+        rw.dispatch_tool("bind_organization_idp", Some(&serde_json::from_value(json!({ "org_id": "acme-b2b", "payload": { "idp_id": idp_id, "auto_redirect": true } })).unwrap()), &auth).await.unwrap();
+        rw.dispatch_tool(
+            "unbind_organization_idp",
+            Some(
+                &serde_json::from_value(json!({ "org_id": "acme-b2b", "idp_id": idp_id })).unwrap(),
+            ),
+            &auth,
+        )
+        .await
+        .unwrap();
+        rw.dispatch_tool("upsert_client", Some(&serde_json::from_value(json!({ "payload": { "id": "b2b-app", "name": "B2B", "kind": "public", "auth_method": "none", "organization_mode": "required" } })).unwrap()), &auth).await.unwrap();
+
+        let recorded = calls.lock().await.clone();
+        assert!(
+            recorded.contains(&"POST org \"acme-b2b\"".to_owned()),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"PUT org acme-b2b".to_owned()),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&format!("POST member acme-b2b \"{uid}\"")),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&format!("DELETE member acme-b2b {uid}")),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&format!("POST idp acme-b2b \"{idp_id}\"")),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&format!("DELETE idp acme-b2b {idp_id}")),
+            "got {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&"POST client org_mode=\"required\"".to_owned()),
+            "got {recorded:?}"
+        );
     }
 }

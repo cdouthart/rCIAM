@@ -96,6 +96,7 @@ import {
   updateStageRequirement,
   updateStepConditionField,
   updateStepConditionType,
+  updateStepHrdEnabled,
   updateStepIdpSlugs,
   updateStepKind,
   updateStepMfaEnforcement,
@@ -125,6 +126,22 @@ import {
   submitWebhookForm,
   testWebhookById,
 } from "/js/views/webhooks.js";
+import {
+  addOrgMember,
+  bindOrgIdp,
+  copyOrgInviteUrl,
+  createOrgInvitation,
+  deleteOrgById,
+  dismissOrgInviteBanner,
+  editOrgById,
+  loadOrganizations,
+  openOrgDetail,
+  openOrgModal,
+  removeOrgMember,
+  revokeOrgInvitation,
+  submitOrgForm,
+  unbindOrgIdp,
+} from "/js/views/organizations.js";
 import {
   addCustomScope,
   addGlobalScope,
@@ -286,6 +303,8 @@ function openClientModal(existing = null) {
   updateClientResourcePolicyVisibility();
   populateClientContractDropdown(existing?.token_contract || "");
   populateClientAuthFlowDropdown(existing?.auth_flow_slug || "");
+  const orgModeEl = document.getElementById("cOrganizationMode");
+  if (orgModeEl) orgModeEl.value = existing?.organization_mode || "disabled";
   document.getElementById("cEnabled").checked = existing ? existing.enabled : true;
   document.getElementById("cConsentRequired").checked = existing ? (existing.consent_required ?? true) : true;
   document.getElementById("cDpopBound").checked = existing ? (existing.dpop_bound_access_tokens ?? false) : false;
@@ -742,6 +761,8 @@ function renderClients() {
     if (c.obo_policy && ((c.obo_policy.allowed_subject_clients || []).length || (c.obo_policy.allowed_audiences || []).length)) {
       flags.push('<span class="badge badge-slate">OBO</span>');
     }
+    if (c.organization_mode === "optional") flags.push('<span class="badge badge-blue">Org: Optional</span>');
+    if (c.organization_mode === "required") flags.push('<span class="badge badge-amber">Org: Required</span>');
     const authFlowLabel = c.auth_flow_slug
       ? `<span class="badge badge-blue">${esc(c.auth_flow_slug)}</span>`
       : `<span class="badge badge-slate">Tenant default</span>`;
@@ -1963,6 +1984,7 @@ async function submitClient(btn = null) {
     resource_policy: collectClientResourcePolicy(),
     token_contract: document.getElementById("cTokenContract").value,
     auth_flow_slug: document.getElementById("cAuthFlowSlug").value,
+    organization_mode: document.getElementById("cOrganizationMode")?.value || "disabled",
     consent_required: document.getElementById("cConsentRequired").checked,
     dpop_bound_access_tokens: document.getElementById("cDpopBound").checked,
     enabled: document.getElementById("cEnabled").checked,
@@ -3761,6 +3783,9 @@ async function refreshAll() {
   renderDashboard();
   renderTenants();
   renderClients();
+  if (state.activeView === "organizations") {
+    loadOrganizations();
+  }
   renderResources();
   renderUsers();
   renderUserDetail();
@@ -3854,7 +3879,51 @@ function handleDelegatedClick(event) {
         loadUserStores();
       } else if (target.dataset.view === "webhooks") {
         loadWebhooks();
+      } else if (target.dataset.view === "organizations") {
+        loadOrganizations();
       }
+      break;
+    case "open-org-modal":
+      openOrgModal();
+      break;
+    case "edit-org":
+      editOrgById(target.dataset.id);
+      break;
+    case "edit-current-org":
+      if (state.currentOrgDetail) openOrgModal(state.currentOrgDetail);
+      break;
+    case "submit-org":
+      submitOrgForm();
+      break;
+    case "delete-org":
+      deleteOrgById(target.dataset.id, target.dataset.slug);
+      break;
+    case "open-org-detail":
+      openOrgDetail(target.dataset.id);
+      break;
+    case "add-org-member":
+      addOrgMember();
+      break;
+    case "remove-org-member":
+      removeOrgMember(target.dataset.userId);
+      break;
+    case "bind-org-idp":
+      bindOrgIdp();
+      break;
+    case "unbind-org-idp":
+      unbindOrgIdp(target.dataset.idpId);
+      break;
+    case "create-org-invitation":
+      createOrgInvitation();
+      break;
+    case "revoke-org-invitation":
+      revokeOrgInvitation(target.dataset.invitationId);
+      break;
+    case "copy-org-invite-url":
+      copyOrgInviteUrl();
+      break;
+    case "dismiss-org-invite-banner":
+      dismissOrgInviteBanner();
       break;
     case "open-webhook-modal":
       openWebhookModal();
@@ -4432,6 +4501,13 @@ function handleDelegatedChange(event) {
         target.checked,
       );
       break;
+    case "update-step-hrd-enabled":
+      updateStepHrdEnabled(
+        Number(target.dataset.stageIdx),
+        Number(target.dataset.stepIdx),
+        target.checked,
+      );
+      break;
     case "update-script-api-name":
       updateScriptField(
         Number(target.dataset.stageIdx),
@@ -4484,6 +4560,9 @@ function handleDelegatedInput(event) {
   switch (action) {
     case "render-clients":
       renderClients();
+      break;
+    case "search-orgs":
+      loadOrganizations();
       break;
     case "render-users":
       onUserSearchInput(target.value);
@@ -4676,12 +4755,15 @@ function applyHashRoute({ fallbackToDashboard = false } = {}) {
     openUserDetail(route.param);
   } else if (route.view === "group-detail" && route.param) {
     openGroupDetail(route.param);
+  } else if (route.view === "organization-detail" && route.param) {
+    openOrgDetail(route.param);
   } else if (route.view === "policies") {
     switchView("policies", { updateHash: false, param: route.param });
     if (route.param) selectPolicyTab(route.param);
   } else {
     switchView(route.view, { updateHash: false });
     if (route.view === "webhooks") loadWebhooks();
+    if (route.view === "organizations") loadOrganizations();
   }
 }
 

@@ -31,3 +31,14 @@ The right column renders an interactive **Live Sign-In Preview** that updates im
 ![Branding and Theme Dark Split Screen Preview](assets/07-branding-dark-split.png)
 
 Click **Save Branding & Theme** (or use the sticky unsaved-changes bar that appears on edit) to persist changes, or **Reset to Defaults** to restore the default theme.
+
+---
+
+## Per-Organization Branding Overrides
+
+For B2B multi-organization tenants, each organization can optionally define a partial branding override under **Directory → Organizations** (**New / Edit Organization → Branding Override**):
+- Supported override fields: **Display Name**, **Logo URL**, **Tagline**, **Primary Color**, **Accent Color**, **Color Mode**, and **Auth Layout**.
+- Any blank field automatically inherits the tenant's base branding from this page.
+- Overrides apply dynamically on hosted login and consent screens whenever an authorization flow carries an active organization (via `?organization=<slug>`, PAR, or Email-Domain HRD).
+
+See [Organizations & Email-Domain HRD](11-organizations-and-hrd.md) for configuration steps.

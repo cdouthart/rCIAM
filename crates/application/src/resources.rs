@@ -279,6 +279,7 @@ mod tests {
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             token_contract: None,
             software_id: None,
             admin_email: None,

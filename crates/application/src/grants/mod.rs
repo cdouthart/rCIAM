@@ -909,6 +909,40 @@ pub async fn apply_token_contract_with_upstream(
     access_claims: &mut serde_json::Value,
     id_claims: Option<&mut serde_json::Value>,
 ) -> Result<(), DomainError> {
+    apply_token_contract_with_org(
+        contracts,
+        tenant,
+        client,
+        resource_token_contract,
+        grant_type,
+        scopes,
+        user,
+        groups,
+        upstream_claims,
+        None,
+        access_claims,
+        id_claims,
+    )
+    .await
+}
+
+/// Evaluates the effective `TokenContract` with optional federated `upstream_claims`
+/// and optional B2B `org` context.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_token_contract_with_org(
+    contracts: Option<&TokenContractService>,
+    tenant: &Tenant,
+    client: &Client,
+    resource_token_contract: Option<&ContractRef>,
+    grant_type: GrantType,
+    scopes: &[String],
+    user: Option<&User>,
+    groups: &[String],
+    upstream_claims: Option<serde_json::Map<String, serde_json::Value>>,
+    org: Option<rciam_domain::models::auth_context::OrgContext>,
+    access_claims: &mut serde_json::Value,
+    id_claims: Option<&mut serde_json::Value>,
+) -> Result<(), DomainError> {
     let Some(service) = contracts else {
         return Ok(());
     };
@@ -920,7 +954,7 @@ pub async fn apply_token_contract_with_upstream(
         }
         None => std::borrow::Cow::Borrowed(client),
     };
-    let auth_ctx = TokenContractService::build_auth_context(
+    let mut auth_ctx = TokenContractService::build_auth_context(
         tenant,
         &effective_client,
         Some(grant_type.as_str()),
@@ -929,6 +963,7 @@ pub async fn apply_token_contract_with_upstream(
         groups.to_vec(),
         upstream_claims,
     );
+    auth_ctx.org = org;
     let evaluated = service
         .resolve_and_evaluate(tenant, &effective_client, &auth_ctx)
         .await?;
@@ -1899,6 +1934,7 @@ mod tests {
             obo_policy: ClientOboPolicy::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -2119,6 +2155,7 @@ mod tests {
             obo_policy: ClientOboPolicy::default(),
             token_contract: Some(ContractRef::tenant("client-c")),
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,

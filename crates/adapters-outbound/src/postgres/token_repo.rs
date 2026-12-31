@@ -9,7 +9,7 @@ use rciam_domain::models::token::{
     RefreshTokenRecord,
 };
 use rciam_domain::ports::repositories::TokenRepository;
-use rciam_domain::values::ids::{ClientId, SessionId, TenantId, UserId};
+use rciam_domain::values::ids::{ClientId, OrganizationId, SessionId, TenantId, UserId};
 use rciam_domain::values::oauth::{PkceChallenge, ScopeSet};
 use rciam_domain::values::web::RedirectUri;
 
@@ -20,6 +20,7 @@ struct AuthCodeRow {
     client_id: String,
     user_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    organization_id: Option<Uuid>,
     redirect_uri: String,
     scope: String,
     code_challenge: Option<String>,
@@ -41,6 +42,7 @@ impl TryFrom<AuthCodeRow> for AuthorizationCode {
             client_id: ClientId::parse(row.client_id)?,
             user_id: row.user_id.map(UserId::from_uuid),
             session_id: row.session_id.map(SessionId::from_uuid),
+            organization_id: row.organization_id.map(OrganizationId::from_uuid),
             redirect_uri: RedirectUri::parse(row.redirect_uri)?,
             scope: ScopeSet::parse_space_delimited(&row.scope)?,
             code_challenge: row.code_challenge.map(PkceChallenge::parse).transpose()?,
@@ -64,6 +66,7 @@ struct RefreshTokenRow {
     client_id: String,
     user_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    organization_id: Option<Uuid>,
     scope: String,
     dpop_jkt: Option<String>,
     resources: Vec<String>,
@@ -86,6 +89,7 @@ impl TryFrom<RefreshTokenRow> for RefreshTokenRecord {
             client_id: ClientId::parse(row.client_id)?,
             user_id: row.user_id.map(UserId::from_uuid),
             session_id: row.session_id.map(SessionId::from_uuid),
+            organization_id: row.organization_id.map(OrganizationId::from_uuid),
             scope: ScopeSet::parse_space_delimited(&row.scope)?,
             dpop_jkt: row.dpop_jkt,
             resources: row.resources,
@@ -114,14 +118,15 @@ impl TokenRepository for PostgresTokenRepository {
     async fn save_auth_code(&self, code: &AuthorizationCode) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO authorization_codes \
-             (code_hash, tenant_id, client_id, user_id, session_id, redirect_uri, scope, code_challenge, nonce, dpop_jkt, resources, expires_at, consumed_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             (code_hash, tenant_id, client_id, user_id, session_id, organization_id, redirect_uri, scope, code_challenge, nonce, dpop_jkt, resources, expires_at, consumed_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(&code.code_hash)
         .bind(code.tenant_id.as_uuid())
         .bind(code.client_id.as_str())
         .bind(code.user_id.map(|u| u.as_uuid()))
         .bind(code.session_id.map(|s| s.as_uuid()))
+        .bind(code.organization_id.map(|o| o.as_uuid()))
         .bind(code.redirect_uri.as_str())
         .bind(code.scope.to_space_delimited())
         .bind(code.code_challenge.as_ref().map(PkceChallenge::as_str))
@@ -146,7 +151,7 @@ impl TokenRepository for PostgresTokenRepository {
         let row: Option<AuthCodeRow> = sqlx::query_as(
             "UPDATE authorization_codes SET consumed_at = NOW() \
              WHERE tenant_id = $1 AND code_hash = $2 AND consumed_at IS NULL AND expires_at > NOW() \
-             RETURNING code_hash, tenant_id, client_id, user_id, session_id, redirect_uri, scope, code_challenge, nonce, dpop_jkt, resources, expires_at, consumed_at, created_at",
+             RETURNING code_hash, tenant_id, client_id, user_id, session_id, organization_id, redirect_uri, scope, code_challenge, nonce, dpop_jkt, resources, expires_at, consumed_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(code_hash)
@@ -178,8 +183,8 @@ impl TokenRepository for PostgresTokenRepository {
     async fn save_refresh_token(&self, token: &RefreshTokenRecord) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO refresh_tokens \
-             (id, family_id, parent_id, token_hash, tenant_id, client_id, user_id, session_id, scope, dpop_jkt, resources, expires_at, used_at, revoked_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             (id, family_id, parent_id, token_hash, tenant_id, client_id, user_id, session_id, organization_id, scope, dpop_jkt, resources, expires_at, used_at, revoked_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(token.id)
         .bind(token.family_id)
@@ -189,6 +194,7 @@ impl TokenRepository for PostgresTokenRepository {
         .bind(token.client_id.as_str())
         .bind(token.user_id.map(|u| u.as_uuid()))
         .bind(token.session_id.map(|s| s.as_uuid()))
+        .bind(token.organization_id.map(|o| o.as_uuid()))
         .bind(token.scope.to_space_delimited())
         .bind(&token.dpop_jkt)
         .bind(&token.resources)
@@ -209,7 +215,7 @@ impl TokenRepository for PostgresTokenRepository {
         token_hash: &str,
     ) -> Result<Option<RefreshTokenRecord>, DomainError> {
         let row: Option<RefreshTokenRow> = sqlx::query_as(
-            "SELECT id, family_id, parent_id, token_hash, tenant_id, client_id, user_id, session_id, scope, \
+            "SELECT id, family_id, parent_id, token_hash, tenant_id, client_id, user_id, session_id, organization_id, scope, \
              dpop_jkt, resources, expires_at, used_at, revoked_at, created_at \
              FROM refresh_tokens WHERE tenant_id = $1 AND token_hash = $2",
         )
@@ -504,12 +510,13 @@ impl TokenRepository for PostgresTokenRepository {
 
         sqlx::query(
             "INSERT INTO pushed_authorization_requests \
-             (request_uri_hash, tenant_id, client_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             (request_uri_hash, tenant_id, client_id, organization_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(&par.request_uri_hash)
         .bind(par.tenant_id.as_uuid())
         .bind(par.client_id.as_str())
+        .bind(par.organization_id.map(|o| o.as_uuid()))
         .bind(par.redirect_uri.as_str())
         .bind(par.scope.to_space_delimited())
         .bind(&par.state)
@@ -535,7 +542,7 @@ impl TokenRepository for PostgresTokenRepository {
         request_uri_hash: &str,
     ) -> Result<Option<PushedAuthorizationRequest>, DomainError> {
         let row: Option<ParRow> = sqlx::query_as(
-            "SELECT request_uri_hash, tenant_id, client_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at \
+            "SELECT request_uri_hash, tenant_id, client_id, organization_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at \
              FROM pushed_authorization_requests \
              WHERE tenant_id = $1 AND request_uri_hash = $2 AND consumed_at IS NULL AND expires_at > NOW()",
         )
@@ -556,7 +563,7 @@ impl TokenRepository for PostgresTokenRepository {
         let row: Option<ParRow> = sqlx::query_as(
             "UPDATE pushed_authorization_requests SET consumed_at = NOW() \
              WHERE tenant_id = $1 AND request_uri_hash = $2 AND consumed_at IS NULL AND expires_at > NOW() \
-             RETURNING request_uri_hash, tenant_id, client_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at",
+             RETURNING request_uri_hash, tenant_id, client_id, organization_id, redirect_uri, scope, state, nonce, code_challenge, dpop_jkt, resources, prompt, extra_params, expires_at, consumed_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(request_uri_hash)
@@ -573,6 +580,7 @@ struct ParRow {
     request_uri_hash: String,
     tenant_id: Uuid,
     client_id: String,
+    organization_id: Option<Uuid>,
     redirect_uri: String,
     scope: String,
     state: Option<String>,
@@ -595,6 +603,7 @@ impl TryFrom<ParRow> for PushedAuthorizationRequest {
             request_uri_hash: row.request_uri_hash,
             tenant_id: TenantId::from_uuid(row.tenant_id),
             client_id: ClientId::parse(row.client_id)?,
+            organization_id: row.organization_id.map(OrganizationId::from_uuid),
             redirect_uri: RedirectUri::parse(row.redirect_uri)?,
             scope: ScopeSet::parse_space_delimited(&row.scope)?,
             state: row.state,

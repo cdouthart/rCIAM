@@ -133,6 +133,13 @@ pub enum Command {
         command: WebhookCommand,
     },
 
+    /// Manage B2B organizations, members, IdP bindings, and invitations
+    #[command(visible_alias = "organization")]
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
+
     /// Inspect and discover upstream identity providers
     Idp {
         #[command(subcommand)]
@@ -510,6 +517,115 @@ pub enum WebhookCommand {
     Redrive {
         webhook_id: String,
         delivery_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OrgCommand {
+    /// List B2B organizations in the tenant
+    List {
+        /// Optional search filter matching slug, display name, or verified domain
+        #[arg(long)]
+        q: Option<String>,
+    },
+    /// Get a B2B organization by UUID or slug
+    Get { org: String },
+    /// Create an organization from a JSON payload file or stdin (`-`)
+    Create {
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Update an organization from a JSON payload file or stdin (`-`)
+    Update {
+        org: String,
+        /// JSON payload file path, or `-` for stdin
+        #[arg(long, short = 'f')]
+        input: String,
+    },
+    /// Delete an organization (cascades members, IdP bindings, and invitations; requires `--yes`)
+    Delete {
+        org: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List paginated members of an organization
+    Members {
+        org: String,
+        /// Optional email or display name filter
+        #[arg(long)]
+        q: Option<String>,
+        /// Maximum number of members to return (1..=200)
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Pagination offset (>= 0)
+        #[arg(long)]
+        offset: Option<i64>,
+    },
+    /// Add or update a member in an organization
+    AddMember {
+        org: String,
+        /// Local user UUID
+        #[arg(long)]
+        user_id: String,
+        /// Organization-scoped role (repeatable)
+        #[arg(long = "role")]
+        roles: Vec<String>,
+    },
+    /// Remove a member from an organization (requires `--yes`)
+    RemoveMember {
+        org: String,
+        user_id: String,
+        /// Confirm destructive removal
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List upstream Identity Providers bound to an organization
+    Idps { org: String },
+    /// Bind an upstream Identity Provider UUID to an organization
+    BindIdp {
+        org: String,
+        /// Tenant upstream Identity Provider UUID
+        #[arg(long)]
+        idp_id: String,
+        /// Auto-redirect logins matching this organization to this IdP (at most one per org)
+        #[arg(long)]
+        auto_redirect: bool,
+    },
+    /// Unbind an upstream Identity Provider from an organization (requires `--yes`)
+    UnbindIdp {
+        org: String,
+        idp_id: String,
+        /// Confirm destructive unbinding
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List invitations for an organization (raw tokens are redacted)
+    Invitations { org: String },
+    /// Create a single-use organization invitation (prints one-time token on stdout)
+    Invite {
+        org: String,
+        /// Invitee email address
+        #[arg(long)]
+        email: String,
+        /// Organization-scoped role granted upon acceptance (repeatable)
+        #[arg(long = "role")]
+        roles: Vec<String>,
+        /// Invitation TTL in seconds
+        #[arg(long)]
+        ttl_secs: Option<i64>,
+        /// Send invitation email using the configured tenant mailer
+        #[arg(long)]
+        send_email: bool,
+    },
+    /// Revoke an organization invitation (requires `--yes`)
+    RevokeInvitation {
+        org: String,
+        invitation_id: String,
+        /// Confirm destructive revocation
+        #[arg(long)]
+        yes: bool,
     },
 }
 

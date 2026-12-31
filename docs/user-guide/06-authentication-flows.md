@@ -36,10 +36,22 @@ Click **+ New Flow**, **Edit**, or **Clone & Customize** to open the **Authentic
     - `Passkey (WebAuthn)`
     - `External IDP` (with comma-separated IdP slugs)
     - `TOTP MFA`, `Email OTP`, or `Inline MFA Enrollment` (with enforcement mode: `Optional`, `If Enrolled`, or `Required (Inline Enrollment)`)
-    - `Identifier (Email First)` (accepts optional comma-separated **User Store Slugs**)
+    - `Identifier (Email First)` (accepts optional comma-separated **User Store Slugs** and **Enable Email-Domain Home-Realm Discovery (HRD)** checkbox — enabled by default)
     - `Custom JS / REST Step` (with prompt fields and script/REST endpoint configuration)
   - Set each step's **Requirement**: `Required`, `Alternative (OR)`, `Conditional`, or `Disabled`.
-  - For `Conditional` steps, choose a condition: `Tenant has ≥ 1 enabled Identity Provider`, `User already has MFA enrolled`, `Primary auth method matches`, `User store slug matches`, `Required tag matches`, or `Custom CEL expression`.
+  - For `Conditional` steps, choose a condition: `Tenant has ≥ 1 enabled Identity Provider`, `User already has MFA enrolled`, `Primary auth method matches`, `User store slug matches`, `Has active organization`, `Organization slug matches`, `Required tag matches`, or `Custom CEL expression`.
+
+### B2B Home-Realm Discovery (HRD) & Organization Conditions
+
+rCIAM includes the built-in **`identifier-first-hrd`** flow, which prompts for the user's email address before showing password/passkey or external IdP options:
+
+1. **Email-Domain HRD (`enable_email_domain_hrd`)**: When enabled on an `Identifier (Email First)` step (on by default), rCIAM extracts the email domain and looks up an enabled organization with a matching verified domain.
+2. **Automatic IdP Redirect & Filtering**:
+   - If the resolved organization (from either `?organization=<slug>` / PAR or HRD) has a single bound enabled IdP with `auto_redirect: true`, rCIAM automatically redirects the browser to that upstream IdP.
+   - Otherwise, external IdP buttons on the sign-in screen are filtered to the organization's bound IdPs (if any bindings exist).
+3. **Organization Conditions**: Gate downstream stages (such as requiring MFA for specific B2B customers) using `Has active organization` (`has_organization`) or `Organization slug matches` (`organization_is` with `slug`).
+
+See [Organizations & Email-Domain HRD](11-organizations-and-hrd.md) for the full B2B setup walkthrough.
 
 ### Using User Stores in Authentication Flows
 

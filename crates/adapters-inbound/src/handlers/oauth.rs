@@ -111,6 +111,7 @@ pub async fn par(
     let mut code_challenge_method = None;
     let mut dpop_jkt = None;
     let mut prompt = None;
+    let mut organization = None;
     let mut request_uri_present = false;
     let mut resources = Vec::new();
     let mut extra_params = BTreeMap::new();
@@ -130,6 +131,7 @@ pub async fn par(
             "code_challenge_method" => code_challenge_method = Some(v.into_owned()),
             "dpop_jkt" => dpop_jkt = Some(v.into_owned()),
             "prompt" => prompt = Some(v.into_owned()),
+            "organization" => organization = Some(v.into_owned()),
             "request_uri" => request_uri_present = true,
             "resource" => {
                 if !v.trim().is_empty() {
@@ -174,6 +176,7 @@ pub async fn par(
         dpop_jkt,
         resources,
         prompt,
+        organization,
         request_uri_present,
         extra_params,
     };
@@ -204,6 +207,7 @@ pub struct AuthorizeQuery {
     pub dpop_jkt: Option<String>,
     pub prompt: Option<String>,
     pub max_age: Option<String>,
+    pub organization: Option<String>,
     pub request: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
@@ -253,6 +257,7 @@ fn build_login_redirect(
     raw_path: &str,
     raw_query: Option<&str>,
     strip_login_prompt: bool,
+    org_slug: Option<&str>,
 ) -> Redirect {
     let return_to = match raw_query {
         Some(qs) if !qs.is_empty() => {
@@ -281,9 +286,14 @@ fn build_login_redirect(
         }
         _ => raw_path.to_owned(),
     };
-    let encoded = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("return_to", &return_to)
-        .finish();
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("return_to", &return_to);
+    if let Some(slug) = org_slug
+        && !slug.trim().is_empty()
+    {
+        ser.append_pair("organization", slug.trim());
+    }
+    let encoded = ser.finish();
     Redirect::to(&format!("/t/{tenant_slug}/auth/login?{encoded}"))
 }
 
@@ -318,6 +328,7 @@ pub async fn authorize(
     TenantContext(tenant): TenantContext,
     State(auth): State<AuthService>,
     State(admin): State<AdminService>,
+    State(engine): State<rciam_application::AuthFlowEngine>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
     headers: HeaderMap,
@@ -327,7 +338,7 @@ pub async fn authorize(
     let raw_path = orig_uri.path().to_owned();
     let raw_query = orig_uri.query().map(str::to_owned);
     authorize_inner(
-        tenant, auth, admin, templates, jar, headers, raw_path, raw_query, q,
+        tenant, auth, admin, engine, templates, jar, headers, raw_path, raw_query, q,
     )
     .await
 }
@@ -346,6 +357,7 @@ fn parse_authorize_form(body: &[u8]) -> AuthorizeQuery {
         dpop_jkt: None,
         prompt: None,
         max_age: None,
+        organization: None,
         request: None,
         extra: BTreeMap::new(),
     };
@@ -364,6 +376,7 @@ fn parse_authorize_form(body: &[u8]) -> AuthorizeQuery {
             "dpop_jkt" => q.dpop_jkt = Some(val),
             "prompt" => q.prompt = Some(val),
             "max_age" => q.max_age = Some(val),
+            "organization" => q.organization = Some(val),
             "request" => q.request = Some(val),
             other => {
                 q.extra.insert(other.to_owned(), val);
@@ -391,6 +404,7 @@ pub struct AuthorizeFormRequest {
     pub acr_values: Option<String>,
     pub max_age: Option<String>,
     pub dpop_jkt: Option<String>,
+    pub organization: Option<String>,
 }
 
 /// OAuth 2.0 / OIDC Authorization Endpoint (`POST /oauth/authorize`, OIDC Core 3.1.2.1).
@@ -413,6 +427,7 @@ pub async fn authorize_post(
     TenantContext(tenant): TenantContext,
     State(auth): State<AuthService>,
     State(admin): State<AdminService>,
+    State(engine): State<rciam_application::AuthFlowEngine>,
     State(templates): State<TemplateEngine>,
     jar: CookieJar,
     headers: HeaderMap,
@@ -429,6 +444,7 @@ pub async fn authorize_post(
         tenant,
         auth,
         admin,
+        engine,
         templates,
         jar,
         headers,
@@ -444,6 +460,7 @@ async fn authorize_inner(
     tenant: rciam_domain::models::tenant::Tenant,
     auth: AuthService,
     admin: AdminService,
+    engine: rciam_application::AuthFlowEngine,
     templates: TemplateEngine,
     jar: CookieJar,
     headers: HeaderMap,
@@ -480,6 +497,7 @@ async fn authorize_inner(
         effective_dpop_jkt,
         effective_resources,
         effective_prompt,
+        effective_organization_id,
     ) = if let Some(ref req_uri) = q.request_uri {
         let par = auth
             .resolve_par_for_authorize(&tenant, &client_id, req_uri)
@@ -493,6 +511,7 @@ async fn authorize_inner(
             par.dpop_jkt,
             par.resources,
             par.prompt,
+            par.organization_id,
         )
     } else {
         let Some(raw_redirect_uri) = q.redirect_uri else {
@@ -572,6 +591,7 @@ async fn authorize_inner(
             q.dpop_jkt,
             resources,
             q.prompt,
+            None,
         )
     };
 
@@ -644,12 +664,32 @@ async fn authorize_inner(
         }
     }
 
+    let flow_has_identifier = engine
+        .flow_has_identifier_step(
+            &tenant,
+            Some(&client_id),
+            q.extra.get("acr_values").map(String::as_str),
+        )
+        .await
+        .unwrap_or(false);
+    let pre_org = auth
+        .validate_pre_login_organization(
+            &tenant,
+            &client_id,
+            q.organization.as_deref(),
+            effective_organization_id,
+            flow_has_identifier,
+            prompt_none,
+        )
+        .await?;
+
     let login_redirect = |strip_login_prompt: bool| -> Redirect {
         build_login_redirect(
             tenant.slug.as_str(),
             &raw_path,
             raw_query.as_deref(),
             strip_login_prompt,
+            pre_org.as_ref().map(|o| o.slug.as_str()),
         )
     };
 
@@ -708,6 +748,8 @@ async fn authorize_inner(
         resources: effective_resources,
         request_uri: q.request_uri,
         max_age: max_age_secs,
+        organization: q.organization,
+        organization_id: effective_organization_id,
     };
 
     let sid = SessionId::from_uuid(sid_uuid);
@@ -745,9 +787,13 @@ async fn authorize_inner(
                     })
                 })
                 .collect();
+            let effective_branding = match prompt.branding_override.as_ref() {
+                Some(ov) => tenant.settings.branding.apply_override(ov),
+                None => tenant.settings.branding.clone(),
+            };
             let html = templates.render_with_branding(
                 tenant.slug.as_str(),
-                &tenant.settings.branding,
+                &effective_branding,
                 "consent.html",
                 context! {
                     tenant_slug => tenant.slug.as_str(),
@@ -763,6 +809,8 @@ async fn authorize_inner(
                     dpop_jkt => prompt.dpop_jkt,
                     resources_joined => prompt.resources.join(" "),
                     request_uri => prompt.request_uri,
+                    organization => prompt.organization,
+                    organization_name => prompt.organization_name,
                 },
             )?;
             Ok(Html(html).into_response())
@@ -805,6 +853,7 @@ pub struct ConsentSubmitForm {
     pub dpop_jkt: Option<String>,
     pub resources: Option<String>,
     pub request_uri: Option<String>,
+    pub organization: Option<String>,
     pub decision: String,
 }
 
@@ -849,6 +898,8 @@ pub async fn consent_submit(
         resources,
         request_uri: form.request_uri,
         max_age: None,
+        organization: form.organization,
+        organization_id: None,
     };
 
     let sid = SessionId::from_uuid(sid_uuid);
@@ -1179,6 +1230,7 @@ pub async fn device_page(
             orig_uri.path(),
             orig_uri.query(),
             false,
+            None,
         )
         .into_response());
     }

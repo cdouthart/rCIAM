@@ -13,7 +13,7 @@ Navigate to **Auth & Security → Security & Token Policy** (`#/policies`) to co
 ![Tenant Settings](assets/08-token-policy.png)
 
 - Duration fields display and accept Unicode CLDR narrow format (e.g. `15m`, `12h`, `1d`, `7d`, `1m 30s`) as well as plain seconds.
-- Click **Review & Save** (or use the sticky unsaved-changes bar) to open a **diff-based review modal** showing only the settings that changed (`before → after`) across all five tabs before applying. *(Other policy sections—such as **DCR Policy**, **CIMD Policy**, **Self-Registration**, **Resource Policy**, and **Branding & Theme**—are saved independently on their respective pages.)*
+- Click **Review & Save** (or use the sticky unsaved-changes bar) to open a **diff-based review modal** showing only the settings that changed (`before → after`) across all five tabs before applying. *(Other policy sections—such as **DCR Policy**, **CIMD Policy**, **Self-Registration** including **Account Lockout Policy** & **Breached-Password Screening (HIBP)**, **Resource Policy**, and **Branding & Theme**—are saved independently on their respective pages.)*
 
 ---
 

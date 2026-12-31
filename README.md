@@ -255,6 +255,7 @@ For the architectural and milestone plan, see [PROGRESS.md](PROGRESS.md). Contri
 - [Agentic authorization flows](docs/agentic-flows.md)
 - [Audit event design](docs/audit-events.md)
 - [General-purpose event webhooks](docs/webhooks.md)
+- [B2B organizations and email-domain HRD](docs/organizations.md)
 - [MCP server guide](docs/mcp.md)
 - [CLI user guide](docs/cli.md)
 - [Competitive analysis and feature gap assessment](docs/competitive-analysis.md)

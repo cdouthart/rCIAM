@@ -4,7 +4,7 @@
 
 Navigate to **Applications → Clients** to manage OAuth 2.0 and OIDC clients for the active tenant. Use the in-page sub-tabs to switch between **Directory**, **Dynamic Registration (DCR)**, and **CIMD Policy**.
 
-Use the **Filter clients...** search box to filter by Client ID or Name. The distilled 6-column table displays **Application** (name + `client_id`), **Type & Auth** (kind, auth method, key count or rotation schedule), **Grants & Flow**, **Resources**, **Status** (`Enabled`/`Disabled`, `DPoP`, `No Consent`, `OBO`), and a sticky **Actions** column (`Access`, `Secret Rotation`, `Edit`).
+Use the **Filter clients...** search box to filter by Client ID or Name. The distilled 6-column table displays **Application** (name + `client_id`), **Type & Auth** (kind, auth method, key count or rotation schedule), **Grants & Flow**, **Resources**, **Status** (`Enabled`/`Disabled`, `DPoP`, `No Consent`, `OBO`, `Org: Optional`/`Org: Required`), and a sticky **Actions** column (`Access`, `Secret Rotation`, `Edit`).
 
 ![Applications and OAuth Clients List](assets/03-clients-list.png)
 
@@ -30,6 +30,10 @@ Required field and JSON errors are displayed inline inside the relevant tab.
 - **Allowed Scopes**: Space-delimited scope list (e.g., `openid profile email offline_access`).
 - **Token Contract (optional)**: Override the tenant/global default token contract for this client.
 - **Authentication Flow Override (optional)**: Override the tenant default authentication flow.
+- **Organization Mode (B2B)**: Control how `/oauth/authorize` and `/oauth/par` handle the `organization` parameter:
+  - `Disabled (reject organization parameter)` *(default)*
+  - `Optional (enforce membership when supplied)`
+  - `Required (require organization or HRD discovery)`
 - **Allowed Grants**: Checkboxes for `authorization_code`, `client_credentials`, `refresh_token`, `device_code`, `token-exchange`, `jwt-bearer`, and `saml2-bearer`.
 - **Flags**: `Client Enabled`, `Require User Consent`, `Require DPoP-Bound Access Tokens (RFC 9449)`.
 
@@ -55,6 +59,14 @@ Configure On-Behalf-Of delegation rules per client:
 - **Impersonation**: `Inherit tenant`, `Allow`, or `Disallow`
 - **Require `actor_token`**: `Inherit tenant`, `Require`, or `Optional`
 
+#### OIDC Single Logout
+Configure RP-initiated, back-channel, and front-channel logout under **Advanced OAuth & OBO**:
+- **Post-Logout Redirect URIs (one per line)**: Allowed `post_logout_redirect_uri` targets for `GET/POST /oauth/logout`.
+- **Back-Channel Logout URI (optional)**: HTTPS endpoint receiving signed `logout+jwt` tokens on logout.
+- **Require `sid` in Back-Channel Logout Token**: Include the `sid` claim in back-channel logout tokens.
+- **Front-Channel Logout URI (optional)**: Endpoint rendered in hidden `<iframe>` elements on the hosted logout page.
+- **Require `iss` & `sid` in Front-Channel Logout Request**: Append `iss` and `sid` query parameters to front-channel logout iframe requests.
+
 ### Client User & Group Assignments (Optional Access Control)
 
 For clients that allow at least one user-based grant (`authorization_code` or `device_code`), tenant admins (`rciam:admin`) and global admins (`rciam:admin:global`) can optionally restrict which local users and/or groups may complete a login flow for that client.
@@ -65,7 +77,7 @@ For clients that allow at least one user-based grant (`authorization_code` or `d
 - **Non-user-based grants:** Clients that do not enable `authorization_code` or `device_code` (for example, `client_credentials`-only services) cannot have non-empty user or group assignments. Clear any existing assignments before removing all user-based grants from a client.
 
 #### Managing Assignments in the Admin Console
-1. Navigate to **Identity & Access → Applications / Clients**.
+1. Navigate to **Applications → Clients**.
 2. On any client that supports user-based grants, click **Access** next to **Edit**.
 3. Check the local users and/or groups permitted to sign in to the client.
 4. Click **Save Access** to persist changes, or click **Clear Restrictions** followed by **Save Access** to return to unrestricted access for all tenant users.
@@ -93,7 +105,7 @@ curl -s -X PUT http://localhost:8080/t/my-tenant/admin/clients/my-app/assignment
 
 ### Client Secret Rotation
 
-For confidential clients using `client_secret_basic` or `client_secret_post`, click **Secret Rotation** next to **Edit** in **Identity & Access → Applications / Clients** to open the **Client Secret Rotation** modal.
+For confidential clients using `client_secret_basic` or `client_secret_post`, click **Secret Rotation** next to **Edit** in **Applications → Clients** to open the **Client Secret Rotation** modal.
 
 - **Status Summary**: Displays the client's effective rotation policy (client override or inherited from tenant), effective admin email, last rotation timestamp, next scheduled rotation (with **Overdue** / **Due soon** badges), previous secret grace expiry, and whether the 7-day advance rotation notice has been sent.
 - **Policy & Notification Overrides**:

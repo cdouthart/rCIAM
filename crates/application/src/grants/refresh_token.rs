@@ -14,10 +14,11 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 use crate::contracts::TokenContractService;
 use crate::grants::{
     GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
-    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
+    apply_token_contract_with_org, downscope_resources, resolve_aud_claim, resolve_principal,
 };
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
+use crate::organization::OrganizationService;
 
 /// `refresh_token` grant handler with rotation and token-family replay detection.
 #[derive(Clone)]
@@ -29,6 +30,7 @@ pub struct RefreshTokenGrantHandler {
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
     hooks: Option<HookPipeline>,
+    organizations: Option<OrganizationService>,
 }
 
 impl RefreshTokenGrantHandler {
@@ -47,6 +49,7 @@ impl RefreshTokenGrantHandler {
             signer,
             contracts: None,
             hooks: None,
+            organizations: None,
         }
     }
 
@@ -65,6 +68,12 @@ impl RefreshTokenGrantHandler {
     #[must_use]
     pub fn with_hooks(mut self, hooks: HookPipeline) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    #[must_use]
+    pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
+        self.organizations = Some(organizations);
         self
     }
 }
@@ -198,6 +207,26 @@ impl GrantHandler for RefreshTokenGrantHandler {
             });
         }
 
+        let org_context = if let Some(org_id) = record.organization_id
+            && let Some(ref orgs) = self.organizations
+        {
+            let maybe_session = match (&self.sessions, record.session_id) {
+                (Some(sessions), Some(sid)) => sessions.find_by_id(ctx.tenant.id, sid).await?,
+                _ => None,
+            };
+            Some(
+                orgs.build_org_context_for_grant(
+                    &ctx.tenant,
+                    org_id,
+                    record.user_id,
+                    maybe_session.as_ref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let scope_list: Vec<String> = effective_scope
             .iter()
             .map(|s| s.as_str().to_owned())
@@ -214,6 +243,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
                     group_names,
                 );
                 hook_ctx.upstream_claims = upstream_claims.clone();
+                hook_ctx.org = org_context.clone();
                 let hook_out = hooks
                     .run_if_configured(&ctx.tenant, HookStage::PreTokenIssue, hook_ctx)
                     .await?;
@@ -285,7 +315,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             None
         };
 
-        apply_token_contract_with_upstream(
+        apply_token_contract_with_org(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -295,6 +325,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             Some(&user),
             &effective_groups,
             upstream_claims,
+            org_context,
             &mut access_claims,
             maybe_id_claims.as_mut(),
         )
@@ -330,6 +361,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             client_id: ctx.client.id,
             user_id: record.user_id,
             session_id: record.session_id,
+            organization_id: record.organization_id,
             scope: effective_scope,
             dpop_jkt: record.dpop_jkt.or(ctx.dpop_jkt),
             resources: effective_resources,
@@ -848,6 +880,7 @@ mod tests {
             obo_policy: ClientOboPolicy::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: None,
             secret_rotation_policy: None,
@@ -870,6 +903,7 @@ mod tests {
             client_id: client.id.clone(),
             user_id: Some(user.id),
             session_id: None,
+            organization_id: None,
             scope: ScopeSet::parse_space_delimited("openid profile").unwrap(),
             dpop_jkt: None,
             resources: vec![],

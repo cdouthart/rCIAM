@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     ApiArgs, AuthCommand, AuthFlowCommand, Cli, ClientCommand, Command, ContractCommand,
-    DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, ResourceCommand, ScopeCommand,
-    SessionCommand, TenantCommand, UserCommand, UserStoreCommand, WebhookCommand,
+    DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, OrgCommand, ResourceCommand,
+    ScopeCommand, SessionCommand, TenantCommand, UserCommand, UserStoreCommand, WebhookCommand,
 };
 use crate::config::{ResolvedConfig, require_tenant, resolve_config};
 use crate::io::{
@@ -649,6 +649,166 @@ async fn run(args: Cli) -> Result<(), CliError> {
                     &["admin", "webhooks", &wid, "deliveries", &did, "redrive"],
                 )?;
                 exec_json(&client, Method::POST, &url, None, dry_run, compact).await
+            }
+        },
+        Command::Org { command } => match command {
+            OrgCommand::List { q } => {
+                let base = tenant_url(&cfg, &client, &["admin", "organizations"])?;
+                let mut parsed =
+                    reqwest::Url::parse(&base).map_err(|e| CliError::usage(e.to_string()))?;
+                if let Some(q) = q {
+                    parsed.query_pairs_mut().append_pair("q", q.trim());
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base
+                };
+                exec_json(&client, Method::GET, &final_url, None, dry_run, compact).await
+            }
+            OrgCommand::Get { org } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            OrgCommand::Create { input } => {
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            OrgCommand::Update { org, input } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let body = read_json_input(&input)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o])?;
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+            OrgCommand::Delete { org, yes } => {
+                if !dry_run {
+                    require_yes(yes, "delete organization")?;
+                }
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            OrgCommand::Members {
+                org,
+                q,
+                limit,
+                offset,
+            } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let base = tenant_url(&cfg, &client, &["admin", "organizations", o, "members"])?;
+                let mut parsed =
+                    reqwest::Url::parse(&base).map_err(|e| CliError::usage(e.to_string()))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(q) = q {
+                        qp.append_pair("q", q.trim());
+                    }
+                    if let Some(l) = limit {
+                        qp.append_pair("limit", &l.to_string());
+                    }
+                    if let Some(off) = offset {
+                        qp.append_pair("offset", &off.to_string());
+                    }
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base
+                };
+                exec_json(&client, Method::GET, &final_url, None, dry_run, compact).await
+            }
+            OrgCommand::AddMember {
+                org,
+                user_id,
+                roles,
+            } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let body = json!({ "user_id": uid, "roles": roles });
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "members"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            OrgCommand::RemoveMember { org, user_id, yes } => {
+                if !dry_run {
+                    require_yes(yes, "remove organization member")?;
+                }
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let url = tenant_url(
+                    &cfg,
+                    &client,
+                    &["admin", "organizations", o, "members", &uid],
+                )?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            OrgCommand::Idps { org } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "idps"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            OrgCommand::BindIdp {
+                org,
+                idp_id,
+                auto_redirect,
+            } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let iid = validate_uuid("idp_id", &idp_id).map_err(CliError::usage)?;
+                let body = json!({ "idp_id": iid, "auto_redirect": auto_redirect });
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "idps"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            OrgCommand::UnbindIdp { org, idp_id, yes } => {
+                if !dry_run {
+                    require_yes(yes, "unbind organization IdP")?;
+                }
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let iid = validate_uuid("idp_id", &idp_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "idps", &iid])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            OrgCommand::Invitations { org } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "invitations"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            OrgCommand::Invite {
+                org,
+                email,
+                roles,
+                ttl_secs,
+                send_email,
+            } => {
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let mut body = json!({
+                    "email": email.trim(),
+                    "roles": roles,
+                    "send_email": send_email,
+                });
+                if let Some(ttl) = ttl_secs {
+                    body["ttl_secs"] = json!(ttl);
+                }
+                let url = tenant_url(&cfg, &client, &["admin", "organizations", o, "invitations"])?;
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            OrgCommand::RevokeInvitation {
+                org,
+                invitation_id,
+                yes,
+            } => {
+                if !dry_run {
+                    require_yes(yes, "revoke organization invitation")?;
+                }
+                let o = validate_slug("org", &org).map_err(CliError::usage)?;
+                let iid =
+                    validate_uuid("invitation_id", &invitation_id).map_err(CliError::usage)?;
+                let url = tenant_url(
+                    &cfg,
+                    &client,
+                    &["admin", "organizations", o, "invitations", &iid],
+                )?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
             }
         },
         Command::Idp { command } => match command {

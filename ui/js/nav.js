@@ -6,6 +6,7 @@ let refreshAllHandler = async () => {};
 const VIEW_PARENT_MAP = {
   "user-detail": "users",
   "group-detail": "groups",
+  "organization-detail": "organizations",
   dcr: "clients",
   cimd: "clients",
   contracts: "scopes",
@@ -22,6 +23,8 @@ const VALID_VIEWS = new Set([
   "user-detail",
   "groups",
   "group-detail",
+  "organizations",
+  "organization-detail",
   "sessions",
   "registration",
   "keys",
@@ -71,6 +74,9 @@ export function parseHashRoute() {
   if (first === "groups" && second) {
     return { view: "group-detail", param: second };
   }
+  if (first === "organizations" && second) {
+    return { view: "organization-detail", param: second };
+  }
   if (first === "policies" && second) {
     return { view: "policies", param: second };
   }
@@ -88,6 +94,9 @@ function buildHashForView(name, param = null) {
   }
   if (name === "group-detail" && (param || state.selectedDetailGroupId)) {
     return `#/groups/${encodeURIComponent(param || state.selectedDetailGroupId)}`;
+  }
+  if (name === "organization-detail" && (param || state.selectedOrgId)) {
+    return `#/organizations/${encodeURIComponent(param || state.selectedOrgId)}`;
   }
   if (name === "policies" && param) {
     return `#/policies/${encodeURIComponent(param)}`;

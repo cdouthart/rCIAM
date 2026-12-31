@@ -221,6 +221,9 @@ pub struct AuthContextSchema {
     pub user: Option<UserContextSchema>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Optional organization context for B2B multi-organization claims.
+    #[serde(default)]
+    pub org: Option<Value>,
     #[serde(default)]
     pub upstream_claims: Option<BTreeMap<String, Value>>,
     #[serde(default)]
@@ -318,6 +321,9 @@ pub struct UpsertClientPayload {
     /// Per-client RFC 8693 Token Exchange / On-Behalf-Of policy.
     #[serde(default)]
     pub obo_policy: ClientOboPolicySchema,
+    /// B2B organization mode (`disabled`, `optional`, or `required`).
+    #[serde(default)]
+    pub organization_mode: Option<String>,
     /// Optional token contract reference (`global:<slug>` or `tenant:<slug>`).
     #[serde(default)]
     pub token_contract: Option<String>,
@@ -1074,4 +1080,135 @@ pub struct UpdateTenantSettingsToolInput {
     /// Full or partial `TenantSettings` policy object (merged onto existing settings;
     /// `hooks` and `external_apis` are forbidden by `rciam-mcp` safety policy).
     pub payload: UpdateTenantSettingsPayload,
+}
+
+// ============================================================================
+// Organizations (`CreateOrganizationRequest`, `UpdateOrganizationRequest`, etc.)
+// ============================================================================
+
+/// Request body for `POST /t/{tenant_slug}/admin/organizations`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct CreateOrganizationPayload {
+    /// Unique organization slug within the tenant (lowercase alphanumeric and hyphens).
+    pub slug: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Verified email domains used for Home-Realm Discovery (HRD).
+    #[serde(default)]
+    pub verified_domains: Vec<String>,
+    /// Optional partial branding override object applied on hosted login & consent screens.
+    #[serde(default)]
+    pub branding_override: Option<Value>,
+    /// Optional arbitrary metadata JSON object exposed in `AuthContext.org.metadata`.
+    #[serde(default)]
+    pub metadata: Option<BTreeMap<String, Value>>,
+    /// Whether the organization is enabled (defaults to `true`).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateOrganizationToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// `CreateOrganizationRequest` JSON body.
+    pub payload: CreateOrganizationPayload,
+}
+
+/// Request body for `PUT /t/{tenant_slug}/admin/organizations/{org_id}`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct UpdateOrganizationPayload {
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub verified_domains: Option<Vec<String>>,
+    /// Pass `null` to clear an existing branding override, or omit to leave unchanged.
+    #[serde(default)]
+    pub branding_override: Option<Value>,
+    #[serde(default)]
+    pub metadata: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateOrganizationToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Organization UUID or slug.
+    pub org_id: String,
+    /// `UpdateOrganizationRequest` JSON body.
+    pub payload: UpdateOrganizationPayload,
+}
+
+/// Request body for `POST /t/{tenant_slug}/admin/organizations/{org_id}/members`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct AddOrganizationMemberPayload {
+    /// Local user UUID to add to the organization.
+    pub user_id: String,
+    /// Organization-scoped roles assigned to the member.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddOrganizationMemberToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Organization UUID or slug.
+    pub org_id: String,
+    /// `AddOrganizationMemberRequest` JSON body.
+    pub payload: AddOrganizationMemberPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemoveOrganizationMemberToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Organization UUID or slug.
+    pub org_id: String,
+    /// Local user UUID to remove from the organization.
+    pub user_id: String,
+}
+
+/// Request body for `POST /t/{tenant_slug}/admin/organizations/{org_id}/idps`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct BindOrganizationIdpPayload {
+    /// Tenant upstream Identity Provider UUID to bind to this organization.
+    pub idp_id: String,
+    /// Automatically redirect matching organization/HRD logins to this IdP (at most one per org).
+    #[serde(default)]
+    pub auto_redirect: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BindOrganizationIdpToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Organization UUID or slug.
+    pub org_id: String,
+    /// `BindOrganizationIdpRequest` JSON body.
+    pub payload: BindOrganizationIdpPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UnbindOrganizationIdpToolInput {
+    /// Target tenant slug (defaults to `MCP_TENANT` when configured).
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Organization UUID or slug.
+    pub org_id: String,
+    /// Tenant upstream Identity Provider UUID to unbind from the organization.
+    pub idp_id: String,
 }

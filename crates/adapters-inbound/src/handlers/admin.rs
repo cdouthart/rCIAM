@@ -92,6 +92,9 @@ pub struct ClientSummaryDto {
     pub token_contract: Option<String>,
     #[serde(default)]
     pub auth_flow_slug: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = String)]
+    pub organization_mode: rciam_domain::models::client::ClientOrganizationMode,
     pub jwks: Option<serde_json::Value>,
     pub jwks_uri: Option<String>,
     #[serde(default)]
@@ -165,6 +168,9 @@ pub struct UpsertClientRequest {
     pub token_contract: Option<String>,
     #[serde(default)]
     pub auth_flow_slug: Option<String>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub organization_mode: Option<rciam_domain::models::client::ClientOrganizationMode>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     #[schema(value_type = Option<Object>)]
     pub jwks: Option<Option<serde_json::Value>>,
@@ -230,6 +236,7 @@ pub async fn list_clients(
                     obo_policy: c.obo_policy,
                     token_contract: c.token_contract.map(|r| r.to_string()),
                     auth_flow_slug: c.auth_flow_slug,
+                    organization_mode: c.organization_mode,
                     jwks: c.jwks,
                     jwks_uri: c.jwks_uri,
                     admin_email: c.admin_email,
@@ -286,6 +293,7 @@ pub async fn upsert_client(
         obo_policy: body.obo_policy,
         token_contract: body.token_contract,
         auth_flow_slug: body.auth_flow_slug,
+        organization_mode: body.organization_mode,
         jwks: body.jwks,
         jwks_uri: body.jwks_uri,
         admin_email: body.admin_email,

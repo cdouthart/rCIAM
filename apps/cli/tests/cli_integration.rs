@@ -988,3 +988,187 @@ async fn webhook_commands_support_dry_run_yes_guard_and_deliveries() {
     let redrive_json: Value = serde_json::from_slice(&redrive_out.stdout).unwrap();
     assert_eq!(redrive_json["status"], "pending");
 }
+
+#[tokio::test]
+async fn org_commands_support_dry_run_yes_guard_and_subresources() {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+
+    let uid = "11111111-2222-3333-4444-555555555555";
+    let idp_id = "22222222-3333-4444-5555-666666666666";
+    let inv_id = "33333333-4444-5555-6666-777777777777";
+    let app = Router::new()
+        .route(
+            "/t/{tenant}/admin/organizations",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                Json(json!([{ "slug": "acme-b2b", "query": q.get("q") }]))
+            })
+            .post(|Json(body): Json<Value>| async move { (StatusCode::CREATED, Json(body)) }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}",
+            get(|Path((_t, id)): Path<(String, String)>| async move { Json(json!({ "slug": id })) })
+                .delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/members",
+            get(|| async { Json(json!({ "items": [], "total": 0, "limit": 50, "offset": 0 })) })
+                .post(|Json(body): Json<Value>| async move { (StatusCode::CREATED, Json(body)) }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/members/{user_id}",
+            axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/idps",
+            get(|| async { Json(json!([])) })
+                .post(|Json(body): Json<Value>| async move { (StatusCode::CREATED, Json(body)) }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/idps/{idp_id}",
+            axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/invitations",
+            get(|| async { Json(json!([])) })
+                .post(|Json(body): Json<Value>| async move {
+                    (StatusCode::CREATED, Json(json!({ "id": "33333333-4444-5555-6666-777777777777", "email": body["email"], "token": "orginv_test" })))
+                }),
+        )
+        .route(
+            "/t/{tenant}/admin/organizations/{org_id}/invitations/{invitation_id}",
+            axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Destructive actions without --yes fail with exit code 2.
+    for args in [
+        vec!["org", "delete", "acme-b2b"],
+        vec!["org", "remove-member", "acme-b2b", uid],
+        vec!["org", "unbind-idp", "acme-b2b", idp_id],
+        vec!["org", "revoke-invitation", "acme-b2b", inv_id],
+    ] {
+        let mut cmd = rciam_bin();
+        cmd.args(["--url", &base_url, "--tenant", "admin", "--token", "t"]);
+        cmd.args(args);
+        assert_eq!(run_cmd(cmd).await.status.code(), Some(2));
+    }
+
+    // --dry-run skips --yes guard.
+    let mut dry = rciam_bin();
+    dry.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "--dry-run",
+        "org",
+        "delete",
+        "acme-b2b",
+    ]);
+    let dry_out = run_cmd(dry).await;
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["method"], "DELETE");
+
+    // List with search query.
+    let mut list_cmd = rciam_bin();
+    list_cmd.args([
+        "--url", &base_url, "--tenant", "admin", "--token", "t", "org", "list", "--q", "acme",
+    ]);
+    let list_out = run_cmd(list_cmd).await;
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json[0]["query"], "acme");
+
+    // Add member with repeatable --role.
+    let mut add_cmd = rciam_bin();
+    add_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "org",
+        "add-member",
+        "acme-b2b",
+        "--user-id",
+        uid,
+        "--role",
+        "org_admin",
+        "--role",
+        "billing",
+    ]);
+    let add_out = run_cmd(add_cmd).await;
+    assert_eq!(add_out.status.code(), Some(0));
+    let add_json: Value = serde_json::from_slice(&add_out.stdout).unwrap();
+    assert_eq!(add_json["roles"], json!(["org_admin", "billing"]));
+
+    // Bind IdP with --auto-redirect.
+    let mut bind_cmd = rciam_bin();
+    bind_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "org",
+        "bind-idp",
+        "acme-b2b",
+        "--idp-id",
+        idp_id,
+        "--auto-redirect",
+    ]);
+    let bind_out = run_cmd(bind_cmd).await;
+    assert_eq!(bind_out.status.code(), Some(0));
+    let bind_json: Value = serde_json::from_slice(&bind_out.stdout).unwrap();
+    assert_eq!(bind_json["auto_redirect"], true);
+
+    // Create & revoke invitation.
+    let mut inv_cmd = rciam_bin();
+    inv_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "org",
+        "invite",
+        "acme-b2b",
+        "--email",
+        "alice@acme.test",
+        "--role",
+        "member",
+        "--ttl-secs",
+        "3600",
+    ]);
+    let inv_out = run_cmd(inv_cmd).await;
+    assert_eq!(inv_out.status.code(), Some(0));
+    let inv_json: Value = serde_json::from_slice(&inv_out.stdout).unwrap();
+    assert_eq!(inv_json["email"], "alice@acme.test");
+
+    let mut rev_cmd = rciam_bin();
+    rev_cmd.args([
+        "--url",
+        &base_url,
+        "--tenant",
+        "admin",
+        "--token",
+        "t",
+        "org",
+        "revoke-invitation",
+        "acme-b2b",
+        inv_id,
+        "--yes",
+    ]);
+    assert_eq!(run_cmd(rev_cmd).await.status.code(), Some(0));
+}

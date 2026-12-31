@@ -949,6 +949,7 @@ mod tests {
             obo_policy: Default::default(),
             token_contract: None,
             auth_flow_slug: None,
+            organization_mode: rciam_domain::models::client::ClientOrganizationMode::Disabled,
             software_id: None,
             admin_email: Some("admin@acme.example".into()),
             secret_rotation_policy: None,

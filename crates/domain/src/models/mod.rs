@@ -6,6 +6,7 @@ pub mod consent;
 pub mod federation;
 pub mod key;
 pub mod mfa;
+pub mod organization;
 pub mod resource;
 pub mod security;
 pub mod session;

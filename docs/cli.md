@@ -30,6 +30,7 @@ Every command outputs structured JSON to `stdout` and errors/diagnostics to `std
   - [Identity Providers (`rciam idp`)](#identity-providers-rciam-idp)
   - [User Stores (`rciam user-stores`)](#user-stores-rciam-user-stores)
   - [Event Webhooks (`rciam webhook`)](#event-webhooks-rciam-webhook)
+  - [Organizations (`rciam org`)](#organizations-rciam-org)
   - [Keys & JWKS (`rciam key`)](#keys--jwks-rciam-key)
 - [Agentic & Scripting Recipes](#agentic--scripting-recipes)
 - [Safety & `rciam` vs `rciam-mcp`](#safety--rciam-vs-rciam-mcp)
@@ -387,7 +388,7 @@ rciam client list
 # Get user/group login assignments for a client
 rciam client assignments my-web-app
 
-# Create or update a client from JSON
+# Create or update a client from JSON (supports optional "organization_mode": "disabled"|"optional"|"required")
 rciam client upsert --input client.json
 
 # Replace user/group assignments for a client
@@ -678,6 +679,43 @@ rciam webhook delete 01950f4b-0000-7000-8000-000000000001 --yes
 
 See [General-Purpose Event Webhooks](webhooks.md) for payload envelopes, HMAC-SHA256 verification, and retry semantics.
 
+### Organizations (`rciam org`)
+
+Alias: `rciam organization`.
+
+```bash
+# List organizations (optional search filter)
+rciam org list --q acme
+
+# Inspect a single organization by UUID or slug
+rciam org get acme-b2b
+
+# Create or update an organization from JSON
+rciam org create --input org.json
+rciam org update acme-b2b --input org-patch.json
+
+# Manage members (paginated)
+rciam org members acme-b2b --limit 50 --offset 0
+rciam org add-member acme-b2b --user-id 01950f4b-0000-7000-8000-000000000001 --role org_admin --role billing
+rciam org remove-member acme-b2b 01950f4b-0000-7000-8000-000000000001 --yes
+
+# Manage upstream IdP bindings & Home-Realm Discovery (HRD)
+rciam org idps acme-b2b
+rciam org bind-idp acme-b2b --idp-id 01950f4c-0000-7000-8000-000000000002 --auto-redirect
+rciam org unbind-idp acme-b2b 01950f4c-0000-7000-8000-000000000002 --yes
+
+# Manage invitations (raw tokens are returned once on create and redacted on list)
+rciam org invitations acme-b2b
+rciam org invite acme-b2b --email alice@acme-b2b.test --role member --ttl-secs 604800 --send-email
+rciam org revoke-invitation acme-b2b 01950f4d-0000-7000-8000-000000000003 --yes
+
+# Delete an organization (cascades members, IdP bindings, invitations; requires --yes)
+rciam org delete acme-b2b --dry-run
+rciam org delete acme-b2b --yes
+```
+
+See [B2B Organizations & Email-Domain HRD](organizations.md) for OAuth parameter rules, HRD resolution, branding overrides, and token contract claims.
+
 ### Keys & JWKS (`rciam key`)
 
 ```bash
@@ -734,7 +772,7 @@ done
 
 ## Safety & `rciam` vs `rciam-mcp`
 
-- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, `user-stores delete`, and `webhook delete` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
+- **Destructive action guard**: `client delete-secret-webhook`, `resource delete`, `session revoke`, `contract delete`, `contract delete-global`, `user-stores delete`, `webhook delete`, `org delete`, `org remove-member`, `org unbind-idp`, and `org revoke-invitation` refuse to run without `--yes` (exit code `2`). Passing `--dry-run` skips the check and prints the request preview without executing it.
 - **No secret leakage in status/debug & atomic `0600` credentials**: `rciam auth status` never prints raw access/refresh tokens, `Debug` implementations redact bearer tokens, and `config.json` is written atomically via a `0600` temporary file inside a `0700` directory. On shared hosts, prefer `RCIAM_TOKEN` or `rciam auth login --token-stdin` over `--token <TOKEN>`.
 - **Path, redirect & origin validation**: `rciam-client` disables automatic HTTP redirect following, validates tenant slugs, contract/flow slugs, `client_id` values, and UUIDs before issuing requests, and `rciam api` blocks cross-origin URLs and `..` path traversal.
 - **High-risk & specialized endpoints via `rciam api`**: Sensitive lifecycle operations—such as manual client secret rotation (`POST .../clients/{id}/rotate-secret`), signing-key generation/rotation/deactivation (`POST .../keys/{generate,rotate}`, `POST .../keys/{id}/deactivate`), JavaScript hook deployment (`GET`/`PUT .../admin/hooks`), bulk configuration import/export (`POST`/`GET .../admin/config/{import,export}`), and user/IdP/auth-flow mutations—are intentionally accessed explicitly through `rciam api` (paired with `rciam schema` and `--dry-run`) rather than convenience subcommands. For user authenticators, `rciam user authenticators <user_id>` provides read-only metadata listing, while mutating actions (`suspend`, `reactivate`, `revoke`, `revoke-all`, `require-reenrollment`, `email-otp/change`, `enrollment-invitations`, and `bulk/{preview,execute}`) and audit endpoints (`GET .../admin/audit/{events,events/export,verify-chain}`) are accessed via `rciam api`.

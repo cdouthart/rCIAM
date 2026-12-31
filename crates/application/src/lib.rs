@@ -18,6 +18,7 @@ pub mod grants;
 pub mod hooks;
 pub mod keys;
 pub mod mfa;
+pub mod organization;
 pub mod recovery;
 pub mod registration;
 pub mod resources;
@@ -40,9 +41,10 @@ pub use auth_flow::{
     PushAuthRequestOutcome, RpInitiatedLogoutInput, RpInitiatedLogoutOutcome,
 };
 pub use auth_flow_engine::{
-    AuthFlowEngine, BUILTIN_BROWSER_DEFAULT, BUILTIN_FEDERATED_ONLY, BUILTIN_LOCAL_MFA_REQUIRED,
-    FlowPrompt, FlowStepOutcome, IdpSummary, MfaEnrollmentSubmission, PromptOption, StartFlowInput,
-    StepSubmission, builtin_flow, list_builtin_flows,
+    AuthFlowEngine, BUILTIN_BROWSER_DEFAULT, BUILTIN_FEDERATED_ONLY, BUILTIN_IDENTIFIER_FIRST_HRD,
+    BUILTIN_LOCAL_MFA_REQUIRED, FlowPrompt, FlowStepOutcome, IdpSummary, MfaEnrollmentSubmission,
+    PromptOption, StartFlowInput, StepSubmission, append_org_to_authorize_return_to, builtin_flow,
+    list_builtin_flows,
 };
 pub use bootstrap::{
     BootstrapClient, BootstrapGroup, BootstrapIdp, BootstrapImportSummary, BootstrapManifest,
@@ -74,6 +76,10 @@ pub use grants::refresh_token::RefreshTokenGrantHandler;
 pub use grants::token_exchange::TokenExchangeGrantHandler;
 pub use grants::{GrantHandler, GrantRegistry, TokenRequestInput, TokenResponse, TokenService};
 pub use hooks::HookPipeline;
+pub use organization::{
+    CreateInvitationInput, CreateOrganizationInput, CreatedInvitation, InvitationPreview,
+    OrganizationService, UpdateOrganizationInput,
+};
 pub use self_service::{
     AuthenticatorSummary, RemoveAuthenticatorOutcome, SelfServiceAuthenticatorService,
 };

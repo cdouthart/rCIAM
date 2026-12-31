@@ -15,10 +15,11 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 use crate::contracts::TokenContractService;
 use crate::grants::{
     GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
-    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
+    apply_token_contract_with_org, downscope_resources, resolve_aud_claim, resolve_principal,
 };
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
+use crate::organization::OrganizationService;
 
 /// `authorization_code` grant handler with PKCE (`S256`), OIDC ID token, and rotating refresh token.
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct AuthorizationCodeGrantHandler {
     signer: Arc<dyn TokenSigner>,
     hooks: HookPipeline,
     contracts: Option<TokenContractService>,
+    organizations: Option<OrganizationService>,
 }
 
 impl AuthorizationCodeGrantHandler {
@@ -49,6 +51,7 @@ impl AuthorizationCodeGrantHandler {
             signer,
             hooks,
             contracts: None,
+            organizations: None,
         }
     }
 
@@ -61,6 +64,12 @@ impl AuthorizationCodeGrantHandler {
     #[must_use]
     pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
         self.contracts = Some(contracts);
+        self
+    }
+
+    #[must_use]
+    pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
+        self.organizations = Some(organizations);
         self
     }
 }
@@ -169,6 +178,26 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             });
         }
 
+        let org_context = if let Some(org_id) = auth_code.organization_id
+            && let Some(ref orgs) = self.organizations
+        {
+            let maybe_session = match (&self.sessions, auth_code.session_id) {
+                (Some(sessions), Some(sid)) => sessions.find_by_id(ctx.tenant.id, sid).await?,
+                _ => None,
+            };
+            Some(
+                orgs.build_org_context_for_grant(
+                    &ctx.tenant,
+                    org_id,
+                    auth_code.user_id,
+                    maybe_session.as_ref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let scope_list: Vec<String> = auth_code
             .scope
             .iter()
@@ -184,6 +213,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             group_names,
         );
         hook_ctx.upstream_claims = upstream_claims.clone();
+        hook_ctx.org = org_context.clone();
         let hook_out = self
             .hooks
             .run_if_configured(&ctx.tenant, HookStage::PreTokenIssue, hook_ctx)
@@ -256,7 +286,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             None
         };
 
-        apply_token_contract_with_upstream(
+        apply_token_contract_with_org(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -266,6 +296,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
             Some(&user),
             &hook_out.groups,
             upstream_claims,
+            org_context,
             &mut access_claims,
             maybe_id_claims.as_mut(),
         )
@@ -321,6 +352,7 @@ impl GrantHandler for AuthorizationCodeGrantHandler {
                 client_id: ctx.client.id,
                 user_id: auth_code.user_id,
                 session_id: auth_code.session_id,
+                organization_id: auth_code.organization_id,
                 scope: auth_code.scope,
                 dpop_jkt: ctx.dpop_jkt.clone(),
                 resources: effective_resources,

@@ -603,6 +603,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
                     client_id: ctx.client.id,
                     user_id: record.user_id,
                     session_id: record.session_id,
+                    organization_id: None,
                     scope: record.scope,
                     dpop_jkt: ctx.dpop_jkt,
                     resources: effective_resources,

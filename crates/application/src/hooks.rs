@@ -106,6 +106,7 @@ impl HookPipeline {
                 attributes: tenant.settings.attributes.clone(),
             },
             client: None,
+            org: None,
             request: RequestMetadata {
                 client_id: client_id.to_owned(),
                 grant_type: grant_type.map(str::to_owned),

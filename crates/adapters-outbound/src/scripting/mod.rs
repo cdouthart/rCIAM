@@ -888,6 +888,7 @@ mod tests {
                 attributes: tenant_attrs,
             },
             client: None,
+            org: None,
             request: RequestMetadata {
                 client_id: "dev-spa".into(),
                 grant_type: Some("authorization_code".into()),

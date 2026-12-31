@@ -971,9 +971,125 @@ impl TenantBranding {
 
         Ok(())
     }
+
+    /// Returns a copy of this branding with any `Some(...)` fields from `ov` applied.
+    #[must_use]
+    pub fn apply_override(&self, ov: &OrganizationBrandingOverride) -> Self {
+        Self {
+            display_name: ov
+                .display_name
+                .clone()
+                .or_else(|| self.display_name.clone()),
+            logo_url: ov.logo_url.clone().or_else(|| self.logo_url.clone()),
+            logo_alt: ov.logo_alt.clone().or_else(|| self.logo_alt.clone()),
+            favicon_url: ov.favicon_url.clone().or_else(|| self.favicon_url.clone()),
+            tagline: ov.tagline.clone().or_else(|| self.tagline.clone()),
+            support_url: ov.support_url.clone().or_else(|| self.support_url.clone()),
+            privacy_url: ov.privacy_url.clone().or_else(|| self.privacy_url.clone()),
+            terms_url: ov.terms_url.clone().or_else(|| self.terms_url.clone()),
+            footer_text: ov.footer_text.clone().or_else(|| self.footer_text.clone()),
+            preset: ov.preset.unwrap_or(self.preset),
+            color_mode: ov.color_mode.unwrap_or(self.color_mode),
+            layout: ov.layout.unwrap_or(self.layout),
+            primary_color: ov
+                .primary_color
+                .clone()
+                .or_else(|| self.primary_color.clone()),
+            accent_color: ov
+                .accent_color
+                .clone()
+                .or_else(|| self.accent_color.clone()),
+            background_color: ov
+                .background_color
+                .clone()
+                .or_else(|| self.background_color.clone()),
+            surface_color: ov
+                .surface_color
+                .clone()
+                .or_else(|| self.surface_color.clone()),
+            text_color: ov.text_color.clone().or_else(|| self.text_color.clone()),
+            border_radius: ov.border_radius.unwrap_or(self.border_radius),
+            font_family: ov.font_family.unwrap_or(self.font_family),
+        }
+    }
 }
 
-/// Default grace period (24 hours) during which the previous `client_secret` remains valid after rotation.
+/// Partial per-organization branding override layered on top of [`TenantBranding`].
+/// Every field is optional so overriding a subset preserves tenant defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OrganizationBrandingOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_alt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<ThemePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_mode: Option<ColorMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<AuthLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_radius: Option<BorderRadiusScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<FontFamily>,
+}
+
+impl OrganizationBrandingOverride {
+    /// Validates all URL and CSS hex color fields present in the override.
+    pub fn validate(&self) -> Result<(), String> {
+        let url_fields = [
+            ("logo_url", self.logo_url.as_deref()),
+            ("favicon_url", self.favicon_url.as_deref()),
+            ("support_url", self.support_url.as_deref()),
+            ("privacy_url", self.privacy_url.as_deref()),
+            ("terms_url", self.terms_url.as_deref()),
+        ];
+        for (field, value) in url_fields {
+            if let Some(v) = value {
+                validate_branding_url(field, v)?;
+            }
+        }
+
+        let color_fields = [
+            ("primary_color", self.primary_color.as_deref()),
+            ("accent_color", self.accent_color.as_deref()),
+            ("background_color", self.background_color.as_deref()),
+            ("surface_color", self.surface_color.as_deref()),
+            ("text_color", self.text_color.as_deref()),
+        ];
+        for (field, value) in color_fields {
+            if let Some(v) = value {
+                validate_hex_color(field, v)?;
+            }
+        }
+
+        Ok(())
+    }
+}
 pub const DEFAULT_SECRET_ROTATION_GRACE_PERIOD_SECS: u64 = 86_400;
 
 /// Maximum configurable grace period (7 days) for `client_secret` rotation overlap.

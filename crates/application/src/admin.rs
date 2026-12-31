@@ -15,7 +15,7 @@ use rciam_domain::models::auth_context::{AuthContext, ExternalApiAuth, TenantHoo
 use rciam_domain::models::auth_flow::AuthFlow;
 use rciam_domain::models::client::{
     Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
-    ClientSecretRotationPolicy,
+    ClientOrganizationMode, ClientSecretRotationPolicy,
 };
 use rciam_domain::models::federation::{
     AttributeMappingRule, FederationProtocol, IdentityProvider, OidcDiscoveryMetadata,
@@ -102,6 +102,7 @@ pub struct UpsertClientInput {
     pub obo_policy: ClientOboPolicy,
     pub token_contract: Option<String>,
     pub auth_flow_slug: Option<String>,
+    pub organization_mode: Option<ClientOrganizationMode>,
     pub jwks: Option<Option<serde_json::Value>>,
     pub jwks_uri: Option<Option<String>>,
     pub admin_email: Option<String>,
@@ -1079,6 +1080,11 @@ impl AdminService {
             Some(_) => None,
             None => existing.as_ref().and_then(|c| c.auth_flow_slug.clone()),
         };
+        let organization_mode = input.organization_mode.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map_or(ClientOrganizationMode::Disabled, |c| c.organization_mode)
+        });
         let admin_email = match input.admin_email {
             Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
             Some(_) => None,
@@ -1207,6 +1213,7 @@ impl AdminService {
             obo_policy: input.obo_policy,
             token_contract,
             auth_flow_slug,
+            organization_mode,
             software_id: existing.as_ref().and_then(|c| c.software_id.clone()),
             admin_email,
             secret_rotation_policy,
@@ -2790,6 +2797,7 @@ impl AdminService {
             enabled: true,
             obo_policy: ClientOboPolicy::default(),
             auth_flow_slug: None,
+            organization_mode: ClientOrganizationMode::Disabled,
             token_contract: None,
             software_id: None,
             admin_email: None,

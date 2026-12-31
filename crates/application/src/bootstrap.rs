@@ -275,6 +275,8 @@ pub struct BootstrapClient {
     #[serde(default)]
     pub frontchannel_logout_session_required: bool,
     #[serde(default)]
+    pub organization_mode: rciam_domain::models::client::ClientOrganizationMode,
+    #[serde(default)]
     pub allowed_grants: Vec<String>,
     #[serde(default)]
     pub allowed_scopes: String,
@@ -645,6 +647,7 @@ impl AdminService {
                     enabled: c.enabled,
                     obo_policy: c.obo_policy,
                     auth_flow_slug: existing.as_ref().and_then(|ex| ex.auth_flow_slug.clone()),
+                    organization_mode: c.organization_mode,
                     token_contract: c
                         .token_contract
                         .or_else(|| existing.as_ref().and_then(|ex| ex.token_contract.clone())),
@@ -954,6 +957,7 @@ impl AdminService {
                     backchannel_logout_session_required: c.backchannel_logout_session_required,
                     frontchannel_logout_uri: c.frontchannel_logout_uri,
                     frontchannel_logout_session_required: c.frontchannel_logout_session_required,
+                    organization_mode: c.organization_mode,
                     allowed_grants: c
                         .allowed_grants
                         .into_iter()
@@ -1537,6 +1541,8 @@ mod tests {
                         backchannel_logout_session_required: false,
                         frontchannel_logout_uri: None,
                         frontchannel_logout_session_required: false,
+                        organization_mode:
+                            rciam_domain::models::client::ClientOrganizationMode::Disabled,
                         allowed_grants: vec!["authorization_code".into(), "refresh_token".into()],
                         allowed_scopes:
                             "openid profile email offline_access rciam:admin rciam:admin:global"
@@ -1759,6 +1765,8 @@ mod tests {
                     backchannel_logout_session_required: false,
                     frontchannel_logout_uri: None,
                     frontchannel_logout_session_required: false,
+                    organization_mode:
+                        rciam_domain::models::client::ClientOrganizationMode::Disabled,
                     allowed_grants: vec!["authorization_code".into()],
                     allowed_scopes: "openid profile".into(),
                     resource_policy: ClientResourcePolicy::default(),

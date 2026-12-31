@@ -9,7 +9,7 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::client::{
     Client, ClientAssignments, ClientAuthMethod, ClientKind, ClientOboPolicy,
-    ClientSecretRotationPolicy,
+    ClientOrganizationMode, ClientSecretRotationPolicy,
 };
 use rciam_domain::models::resource::ClientResourcePolicy;
 use rciam_domain::models::token_contract::ContractRef;
@@ -47,6 +47,7 @@ struct ClientRow {
     obo_policy: serde_json::Value,
     token_contract: Option<String>,
     auth_flow_slug: Option<String>,
+    organization_mode: String,
     software_id: Option<String>,
     admin_email: Option<String>,
     secret_rotation_policy: Option<String>,
@@ -128,6 +129,8 @@ fn decode_client_row(row: ClientRow, cipher: &SecretCipher) -> Result<Client, Do
         obo_policy,
         token_contract,
         auth_flow_slug: row.auth_flow_slug,
+        organization_mode: ClientOrganizationMode::parse_str(&row.organization_mode)
+            .map_err(|e| DomainError::Internal(format!("corrupt organization_mode: {e}")))?,
         software_id: row.software_id,
         admin_email: row.admin_email,
         secret_rotation_policy,
@@ -174,7 +177,7 @@ impl ClientRepository for PostgresClientRepository {
     ) -> Result<Option<Client>, DomainError> {
         let row: Option<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
+             redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, organization_mode, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -189,7 +192,7 @@ impl ClientRepository for PostgresClientRepository {
     async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<Client>, DomainError> {
         let rows: Vec<ClientRow> = sqlx::query_as(
             "SELECT id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
+             redirect_uris, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, organization_mode, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at \
              FROM clients WHERE tenant_id = $1 ORDER BY id ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -237,14 +240,15 @@ impl ClientRepository for PostgresClientRepository {
 
         sqlx::query(
             "INSERT INTO clients (id, tenant_id, name, kind, auth_method, secret_hash, jwks, jwks_uri, \
-             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35) \
+             redirect_uris, allowed_grants, allowed_scopes, resource_policy, consent_required, dpop_bound_access_tokens, enabled, obo_policy, token_contract, auth_flow_slug, software_id, admin_email, secret_rotation_policy, secret_rotation_webhook_url, secret_rotation_webhook_secret, previous_secret_hash, previous_secret_expires_at, client_secret_rotated_at, client_secret_expires_at, client_secret_rotation_notified_at, created_at, updated_at, post_logout_redirect_uris, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, organization_mode) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36) \
              ON CONFLICT (tenant_id, id) DO UPDATE SET \
                post_logout_redirect_uris = EXCLUDED.post_logout_redirect_uris, \
                backchannel_logout_uri = EXCLUDED.backchannel_logout_uri, \
                backchannel_logout_session_required = EXCLUDED.backchannel_logout_session_required, \
                frontchannel_logout_uri = EXCLUDED.frontchannel_logout_uri, \
                frontchannel_logout_session_required = EXCLUDED.frontchannel_logout_session_required, \
+               organization_mode = EXCLUDED.organization_mode, \
                name = EXCLUDED.name, \
                kind = EXCLUDED.kind, \
                auth_method = EXCLUDED.auth_method, \
@@ -319,6 +323,7 @@ impl ClientRepository for PostgresClientRepository {
         .bind(client.backchannel_logout_session_required)
         .bind(&client.frontchannel_logout_uri)
         .bind(client.frontchannel_logout_session_required)
+        .bind(client.organization_mode.as_str())
         .execute(&self.pool)
         .await
         .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;

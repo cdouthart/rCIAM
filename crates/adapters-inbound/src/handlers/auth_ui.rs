@@ -71,6 +71,7 @@ pub struct LoginPageQuery {
     pub return_to: Option<String>,
     pub client_id: Option<String>,
     pub acr_values: Option<String>,
+    pub organization: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, String>,
 }
@@ -340,17 +341,34 @@ fn extract_totp_secret(otpauth_uri: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-fn render_prompt_html(
+async fn render_prompt_html(
     tenant: &Tenant,
+    engine: &AuthFlowEngine,
     templates: &TemplateEngine,
     prompt: &FlowPrompt,
     return_to: &str,
+    org_hint: Option<&str>,
     error: Option<&str>,
 ) -> Result<String, AppError> {
     let flow_sid_str = prompt.flow_session_id.to_string();
+    let effective_return_to = prompt
+        .metadata
+        .get("organization_slug")
+        .and_then(|v| v.as_str())
+        .map(|slug| rciam_application::append_org_to_authorize_return_to(return_to, slug))
+        .unwrap_or_else(|| return_to.to_owned());
+    let return_to = effective_return_to.as_str();
     let return_to_encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("return_to", return_to)
         .finish();
+    let branding = engine
+        .effective_branding_for_flow(tenant, Some(prompt.flow_session_id), org_hint)
+        .await;
+    let login_identifier = prompt
+        .metadata
+        .get("login_identifier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
     let has_primary = prompt.options.iter().any(|o| {
         matches!(
@@ -376,7 +394,7 @@ fn render_prompt_html(
         let qr_svg = otpauth_uri.as_deref().and_then(crate::qr::render_qr_svg);
         let html = templates.render_with_branding(
             tenant.slug.as_str(),
-            &tenant.settings.branding,
+            &branding,
             "mfa_enroll.html",
             context! {
                 tenant_slug => tenant.slug.as_str(),
@@ -461,7 +479,7 @@ fn render_prompt_html(
     {
         let html = templates.render_with_branding(
             tenant.slug.as_str(),
-            &tenant.settings.branding,
+            &branding,
             "identifier.html",
             context! {
                 tenant_slug => tenant.slug.as_str(),
@@ -503,7 +521,7 @@ fn render_prompt_html(
 
     let html = templates.render_with_branding(
         tenant.slug.as_str(),
-        &tenant.settings.branding,
+        &branding,
         "login.html",
         context! {
             tenant_slug => tenant.slug.as_str(),
@@ -512,6 +530,7 @@ fn render_prompt_html(
             node_id => &prompt.node_id,
             return_to => return_to,
             return_to_encoded => return_to_encoded,
+            login_identifier => login_identifier,
             show_password => show_password,
             show_passkey => show_passkey,
             idps => Serde(idp_views),
@@ -569,7 +588,17 @@ async fn handle_flow_ui_outcome(
         FlowStepOutcome::Redirect(url) => Ok((jar, Redirect::to(&url)).into_response()),
         FlowStepOutcome::Prompt(prompt) => {
             let jar = jar.add(build_flow_session_cookie(prompt.flow_session_id, secure));
-            let html = render_prompt_html(tenant, templates, &prompt, return_to, None)?;
+            let org_hint = extract_return_to_param(Some(return_to), "organization");
+            let html = render_prompt_html(
+                tenant,
+                engine,
+                templates,
+                &prompt,
+                return_to,
+                org_hint.as_deref(),
+                None,
+            )
+            .await?;
             Ok((status, jar, Html(html)).into_response())
         }
     }
@@ -599,6 +628,9 @@ pub async fn login_page(
     let acr_values = q
         .acr_values
         .or_else(|| extract_return_to_param(q.return_to.as_deref(), "acr_values"));
+    let organization = q
+        .organization
+        .or_else(|| extract_return_to_param(q.return_to.as_deref(), "organization"));
 
     if let Some(flow_sid) = extract_flow_session_id(&jar)
         && let Ok(existing) = engine.get_active_flow_session(tenant.id, flow_sid).await
@@ -627,6 +659,7 @@ pub async fn login_page(
                 acr_values,
                 required_tags,
                 return_to: q.return_to,
+                organization,
             },
         )
         .await?;
@@ -669,6 +702,7 @@ pub async fn login_form(
                 enrich_correlation(|c| c.client_id = Some(cid));
             }
             let acr_values = extract_return_to_param(form.return_to.as_deref(), "acr_values");
+            let organization = extract_return_to_param(form.return_to.as_deref(), "organization");
             match engine
                 .start_flow(
                     &tenant,
@@ -677,6 +711,7 @@ pub async fn login_form(
                         acr_values,
                         required_tags,
                         return_to: form.return_to.clone(),
+                        organization,
                     },
                 )
                 .await?
@@ -729,13 +764,17 @@ pub async fn login_form(
         Err(err) => {
             if let Ok(FlowStepOutcome::Prompt(prompt)) = engine.get_prompt(&tenant, flow_sid).await
             {
+                let org_hint = extract_return_to_param(Some(&return_to), "organization");
                 let html = render_prompt_html(
                     &tenant,
+                    &engine,
                     &templates,
                     &prompt,
                     &return_to,
+                    org_hint.as_deref(),
                     Some(&err.to_string()),
-                )?;
+                )
+                .await?;
                 return Ok((
                     StatusCode::UNAUTHORIZED,
                     jar.add(build_flow_session_cookie(
@@ -746,9 +785,13 @@ pub async fn login_form(
                 )
                     .into_response());
             }
+            let org_hint = extract_return_to_param(Some(&return_to), "organization");
+            let branding = engine
+                .effective_branding_for_org(&tenant, org_hint.as_deref())
+                .await;
             let html = templates.render_with_branding(
                 tenant.slug.as_str(),
-                &tenant.settings.branding,
+                &branding,
                 "login.html",
                 context! {
                     tenant_slug => tenant.slug.as_str(),

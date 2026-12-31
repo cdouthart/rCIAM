@@ -172,6 +172,24 @@ fn resolve_root(ctx: &AuthContext, root: &str) -> Option<Value> {
             .client
             .as_ref()
             .and_then(|c| serde_json::to_value(c).ok()),
+        "org" => ctx.org.as_ref().map(|o| {
+            serde_json::json!({
+                "id": o.id,
+                "org_id": o.id,
+                "slug": o.slug,
+                "org_slug": o.slug,
+                "display_name": o.display_name,
+                "roles": o.roles,
+                "org_roles": o.roles,
+                "metadata": o.metadata,
+            })
+        }),
+        "org_id" => ctx.org.as_ref().map(|o| Value::String(o.id.clone())),
+        "org_slug" => ctx.org.as_ref().map(|o| Value::String(o.slug.clone())),
+        "org_roles" => ctx
+            .org
+            .as_ref()
+            .map(|o| Value::Array(o.roles.iter().cloned().map(Value::String).collect())),
         "request" => serde_json::to_value(&ctx.request).ok(),
         "user" => ctx.user.as_ref().and_then(|u| serde_json::to_value(u).ok()),
         "groups" => Some(Value::Array(
@@ -786,6 +804,10 @@ impl TypeEnv {
         vars.insert("rest_response".into(), CelType::Dyn);
         vars.insert("tenant".into(), CelType::Dyn);
         vars.insert("client".into(), CelType::Dyn);
+        vars.insert("org".into(), CelType::Dyn);
+        vars.insert("org_id".into(), CelType::String);
+        vars.insert("org_slug".into(), CelType::String);
+        vars.insert("org_roles".into(), CelType::List(Box::new(CelType::String)));
         vars.insert("request".into(), CelType::Dyn);
         vars.insert("user".into(), CelType::Dyn);
         Self { vars }
@@ -814,6 +836,12 @@ fn known_member_type(root: &str, field: &str) -> Option<CelType> {
         )),
         ("client", "id" | "name" | "kind" | "software_id") => Some(CelType::String),
         ("client", "allowed_resources") => Some(CelType::List(Box::new(CelType::String))),
+        ("org", "id" | "org_id" | "slug" | "org_slug" | "display_name") => Some(CelType::String),
+        ("org", "roles" | "org_roles") => Some(CelType::List(Box::new(CelType::String))),
+        ("org", "metadata") => Some(CelType::Map(
+            Box::new(CelType::String),
+            Box::new(CelType::Dyn),
+        )),
         ("request", "client_id" | "grant_type") => Some(CelType::String),
         ("request", "scopes") => Some(CelType::List(Box::new(CelType::String))),
         _ => None,
@@ -1615,6 +1643,7 @@ mod tests {
                 allowed_resources: vec!["https://api.acme.com".into()],
                 software_id: None,
             }),
+            org: None,
             request: RequestMetadata {
                 client_id: "spa-1".into(),
                 grant_type: Some("authorization_code".into()),

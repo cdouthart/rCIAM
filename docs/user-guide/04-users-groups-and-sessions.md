@@ -17,6 +17,11 @@ Click **+ Create User** to open the **Create Local User** modal, or open a user'
 - **OIDC Profile Claims (optional)**: Collapsed inside an expandable `<details>` section (`given_name`, `family_name`, `nickname`, `preferred_username`, `zoneinfo`, `locale`, etc.) to keep quick user creation focused.
 - **Custom Attributes & Tags**: **Custom Attributes (JSON object)** and **Tags** (`key=val1,val2` per line).
 
+### Account Lockout Status & Unlock Action
+Users who exceed the tenant's failed password attempt limit are locked atomically across replicas and display a **Locked** badge in **Directory → Users** and in the user detail header (showing the lockout expiry timestamp). Click **Unlock** on the user row or in the user detail view (calls `POST /t/{tenant_slug}/admin/users/{user_id}/unlock`) to immediately reset `failed_login_attempts` and clear `locked_until`.
+
+For B2B multi-organization membership, org-scoped roles, and invitations, see [Organizations & Email-Domain HRD](11-organizations-and-hrd.md).
+
 ### Managing User Groups & Tags
 On any user row, click **Groups** or **Tags** to update group memberships or key-value tags:
 
@@ -59,6 +64,17 @@ When **Self-Registration Enabled** is unchecked, dependent restriction and abuse
 - **Minimum Length** (min 8) and **Maximum Length**.
 - **Character Rules**: Require Uppercase, Lowercase, Digit, Special Char, and Disallow Email Substring.
 - **Forbidden Passwords**: Comma-separated blocklist.
+
+### Account Lockout Policy
+Persistent per-user lockout applied atomically across replicas after consecutive failed password attempts:
+- **Enable Account Lockout** and **Exponential Backoff**.
+- **Max Failed Attempts** (default `5`), **Base Lockout (secs)** (default `300`), **Max Lockout (secs)** (default `3600`), and **Failure Reset Window (secs)** (default `900`).
+
+### Breached-Password Screening (HIBP)
+Checks new passwords via Have I Been Pwned k-anonymity (5-char SHA-1 prefix only, `Add-Padding: true`) on registration, password change, and password reset:
+- **Enable HIBP Screening** and **Fail Open When Unavailable**.
+- **Enforcement Mode**: `Block breached passwords` or `Warn (audit only)`.
+- **Timeout (ms)** (default `2000`, range `100`–`15000`).
 
 Click **Save Registration Policy** (or use the sticky unsaved-changes bar) to apply changes.
 

@@ -8,6 +8,7 @@ pub mod federation;
 pub mod health;
 pub mod jwks;
 pub mod oauth;
+pub mod organizations;
 pub mod recovery;
 pub mod registration;
 pub mod self_service;

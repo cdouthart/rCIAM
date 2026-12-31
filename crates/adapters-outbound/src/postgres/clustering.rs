@@ -218,6 +218,7 @@ pub async fn cleanup_expired_records(pool: &PgPool) -> Result<(), DomainError> {
         "DELETE FROM assertion_jti_replay WHERE ctid IN (SELECT ctid FROM assertion_jti_replay WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM federation_state_fences WHERE ctid IN (SELECT ctid FROM federation_state_fences WHERE expires_at < NOW() LIMIT 1000)",
         "DELETE FROM webhook_deliveries WHERE ctid IN (SELECT ctid FROM webhook_deliveries WHERE status IN ('delivered', 'dead_letter') AND updated_at < NOW() - INTERVAL '30 days' LIMIT 1000)",
+        "DELETE FROM organization_invitations WHERE ctid IN (SELECT ctid FROM organization_invitations WHERE (expires_at < NOW() - INTERVAL '30 days' OR revoked_at < NOW() - INTERVAL '30 days') LIMIT 1000)",
         "DELETE FROM background_jobs WHERE ctid IN (SELECT ctid FROM background_jobs WHERE status IN ('done', 'failed') AND run_after < NOW() - INTERVAL '7 days' LIMIT 1000)",
     ];
     for sql in tables {

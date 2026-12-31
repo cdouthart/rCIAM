@@ -23,6 +23,13 @@ Click **+ New Tenant Contract** (or **+ New Global Contract** / **Edit**) to ope
 ### Dry-Run Testing
 Click **Test** on any listed contract to open the **Test Token Contract** modal, select a sample user, sample client, and scopes, edit the `AuthContext` JSON if needed, and click **Run Dry-Run Evaluation** to preview the resulting claims.
 
+### Organization Context (`AuthContext.org`)
+When an authorization code or refresh token is issued in the context of a B2B organization (via `?organization=<slug>`, PAR, or Email-Domain HRD), `AuthContext` exposes:
+- **`org`** object: `org.id` (UUID), `org.slug`, `org.display_name`, `org.roles` (string array), and `org.metadata` (JSON object).
+- **Top-level aliases** (for CEL convenience): `org_id`, `org_slug`, and `org_roles`.
+
+Map these directly using `path` rules (e.g., `org.id` → `org_id`, `org.slug` → `org_slug`, `org.roles` → `org_roles`) or reference them in CEL expressions and JavaScript hooks (`ctx.org`). On every refresh token rotation, rCIAM re-verifies that the organization is still enabled and the user remains authorized, immediately failing refresh if membership is removed.
+
 ---
 
 ## Lifecycle Hooks & External REST APIs

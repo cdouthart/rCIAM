@@ -245,6 +245,47 @@ pub enum ClientAuthMethod {
     PrivateKeyJwt,
 }
 
+/// Per-client B2B organization requirement for OAuth 2.0 / OIDC authorization flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientOrganizationMode {
+    /// Organizations are disabled; passing `organization` is rejected.
+    #[default]
+    Disabled,
+    /// Organizations are optional; when supplied, membership/IdP binding is enforced.
+    Optional,
+    /// An active organization is required before issuing tokens.
+    Required,
+}
+
+impl ClientOrganizationMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            other => Err(DomainError::Validation(format!(
+                "invalid organization_mode '{other}': expected disabled, optional, or required"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for ClientOrganizationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Per-client guardrails for RFC 8693 Token Exchange / agentic On-Behalf-Of (OBO).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientOboPolicy {
@@ -284,6 +325,7 @@ pub struct Client {
     pub obo_policy: ClientOboPolicy,
     pub token_contract: Option<ContractRef>,
     pub auth_flow_slug: Option<String>,
+    pub organization_mode: ClientOrganizationMode,
     pub software_id: Option<String>,
     /// Admin email address notified before and after `client_secret` rotations.
     pub admin_email: Option<String>,

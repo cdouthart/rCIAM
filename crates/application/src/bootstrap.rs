@@ -516,6 +516,9 @@ impl AdminService {
             self.key_manager
                 .ensure_active_key_for_tenant(&tenant)
                 .await?;
+            if let Some(ref rbac) = self.rbac {
+                rbac.ensure_system_permissions(&tenant).await?;
+            }
             if let Some(enc_alg) = tenant.settings.default_encryption_algorithm {
                 self.key_manager
                     .ensure_active_encryption_key(tenant.id, enc_alg)

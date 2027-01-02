@@ -179,6 +179,7 @@ pub struct AdminService {
     tokens: Option<Arc<dyn TokenRepository>>,
     oidc_client: Option<Arc<dyn OidcFederationClient>>,
     secret_rotation: Option<ClientSecretRotationService>,
+    pub(crate) rbac: Option<crate::rbac::RbacService>,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
     pub(crate) invalidator: Arc<dyn CacheInvalidator>,
@@ -222,6 +223,7 @@ impl AdminService {
             tokens: None,
             oidc_client: None,
             secret_rotation: None,
+            rbac: None,
             signer,
             hasher,
             invalidator,
@@ -235,6 +237,12 @@ impl AdminService {
     #[must_use]
     pub fn with_tokens(mut self, tokens: Arc<dyn TokenRepository>) -> Self {
         self.tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: crate::rbac::RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 
@@ -895,6 +903,9 @@ impl AdminService {
             Some(repo) => repo.rewrite_tenant(tenant)?,
             None => tenant,
         };
+        if let Some(ref rbac) = self.rbac {
+            rbac.ensure_system_permissions(&tenant).await?;
+        }
         Ok(tenant)
     }
 

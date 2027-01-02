@@ -400,6 +400,17 @@ impl RbacRepository for PostgresRbacRepository {
         permission_ids: &[Uuid],
     ) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let role_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM roles WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(role_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !role_exists {
+            return Err(DomainError::NotFound(format!("role {role_id} not found")));
+        }
         if !permission_ids.is_empty() {
             let found: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM permissions WHERE tenant_id = $1 AND id = ANY($2)",

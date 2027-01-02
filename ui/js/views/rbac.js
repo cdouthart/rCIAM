@@ -438,13 +438,65 @@ export async function runEffectiveAccessSim() {
   }
 }
 
+/**
+ * Filters roles eligible for assignment to the given subject.
+ * Client M2M assignments may only reference tenant-scoped roles or roles scoped to that client.
+ */
+export function filterAssignableRoles(roles, subjectKind, subjectId) {
+  const list = Array.isArray(roles) ? roles : [];
+  if (subjectKind !== "client") return list;
+  return list.filter((r) => !r?.client_id || r.client_id === subjectId);
+}
+
+/**
+ * Returns the set of role IDs currently assigned for the given organization scope
+ * (`""` / `null` for tenant-wide assignments).
+ */
+export function selectedRoleIdsForOrg(assignments, subjectKind, orgId) {
+  const list = Array.isArray(assignments) ? assignments : [];
+  const normalizedOrg = orgId && typeof orgId === "string" ? orgId.trim() : "";
+  return new Set(
+    list
+      .filter((a) => {
+        if (subjectKind === "client") return true;
+        return normalizedOrg ? a?.organization_id === normalizedOrg : !a?.organization_id;
+      })
+      .map((a) => (a?.role ? a.role.id : a?.id))
+      .filter(Boolean),
+  );
+}
+
+function renderAssignRolesChecklist() {
+  const target = state.assignRolesTarget;
+  const listEl = document.getElementById("rbacAssignRolesList");
+  if (!target || !listEl) return;
+  const orgId = document.getElementById("rbacAssignRolesOrg")?.value || "";
+  const assignedSet = selectedRoleIdsForOrg(state.assignRolesExisting, target.kind, orgId);
+  const candidates = filterAssignableRoles(state.roles, target.kind, target.id);
+  listEl.innerHTML = candidates.length
+    ? candidates
+        .map((r) => {
+          const badge = formatRoleScopeBadge(r);
+          return `<label class="checkbox-item">
+            <input type="checkbox" class="rbac-assign-role-cb" value="${esc(r.id)}" ${assignedSet.has(r.id) ? "checked" : ""} />
+            <span><strong>${esc(r.name)}</strong> <span class="badge ${badge.className}">${esc(badge.label)}</span></span>
+          </label>`;
+        })
+        .join("")
+    : `<div class="text-muted text-sm">No eligible roles defined yet.</div>`;
+}
+
 export async function openAssignRolesModal(subjectKind, subjectId, label) {
   state.assignRolesTarget = { kind: subjectKind, id: subjectId };
+  state.assignRolesExisting = [];
   document.getElementById("rbacAssignRolesTitle").textContent = `Assign Roles: ${label || subjectId}`;
   const orgWrap = document.getElementById("rbacAssignRolesOrgWrap");
   if (orgWrap) orgWrap.style.display = subjectKind === "client" ? "none" : "block";
   const orgEl = document.getElementById("rbacAssignRolesOrg");
-  if (orgEl) orgEl.value = "";
+  if (orgEl) {
+    orgEl.value = "";
+    orgEl.oninput = () => renderAssignRolesChecklist();
+  }
   try {
     if (!(state.roles || []).length) {
       const roles = await api("/roles");
@@ -457,23 +509,8 @@ export async function openAssignRolesModal(subjectKind, subjectId, label) {
           ? `/groups/${encodeURIComponent(subjectId)}/roles`
           : `/clients/${encodeURIComponent(subjectId)}/roles`;
     const assigned = await api(endpoint);
-    const assignedSet = new Set(
-      (assigned || [])
-        .filter((a) => subjectKind === "client" || !a.organization_id)
-        .map((a) => (a.role ? a.role.id : a.id)),
-    );
-    const listEl = document.getElementById("rbacAssignRolesList");
-    listEl.innerHTML = (state.roles || []).length
-      ? (state.roles || [])
-          .map((r) => {
-            const badge = formatRoleScopeBadge(r);
-            return `<label class="checkbox-item">
-              <input type="checkbox" class="rbac-assign-role-cb" value="${esc(r.id)}" ${assignedSet.has(r.id) ? "checked" : ""} />
-              <span><strong>${esc(r.name)}</strong> <span class="badge ${badge.className}">${esc(badge.label)}</span></span>
-            </label>`;
-          })
-          .join("")
-      : `<div class="text-muted text-sm">No roles defined yet.</div>`;
+    state.assignRolesExisting = Array.isArray(assigned) ? assigned : [];
+    renderAssignRolesChecklist();
     openModal("rbacAssignRolesModal");
   } catch (err) {
     toast(err.message || "Failed to load assigned roles", "error");

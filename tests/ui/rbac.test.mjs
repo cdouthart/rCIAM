@@ -93,9 +93,46 @@ test("UI wires rbac view, nav, auth-flow conditions, policy toggles, and IdP map
   assert.match(html, /id="iRbacGroupClaim"/);
   assert.match(html, /id="polRolesAccess"/);
   assert.match(html, /id="polPermsId"/);
+  assert.match(html, /id="polMaxRoles"/);
+  assert.match(html, /id="polMaxPerms"/);
   assert.match(app, /loadRbac/);
   assert.match(app, /openAssignRolesModal/);
   assert.match(flows, /has_role/);
   assert.match(flows, /has_permission/);
   assert.match(policy, /include_permissions_in_id_token/);
+  assert.match(policy, /max_roles_per_token/);
+  assert.match(policy, /max_permissions_per_token/);
+});
+
+test("filterAssignableRoles restricts client assignments to tenant-scoped or own client roles", async () => {
+  const { filterAssignableRoles } = await loadPureRbacModule();
+  const roles = [
+    { id: "r1", name: "admin", client_id: null },
+    { id: "r2", name: "worker", client_id: "svc-a" },
+    { id: "r3", name: "other", client_id: "svc-b" },
+  ];
+  assert.deepEqual(
+    filterAssignableRoles(roles, "client", "svc-a").map((r) => r.id),
+    ["r1", "r2"],
+  );
+  assert.deepEqual(
+    filterAssignableRoles(roles, "user", "u1").map((r) => r.id),
+    ["r1", "r2", "r3"],
+  );
+});
+
+test("selectedRoleIdsForOrg scopes pre-checked roles by organization_id", async () => {
+  const { selectedRoleIdsForOrg } = await loadPureRbacModule();
+  const assignments = [
+    { role: { id: "r-global" }, organization_id: null },
+    { role: { id: "r-org1" }, organization_id: "org-1" },
+    { role: { id: "r-org2" }, organization_id: "org-2" },
+  ];
+  assert.deepEqual([...selectedRoleIdsForOrg(assignments, "user", "")], ["r-global"]);
+  assert.deepEqual([...selectedRoleIdsForOrg(assignments, "user", "org-1")], ["r-org1"]);
+  assert.deepEqual([...selectedRoleIdsForOrg(assignments, "user", "org-3")], []);
+  assert.deepEqual(
+    [...selectedRoleIdsForOrg([{ id: "r-c1" }], "client", "")],
+    ["r-c1"],
+  );
 });

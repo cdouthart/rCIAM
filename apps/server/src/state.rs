@@ -580,6 +580,7 @@ impl AppState {
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo)
         .with_secret_rotation(secret_rotation_service.clone())
+        .with_rbac(rbac_service.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_audit_events(Arc::new(PostgresAuditEventRepository::new(pool.clone())));
 

@@ -361,6 +361,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
         let scope_list: Vec<String> = scope_str.split_whitespace().map(str::to_owned).collect();
         let effective_rbac = if let Some(ref rbac) = self.rbac {
             let mut principal = RbacPrincipal::default();
+            let mut is_federated_user = false;
             if let Some(sid_str) = subject_claims.get("sid").and_then(|v| v.as_str())
                 && let Ok(sid_uuid) = Uuid::parse_str(sid_str)
                 && let Some(sessions) = &self.sessions
@@ -369,6 +370,7 @@ impl GrantHandler for TokenExchangeGrantHandler {
                     .await?
                 && let Some(fed) = session.federated_identity
             {
+                is_federated_user = true;
                 principal.group_names = fed.groups;
                 principal.extra_role_names = fed.mapped_roles;
             } else if let Ok(uid) = Uuid::parse_str(sub) {
@@ -400,7 +402,10 @@ impl GrantHandler for TokenExchangeGrantHandler {
                 client_id: ctx.client.id.as_str().to_owned(),
                 resources: target_resources.clone(),
                 scopes: scope_list.clone(),
-                client_assignments: principal.user_id.is_none() && principal.group_names.is_empty(),
+                client_assignments: !is_federated_user
+                    && principal.user_id.is_none()
+                    && principal.group_names.is_empty()
+                    && principal.extra_role_names.is_empty(),
             };
             let mut eff = rbac
                 .resolve_effective(&ctx.tenant, &principal, &target)
@@ -411,13 +416,10 @@ impl GrantHandler for TokenExchangeGrantHandler {
                 .iter()
                 .any(|s| s == "rciam:admin" || s == "rciam:admin:global")
             {
-                eff.permissions.retain(|p| {
-                    !p.starts_with("authenticators:")
-                        && !p.starts_with("audit:")
-                        && !p.starts_with("rbac:")
-                });
+                eff.permissions
+                    .retain(|p| !crate::rbac::is_system_admin_permission(p));
             }
-            // Prevent permission escalation on same-audience exchanges.
+            // Prevent permission escalation on same-audience exchanges (fail closed when absent).
             let subj_auds: Vec<&str> = match subject_claims.get("aud") {
                 Some(serde_json::Value::String(s)) => vec![s.as_str()],
                 Some(serde_json::Value::Array(arr)) => {
@@ -432,13 +434,17 @@ impl GrantHandler for TokenExchangeGrantHandler {
                     .iter()
                     .any(|r| subj_auds.contains(&r.as_str()))
             };
-            if same_aud
-                && let Some(subj_perms) =
-                    subject_claims.get("permissions").and_then(|v| v.as_array())
-            {
-                let allowed: std::collections::BTreeSet<&str> =
-                    subj_perms.iter().filter_map(|v| v.as_str()).collect();
-                eff.permissions.retain(|p| allowed.contains(p.as_str()));
+            if same_aud {
+                match subject_claims.get("permissions").and_then(|v| v.as_array()) {
+                    Some(subj_perms) => {
+                        let allowed: std::collections::BTreeSet<&str> =
+                            subj_perms.iter().filter_map(|v| v.as_str()).collect();
+                        eff.permissions.retain(|p| allowed.contains(p.as_str()));
+                    }
+                    None => {
+                        eff.permissions.clear();
+                    }
+                }
             }
             eff
         } else {

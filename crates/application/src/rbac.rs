@@ -25,6 +25,35 @@ use crate::audit::NoopAuditPublisher;
 pub const PERM_RBAC_READ: &str = "rbac:read";
 pub const PERM_RBAC_WRITE: &str = "rbac:write";
 
+/// Built-in rCIAM platform/admin permissions seeded idempotently per tenant.
+pub const SYSTEM_PERMISSIONS: &[(&str, &str)] = &[
+    ("authenticators:read", "Read user authenticator metadata"),
+    ("authenticators:write", "Manage user authenticator settings"),
+    ("authenticators:revoke", "Revoke user authenticators"),
+    (
+        "authenticators:recover",
+        "Issue authenticator recovery invitations",
+    ),
+    (
+        "authenticators:manage_privileged",
+        "Manage authenticators for equal-privilege administrators",
+    ),
+    ("audit:read", "Read tenant audit events"),
+    ("rbac:read", "Read roles, permissions, and assignments"),
+    ("rbac:write", "Manage roles, permissions, and assignments"),
+    ("users:read", "Read tenant users"),
+    ("users:write", "Create, update, and manage tenant users"),
+];
+
+/// Returns `true` for built-in rCIAM admin permission names (kept in sync with [`SYSTEM_PERMISSIONS`]).
+#[must_use]
+pub fn is_system_admin_permission(name: &str) -> bool {
+    name.starts_with("authenticators:")
+        || name.starts_with("audit:")
+        || name.starts_with("rbac:")
+        || name.starts_with("users:")
+}
+
 /// Input for creating a role.
 #[derive(Debug, Clone)]
 pub struct CreateRoleInput {
@@ -144,10 +173,31 @@ pub fn compute_effective(
     }
 }
 
+/// Applies tenant token-bloat caps to `rbac`, preserving any prior `overage` flag.
+#[must_use]
+pub fn cap_effective_rbac(settings: &RbacSettings, rbac: &EffectiveRbac) -> EffectiveRbac {
+    let mut overage = rbac.overage;
+    let mut cap = |items: &[String], max: usize| -> Vec<String> {
+        if items.len() > max {
+            overage = true;
+            items[..max].to_vec()
+        } else {
+            items.to_vec()
+        }
+    };
+    EffectiveRbac {
+        roles: cap(&rbac.roles, settings.max_roles_per_token),
+        client_roles: cap(&rbac.client_roles, settings.max_roles_per_token),
+        permissions: cap(&rbac.permissions, settings.max_permissions_per_token),
+        overage,
+    }
+}
+
 /// Inserts RBAC claims into a JWT claim object according to tenant settings.
 ///
 /// Reserved/protocol claims are never touched; only `roles`, `client_roles`, `permissions`,
-/// and `rbac_overage` are written.
+/// and `rbac_overage` are written. Token-bloat caps are re-enforced so `PreTokenIssue` hooks
+/// cannot bypass `max_roles_per_token` / `max_permissions_per_token`.
 pub fn apply_rbac_claims(
     settings: &RbacSettings,
     rbac: &EffectiveRbac,
@@ -158,6 +208,7 @@ pub fn apply_rbac_claims(
     let Some(obj) = claims.as_object_mut() else {
         return;
     };
+    let capped = cap_effective_rbac(settings, rbac);
     let (include_roles, include_perms) = match kind {
         RbacTokenKind::Access => (
             settings.include_roles_in_access_token,
@@ -170,17 +221,17 @@ pub fn apply_rbac_claims(
     };
     let roles_allowed = !settings.require_roles_scope || scopes.iter().any(|s| s == "roles");
     if include_roles && roles_allowed {
-        if !rbac.roles.is_empty() {
-            obj.insert("roles".into(), json!(rbac.roles));
+        if !capped.roles.is_empty() {
+            obj.insert("roles".into(), json!(capped.roles));
         }
-        if !rbac.client_roles.is_empty() {
-            obj.insert("client_roles".into(), json!(rbac.client_roles));
+        if !capped.client_roles.is_empty() {
+            obj.insert("client_roles".into(), json!(capped.client_roles));
         }
     }
-    if include_perms && !rbac.permissions.is_empty() {
-        obj.insert("permissions".into(), json!(rbac.permissions));
+    if include_perms && !capped.permissions.is_empty() {
+        obj.insert("permissions".into(), json!(capped.permissions));
     }
-    if rbac.overage && (include_roles || include_perms) {
+    if capped.overage && (include_roles || include_perms) {
         obj.insert("rbac_overage".into(), Value::Bool(true));
     }
 }
@@ -278,27 +329,9 @@ impl RbacService {
     /// Idempotently seeds built-in rCIAM system permissions (`authenticators:*`, `audit:read`,
     /// `rbac:*`, `users:*`) for `tenant`.
     pub async fn ensure_system_permissions(&self, tenant: &Tenant) -> Result<(), DomainError> {
-        const SYSTEM_PERMS: &[(&str, &str)] = &[
-            ("authenticators:read", "Read user authenticator metadata"),
-            ("authenticators:write", "Manage user authenticator settings"),
-            ("authenticators:revoke", "Revoke user authenticators"),
-            (
-                "authenticators:recover",
-                "Issue authenticator recovery invitations",
-            ),
-            (
-                "authenticators:manage_privileged",
-                "Manage authenticators for equal-privilege administrators",
-            ),
-            ("audit:read", "Read tenant audit events"),
-            ("rbac:read", "Read roles, permissions, and assignments"),
-            ("rbac:write", "Manage roles, permissions, and assignments"),
-            ("users:read", "Read tenant users"),
-            ("users:write", "Create, update, and manage tenant users"),
-        ];
         let existing = self.repo.list_permissions(tenant.id, None).await?;
         let now = Utc::now();
-        for (name, desc) in SYSTEM_PERMS {
+        for (name, desc) in SYSTEM_PERMISSIONS {
             if existing
                 .iter()
                 .any(|p| p.resource_id.is_none() && p.name == *name)
@@ -316,7 +349,10 @@ impl RbacService {
                 created_at: now,
                 updated_at: now,
             };
-            let _ = self.repo.create_permission(&perm).await;
+            match self.repo.create_permission(&perm).await {
+                Ok(_) | Err(DomainError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -922,5 +958,249 @@ mod tests {
             .map(|_| Uuid::now_v7())
             .collect();
         assert!(dedup_ids(many).is_err());
+    }
+
+    #[test]
+    fn system_admin_permission_matches_every_seeded_system_permission() {
+        for (name, _) in SYSTEM_PERMISSIONS {
+            assert!(
+                is_system_admin_permission(name),
+                "SYSTEM_PERMISSIONS entry {name} is not covered by is_system_admin_permission"
+            );
+        }
+        assert!(is_system_admin_permission("users:read"));
+        assert!(is_system_admin_permission("users:write"));
+        assert!(!is_system_admin_permission("orders:read"));
+    }
+
+    #[test]
+    fn apply_rbac_claims_recaps_oversized_hook_output_and_sets_overage() {
+        let settings = RbacSettings {
+            max_roles_per_token: 1,
+            max_permissions_per_token: 2,
+            ..RbacSettings::default()
+        };
+        let hook_mutated = EffectiveRbac {
+            roles: vec!["a".into(), "b".into()],
+            client_roles: vec!["c1".into(), "c2".into()],
+            permissions: vec!["p1".into(), "p2".into(), "p3".into()],
+            overage: false,
+        };
+        let mut claims = json!({});
+        apply_rbac_claims(
+            &settings,
+            &hook_mutated,
+            &[],
+            RbacTokenKind::Access,
+            &mut claims,
+        );
+        assert_eq!(claims["roles"], json!(["a"]));
+        assert_eq!(claims["client_roles"], json!(["c1"]));
+        assert_eq!(claims["permissions"], json!(["p1", "p2"]));
+        assert_eq!(claims["rbac_overage"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn ensure_system_permissions_is_idempotent_and_propagates_errors() {
+        use async_trait::async_trait;
+        use std::sync::Mutex;
+
+        struct StubRepo {
+            perms: Mutex<Vec<Permission>>,
+            fail_create: bool,
+        }
+
+        #[async_trait]
+        impl RbacRepository for StubRepo {
+            async fn list_roles(&self, _: TenantId) -> Result<Vec<Role>, DomainError> {
+                Ok(vec![])
+            }
+            async fn find_role(&self, _: TenantId, _: Uuid) -> Result<Option<Role>, DomainError> {
+                Ok(None)
+            }
+            async fn find_role_by_name(
+                &self,
+                _: TenantId,
+                _: Option<&str>,
+                _: &str,
+            ) -> Result<Option<Role>, DomainError> {
+                Ok(None)
+            }
+            async fn count_roles(&self, _: TenantId) -> Result<i64, DomainError> {
+                Ok(0)
+            }
+            async fn create_role(&self, r: &Role) -> Result<Role, DomainError> {
+                Ok(r.clone())
+            }
+            async fn update_role(&self, _: &Role) -> Result<Option<Role>, DomainError> {
+                Ok(None)
+            }
+            async fn delete_role(&self, _: TenantId, _: Uuid) -> Result<bool, DomainError> {
+                Ok(false)
+            }
+            async fn list_permissions(
+                &self,
+                _: TenantId,
+                _: Option<Uuid>,
+            ) -> Result<Vec<Permission>, DomainError> {
+                Ok(self.perms.lock().unwrap().clone())
+            }
+            async fn find_permission(
+                &self,
+                _: TenantId,
+                id: Uuid,
+            ) -> Result<Option<Permission>, DomainError> {
+                Ok(self
+                    .perms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned())
+            }
+            async fn count_permissions(&self, _: TenantId) -> Result<i64, DomainError> {
+                Ok(0)
+            }
+            async fn create_permission(&self, p: &Permission) -> Result<Permission, DomainError> {
+                if self.fail_create {
+                    return Err(DomainError::Internal("db down".into()));
+                }
+                self.perms.lock().unwrap().push(p.clone());
+                Ok(p.clone())
+            }
+            async fn delete_permission(&self, _: TenantId, _: Uuid) -> Result<bool, DomainError> {
+                Ok(false)
+            }
+            async fn list_role_permissions(
+                &self,
+                _: TenantId,
+                _: Uuid,
+            ) -> Result<Vec<Permission>, DomainError> {
+                Ok(vec![])
+            }
+            async fn set_role_permissions(
+                &self,
+                _: TenantId,
+                _: Uuid,
+                _: &[Uuid],
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn list_user_roles(
+                &self,
+                _: TenantId,
+                _: UserId,
+            ) -> Result<Vec<RoleAssignment>, DomainError> {
+                Ok(vec![])
+            }
+            async fn set_user_roles(
+                &self,
+                _: TenantId,
+                _: UserId,
+                _: Option<OrganizationId>,
+                _: &[Uuid],
+                _: Option<&str>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn list_group_roles(
+                &self,
+                _: TenantId,
+                _: GroupId,
+            ) -> Result<Vec<RoleAssignment>, DomainError> {
+                Ok(vec![])
+            }
+            async fn set_group_roles(
+                &self,
+                _: TenantId,
+                _: GroupId,
+                _: Option<OrganizationId>,
+                _: &[Uuid],
+                _: Option<&str>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn list_client_roles(
+                &self,
+                _: TenantId,
+                _: &str,
+            ) -> Result<Vec<Role>, DomainError> {
+                Ok(vec![])
+            }
+            async fn set_client_roles(
+                &self,
+                _: TenantId,
+                _: &str,
+                _: &[Uuid],
+                _: Option<&str>,
+            ) -> Result<(), DomainError> {
+                Ok(())
+            }
+            async fn resolve_roles(
+                &self,
+                _: &RoleResolutionQuery,
+            ) -> Result<Vec<Role>, DomainError> {
+                Ok(vec![])
+            }
+            async fn permissions_for_roles(
+                &self,
+                _: TenantId,
+                _: &[Uuid],
+            ) -> Result<Vec<Permission>, DomainError> {
+                Ok(self.perms.lock().unwrap().clone())
+            }
+        }
+
+        let tenant = Tenant {
+            id: TenantId::new(),
+            slug: rciam_domain::values::web::TenantSlug::parse("acme").unwrap(),
+            display_name: "Acme".into(),
+            issuer: rciam_domain::values::web::IssuerUrl::parse("https://idp.example/t/acme")
+                .unwrap(),
+            enabled: true,
+            settings: rciam_domain::models::tenant::TenantSettings::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let repo = Arc::new(StubRepo {
+            perms: Mutex::new(vec![]),
+            fail_create: false,
+        });
+        let svc = RbacService::new(repo.clone());
+        svc.ensure_system_permissions(&tenant).await.unwrap();
+        let count_after_first = repo.perms.lock().unwrap().len();
+        assert_eq!(count_after_first, SYSTEM_PERMISSIONS.len());
+        svc.ensure_system_permissions(&tenant).await.unwrap();
+        assert_eq!(repo.perms.lock().unwrap().len(), SYSTEM_PERMISSIONS.len());
+
+        // Anti-escalation check rejects granting a permission the caller does not hold.
+        let seeded_id = repo.perms.lock().unwrap()[0].id;
+        let caller = PrincipalClaims {
+            subject: "admin".into(),
+            issuer: tenant.issuer.as_str().to_owned(),
+            tenant_id: Some(tenant.id.to_string()),
+            tenant_slug: Some("acme".into()),
+            scopes: ["rciam:admin".to_owned()].into(),
+            roles: BTreeSet::new(),
+            permissions: ["rbac:write".to_owned()].into(),
+            raw: json!({}),
+        };
+        assert!(
+            svc.assert_no_escalation_for_permissions(&tenant, &caller, &[seeded_id])
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.assert_no_escalation_for_roles(&tenant, &caller, &[Uuid::now_v7()])
+                .await
+                .is_err()
+        );
+
+        let failing = RbacService::new(Arc::new(StubRepo {
+            perms: Mutex::new(vec![]),
+            fail_create: true,
+        }));
+        assert!(failing.ensure_system_permissions(&tenant).await.is_err());
     }
 }

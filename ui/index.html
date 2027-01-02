@@ -1572,6 +1572,16 @@
                 <label class="checkbox-item"><input id="polRequireRolesScope" type="checkbox" /> <span>Require <code>roles</code> scope before emitting roles</span></label>
                 <label class="checkbox-item"><input id="polIntersectPermsScopes" type="checkbox" /> <span>Intersect <code>permissions</code> with granted scopes</span></label>
               </div>
+              <div class="row-2 mt-3">
+                <div>
+                  <label for="polMaxRoles">Max RBAC Roles per Token</label>
+                  <input id="polMaxRoles" type="number" min="1" max="1000" step="1" value="100" />
+                </div>
+                <div>
+                  <label for="polMaxPerms">Max RBAC Permissions per Token</label>
+                  <input id="polMaxPerms" type="number" min="1" max="2000" step="1" value="200" />
+                </div>
+              </div>
               <hr class="hr-divider" />
               <h3 class="mt-0 mb-1">Default Cryptographic Algorithms &amp; Token Contract</h3>
               <p class="text-muted text-xs mt-0">Defaults used when generating keys or issuing tokens without a resource/client override.</p>

@@ -115,6 +115,8 @@ export function renderPolicy() {
   document.getElementById("polPermsId").checked = rbac.include_permissions_in_id_token ?? false;
   document.getElementById("polRequireRolesScope").checked = rbac.require_roles_scope ?? false;
   document.getElementById("polIntersectPermsScopes").checked = rbac.intersect_permissions_with_scopes ?? false;
+  document.getElementById("polMaxRoles").value = rbac.max_roles_per_token ?? 100;
+  document.getElementById("polMaxPerms").value = rbac.max_permissions_per_token ?? 200;
   renderGrantCheckboxes("polGrantsGrid", state.settings.allowed_grants || []);
 
   const cimd = state.settings.cimd || {};
@@ -1076,6 +1078,8 @@ export async function saveTenantSettingsPolicy(successMessage = "Tenant settings
   base.require_pkce_for_public_clients = document.getElementById("polRequirePkce").checked;
   base.include_groups_in_access_token = document.getElementById("polGroupsAccess").checked;
   base.include_groups_in_id_token = document.getElementById("polGroupsId").checked;
+  const maxRolesVal = Number.parseInt(document.getElementById("polMaxRoles").value, 10);
+  const maxPermsVal = Number.parseInt(document.getElementById("polMaxPerms").value, 10);
   base.rbac = {
     ...(base.rbac || {}),
     include_roles_in_access_token: document.getElementById("polRolesAccess").checked,
@@ -1084,6 +1088,8 @@ export async function saveTenantSettingsPolicy(successMessage = "Tenant settings
     include_permissions_in_id_token: document.getElementById("polPermsId").checked,
     require_roles_scope: document.getElementById("polRequireRolesScope").checked,
     intersect_permissions_with_scopes: document.getElementById("polIntersectPermsScopes").checked,
+    max_roles_per_token: Number.isFinite(maxRolesVal) ? maxRolesVal : 100,
+    max_permissions_per_token: Number.isFinite(maxPermsVal) ? maxPermsVal : 200,
   };
   base.allowed_grants = getCheckedGrants("polGrantsGrid");
   base.attributes = attributes;

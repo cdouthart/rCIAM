@@ -1241,7 +1241,9 @@ impl RciamMcpServer {
                 let mut parsed = reqwest::Url::parse(&base_url)
                     .map_err(|e| format!("invalid permissions URL: {e}"))?;
                 if let Some(res_id) = Self::optional_string(args, "resource_id")? {
-                    parsed.query_pairs_mut().append_pair("resource_id", &res_id);
+                    let valid = validate_uuid("resource_id", &res_id)
+                        .map_err(|e| format!("invalid resource_id: {e}"))?;
+                    parsed.query_pairs_mut().append_pair("resource_id", &valid);
                 }
                 let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
                     parsed.to_string()

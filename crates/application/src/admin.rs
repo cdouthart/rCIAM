@@ -121,6 +121,8 @@ pub struct UpsertIdpInput {
     pub oidc: Option<OidcIdpConfig>,
     pub saml: Option<SamlIdpConfig>,
     pub attribute_mapping: Vec<AttributeMappingRule>,
+    /// `None` preserves the existing mapping on update.
+    pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
     pub tags: rciam_domain::models::TagMap,
     pub enabled: bool,
 }
@@ -2118,6 +2120,12 @@ impl AdminService {
             oidc,
             saml: input.saml,
             attribute_mapping: input.attribute_mapping,
+            rbac_mapping: input.rbac_mapping.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|e| e.rbac_mapping.clone())
+                    .unwrap_or_default()
+            }),
             tags: input.tags,
             enabled: input.enabled,
             created_at: existing.map_or_else(Utc::now, |e| e.created_at),

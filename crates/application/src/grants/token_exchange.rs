@@ -7,16 +7,17 @@ use uuid::Uuid;
 use rciam_domain::error::{DomainError, OAuthErrorCode};
 use rciam_domain::models::client::ClientAuthMethod;
 use rciam_domain::ports::crypto::TokenSigner;
-use rciam_domain::ports::repositories::SessionRepository;
-use rciam_domain::values::ids::SessionId;
+use rciam_domain::ports::repositories::{SessionRepository, UserRepository};
+use rciam_domain::values::ids::{OrganizationId, SessionId, UserId};
 use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
 use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
-    resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
+    apply_token_contract_full, resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
+use crate::rbac::{RbacPrincipal, RbacService, RbacTarget, RbacTokenKind, apply_rbac_claims};
 
 const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const JWT_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
@@ -29,6 +30,8 @@ pub struct TokenExchangeGrantHandler {
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
     sessions: Option<Arc<dyn SessionRepository>>,
+    users: Option<Arc<dyn UserRepository>>,
+    rbac: Option<RbacService>,
 }
 
 impl TokenExchangeGrantHandler {
@@ -39,6 +42,8 @@ impl TokenExchangeGrantHandler {
             signer,
             contracts: None,
             sessions: None,
+            users: None,
+            rbac: None,
         }
     }
 
@@ -51,6 +56,18 @@ impl TokenExchangeGrantHandler {
     #[must_use]
     pub fn with_sessions(mut self, sessions: Arc<dyn SessionRepository>) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_users(mut self, users: Arc<dyn UserRepository>) -> Self {
+        self.users = Some(users);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 }
@@ -342,7 +359,99 @@ impl GrantHandler for TokenExchangeGrantHandler {
             obj.insert("act".into(), act);
         }
         let scope_list: Vec<String> = scope_str.split_whitespace().map(str::to_owned).collect();
-        apply_token_contract(
+        let effective_rbac = if let Some(ref rbac) = self.rbac {
+            let mut principal = RbacPrincipal::default();
+            if let Some(sid_str) = subject_claims.get("sid").and_then(|v| v.as_str())
+                && let Ok(sid_uuid) = Uuid::parse_str(sid_str)
+                && let Some(sessions) = &self.sessions
+                && let Some(session) = sessions
+                    .find_active(ctx.tenant.id, SessionId::from_uuid(sid_uuid))
+                    .await?
+                && let Some(fed) = session.federated_identity
+            {
+                principal.group_names = fed.groups;
+                principal.extra_role_names = fed.mapped_roles;
+            } else if let Ok(uid) = Uuid::parse_str(sub) {
+                let candidate = UserId::from_uuid(uid);
+                let exists = match &self.users {
+                    Some(users) => users
+                        .find_by_id(ctx.tenant.id, candidate)
+                        .await?
+                        .is_some_and(|u| u.enabled),
+                    None => true,
+                };
+                if exists {
+                    principal.user_id = Some(candidate);
+                }
+            }
+            if let Some(org_id_str) = subject_claims.get("org_id").and_then(|v| v.as_str())
+                && let Ok(org_uuid) = Uuid::parse_str(org_id_str)
+            {
+                principal.organization = Some((OrganizationId::from_uuid(org_uuid), Vec::new()));
+            }
+            let target_resources: Vec<String> = if !ctx.resources.is_empty() {
+                ctx.resources.clone()
+            } else if target_aud != ctx.tenant.issuer.as_str() {
+                vec![target_aud.to_owned()]
+            } else {
+                Vec::new()
+            };
+            let target = RbacTarget {
+                client_id: ctx.client.id.as_str().to_owned(),
+                resources: target_resources.clone(),
+                scopes: scope_list.clone(),
+                client_assignments: principal.user_id.is_none() && principal.group_names.is_empty(),
+            };
+            let mut eff = rbac
+                .resolve_effective(&ctx.tenant, &principal, &target)
+                .await?;
+            // Strip internal admin permissions when admin scopes are blocked for exchange.
+            if policy
+                .blocked_scopes
+                .iter()
+                .any(|s| s == "rciam:admin" || s == "rciam:admin:global")
+            {
+                eff.permissions.retain(|p| {
+                    !p.starts_with("authenticators:")
+                        && !p.starts_with("audit:")
+                        && !p.starts_with("rbac:")
+                });
+            }
+            // Prevent permission escalation on same-audience exchanges.
+            let subj_auds: Vec<&str> = match subject_claims.get("aud") {
+                Some(serde_json::Value::String(s)) => vec![s.as_str()],
+                Some(serde_json::Value::Array(arr)) => {
+                    arr.iter().filter_map(|v| v.as_str()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let same_aud = if target_resources.is_empty() {
+                subj_auds.contains(&ctx.tenant.issuer.as_str())
+            } else {
+                target_resources
+                    .iter()
+                    .any(|r| subj_auds.contains(&r.as_str()))
+            };
+            if same_aud
+                && let Some(subj_perms) =
+                    subject_claims.get("permissions").and_then(|v| v.as_array())
+            {
+                let allowed: std::collections::BTreeSet<&str> =
+                    subj_perms.iter().filter_map(|v| v.as_str()).collect();
+                eff.permissions.retain(|p| allowed.contains(p.as_str()));
+            }
+            eff
+        } else {
+            rciam_domain::models::rbac::EffectiveRbac::default()
+        };
+        apply_rbac_claims(
+            &ctx.tenant.settings.rbac,
+            &effective_rbac,
+            &scope_list,
+            RbacTokenKind::Access,
+            &mut claims,
+        );
+        apply_token_contract_full(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -351,6 +460,9 @@ impl GrantHandler for TokenExchangeGrantHandler {
             &scope_list,
             None,
             &[],
+            None,
+            None,
+            Some(&effective_rbac),
             &mut claims,
             None,
         )

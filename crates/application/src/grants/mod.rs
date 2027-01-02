@@ -806,6 +806,33 @@ pub async fn resolve_principal(
     ),
     DomainError,
 > {
+    let (user, groups, _mapped_roles, upstream) =
+        resolve_principal_with_rbac_hints(users, sessions, tokens, tenant, user_id, session_id)
+            .await?;
+    Ok((user, groups, upstream))
+}
+
+/// Resolves `(User, group_names, mapped_role_names, Option<upstream_claims>)` for either a
+/// local/store user (`user_id = Some(...)`) or a transient federated session (`user_id = None`).
+///
+/// For transient federated sessions, `group_names` and `mapped_role_names` come from the
+/// IdP `rbac_mapping` stored on the session at login.
+pub async fn resolve_principal_with_rbac_hints(
+    users: &dyn UserRepository,
+    sessions: Option<&dyn SessionRepository>,
+    tokens: Option<&dyn TokenRepository>,
+    tenant: &Tenant,
+    user_id: Option<UserId>,
+    session_id: Option<SessionId>,
+) -> Result<
+    (
+        User,
+        Vec<String>,
+        Vec<String>,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    ),
+    DomainError,
+> {
     if let Some(uid) = user_id {
         let user = users
             .find_by_id(tenant.id, uid)
@@ -826,7 +853,7 @@ pub async fn resolve_principal(
             .into_iter()
             .map(|g| g.name)
             .collect();
-        return Ok((user, groups, None));
+        return Ok((user, groups, Vec::new(), None));
     }
 
     let sid = session_id.ok_or_else(|| DomainError::OAuth {
@@ -853,13 +880,15 @@ pub async fn resolve_principal(
     } else {
         Some(fed.upstream_claims.clone())
     };
+    let groups = fed.groups.clone();
+    let mapped_roles = fed.mapped_roles.clone();
     let user = fed
         .to_transient_user(tenant.id)
         .ok_or_else(|| DomainError::OAuth {
             code: OAuthErrorCode::InvalidGrant,
             description: "invalid federated identity email".into(),
         })?;
-    Ok((user, Vec::new(), upstream_claims))
+    Ok((user, groups, mapped_roles, upstream_claims))
 }
 
 /// Evaluates the effective `TokenContract` (if configured) and merges claims into `access_claims` / `id_claims`.
@@ -943,6 +972,42 @@ pub async fn apply_token_contract_with_org(
     access_claims: &mut serde_json::Value,
     id_claims: Option<&mut serde_json::Value>,
 ) -> Result<(), DomainError> {
+    apply_token_contract_full(
+        contracts,
+        tenant,
+        client,
+        resource_token_contract,
+        grant_type,
+        scopes,
+        user,
+        groups,
+        upstream_claims,
+        org,
+        None,
+        access_claims,
+        id_claims,
+    )
+    .await
+}
+
+/// Evaluates the effective `TokenContract` with optional federated `upstream_claims`,
+/// B2B `org` context, and resolved `EffectiveRbac`.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_token_contract_full(
+    contracts: Option<&TokenContractService>,
+    tenant: &Tenant,
+    client: &Client,
+    resource_token_contract: Option<&ContractRef>,
+    grant_type: GrantType,
+    scopes: &[String],
+    user: Option<&User>,
+    groups: &[String],
+    upstream_claims: Option<serde_json::Map<String, serde_json::Value>>,
+    org: Option<rciam_domain::models::auth_context::OrgContext>,
+    rbac: Option<&rciam_domain::models::rbac::EffectiveRbac>,
+    access_claims: &mut serde_json::Value,
+    id_claims: Option<&mut serde_json::Value>,
+) -> Result<(), DomainError> {
     let Some(service) = contracts else {
         return Ok(());
     };
@@ -964,6 +1029,11 @@ pub async fn apply_token_contract_with_org(
         upstream_claims,
     );
     auth_ctx.org = org;
+    if let Some(r) = rbac {
+        auth_ctx.roles = r.roles.clone();
+        auth_ctx.client_roles = r.client_roles.clone();
+        auth_ctx.permissions = r.permissions.clone();
+    }
     let evaluated = service
         .resolve_and_evaluate(tenant, &effective_client, &auth_ctx)
         .await?;

@@ -143,6 +143,27 @@ import {
   unbindOrgIdp,
 } from "/js/views/organizations.js";
 import {
+  deletePermissionById,
+  deleteRoleById,
+  editRoleById,
+  formatGroupValueMapping,
+  formatRoleMappingRules,
+  loadRbac,
+  openAssignRolesModal,
+  openPermissionModal,
+  openRoleModal,
+  openRolePermsModal,
+  parseGroupValueMapping,
+  parseRoleMappingRules,
+  renderRbac,
+  runEffectiveAccessSim,
+  selectRbacTab,
+  submitAssignRolesForm,
+  submitPermissionForm,
+  submitRoleForm,
+  submitRolePermsForm,
+} from "/js/views/rbac.js";
+import {
   addCustomScope,
   addGlobalScope,
   clearAllBrandColors,
@@ -387,6 +408,13 @@ function openIdpModal(existing = null) {
   document.getElementById("iSamlCert").value = saml?.idp_certificate_pem || "";
 
   renderIdpClaimMappings(existing?.attribute_mapping || []);
+  const rbacMap = existing?.rbac_mapping || {};
+  const gClaimEl = document.getElementById("iRbacGroupClaim");
+  if (gClaimEl) gClaimEl.value = rbacMap.group_claim || "";
+  const gValEl = document.getElementById("iRbacGroupValueMapping");
+  if (gValEl) gValEl.value = formatGroupValueMapping(rbacMap.group_value_mapping);
+  const rRulesEl = document.getElementById("iRbacRoleMappingRules");
+  if (rRulesEl) rRulesEl.value = formatRoleMappingRules(rbacMap.role_mapping_rules);
 
   toggleIdpFields();
   toggleOidcAuthFields();
@@ -2037,11 +2065,27 @@ async function submitIdp() {
   const privKey = document.getElementById("iOidcPrivKey").value.trim() || null;
   const kid = document.getElementById("iOidcKid").value.trim() || null;
 
+  let rbac_mapping;
+  try {
+    const gc = document.getElementById("iRbacGroupClaim")?.value.trim() || null;
+    const gvm = parseGroupValueMapping(document.getElementById("iRbacGroupValueMapping")?.value || "");
+    const rmr = parseRoleMappingRules(document.getElementById("iRbacRoleMappingRules")?.value || "");
+    rbac_mapping = {
+      group_claim: gc,
+      group_value_mapping: gvm,
+      role_mapping_rules: rmr,
+    };
+  } catch (err) {
+    toast(err.message || "Invalid RBAC mapping rules", "error");
+    return null;
+  }
+
   const payload = {
     slug,
     display_name: displayName,
     protocol,
     attribute_mapping,
+    rbac_mapping,
     tags: parseTags(document.getElementById("iTags").value),
     enabled: document.getElementById("iEnabled").checked,
     oidc: protocol === "oidc" ? {
@@ -3786,6 +3830,9 @@ async function refreshAll() {
   if (state.activeView === "organizations") {
     loadOrganizations();
   }
+  if (state.activeView === "rbac") {
+    loadRbac();
+  }
   renderResources();
   renderUsers();
   renderUserDetail();
@@ -3881,7 +3928,58 @@ function handleDelegatedClick(event) {
         loadWebhooks();
       } else if (target.dataset.view === "organizations") {
         loadOrganizations();
+      } else if (target.dataset.view === "rbac") {
+        loadRbac();
       }
+      break;
+    case "select-rbac-tab":
+      selectRbacTab(target.dataset.rbacTab);
+      break;
+    case "open-role-modal":
+      openRoleModal();
+      break;
+    case "edit-role":
+      editRoleById(target.dataset.id);
+      break;
+    case "submit-role":
+      submitRoleForm();
+      break;
+    case "delete-role":
+      deleteRoleById(target.dataset.id, target.dataset.name);
+      break;
+    case "open-perm-modal":
+      openPermissionModal();
+      break;
+    case "submit-permission":
+      submitPermissionForm();
+      break;
+    case "delete-permission":
+      deletePermissionById(target.dataset.id, target.dataset.name);
+      break;
+    case "open-role-perms-modal":
+      openRolePermsModal(target.dataset.id);
+      break;
+    case "submit-role-perms":
+      submitRolePermsForm();
+      break;
+    case "run-rbac-sim":
+      runEffectiveAccessSim();
+      break;
+    case "open-user-roles-modal":
+      if (state.selectedDetailUserId) {
+        openAssignRolesModal("user", state.selectedDetailUserId, state.currentDetailUser?.email || state.selectedDetailUserId);
+      }
+      break;
+    case "open-group-roles-modal":
+      if (state.selectedDetailGroupId) {
+        openAssignRolesModal("group", state.selectedDetailGroupId, state.currentGroupMembers?.group?.name || state.selectedDetailGroupId);
+      }
+      break;
+    case "open-client-roles":
+      openAssignRolesModal("client", target.dataset.id, target.dataset.id);
+      break;
+    case "submit-assign-roles":
+      submitAssignRolesForm();
       break;
     case "open-org-modal":
       openOrgModal();
@@ -4445,6 +4543,9 @@ function handleDelegatedChange(event) {
     case "toggle-idp-fields":
       toggleIdpFields();
       break;
+    case "filter-rbac-perms":
+      renderRbac();
+      break;
     case "toggle-oidc-auth-fields":
       toggleOidcAuthFields();
       break;
@@ -4764,6 +4865,7 @@ function applyHashRoute({ fallbackToDashboard = false } = {}) {
     switchView(route.view, { updateHash: false });
     if (route.view === "webhooks") loadWebhooks();
     if (route.view === "organizations") loadOrganizations();
+    if (route.view === "rbac") loadRbac();
   }
 }
 

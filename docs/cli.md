@@ -716,6 +716,37 @@ rciam org delete acme-b2b --yes
 
 See [B2B Organizations & Email-Domain HRD](organizations.md) for OAuth parameter rules, HRD resolution, branding overrides, and token contract claims.
 
+### RBAC (`rciam role`, `rciam permission`, assignments & simulator)
+
+```bash
+# Roles (tenant-scoped or client-scoped via --client-id)
+rciam role list
+rciam role create --name billing_manager --display-name "Billing Manager"
+rciam role create --name editor --client-id web-spa
+rciam role get <role-uuid>
+rciam role update <role-uuid> --description "Manages billing"
+rciam role permissions <role-uuid>
+rciam role set-permissions <role-uuid> --permission-id <perm-uuid>
+rciam role delete <role-uuid> --yes
+
+# Permissions (tenant-global or RFC 8707 resource-bound via --resource-id)
+rciam permission list
+rciam permission list --resource-id <resource-uuid>
+rciam permission create --name orders:write --resource-id <resource-uuid>
+rciam permission delete <perm-uuid> --yes
+
+# Role assignments & Effective Access Simulator
+rciam user roles <user-uuid>
+rciam user set-roles <user-uuid> --role-id <role-uuid> [--organization-id <org-uuid>]
+rciam user effective-access <user-uuid> --client-id web-spa --organization acme --resource https://api.example/orders --scope "openid orders:read"
+rciam group roles <group-uuid>
+rciam group set-roles <group-uuid> --role-id <role-uuid> [--organization-id <org-uuid>]
+rciam client roles <client-id>
+rciam client set-roles <client-id> --role-id <role-uuid>
+```
+
+See [RBAC](rbac.md) for token emission rules, audience filtering, B2B organization unification, and transient federated IdP mapping.
+
 ### Keys & JWKS (`rciam key`)
 
 ```bash

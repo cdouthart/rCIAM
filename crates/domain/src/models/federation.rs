@@ -70,6 +70,96 @@ pub struct AttributeMappingRule {
     pub target_attribute: String,
 }
 
+/// Maps one upstream claim value to a tenant-scoped RBAC role name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdpRoleMappingRule {
+    /// Upstream claim (dot-separated path) to inspect, e.g. `roles` or `realm_access.roles`.
+    pub source_claim: String,
+    /// Exact upstream value that triggers the mapping.
+    pub match_value: String,
+    /// Tenant-scoped role name granted when matched.
+    pub target_role_name: String,
+}
+
+/// Per-IdP mapping of upstream claims to tenant groups and RBAC roles.
+///
+/// Applied to transient federated sessions at login. When `group_value_mapping` is non-empty
+/// it acts as an allow-list (only listed upstream values become groups); when empty,
+/// upstream group values pass through unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdpRbacMapping {
+    #[serde(default)]
+    pub group_claim: Option<String>,
+    #[serde(default)]
+    pub group_value_mapping: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub role_mapping_rules: Vec<IdpRoleMappingRule>,
+}
+
+fn claim_values(claims: &serde_json::Map<String, serde_json::Value>, path: &str) -> Vec<String> {
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return Vec::new();
+    };
+    let mut current = match claims.get(first) {
+        Some(v) => v,
+        None => return Vec::new(),
+    };
+    for seg in parts {
+        match current.get(seg) {
+            Some(v) => current = v,
+            None => return Vec::new(),
+        }
+    }
+    match current {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl IdpRbacMapping {
+    /// Derives `(group_names, role_names)` from raw upstream claims.
+    #[must_use]
+    pub fn derive(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut groups: Vec<String> = Vec::new();
+        if let Some(claim) = self.group_claim.as_deref().filter(|c| !c.trim().is_empty()) {
+            for value in claim_values(claims, claim.trim()) {
+                let mapped = if self.group_value_mapping.is_empty() {
+                    Some(value)
+                } else {
+                    self.group_value_mapping.get(&value).cloned()
+                };
+                if let Some(name) = mapped {
+                    let name = name.trim().to_owned();
+                    if !name.is_empty() && !groups.contains(&name) {
+                        groups.push(name);
+                    }
+                }
+            }
+        }
+        let mut roles: Vec<String> = Vec::new();
+        for rule in &self.role_mapping_rules {
+            if claim_values(claims, rule.source_claim.trim())
+                .iter()
+                .any(|v| v == &rule.match_value)
+            {
+                let name = rule.target_role_name.trim().to_ascii_lowercase();
+                if !name.is_empty() && !roles.contains(&name) {
+                    roles.push(name);
+                }
+            }
+        }
+        (groups, roles)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentityProvider {
     pub id: Uuid,
@@ -80,6 +170,7 @@ pub struct IdentityProvider {
     pub oidc: Option<OidcIdpConfig>,
     pub saml: Option<SamlIdpConfig>,
     pub attribute_mapping: Vec<AttributeMappingRule>,
+    pub rbac_mapping: IdpRbacMapping,
     pub tags: TagMap,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -293,4 +384,50 @@ pub struct SamlLogoutData {
     pub name_id: String,
     pub session_index: Option<String>,
     pub request_id: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod rbac_mapping_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn claims(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn group_value_mapping_acts_as_allow_list_when_present() {
+        let mapping = IdpRbacMapping {
+            group_claim: Some("groups".into()),
+            group_value_mapping: [("guid-1".to_owned(), "sre".to_owned())].into(),
+            role_mapping_rules: vec![],
+        };
+        let (groups, roles) = mapping.derive(&claims(json!({"groups": ["guid-1", "guid-2"]})));
+        assert_eq!(groups, vec!["sre".to_owned()]);
+        assert!(roles.is_empty());
+    }
+
+    #[test]
+    fn groups_pass_through_without_mapping_and_roles_match_nested_claims() {
+        let mapping = IdpRbacMapping {
+            group_claim: Some("groups".into()),
+            group_value_mapping: Default::default(),
+            role_mapping_rules: vec![IdpRoleMappingRule {
+                source_claim: "realm_access.roles".into(),
+                match_value: "admin".into(),
+                target_role_name: "Tenant_Admin".into(),
+            }],
+        };
+        let (groups, roles) = mapping.derive(&claims(json!({
+            "groups": "ops",
+            "realm_access": {"roles": ["admin", "viewer"]}
+        })));
+        assert_eq!(groups, vec!["ops".to_owned()]);
+        assert_eq!(roles, vec!["tenant_admin".to_owned()]);
+        assert_eq!(
+            IdpRbacMapping::default().derive(&claims(json!({"groups": ["x"]}))),
+            (vec![], vec![])
+        );
+    }
 }

@@ -138,6 +138,7 @@ pub struct AuthService {
     consents: Option<Arc<dyn ConsentRepository>>,
     resources: Option<Arc<dyn ResourceRepository>>,
     organizations: Option<OrganizationService>,
+    rbac: Option<crate::rbac::RbacService>,
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     hasher: Arc<dyn SecretHasher>,
@@ -172,6 +173,7 @@ impl AuthService {
             consents: None,
             resources: None,
             organizations: None,
+            rbac: None,
             keys,
             signer,
             hasher,
@@ -226,6 +228,12 @@ impl AuthService {
     #[must_use]
     pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
         self.organizations = Some(organizations);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: crate::rbac::RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 
@@ -1682,7 +1690,7 @@ impl AuthService {
             active_session = Some(session);
         }
 
-        let (user, group_names) = if let Some(fed) = active_session
+        let (user, group_names, mapped_roles, is_transient) = if let Some(fed) = active_session
             .as_ref()
             .and_then(|s| s.federated_identity.as_ref())
             .filter(|f| f.principal_id == user_id)
@@ -1693,7 +1701,7 @@ impl AuthService {
                     code: OAuthErrorCode::AccessDenied,
                     description: "invalid federated user identity".into(),
                 })?;
-            (u, Vec::new())
+            (u, fed.groups.clone(), fed.mapped_roles.clone(), true)
         } else {
             let u = self
                 .users
@@ -1716,7 +1724,7 @@ impl AuthService {
                 .into_iter()
                 .map(|g| g.name)
                 .collect();
-            (u, groups)
+            (u, groups, Vec::new(), false)
         };
 
         let scopes: std::collections::BTreeSet<&str> = claims
@@ -1760,6 +1768,49 @@ impl AuthService {
         }
         if tenant.settings.include_groups_in_id_token || scopes.contains("groups") {
             claims_obj.insert("groups".into(), serde_json::json!(group_names));
+        }
+        if let Some(ref rbac) = self.rbac {
+            let scope_list: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+            let client_id = claims
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let org_id = claims
+                .get("org_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .map(OrganizationId::from_uuid);
+            let principal = crate::rbac::RbacPrincipal {
+                user_id: (!is_transient).then_some(user.id),
+                group_names: if is_transient {
+                    group_names.clone()
+                } else {
+                    Vec::new()
+                },
+                extra_role_names: mapped_roles,
+                organization: org_id.map(|id| (id, Vec::new())),
+            };
+            let target = crate::rbac::RbacTarget {
+                client_id,
+                resources: Vec::new(),
+                scopes: scope_list.clone(),
+                client_assignments: false,
+            };
+            let effective = rbac.resolve_effective(tenant, &principal, &target).await?;
+            let roles_allowed =
+                !tenant.settings.rbac.require_roles_scope || scopes.contains("roles");
+            if tenant.settings.rbac.include_roles_in_id_token && roles_allowed {
+                if !effective.roles.is_empty() {
+                    claims_obj.insert("roles".into(), serde_json::json!(effective.roles));
+                }
+                if !effective.client_roles.is_empty() {
+                    claims_obj.insert(
+                        "client_roles".into(),
+                        serde_json::json!(effective.client_roles),
+                    );
+                }
+            }
         }
 
         Ok(serde_json::Value::Object(claims_obj))

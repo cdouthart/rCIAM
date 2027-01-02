@@ -108,6 +108,13 @@ export function renderPolicy() {
   document.getElementById("polRequirePkce").checked = state.settings.require_pkce_for_public_clients;
   document.getElementById("polGroupsAccess").checked = state.settings.include_groups_in_access_token ?? true;
   document.getElementById("polGroupsId").checked = state.settings.include_groups_in_id_token ?? true;
+  const rbac = state.settings.rbac || {};
+  document.getElementById("polRolesAccess").checked = rbac.include_roles_in_access_token ?? true;
+  document.getElementById("polPermsAccess").checked = rbac.include_permissions_in_access_token ?? true;
+  document.getElementById("polRolesId").checked = rbac.include_roles_in_id_token ?? true;
+  document.getElementById("polPermsId").checked = rbac.include_permissions_in_id_token ?? false;
+  document.getElementById("polRequireRolesScope").checked = rbac.require_roles_scope ?? false;
+  document.getElementById("polIntersectPermsScopes").checked = rbac.intersect_permissions_with_scopes ?? false;
   renderGrantCheckboxes("polGrantsGrid", state.settings.allowed_grants || []);
 
   const cimd = state.settings.cimd || {};
@@ -1069,6 +1076,15 @@ export async function saveTenantSettingsPolicy(successMessage = "Tenant settings
   base.require_pkce_for_public_clients = document.getElementById("polRequirePkce").checked;
   base.include_groups_in_access_token = document.getElementById("polGroupsAccess").checked;
   base.include_groups_in_id_token = document.getElementById("polGroupsId").checked;
+  base.rbac = {
+    ...(base.rbac || {}),
+    include_roles_in_access_token: document.getElementById("polRolesAccess").checked,
+    include_permissions_in_access_token: document.getElementById("polPermsAccess").checked,
+    include_roles_in_id_token: document.getElementById("polRolesId").checked,
+    include_permissions_in_id_token: document.getElementById("polPermsId").checked,
+    require_roles_scope: document.getElementById("polRequireRolesScope").checked,
+    intersect_permissions_with_scopes: document.getElementById("polIntersectPermsScopes").checked,
+  };
   base.allowed_grants = getCheckedGrants("polGrantsGrid");
   base.attributes = attributes;
   base.token_exchange = {

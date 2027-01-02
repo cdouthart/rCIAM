@@ -128,6 +128,8 @@ export const state = {
   tenants: [],
   clients: [],
   resources: [],
+  roles: [],
+  permissions: [],
   users: [],
   usersPageSize: 50,
   usersOffset: 0,

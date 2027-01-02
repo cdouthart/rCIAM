@@ -221,6 +221,15 @@ pub struct AuthContextSchema {
     pub user: Option<UserContextSchema>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Effective tenant-scoped (and active-org) RBAC role names.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Effective client-scoped RBAC role names.
+    #[serde(default)]
+    pub client_roles: Vec<String>,
+    /// Effective audience-filtered RBAC permissions.
+    #[serde(default)]
+    pub permissions: Vec<String>,
     /// Optional organization context for B2B multi-organization claims.
     #[serde(default)]
     pub org: Option<Value>,
@@ -1031,6 +1040,9 @@ pub struct UpdateTenantSettingsPayload {
     pub include_groups_in_access_token: Option<bool>,
     #[serde(default)]
     pub include_groups_in_id_token: Option<bool>,
+    /// Per-tenant RBAC token emission settings.
+    #[serde(default)]
+    pub rbac: Option<RbacSettingsSchema>,
     #[serde(default)]
     pub allowed_grants: Option<Vec<GrantTypeSchema>>,
     #[serde(default)]
@@ -1211,4 +1223,137 @@ pub struct UnbindOrganizationIdpToolInput {
     pub org_id: String,
     /// Tenant upstream Identity Provider UUID to unbind from the organization.
     pub idp_id: String,
+}
+
+/// Per-tenant RBAC token emission settings.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RbacSettingsSchema {
+    #[serde(default)]
+    pub include_roles_in_access_token: Option<bool>,
+    #[serde(default)]
+    pub include_permissions_in_access_token: Option<bool>,
+    #[serde(default)]
+    pub include_roles_in_id_token: Option<bool>,
+    #[serde(default)]
+    pub include_permissions_in_id_token: Option<bool>,
+    #[serde(default)]
+    pub require_roles_scope: Option<bool>,
+    #[serde(default)]
+    pub intersect_permissions_with_scopes: Option<bool>,
+    #[serde(default)]
+    pub max_roles_per_token: Option<usize>,
+    #[serde(default)]
+    pub max_permissions_per_token: Option<usize>,
+}
+
+/// Request body for `POST /t/{tenant_slug}/admin/roles`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct CreateRolePayload {
+    /// Role name (`^[a-z0-9][a-z0-9:._-]{1,63}$`).
+    pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional client ID to create a client-scoped role.
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateRoleToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub payload: CreateRolePayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct UpdateRolePayload {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateRoleToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    /// Role UUID.
+    pub role_id: String,
+    pub payload: UpdateRolePayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct CreatePermissionPayload {
+    /// Permission name (`^[a-z0-9][a-z0-9:._-]{0,127}$`).
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional RFC 8707 resource UUID binding this permission to an API.
+    #[serde(default)]
+    pub resource_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreatePermissionToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub payload: CreatePermissionPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct SetRolePermissionsPayload {
+    pub permission_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetRolePermissionsToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub role_id: String,
+    pub payload: SetRolePermissionsPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct AssignSubjectRolesPayload {
+    pub role_ids: Vec<String>,
+    /// Optional organization UUID scoping this assignment.
+    #[serde(default)]
+    pub organization_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssignUserRolesToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub user_id: String,
+    pub payload: AssignSubjectRolesPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssignGroupRolesToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub group_id: String,
+    pub payload: AssignSubjectRolesPayload,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(inline)]
+pub struct AssignClientRolesPayload {
+    pub role_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssignClientRolesToolInput {
+    #[serde(default)]
+    pub tenant_slug: Option<String>,
+    pub client_id: String,
+    pub payload: AssignClientRolesPayload,
 }

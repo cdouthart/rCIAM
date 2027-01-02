@@ -1172,3 +1172,133 @@ async fn org_commands_support_dry_run_yes_guard_and_subresources() {
     ]);
     assert_eq!(run_cmd(rev_cmd).await.status.code(), Some(0));
 }
+
+#[tokio::test]
+async fn rbac_commands_support_dry_run_and_yes_guards() {
+    let role_id = "01950f4b-0000-7000-8000-000000000010";
+    let perm_id = "01950f4b-0000-7000-8000-000000000020";
+    let user_id = "01950f4b-0000-7000-8000-000000000030";
+    let group_id = "01950f4b-0000-7000-8000-000000000040";
+
+    // `role delete` requires `--yes` when not dry-run.
+    let mut del_no_yes = rciam_bin();
+    del_no_yes.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "role",
+        "delete",
+        role_id,
+    ]);
+    let out = run_cmd(del_no_yes).await;
+    assert_ne!(out.status.code(), Some(0));
+
+    // Dry-run outputs request preview for role create, set-permissions, and effective-access.
+    let mut create_cmd = rciam_bin();
+    create_cmd.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "role",
+        "create",
+        "--name",
+        "billing_manager",
+        "--client-id",
+        "spa-1",
+    ]);
+    let create_out = run_cmd(create_cmd).await;
+    assert_eq!(create_out.status.code(), Some(0));
+    let create_stdout = String::from_utf8_lossy(&create_out.stdout);
+    assert!(
+        create_stdout.contains("/t/dev/admin/roles"),
+        "got {create_stdout}"
+    );
+    assert!(
+        create_stdout.contains("billing_manager"),
+        "got {create_stdout}"
+    );
+
+    let mut set_perms = rciam_bin();
+    set_perms.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "role",
+        "set-permissions",
+        role_id,
+        "--permission-id",
+        perm_id,
+    ]);
+    assert_eq!(run_cmd(set_perms).await.status.code(), Some(0));
+
+    let mut eff = rciam_bin();
+    eff.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "user",
+        "effective-access",
+        user_id,
+        "--client-id",
+        "spa-1",
+        "--organization",
+        "acme",
+        "--resource",
+        "https://api.example/orders",
+        "--scope",
+        "openid orders:read",
+    ]);
+    let eff_out = run_cmd(eff).await;
+    assert_eq!(eff_out.status.code(), Some(0));
+    let eff_stdout = String::from_utf8_lossy(&eff_out.stdout);
+    assert!(eff_stdout.contains("effective-access"), "got {eff_stdout}");
+
+    let mut grp = rciam_bin();
+    grp.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "group",
+        "set-roles",
+        group_id,
+        "--role-id",
+        role_id,
+    ]);
+    assert_eq!(run_cmd(grp).await.status.code(), Some(0));
+
+    let mut cli_roles = rciam_bin();
+    cli_roles.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "client",
+        "set-roles",
+        "svc-m2m",
+        "--role-id",
+        role_id,
+    ]);
+    assert_eq!(run_cmd(cli_roles).await.status.code(), Some(0));
+}

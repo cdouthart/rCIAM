@@ -12,6 +12,7 @@ pub mod mfa_recovery_repo;
 pub mod mfa_repo;
 pub mod organization_repo;
 pub mod password_reset_repo;
+pub mod rbac_repo;
 pub mod resource_repo;
 pub mod session_repo;
 pub mod tenant_repo;

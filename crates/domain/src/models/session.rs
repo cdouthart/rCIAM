@@ -31,6 +31,13 @@ pub struct TransientFederatedUser {
     pub tags: TagMap,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub upstream_claims: serde_json::Map<String, serde_json::Value>,
+    /// Tenant group names derived from upstream claims via the IdP `group_claim` /
+    /// `group_value_mapping`. Resolved against `group_roles` at token issuance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Tenant-scoped role names derived from the IdP `role_mapping_rules`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapped_roles: Vec<String>,
 }
 
 impl TransientFederatedUser {

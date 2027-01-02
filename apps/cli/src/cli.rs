@@ -140,6 +140,18 @@ pub enum Command {
         command: OrgCommand,
     },
 
+    /// Manage RBAC roles and attached permissions
+    Role {
+        #[command(subcommand)]
+        command: RoleCommand,
+    },
+
+    /// Manage RBAC permissions (tenant-global or RFC 8707 resource-bound)
+    Permission {
+        #[command(subcommand)]
+        command: PermissionCommand,
+    },
+
     /// Inspect and discover upstream identity providers
     Idp {
         #[command(subcommand)]
@@ -276,6 +288,15 @@ pub enum ClientCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// List RBAC roles assigned to a client
+    Roles { client_id: String },
+    /// Replace RBAC roles assigned to a client
+    SetRoles {
+        client_id: String,
+        /// Role UUIDs (repeatable)
+        #[arg(long = "role-id")]
+        role_ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,6 +335,30 @@ pub enum UserCommand {
     Authenticators { user_id: String },
     /// Unlock a locked user account and reset persisted failed login counters
     Unlock { user_id: String },
+    /// List direct RBAC role assignments for a user
+    Roles { user_id: String },
+    /// Replace direct RBAC role assignments for a user
+    SetRoles {
+        user_id: String,
+        /// Role UUIDs (repeatable)
+        #[arg(long = "role-id")]
+        role_ids: Vec<String>,
+        /// Optional organization UUID scoping these assignments
+        #[arg(long)]
+        organization_id: Option<String>,
+    },
+    /// Simulate effective roles, client_roles, and permissions for a user
+    EffectiveAccess {
+        user_id: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        organization: Option<String>,
+        #[arg(long)]
+        resource: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -334,6 +379,18 @@ pub enum GroupCommand {
         /// JSON payload file path, or `-` for stdin
         #[arg(long, short = 'f')]
         input: String,
+    },
+    /// List RBAC role assignments for a group
+    Roles { group_id: String },
+    /// Replace RBAC role assignments for a group
+    SetRoles {
+        group_id: String,
+        /// Role UUIDs (repeatable)
+        #[arg(long = "role-id")]
+        role_ids: Vec<String>,
+        /// Optional organization UUID scoping these assignments
+        #[arg(long)]
+        organization_id: Option<String>,
     },
 }
 
@@ -635,4 +692,72 @@ pub enum KeyCommand {
     List,
     /// Fetch the tenant public JWKS document
     Jwks,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RoleCommand {
+    /// List tenant- and client-scoped RBAC roles
+    List,
+    /// Get a role and its attached permissions by UUID
+    Get { role_id: String },
+    /// Create a role
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        client_id: Option<String>,
+    },
+    /// Update mutable metadata on a role
+    Update {
+        role_id: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a non-system role by UUID (requires `--yes`)
+    Delete {
+        role_id: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List permissions attached to a role
+    Permissions { role_id: String },
+    /// Replace permissions attached to a role
+    SetPermissions {
+        role_id: String,
+        /// Permission UUIDs (repeatable)
+        #[arg(long = "permission-id")]
+        permission_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PermissionCommand {
+    /// List RBAC permissions, optionally filtered by RFC 8707 resource UUID
+    List {
+        #[arg(long)]
+        resource_id: Option<String>,
+    },
+    /// Create a tenant-global or resource-bound RBAC permission
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        resource_id: Option<String>,
+    },
+    /// Delete a non-system permission by UUID (requires `--yes`)
+    Delete {
+        permission_id: String,
+        /// Confirm destructive deletion
+        #[arg(long)]
+        yes: bool,
+    },
 }

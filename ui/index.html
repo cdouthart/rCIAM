@@ -44,6 +44,7 @@
         <button type="button" class="nav-item" data-view="users" data-action="switch-view">Users</button>
         <button type="button" class="nav-item" data-view="groups" data-action="switch-view">Groups</button>
         <button type="button" class="nav-item" data-view="organizations" data-action="switch-view">Organizations</button>
+        <button type="button" class="nav-item" data-view="rbac" data-action="switch-view">Roles &amp; Permissions</button>
         <button type="button" class="nav-item" data-view="sessions" data-action="switch-view">Active Sessions</button>
         <button type="button" class="nav-item" data-view="registration" data-action="switch-view">Self-Registration</button>
 
@@ -503,6 +504,7 @@
             </div>
             <div class="toolbar">
               <button type="button" class="btn btn-secondary" id="udManageTagsBtn" data-action="open-current-user-tags">Tags</button>
+              <button type="button" class="btn btn-secondary" id="udManageRolesBtn" data-action="open-user-roles-modal">Roles</button>
               <button type="button" class="btn" id="udEditBtn" data-action="open-current-user-edit">Edit User</button>
             </div>
           </div>
@@ -784,6 +786,7 @@
               <p class="subtitle mt-1 mb-0" id="gdSubtitle"></p>
             </div>
             <div class="toolbar">
+              <button type="button" class="btn btn-secondary" id="gdManageRolesBtn" data-action="open-group-roles-modal">Roles</button>
               <span id="gdMemberCountBadge" class="badge badge-blue">0 members</span>
             </div>
           </div>
@@ -843,6 +846,89 @@
               </thead>
               <tbody id="organizationsTable"></tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- Roles & Permissions (RBAC) -->
+        <section id="view-rbac" class="view hidden">
+          <div class="view-header">
+            <h2 class="m-0">Roles &amp; Permissions (RBAC)</h2>
+            <div class="toolbar">
+              <button type="button" class="btn btn-secondary" data-action="open-perm-modal">+ Create Permission</button>
+              <button type="button" class="btn" data-action="open-role-modal">+ Create Role</button>
+            </div>
+          </div>
+          <p class="text-muted text-sm mt-0">
+            Define tenant- and client-scoped roles, manage platform or RFC 8707 resource-bound permissions, and simulate effective access for any user, client, organization, or resource.
+          </p>
+          <div class="subnav-tabs mb-3" role="tablist">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-action="select-rbac-tab" data-rbac-tab="roles">Roles</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-action="select-rbac-tab" data-rbac-tab="permissions">Permissions</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-action="select-rbac-tab" data-rbac-tab="simulator">Effective Access Simulator</button>
+          </div>
+          <div data-rbac-panel="roles">
+            <div class="card table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Role</th>
+                    <th>Scope</th>
+                    <th>Description</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="rbacRolesTable"></tbody>
+              </table>
+            </div>
+          </div>
+          <div data-rbac-panel="permissions" class="hidden">
+            <div class="toolbar mb-2">
+              <label for="rbacPermResourceFilter" class="sr-only">Filter by resource</label>
+              <select id="rbacPermResourceFilter" data-action="filter-rbac-perms"></select>
+            </div>
+            <div class="card table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Permission</th>
+                    <th>Resource</th>
+                    <th>Description</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="rbacPermissionsTable"></tbody>
+              </table>
+            </div>
+          </div>
+          <div data-rbac-panel="simulator" class="hidden">
+            <div class="card">
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="rbacSimUser">User</label>
+                  <select id="rbacSimUser"></select>
+                </div>
+                <div class="field">
+                  <label for="rbacSimClient">Client (optional)</label>
+                  <select id="rbacSimClient"></select>
+                </div>
+                <div class="field">
+                  <label for="rbacSimOrg">Organization slug or ID (optional)</label>
+                  <input id="rbacSimOrg" type="text" placeholder="acme-corp" />
+                </div>
+                <div class="field">
+                  <label for="rbacSimResource">Resource indicators (comma-separated, optional)</label>
+                  <input id="rbacSimResource" type="text" placeholder="https://api.acme.example/orders" />
+                </div>
+                <div class="field">
+                  <label for="rbacSimScope">Granted scopes (space/comma-separated, optional)</label>
+                  <input id="rbacSimScope" type="text" placeholder="openid profile orders:read" />
+                </div>
+              </div>
+              <div class="mt-3">
+                <button type="button" class="btn" data-action="run-rbac-sim">Simulate Effective Access</button>
+              </div>
+              <div id="rbacSimOutput"></div>
+            </div>
           </div>
         </section>
 
@@ -1479,6 +1565,12 @@
                 <label class="checkbox-item"><input id="polRequirePkce" type="checkbox" /> <span>Enforce PKCE (S256) for public clients</span></label>
                 <label class="checkbox-item"><input id="polGroupsAccess" type="checkbox" /> <span>Include <code>groups</code> claim in Access Tokens</span></label>
                 <label class="checkbox-item"><input id="polGroupsId" type="checkbox" /> <span>Include <code>groups</code> claim in ID Tokens</span></label>
+                <label class="checkbox-item"><input id="polRolesAccess" type="checkbox" /> <span>Include <code>roles</code> / <code>client_roles</code> in Access Tokens</span></label>
+                <label class="checkbox-item"><input id="polPermsAccess" type="checkbox" /> <span>Include <code>permissions</code> in Access Tokens</span></label>
+                <label class="checkbox-item"><input id="polRolesId" type="checkbox" /> <span>Include <code>roles</code> / <code>client_roles</code> in ID Tokens</span></label>
+                <label class="checkbox-item"><input id="polPermsId" type="checkbox" /> <span>Include <code>permissions</code> in ID Tokens</span></label>
+                <label class="checkbox-item"><input id="polRequireRolesScope" type="checkbox" /> <span>Require <code>roles</code> scope before emitting roles</span></label>
+                <label class="checkbox-item"><input id="polIntersectPermsScopes" type="checkbox" /> <span>Intersect <code>permissions</code> with granted scopes</span></label>
               </div>
               <hr class="hr-divider" />
               <h3 class="mt-0 mb-1">Default Cryptographic Algorithms &amp; Token Contract</h3>
@@ -2760,6 +2852,17 @@
 
       <label>Tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="iTags" rows="2" placeholder="siteId=site1,site2"></textarea>
+      <details class="advanced-settings mt-3">
+        <summary>RBAC Group &amp; Role Mapping (Transient Federated Sessions)</summary>
+        <div class="advanced-settings-body mt-2">
+          <label class="mt-0" for="iRbacGroupClaim">Upstream Group Claim (e.g. <code>groups</code> or <code>memberOf</code>)</label>
+          <input id="iRbacGroupClaim" type="text" placeholder="groups" />
+          <label for="iRbacGroupValueMapping">Group Value Mapping (<code>upstream_value=tenant_group</code> per line; empty = pass through)</label>
+          <textarea id="iRbacGroupValueMapping" rows="2" placeholder="guid-123=sre-admins"></textarea>
+          <label for="iRbacRoleMappingRules">Role Mapping Rules (<code>claim=value-&gt;role_name</code> per line or JSON array)</label>
+          <textarea id="iRbacRoleMappingRules" rows="2" placeholder="realm_access.roles=admin-&gt;tenant_admin"></textarea>
+        </div>
+      </details>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="iEnabled" type="checkbox" checked /> Identity
         Provider Enabled</label>
       <div class="modal-footer" style="flex-wrap:wrap;">
@@ -3135,6 +3238,79 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="confirmActionModal">Cancel</button>
         <button type="button" id="confirmActionConfirmBtn" class="btn btn-danger" data-action="confirm-action-submit">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- RBAC Modals -->
+  <div id="rbacRoleModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="rbacRoleModalTitle">Create Role</h3>
+        <button class="btn-icon" data-action="close-modal" data-modal="rbacRoleModal" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <label for="rbacRoleName">Role Name</label>
+      <input id="rbacRoleName" type="text" placeholder="billing_manager" />
+      <label for="rbacRoleClient">Client Scope (leave blank for tenant-scoped role)</label>
+      <select id="rbacRoleClient"><option value="">Tenant-scoped (all clients)</option></select>
+      <label for="rbacRoleDisplayName">Display Name</label>
+      <input id="rbacRoleDisplayName" type="text" placeholder="Billing Manager" />
+      <label for="rbacRoleDescription">Description</label>
+      <textarea id="rbacRoleDescription" rows="2"></textarea>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="rbacRoleModal">Cancel</button>
+        <button type="button" class="btn" data-action="submit-role">Save Role</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rbacPermModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Create Permission</h3>
+        <button class="btn-icon" data-action="close-modal" data-modal="rbacPermModal" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <label for="rbacPermName">Permission Name</label>
+      <input id="rbacPermName" type="text" placeholder="orders:write" />
+      <label for="rbacPermResource">Bound RFC 8707 Resource (optional)</label>
+      <select id="rbacPermResource"><option value="">Tenant-global (platform)</option></select>
+      <label for="rbacPermDescription">Description</label>
+      <textarea id="rbacPermDescription" rows="2"></textarea>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="rbacPermModal">Cancel</button>
+        <button type="button" class="btn" data-action="submit-permission">Create Permission</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rbacRolePermsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="rbacRolePermsTitle">Role Permissions</h3>
+        <button class="btn-icon" data-action="close-modal" data-modal="rbacRolePermsModal" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <div id="rbacRolePermsList" class="checkbox-grid"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="rbacRolePermsModal">Cancel</button>
+        <button type="button" class="btn" data-action="submit-role-perms">Save Permissions</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rbacAssignRolesModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="rbacAssignRolesTitle">Assign Roles</h3>
+        <button class="btn-icon" data-action="close-modal" data-modal="rbacAssignRolesModal" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <div id="rbacAssignRolesOrgWrap">
+        <label for="rbacAssignRolesOrg">Organization ID (optional — blank for tenant-wide)</label>
+        <input id="rbacAssignRolesOrg" type="text" placeholder="UUID (leave blank for tenant-wide)" />
+      </div>
+      <div id="rbacAssignRolesList" class="checkbox-grid mt-2"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal="rbacAssignRolesModal">Cancel</button>
+        <button type="button" class="btn" data-action="submit-assign-roles">Save Roles</button>
       </div>
     </div>
   </div>

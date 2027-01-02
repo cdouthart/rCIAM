@@ -29,6 +29,7 @@ struct IdpRow {
     protocol: String,
     config_json: serde_json::Value,
     attribute_mapping: serde_json::Value,
+    rbac_mapping: serde_json::Value,
     tags: serde_json::Value,
     enabled: bool,
     created_at: DateTime<Utc>,
@@ -81,6 +82,8 @@ fn decode_idp_row(row: IdpRow, cipher: &SecretCipher) -> Result<IdentityProvider
         serde_json::from_value(row.attribute_mapping)
             .map_err(|e| DomainError::Internal(format!("corrupt attribute_mapping: {e}")))?;
     let tags: TagMap = serde_json::from_value(row.tags).unwrap_or_default();
+    let rbac_mapping: rciam_domain::models::federation::IdpRbacMapping =
+        serde_json::from_value(row.rbac_mapping).unwrap_or_default();
 
     Ok(IdentityProvider {
         id: row.id,
@@ -91,6 +94,7 @@ fn decode_idp_row(row: IdpRow, cipher: &SecretCipher) -> Result<IdentityProvider
         oidc,
         saml,
         attribute_mapping,
+        rbac_mapping,
         tags,
         enabled: row.enabled,
         created_at: row.created_at,
@@ -273,7 +277,7 @@ impl FederationRepository for PostgresFederationRepository {
         slug: &str,
     ) -> Result<Option<IdentityProvider>, DomainError> {
         let row: Option<IdpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at \
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, rbac_mapping, tags, enabled, created_at \
              FROM identity_providers WHERE tenant_id = $1 AND slug = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -287,7 +291,7 @@ impl FederationRepository for PostgresFederationRepository {
 
     async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
         let rows: Vec<IdpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at \
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, rbac_mapping, tags, enabled, created_at \
              FROM identity_providers WHERE tenant_id = $1 ORDER BY slug ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -318,16 +322,19 @@ impl FederationRepository for PostgresFederationRepository {
             .map_err(|e| DomainError::Internal(format!("serialize attribute_mapping: {e}")))?;
         let tags_json = serde_json::to_value(&idp.tags)
             .map_err(|e| DomainError::Internal(format!("serialize idp tags: {e}")))?;
+        let rbac_mapping_json = serde_json::to_value(&idp.rbac_mapping)
+            .map_err(|e| DomainError::Internal(format!("serialize rbac_mapping: {e}")))?;
 
         sqlx::query(
             "INSERT INTO identity_providers \
-             (id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             (id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at, rbac_mapping) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (tenant_id, slug) DO UPDATE SET \
                display_name = EXCLUDED.display_name, \
                protocol = EXCLUDED.protocol, \
                config_json = EXCLUDED.config_json, \
                attribute_mapping = EXCLUDED.attribute_mapping, \
+               rbac_mapping = EXCLUDED.rbac_mapping, \
                tags = EXCLUDED.tags, \
                enabled = EXCLUDED.enabled",
         )
@@ -341,6 +348,7 @@ impl FederationRepository for PostgresFederationRepository {
         .bind(tags_json)
         .bind(idp.enabled)
         .bind(idp.created_at)
+        .bind(rbac_mapping_json)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

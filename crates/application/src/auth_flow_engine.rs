@@ -168,6 +168,7 @@ pub struct AuthFlowEngine {
     user_stores: Option<UserStoreService>,
     recovery: Option<AccountRecoveryService>,
     organizations: Option<OrganizationService>,
+    rbac: Option<crate::rbac::RbacService>,
 }
 
 impl AuthFlowEngine {
@@ -209,12 +210,19 @@ impl AuthFlowEngine {
             user_stores: None,
             recovery: None,
             organizations: None,
+            rbac: None,
         }
     }
 
     #[must_use]
     pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
         self.organizations = Some(organizations);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: crate::rbac::RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 
@@ -2047,6 +2055,25 @@ impl AuthFlowEngine {
                 Ok(flow_session.user_store_slug.as_deref() == Some(slug.as_str()))
             }
             FlowCondition::HasOrganization => Ok(flow_session.organization_id.is_some()),
+            FlowCondition::HasRole { role } => {
+                let effective = self
+                    .resolve_effective_rbac_for_flow(tenant, flow_session)
+                    .await;
+                Ok(effective.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+                    || effective
+                        .client_roles
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(role)))
+            }
+            FlowCondition::HasPermission { permission } => {
+                let effective = self
+                    .resolve_effective_rbac_for_flow(tenant, flow_session)
+                    .await;
+                Ok(effective
+                    .permissions
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(permission)))
+            }
             FlowCondition::OrganizationIs { slug } => {
                 if let Some(org_id) = flow_session.organization_id
                     && let Some(ref orgs) = self.organizations
@@ -2100,6 +2127,12 @@ impl AuthFlowEngine {
                         .await,
                     HookStage::PostAuth,
                 );
+                let eff = self
+                    .resolve_effective_rbac_for_flow(tenant, flow_session)
+                    .await;
+                ctx.roles = eff.roles;
+                ctx.client_roles = eff.client_roles;
+                ctx.permissions = eff.permissions;
                 if let Some(ref fed) = flow_session.federated_identity
                     && !fed.upstream_claims.is_empty()
                 {
@@ -2543,6 +2576,45 @@ impl AuthFlowEngine {
             roles,
             metadata: org.metadata,
         })
+    }
+    async fn resolve_effective_rbac_for_flow(
+        &self,
+        tenant: &Tenant,
+        flow_session: &AuthFlowSession,
+    ) -> rciam_domain::models::rbac::EffectiveRbac {
+        let Some(ref rbac) = self.rbac else {
+            return rciam_domain::models::rbac::EffectiveRbac::default();
+        };
+        let (group_names, extra_role_names) =
+            match (&flow_session.user_id, &flow_session.federated_identity) {
+                (None, Some(fed)) => (fed.groups.clone(), fed.mapped_roles.clone()),
+                _ => (Vec::new(), Vec::new()),
+            };
+        let org_ctx = self
+            .resolve_org_context_for_flow(tenant, flow_session)
+            .await;
+        let org = flow_session
+            .organization_id
+            .map(|id| (id, org_ctx.map_or_else(Vec::new, |o| o.roles)));
+        let principal = crate::rbac::RbacPrincipal {
+            user_id: flow_session.user_id,
+            group_names,
+            extra_role_names,
+            organization: org,
+        };
+        let target = crate::rbac::RbacTarget {
+            client_id: flow_session
+                .client_id
+                .as_ref()
+                .map(|c| c.as_str().to_owned())
+                .unwrap_or_default(),
+            resources: Vec::new(),
+            scopes: Vec::new(),
+            client_assignments: false,
+        };
+        rbac.resolve_effective(tenant, &principal, &target)
+            .await
+            .unwrap_or_default()
     }
 }
 
@@ -3961,6 +4033,8 @@ mod tests {
             attributes: Default::default(),
             tags: Default::default(),
             upstream_claims: Default::default(),
+            groups: Vec::new(),
+            mapped_roles: Vec::new(),
         };
         let mut session = crate::session::new_federated_session(&tenant, identity, vec![]);
         let sid = session.id;

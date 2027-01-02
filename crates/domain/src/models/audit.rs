@@ -373,6 +373,19 @@ pub enum AuditEventType {
     OrganizationInvitationRevoked,
     #[serde(rename = "Organization.HrdMatched")]
     OrganizationHrdMatched,
+    // RBAC
+    #[serde(rename = "Role.Created")]
+    RoleCreated,
+    #[serde(rename = "Role.Updated")]
+    RoleUpdated,
+    #[serde(rename = "Role.Deleted")]
+    RoleDeleted,
+    #[serde(rename = "Permission.Created")]
+    PermissionCreated,
+    #[serde(rename = "Permission.Deleted")]
+    PermissionDeleted,
+    #[serde(rename = "Role.AssignmentChanged")]
+    RoleAssignmentChanged,
     #[serde(rename = "PasswordReset.Requested")]
     PasswordResetRequested,
     #[serde(rename = "PasswordReset.Completed")]
@@ -513,6 +526,13 @@ impl AuditEventType {
         Self::OrganizationInvitationAccepted,
         Self::OrganizationInvitationRevoked,
         Self::OrganizationHrdMatched,
+        // RBAC
+        Self::RoleCreated,
+        Self::RoleUpdated,
+        Self::RoleDeleted,
+        Self::PermissionCreated,
+        Self::PermissionDeleted,
+        Self::RoleAssignmentChanged,
         // Identity recovery & email change
         Self::PasswordResetRequested,
         Self::PasswordResetCompleted,
@@ -645,6 +665,12 @@ impl AuditEventType {
             Self::OrganizationInvitationAccepted => "Organization.InvitationAccepted",
             Self::OrganizationInvitationRevoked => "Organization.InvitationRevoked",
             Self::OrganizationHrdMatched => "Organization.HrdMatched",
+            Self::RoleCreated => "Role.Created",
+            Self::RoleUpdated => "Role.Updated",
+            Self::RoleDeleted => "Role.Deleted",
+            Self::PermissionCreated => "Permission.Created",
+            Self::PermissionDeleted => "Permission.Deleted",
+            Self::RoleAssignmentChanged => "Role.AssignmentChanged",
             Self::PasswordResetRequested => "PasswordReset.Requested",
             Self::PasswordResetCompleted => "PasswordReset.Completed",
             Self::UsernameReminderRequested => "UsernameReminder.Requested",
@@ -759,7 +785,13 @@ impl AuditEventType {
             | Self::OrganizationIdpUnbound
             | Self::OrganizationInvitationCreated
             | Self::OrganizationInvitationAccepted
-            | Self::OrganizationInvitationRevoked => AuditCategory::Admin,
+            | Self::OrganizationInvitationRevoked
+            | Self::RoleCreated
+            | Self::RoleUpdated
+            | Self::RoleDeleted
+            | Self::PermissionCreated
+            | Self::PermissionDeleted
+            | Self::RoleAssignmentChanged => AuditCategory::Admin,
 
             Self::OrganizationHrdMatched => AuditCategory::Authentication,
 
@@ -1325,6 +1357,34 @@ pub enum AuditDetails {
         auto_redirect: bool,
         idp_slug: Option<String>,
     },
+    RoleCreated {
+        role_id: Uuid,
+        name: String,
+        client_id: Option<String>,
+    },
+    RoleUpdated {
+        role_id: Uuid,
+        name: String,
+    },
+    RoleDeleted {
+        role_id: Uuid,
+        name: String,
+    },
+    PermissionCreated {
+        permission_id: Uuid,
+        name: String,
+    },
+    PermissionDeleted {
+        permission_id: Uuid,
+        name: String,
+    },
+    RoleAssignmentChanged {
+        /// `user`, `group`, or `client`.
+        subject_kind: String,
+        subject_id: String,
+        role_ids: Vec<Uuid>,
+        organization_id: Option<OrganizationId>,
+    },
 }
 
 impl AuditDetails {
@@ -1444,6 +1504,12 @@ impl AuditDetails {
                 AuditEventType::OrganizationInvitationRevoked
             }
             Self::OrganizationHrdMatched { .. } => AuditEventType::OrganizationHrdMatched,
+            Self::RoleCreated { .. } => AuditEventType::RoleCreated,
+            Self::RoleUpdated { .. } => AuditEventType::RoleUpdated,
+            Self::RoleDeleted { .. } => AuditEventType::RoleDeleted,
+            Self::PermissionCreated { .. } => AuditEventType::PermissionCreated,
+            Self::PermissionDeleted { .. } => AuditEventType::PermissionDeleted,
+            Self::RoleAssignmentChanged { .. } => AuditEventType::RoleAssignmentChanged,
         }
     }
 }
@@ -1941,9 +2007,36 @@ mod tests {
                 auto_redirect: true,
                 idp_slug: Some("okta".into()),
             },
+            AuditDetails::RoleCreated {
+                role_id: Uuid::nil(),
+                name: "editor".into(),
+                client_id: None,
+            },
+            AuditDetails::RoleUpdated {
+                role_id: Uuid::nil(),
+                name: "editor".into(),
+            },
+            AuditDetails::RoleDeleted {
+                role_id: Uuid::nil(),
+                name: "editor".into(),
+            },
+            AuditDetails::PermissionCreated {
+                permission_id: Uuid::nil(),
+                name: "orders:read".into(),
+            },
+            AuditDetails::PermissionDeleted {
+                permission_id: Uuid::nil(),
+                name: "orders:read".into(),
+            },
+            AuditDetails::RoleAssignmentChanged {
+                subject_kind: "user".into(),
+                subject_id: Uuid::nil().to_string(),
+                role_ids: vec![Uuid::nil()],
+                organization_id: None,
+            },
         ];
 
-        assert_eq!(all_details.len(), 81);
+        assert_eq!(all_details.len(), 87);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(

@@ -170,6 +170,14 @@ impl OrganizationService {
         self.orgs.list(tenant_id, search).await
     }
 
+    pub async fn list_user_organizations(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<(Organization, Vec<String>)>, DomainError> {
+        self.orgs.list_user_organizations(tenant_id, user_id).await
+    }
+
     pub async fn get_organization(
         &self,
         tenant_id: TenantId,
@@ -1733,6 +1741,7 @@ mod tests {
             }),
             saml: None,
             attribute_mapping: Vec::new(),
+            rbac_mapping: Default::default(),
             tags: Default::default(),
             enabled: true,
             created_at: Utc::now(),
@@ -1876,6 +1885,8 @@ mod tests {
                 attributes: fed_attrs,
                 tags: Default::default(),
                 upstream_claims: Map::new(),
+                groups: Vec::new(),
+                mapped_roles: Vec::new(),
             })),
             ..session_for(tenant.id, alice.id)
         };

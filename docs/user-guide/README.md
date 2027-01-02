@@ -15,9 +15,11 @@ Welcome to the **rCIAM Admin Console** user guide. This guide covers every admin
 9. [Token Contracts & Lifecycle Hooks](09-token-contracts-and-hooks.md) — Native `path` & CEL token contracts, 2-row rule cards, dry-run testing, external REST API connections, and QuickJS lifecycle hooks.
 10. [Event Webhooks](10-event-webhooks.md) — Asynchronous HMAC-signed event subscriptions, wildcard event patterns, one-time signing secret reveal, synchronous testing, delivery history inspection, and dead-letter redrive.
 11. [Organizations & Email-Domain HRD](11-organizations-and-hrd.md) — B2B multi-organization tenancy, verified email domains, per-organization branding overrides, member roles, IdP bindings with auto-redirect, invitations, client `organization_mode`, and Home-Realm Discovery (HRD).
+12. [Roles & Permissions (RBAC)](12-rbac.md) — Flat tenant- and client-scoped roles, platform or RFC 8707 resource-bound permissions, user/group/client assignments, transient federated IdP claim mapping, token toggles, `has_role`/`has_permission` flow conditions, and the Effective Access Simulator.
 
 ### Operations & Security References
 - [B2B Organizations & Email-Domain HRD Reference](../organizations.md) — Architecture, OAuth `organization` & PAR rules, `AuthContext.org`, refresh-token re-verification, HRD resolution, invitation security, and REST API reference.
+- [Role-Based Access Control (RBAC) Reference](../rbac.md) — Role/permission schema, audience filtering, B2B org unification, transient IdP mapping, OBO downscoping, and REST API reference.
 - [General-Purpose Event Webhooks Reference](../webhooks.md) — REST API schemas, canonical JSON envelope, HMAC-SHA256 verification, Valkey Streams vs. PostgreSQL fallback, and SSRF hardening.
 - [Observability (Prometheus & OpenTelemetry)](../observability.md) — Internal `/metrics` listener, Prometheus alert rules, SQLx pool gauges, OTLP HTTP tracing, and Helm `ServiceMonitor`.
 - [Authenticator Operations Runbook](../authenticator-runbook.md) — Metrics/alerts, incident playbooks, RP ID guidance, migration rollback, staged tenant rollout, and WebAuthn manual test matrix.

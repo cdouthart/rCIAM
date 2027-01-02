@@ -111,6 +111,7 @@ All contract rules and lifecycle hooks operate on `AuthContext`:
 | **Contract itself** | `source.kind = "static"` | Constant values declared directly in the contract rule. |
 | **Tenant & Client** | `tenant.*`, `tenant_id`, `tenant_slug`, `client.*`, `request.*` | Tenant metadata/attributes, client metadata/policy, `grant_type`, granted `scopes`, and requested `resources`. |
 | **Local user store** | `user.id`, `user.email`, `user.email_verified`, `user.display_name`, `user.attributes`, `groups` | Stored user profile, custom attributes, and resolved group names. |
+| **RBAC entitlements** | `roles`, `client_roles`, `permissions` | Effective tenant/org roles, requesting-client roles, and audience-filtered permissions resolved by `RbacService` (usable in CEL rules such as `roles.exists(r, r == 'admin')` or `permissions.filter(p, p.startsWith('orders:'))`). |
 | **Federated IdP** | `upstream_claims` (and mapped `user.attributes`) | Raw OIDC/SAML claims from the external Identity Provider. |
 | **External REST service** | `rest_response` (or JS hook claim mutations) | JSON payload returned by a configured REST webhook or external API call. |
 

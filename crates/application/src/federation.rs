@@ -1534,6 +1534,7 @@ impl FederationService {
 
         let mut attributes = serde_json::Map::new();
         apply_attribute_mapping(&idp.attribute_mapping, &ident.raw_claims, &mut attributes);
+        let (mapped_groups, mapped_roles) = idp.rbac_mapping.derive(&ident.raw_claims);
 
         let principal_id = derive_federated_principal_id(tenant.id, idp.id, &ident.subject);
         let transient = TransientFederatedUser {
@@ -1547,6 +1548,8 @@ impl FederationService {
             attributes: attributes.clone(),
             tags: idp.tags.clone(),
             upstream_claims: ident.raw_claims.clone(),
+            groups: mapped_groups.clone(),
+            mapped_roles: mapped_roles.clone(),
         };
 
         let user = User {
@@ -1576,8 +1579,9 @@ impl FederationService {
             None,
             vec![],
             Some(&user),
-            vec![],
+            mapped_groups,
         );
+        ctx.roles = mapped_roles;
         ctx.upstream_claims = Some(ident.raw_claims);
         let hook_out = self
             .hooks
@@ -1585,6 +1589,8 @@ impl FederationService {
             .await?;
 
         let mut transient = transient;
+        transient.groups = hook_out.groups;
+        transient.mapped_roles = hook_out.roles;
         if let Some(u) = hook_out.user {
             transient.attributes = u.attributes;
             transient.display_name = u.display_name;
@@ -2336,6 +2342,7 @@ mod tests {
                     target_attribute: "idp_groups".into(),
                 },
             ],
+            rbac_mapping: Default::default(),
             tags: BTreeMap::new(),
             enabled,
             created_at: Utc::now(),
@@ -2566,6 +2573,7 @@ mod tests {
                 source_claim: "email".into(),
                 target_attribute: "contact_email".into(),
             }],
+            rbac_mapping: Default::default(),
             tags: BTreeMap::new(),
             enabled: true,
             created_at: Utc::now(),

@@ -98,6 +98,8 @@ pub struct BootstrapTenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_groups_in_id_token: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbac: Option<rciam_domain::models::rbac::RbacSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_grants: Option<Vec<GrantType>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_scopes: Option<Vec<ScopeDefinition>>,
@@ -169,6 +171,7 @@ impl BootstrapTenantSettings {
             include_groups_in_id_token: self
                 .include_groups_in_id_token
                 .unwrap_or(base.include_groups_in_id_token),
+            rbac: self.rbac.unwrap_or(base.rbac),
             allowed_grants: self.allowed_grants.unwrap_or(base.allowed_grants),
             supported_scopes: self.supported_scopes.unwrap_or(base.supported_scopes),
             resource_policy: self.resource_policy.unwrap_or(base.resource_policy),
@@ -211,6 +214,7 @@ impl From<TenantSettings> for BootstrapTenantSettings {
             require_pkce_for_public_clients: Some(s.require_pkce_for_public_clients),
             include_groups_in_access_token: Some(s.include_groups_in_access_token),
             include_groups_in_id_token: Some(s.include_groups_in_id_token),
+            rbac: Some(s.rbac),
             allowed_grants: Some(s.allowed_grants),
             supported_scopes: Some(s.supported_scopes),
             resource_policy: Some(s.resource_policy),
@@ -355,6 +359,8 @@ pub struct BootstrapIdp {
     pub saml: Option<SamlIdpConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribute_mapping: Vec<AttributeMappingRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
     #[serde(default, skip_serializing_if = "TagMap::is_empty")]
     pub tags: TagMap,
     #[serde(default = "default_true")]
@@ -835,6 +841,7 @@ impl AdminService {
                     oidc,
                     saml: idp.saml,
                     attribute_mapping: idp.attribute_mapping,
+                    rbac_mapping: idp.rbac_mapping.unwrap_or_default(),
                     tags: idp.tags,
                     enabled: idp.enabled,
                     created_at: now,
@@ -1021,6 +1028,10 @@ impl AdminService {
                     }),
                     saml: idp.saml,
                     attribute_mapping: idp.attribute_mapping,
+                    rbac_mapping: (idp.rbac_mapping.group_claim.is_some()
+                        || !idp.rbac_mapping.group_value_mapping.is_empty()
+                        || !idp.rbac_mapping.role_mapping_rules.is_empty())
+                    .then_some(idp.rbac_mapping),
                     tags: idp.tags,
                     enabled: idp.enabled,
                 })

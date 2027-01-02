@@ -1499,6 +1499,8 @@ pub struct IdpSummaryDto {
     #[schema(value_type = Vec<Object>)]
     pub attribute_mapping: Vec<AttributeMappingRule>,
     #[schema(value_type = Object)]
+    pub rbac_mapping: rciam_domain::models::federation::IdpRbacMapping,
+    #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
     pub enabled: bool,
 }
@@ -1516,6 +1518,9 @@ pub struct UpsertIdpRequest {
     #[serde(default)]
     #[schema(value_type = Vec<Object>)]
     pub attribute_mapping: Vec<AttributeMappingRule>,
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
     #[serde(default)]
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
@@ -1564,6 +1569,7 @@ pub async fn list_idps(
                 }),
                 saml: i.saml,
                 attribute_mapping: i.attribute_mapping,
+                rbac_mapping: i.rbac_mapping,
                 tags: i.tags,
                 enabled: i.enabled,
             })
@@ -1596,6 +1602,7 @@ pub async fn upsert_idp(
         oidc: body.oidc,
         saml: body.saml,
         attribute_mapping: body.attribute_mapping,
+        rbac_mapping: body.rbac_mapping,
         tags: body.tags,
         enabled: body.enabled,
     };
@@ -1790,6 +1797,18 @@ pub async fn update_tenant_settings(
     auth: Authorized<TenantAdmin>,
     Json(settings): Json<TenantSettings>,
 ) -> Result<Json<TenantSettings>, AppError> {
+    if !(1..=1_000).contains(&settings.rbac.max_roles_per_token) {
+        return Err(DomainError::Validation(
+            "rbac.max_roles_per_token must be between 1 and 1000".into(),
+        )
+        .into());
+    }
+    if !(1..=2_000).contains(&settings.rbac.max_permissions_per_token) {
+        return Err(DomainError::Validation(
+            "rbac.max_permissions_per_token must be between 1 and 2000".into(),
+        )
+        .into());
+    }
     let updated = admin
         .update_tenant_settings(&auth.context(), settings)
         .await?;

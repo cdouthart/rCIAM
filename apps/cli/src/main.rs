@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     ApiArgs, AuthCommand, AuthFlowCommand, Cli, ClientCommand, Command, ContractCommand,
-    DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, OrgCommand, ResourceCommand,
-    ScopeCommand, SessionCommand, TenantCommand, UserCommand, UserStoreCommand, WebhookCommand,
+    DiscoveryCommand, GroupCommand, IdpCommand, KeyCommand, OrgCommand, PermissionCommand,
+    ResourceCommand, RoleCommand, ScopeCommand, SessionCommand, TenantCommand, UserCommand,
+    UserStoreCommand, WebhookCommand,
 };
 use crate::config::{ResolvedConfig, require_tenant, resolve_config};
 use crate::io::{
@@ -342,6 +343,24 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 )?;
                 exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
             }
+            ClientCommand::Roles { client_id } => {
+                let cid = validate_client_id("client_id", &client_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "clients", cid, "roles"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            ClientCommand::SetRoles {
+                client_id,
+                role_ids,
+            } => {
+                let cid = validate_client_id("client_id", &client_id).map_err(CliError::usage)?;
+                let mut valid_ids = Vec::with_capacity(role_ids.len());
+                for r in &role_ids {
+                    valid_ids.push(validate_uuid("role_id", r).map_err(CliError::usage)?);
+                }
+                let url = tenant_url(&cfg, &client, &["admin", "clients", cid, "roles"])?;
+                let body = json!({ "role_ids": valid_ids });
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
         },
         Command::Resource { command } => match command {
             ResourceCommand::List => {
@@ -396,6 +415,63 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "unlock"])?;
                 exec_json(&client, Method::POST, &url, None, dry_run, compact).await
             }
+            UserCommand::Roles { user_id } => {
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "roles"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            UserCommand::SetRoles {
+                user_id,
+                role_ids,
+                organization_id,
+            } => {
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let mut valid_ids = Vec::with_capacity(role_ids.len());
+                for r in &role_ids {
+                    valid_ids.push(validate_uuid("role_id", r).map_err(CliError::usage)?);
+                }
+                let org = organization_id
+                    .as_deref()
+                    .map(|o| validate_uuid("organization_id", o).map_err(CliError::usage))
+                    .transpose()?;
+                let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "roles"])?;
+                let body = json!({ "role_ids": valid_ids, "organization_id": org });
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+            UserCommand::EffectiveAccess {
+                user_id,
+                client_id,
+                organization,
+                resource,
+                scope,
+            } => {
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let base_url =
+                    tenant_url(&cfg, &client, &["admin", "users", &uid, "effective-access"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| CliError::usage(format!("invalid URL: {e}")))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    if let Some(c) = client_id {
+                        qp.append_pair("client_id", &c);
+                    }
+                    if let Some(o) = organization {
+                        qp.append_pair("organization", &o);
+                    }
+                    if let Some(r) = resource {
+                        qp.append_pair("resource", &r);
+                    }
+                    if let Some(s) = scope {
+                        qp.append_pair("scope", &s);
+                    }
+                }
+                let url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
         },
         Command::Group { command } => match command {
             GroupCommand::List => {
@@ -416,6 +492,29 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 let gid = validate_uuid("group_id", &group_id).map_err(CliError::usage)?;
                 let url = tenant_url(&cfg, &client, &["admin", "groups", &gid])?;
                 let body = read_json_input(&input)?;
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+            GroupCommand::Roles { group_id } => {
+                let gid = validate_uuid("group_id", &group_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "groups", &gid, "roles"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            GroupCommand::SetRoles {
+                group_id,
+                role_ids,
+                organization_id,
+            } => {
+                let gid = validate_uuid("group_id", &group_id).map_err(CliError::usage)?;
+                let mut valid_ids = Vec::with_capacity(role_ids.len());
+                for r in &role_ids {
+                    valid_ids.push(validate_uuid("role_id", r).map_err(CliError::usage)?);
+                }
+                let org = organization_id
+                    .as_deref()
+                    .map(|o| validate_uuid("organization_id", o).map_err(CliError::usage))
+                    .transpose()?;
+                let url = tenant_url(&cfg, &client, &["admin", "groups", &gid, "roles"])?;
+                let body = json!({ "role_ids": valid_ids, "organization_id": org });
                 exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
             }
         },
@@ -808,6 +907,109 @@ async fn run(args: Cli) -> Result<(), CliError> {
                     &client,
                     &["admin", "organizations", o, "invitations", &iid],
                 )?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+        },
+        Command::Role { command } => match command {
+            RoleCommand::List => {
+                let url = tenant_url(&cfg, &client, &["admin", "roles"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            RoleCommand::Get { role_id } => {
+                let rid = validate_uuid("role_id", &role_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "roles", &rid])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            RoleCommand::Create {
+                name,
+                display_name,
+                description,
+                client_id,
+            } => {
+                let url = tenant_url(&cfg, &client, &["admin", "roles"])?;
+                let body = json!({
+                    "name": name,
+                    "display_name": display_name,
+                    "description": description,
+                    "client_id": client_id,
+                });
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            RoleCommand::Update {
+                role_id,
+                display_name,
+                description,
+            } => {
+                let rid = validate_uuid("role_id", &role_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "roles", &rid])?;
+                let body = json!({
+                    "display_name": display_name,
+                    "description": description,
+                });
+                exec_json(&client, Method::PATCH, &url, Some(&body), dry_run, compact).await
+            }
+            RoleCommand::Delete { role_id, yes } => {
+                if !dry_run {
+                    require_yes(yes, "delete role")?;
+                }
+                let rid = validate_uuid("role_id", &role_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "roles", &rid])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
+            RoleCommand::Permissions { role_id } => {
+                let rid = validate_uuid("role_id", &role_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "roles", &rid, "permissions"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            RoleCommand::SetPermissions {
+                role_id,
+                permission_ids,
+            } => {
+                let rid = validate_uuid("role_id", &role_id).map_err(CliError::usage)?;
+                let mut valid_ids = Vec::with_capacity(permission_ids.len());
+                for p in &permission_ids {
+                    valid_ids.push(validate_uuid("permission_id", p).map_err(CliError::usage)?);
+                }
+                let url = tenant_url(&cfg, &client, &["admin", "roles", &rid, "permissions"])?;
+                let body = json!({ "permission_ids": valid_ids });
+                exec_json(&client, Method::PUT, &url, Some(&body), dry_run, compact).await
+            }
+        },
+        Command::Permission { command } => match command {
+            PermissionCommand::List { resource_id } => {
+                let base_url = tenant_url(&cfg, &client, &["admin", "permissions"])?;
+                let url = if let Some(rid) = resource_id {
+                    let valid = validate_uuid("resource_id", &rid).map_err(CliError::usage)?;
+                    format!("{base_url}?resource_id={valid}")
+                } else {
+                    base_url
+                };
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            PermissionCommand::Create {
+                name,
+                description,
+                resource_id,
+            } => {
+                let rid = resource_id
+                    .as_deref()
+                    .map(|r| validate_uuid("resource_id", r).map_err(CliError::usage))
+                    .transpose()?;
+                let url = tenant_url(&cfg, &client, &["admin", "permissions"])?;
+                let body = json!({
+                    "name": name,
+                    "description": description,
+                    "resource_id": rid,
+                });
+                exec_json(&client, Method::POST, &url, Some(&body), dry_run, compact).await
+            }
+            PermissionCommand::Delete { permission_id, yes } => {
+                if !dry_run {
+                    require_yes(yes, "delete permission")?;
+                }
+                let pid =
+                    validate_uuid("permission_id", &permission_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "permissions", &pid])?;
                 exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
             }
         },

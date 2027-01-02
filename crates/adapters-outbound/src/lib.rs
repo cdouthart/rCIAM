@@ -46,6 +46,7 @@ pub use postgres::mfa_recovery_repo::PostgresMfaRecoveryCodeRepository;
 pub use postgres::mfa_repo::PostgresMfaRepository;
 pub use postgres::organization_repo::PostgresOrganizationRepository;
 pub use postgres::password_reset_repo::PostgresPasswordResetRepository;
+pub use postgres::rbac_repo::PostgresRbacRepository;
 pub use postgres::resource_repo::PostgresResourceRepository;
 pub use postgres::session_repo::PostgresSessionRepository;
 pub use postgres::tenant_repo::{PostgresGlobalScopeRepository, PostgresTenantRepository};

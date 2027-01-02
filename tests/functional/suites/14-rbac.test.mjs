@@ -385,12 +385,15 @@ describe("14 - Phase 2 Item 7a: First-Class RBAC & Transient IdP Mapping (E2E)",
     assert.equal(p2.status, 201, JSON.stringify(p2));
     permBillingReadId = p2.json.id;
 
-    const p3 = await bffApi(adminPage, `${ADMIN_PREFIX}/permissions`, {
-      method: "POST",
-      body: JSON.stringify({ name: "audit:read", description: "Global audit read" }),
-    });
-    assert.equal(p3.status, 201, JSON.stringify(p3));
-    permGlobalAuditId = p3.json.id;
+    // Built-in system permissions (including `audit:read`) are seeded on tenant creation.
+    const existingPerms = await bffApi(adminPage, `${ADMIN_PREFIX}/permissions`);
+    assert.equal(existingPerms.status, 200, JSON.stringify(existingPerms));
+    const seededAudit = existingPerms.json.find(
+      (p) => p.name === "audit:read" && !p.resource_id,
+    );
+    assert.ok(seededAudit, "expected system permission audit:read to be pre-seeded");
+    assert.equal(seededAudit.is_system, true);
+    permGlobalAuditId = seededAudit.id;
 
     const rTenant = await bffApi(adminPage, `${ADMIN_PREFIX}/roles`, {
       method: "POST",

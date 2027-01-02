@@ -149,6 +149,12 @@ pub enum FlowCondition {
         slug: String,
     },
     HasOrganization,
+    HasRole {
+        role: String,
+    },
+    HasPermission {
+        permission: String,
+    },
     TagMatches {
         key: String,
         #[serde(default)]

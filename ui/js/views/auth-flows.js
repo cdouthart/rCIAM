@@ -25,6 +25,10 @@ export function describeCondition(cond) {
       return `organization is "${cond.slug || ""}"`;
     case "has_organization":
       return "has organization context";
+    case "has_role":
+      return `has role "${cond.role || ""}"`;
+    case "has_permission":
+      return `has permission "${cond.permission || ""}"`;
     case "tag_matches":
       return cond.value
         ? `tag "${cond.key || ""}" = "${cond.value}"`
@@ -458,6 +462,10 @@ function createDefaultCondition(condType) {
       return { type: "organization_is", slug: "" };
     case "has_organization":
       return { type: "has_organization" };
+    case "has_role":
+      return { type: "has_role", role: "" };
+    case "has_permission":
+      return { type: "has_permission", permission: "" };
     case "tag_matches":
       return { type: "tag_matches", key: "", value: null };
     case "cel":
@@ -603,7 +611,7 @@ export function removePromptField(stageIdx, stepIdx, fIdx) {
 
 export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
   const t = cond?.type || "has_registered_idps";
-  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "user_store_is", "organization_is", "has_organization", "tag_matches", "cel"].includes(t);
+  const isKnown = ["has_registered_idps", "user_has_mfa_enrolled", "auth_method_is", "user_store_is", "organization_is", "has_organization", "has_role", "has_permission", "tag_matches", "cel"].includes(t);
   const typeAction = target === "stage" ? "update-stage-condition-type" : "update-step-condition-type";
   const fieldAction = target === "stage" ? "update-stage-condition-field" : "update-step-condition-field";
   const stepAttr = target === "stage" ? "" : ` data-step-idx="${stepIdx}"`;
@@ -621,6 +629,12 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
       <input type="text" value="${esc(cond?.slug || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="slug" />`;
   } else if (t === "has_organization") {
     extra = "";
+  } else if (t === "has_role") {
+    extra = `<label>Role Name (e.g. tenant_admin)</label>
+      <input type="text" value="${esc(cond?.role || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="role" />`;
+  } else if (t === "has_permission") {
+    extra = `<label>Permission Name (e.g. billing:refund)</label>
+      <input type="text" value="${esc(cond?.permission || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="permission" />`;
   } else if (t === "tag_matches") {
     extra = `<div class="row-2" style="margin-top:0.4rem;">
       <div><label style="margin-top:0;">Tag Key</label><input type="text" value="${esc(cond?.key || "")}" data-action="${fieldAction}" data-stage-idx="${stageIdx}"${stepAttr} data-field="key" /></div>
@@ -643,6 +657,8 @@ export function renderConditionHtml(stageIdx, stepIdx, cond, target = "step") {
         <option value="user_store_is" ${t === "user_store_is" ? "selected" : ""}>User store slug matches</option>
         <option value="organization_is" ${t === "organization_is" ? "selected" : ""}>Organization slug matches</option>
         <option value="has_organization" ${t === "has_organization" ? "selected" : ""}>Has organization context</option>
+        <option value="has_role" ${t === "has_role" ? "selected" : ""}>User has role</option>
+        <option value="has_permission" ${t === "has_permission" ? "selected" : ""}>User has permission</option>
         <option value="tag_matches" ${t === "tag_matches" ? "selected" : ""}>Required tag matches</option>
         <option value="cel" ${t === "cel" ? "selected" : ""}>Custom CEL expression</option>
       </select>

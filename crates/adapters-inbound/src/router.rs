@@ -13,9 +13,9 @@ use utoipa::{Modify, OpenApi};
 use rciam_application::{
     AccountRecoveryService, AdminAuthenticatorService, AdminService, AuthFlowEngine, AuthService,
     DeviceAuthorizationService, DynamicClientRegistrationService, EmailOtpService,
-    FederationService, KeyManagerService, MfaService, OrganizationService, RegistrationService,
-    SelfServiceAuthenticatorService, TenantService, TokenService, UserStoreService,
-    WebAuthnService, WebhookService,
+    FederationService, KeyManagerService, MfaService, OrganizationService, RbacService,
+    RegistrationService, SelfServiceAuthenticatorService, TenantService, TokenService,
+    UserStoreService, WebAuthnService, WebhookService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
 
@@ -71,7 +71,7 @@ use crate::handlers::webauthn::{
 };
 use crate::handlers::{
     admin, admin_authenticators, auth_flow, auth_ui, discovery, email_otp, federation, health,
-    jwks, oauth, organizations, recovery, registration, self_service, user_stores, webauthn,
+    jwks, oauth, organizations, rbac, recovery, registration, self_service, user_stores, webauthn,
     webhooks,
 };
 use crate::templates::TemplateEngine;
@@ -247,6 +247,23 @@ impl Modify for SecurityAddon {
         organizations::list_organization_invitations,
         organizations::create_organization_invitation,
         organizations::revoke_organization_invitation,
+        rbac::list_roles,
+        rbac::create_role,
+        rbac::get_role,
+        rbac::update_role,
+        rbac::delete_role,
+        rbac::list_role_permissions,
+        rbac::set_role_permissions,
+        rbac::list_permissions,
+        rbac::create_permission,
+        rbac::delete_permission,
+        rbac::list_user_roles,
+        rbac::set_user_roles,
+        rbac::get_user_effective_access,
+        rbac::list_group_roles,
+        rbac::set_group_roles,
+        rbac::list_client_roles,
+        rbac::set_client_roles,
         recovery::password_reset_api,
         recovery::password_reset_confirm_api,
         recovery::forgot_username_api,
@@ -391,6 +408,17 @@ impl Modify for SecurityAddon {
         organizations::CreateOrganizationInvitationRequest,
         organizations::OrganizationInvitationCreatedDto,
         organizations::AcceptedInvitationDto,
+        rbac::RoleDto,
+        rbac::PermissionDto,
+        rbac::RoleDetailDto,
+        rbac::RoleAssignmentDto,
+        rbac::EffectiveRbacDto,
+        rbac::CreateRoleRequest,
+        rbac::UpdateRoleRequest,
+        rbac::CreatePermissionRequest,
+        rbac::SetRolePermissionsRequest,
+        rbac::SetSubjectRolesRequest,
+        rbac::SetClientRolesRequest,
         recovery::PasswordResetRequestBody,
         recovery::PasswordResetConfirmBody,
         recovery::ForgotUsernameBody,
@@ -451,6 +479,7 @@ where
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
     OrganizationService: FromRef<S>,
+    RbacService: FromRef<S>,
     WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
@@ -479,6 +508,7 @@ where
     UserStoreService: FromRef<S>,
     AccountRecoveryService: FromRef<S>,
     OrganizationService: FromRef<S>,
+    RbacService: FromRef<S>,
     WebhookService: FromRef<S>,
     TemplateEngine: FromRef<S>,
 {
@@ -1006,6 +1036,44 @@ where
             get(organizations::list_organizations).post(organizations::create_organization),
         )
         .route(
+            "/admin/roles",
+            get(rbac::list_roles).post(rbac::create_role),
+        )
+        .route(
+            "/admin/roles/{role_id}",
+            get(rbac::get_role)
+                .patch(rbac::update_role)
+                .delete(rbac::delete_role),
+        )
+        .route(
+            "/admin/roles/{role_id}/permissions",
+            get(rbac::list_role_permissions).put(rbac::set_role_permissions),
+        )
+        .route(
+            "/admin/permissions",
+            get(rbac::list_permissions).post(rbac::create_permission),
+        )
+        .route(
+            "/admin/permissions/{permission_id}",
+            axum::routing::delete(rbac::delete_permission),
+        )
+        .route(
+            "/admin/users/{user_id}/roles",
+            get(rbac::list_user_roles).put(rbac::set_user_roles),
+        )
+        .route(
+            "/admin/users/{user_id}/effective-access",
+            get(rbac::get_user_effective_access),
+        )
+        .route(
+            "/admin/groups/{group_id}/roles",
+            get(rbac::list_group_roles).put(rbac::set_group_roles),
+        )
+        .route(
+            "/admin/clients/{client_id}/roles",
+            get(rbac::list_client_roles).put(rbac::set_client_roles),
+        )
+        .route(
             "/admin/organizations/{org_id}",
             get(organizations::get_organization)
                 .put(organizations::update_organization)
@@ -1374,6 +1442,44 @@ where
             get(organizations::list_organizations).post(organizations::create_organization),
         )
         .route(
+            "/t/{tenant_slug}/admin/roles",
+            get(rbac::list_roles).post(rbac::create_role),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/roles/{role_id}",
+            get(rbac::get_role)
+                .patch(rbac::update_role)
+                .delete(rbac::delete_role),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/roles/{role_id}/permissions",
+            get(rbac::list_role_permissions).put(rbac::set_role_permissions),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/permissions",
+            get(rbac::list_permissions).post(rbac::create_permission),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/permissions/{permission_id}",
+            axum::routing::delete(rbac::delete_permission),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/roles",
+            get(rbac::list_user_roles).put(rbac::set_user_roles),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/effective-access",
+            get(rbac::get_user_effective_access),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/groups/{group_id}/roles",
+            get(rbac::list_group_roles).put(rbac::set_group_roles),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/clients/{client_id}/roles",
+            get(rbac::list_client_roles).put(rbac::set_client_roles),
+        )
+        .route(
             "/t/{tenant_slug}/admin/organizations/{org_id}",
             get(organizations::get_organization)
                 .put(organizations::update_organization)
@@ -1686,8 +1792,158 @@ mod tests {
         user_store_service: UserStoreService,
         recovery_service: AccountRecoveryService,
         organization_service: OrganizationService,
+        rbac_service: RbacService,
         webhook_service: WebhookService,
         templates: TemplateEngine,
+    }
+
+    struct NoopRbacRepo;
+
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::repositories::RbacRepository for NoopRbacRepo {
+        async fn list_roles(
+            &self,
+            _: TenantId,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn find_role(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn find_role_by_name(
+            &self,
+            _: TenantId,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn count_roles(&self, _: TenantId) -> Result<i64, DomainError> {
+            Ok(0)
+        }
+        async fn create_role(
+            &self,
+            r: &rciam_domain::models::rbac::Role,
+        ) -> Result<rciam_domain::models::rbac::Role, DomainError> {
+            Ok(r.clone())
+        }
+        async fn update_role(
+            &self,
+            _: &rciam_domain::models::rbac::Role,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn delete_role(&self, _: TenantId, _: Uuid) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn list_permissions(
+            &self,
+            _: TenantId,
+            _: Option<Uuid>,
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn find_permission(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<Option<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(None)
+        }
+        async fn count_permissions(&self, _: TenantId) -> Result<i64, DomainError> {
+            Ok(0)
+        }
+        async fn create_permission(
+            &self,
+            p: &rciam_domain::models::rbac::Permission,
+        ) -> Result<rciam_domain::models::rbac::Permission, DomainError> {
+            Ok(p.clone())
+        }
+        async fn delete_permission(&self, _: TenantId, _: Uuid) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn list_role_permissions(
+            &self,
+            _: TenantId,
+            _: Uuid,
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_role_permissions(
+            &self,
+            _: TenantId,
+            _: Uuid,
+            _: &[Uuid],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_user_roles(
+            &self,
+            _: TenantId,
+            _: UserId,
+        ) -> Result<Vec<rciam_domain::models::rbac::RoleAssignment>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_user_roles(
+            &self,
+            _: TenantId,
+            _: UserId,
+            _: Option<rciam_domain::values::ids::OrganizationId>,
+            _: &[Uuid],
+            _: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_group_roles(
+            &self,
+            _: TenantId,
+            _: GroupId,
+        ) -> Result<Vec<rciam_domain::models::rbac::RoleAssignment>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_group_roles(
+            &self,
+            _: TenantId,
+            _: GroupId,
+            _: Option<rciam_domain::values::ids::OrganizationId>,
+            _: &[Uuid],
+            _: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_client_roles(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_client_roles(
+            &self,
+            _: TenantId,
+            _: &str,
+            _: &[Uuid],
+            _: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn resolve_roles(
+            &self,
+            _: &rciam_domain::models::rbac::RoleResolutionQuery,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn permissions_for_roles(
+            &self,
+            _: TenantId,
+            _: &[Uuid],
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
     }
 
     struct NoopIntentRepo;
@@ -4015,6 +4271,7 @@ mod tests {
                     source_claim: "department".into(),
                     target_attribute: "dept".into(),
                 }],
+                rbac_mapping: Default::default(),
                 tags: std::collections::BTreeMap::new(),
                 enabled: true,
                 created_at: now,
@@ -4150,6 +4407,7 @@ mod tests {
             self_service: self_service.clone(),
             admin_authenticators: admin_authenticators.clone(),
             organization_service: org_service.clone(),
+            rbac_service: RbacService::new(Arc::new(NoopRbacRepo)),
             device,
             federation,
             auth_flow_engine,
@@ -8612,6 +8870,8 @@ tenants:
             attributes: Default::default(),
             tags: Default::default(),
             upstream_claims: Default::default(),
+            groups: Vec::new(),
+            mapped_roles: Vec::new(),
         };
         let mut session =
             rciam_application::session::new_federated_session(&tenant, identity, vec![]);
@@ -12741,6 +13001,7 @@ tenants:
             webauthn: webauthn.clone(),
             self_service: self_service.clone(),
             organization_service: org_service.clone(),
+            rbac_service: RbacService::new(Arc::new(NoopRbacRepo)),
             device,
             federation,
             auth_flow_engine,

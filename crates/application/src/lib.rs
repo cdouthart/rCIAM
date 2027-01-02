@@ -19,6 +19,7 @@ pub mod hooks;
 pub mod keys;
 pub mod mfa;
 pub mod organization;
+pub mod rbac;
 pub mod recovery;
 pub mod registration;
 pub mod resources;
@@ -79,6 +80,10 @@ pub use hooks::HookPipeline;
 pub use organization::{
     CreateInvitationInput, CreateOrganizationInput, CreatedInvitation, InvitationPreview,
     OrganizationService, UpdateOrganizationInput,
+};
+pub use rbac::{
+    CreatePermissionInput, CreateRoleInput, PERM_RBAC_READ, PERM_RBAC_WRITE, RbacPrincipal,
+    RbacService, RbacTarget, RbacTokenKind, UpdateRoleInput, apply_rbac_claims, compute_effective,
 };
 pub use self_service::{
     AuthenticatorSummary, RemoveAuthenticatorOutcome, SelfServiceAuthenticatorService,

@@ -14,11 +14,13 @@ use rciam_domain::values::oauth::{GrantType, Scope, ScopeSet};
 use crate::contracts::TokenContractService;
 use crate::grants::{
     GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
-    apply_token_contract_with_org, downscope_resources, resolve_aud_claim, resolve_principal,
+    apply_token_contract_full, downscope_resources, resolve_aud_claim,
+    resolve_principal_with_rbac_hints,
 };
 use crate::hooks::HookPipeline;
 use crate::keys::KeyManagerService;
 use crate::organization::OrganizationService;
+use crate::rbac::{RbacPrincipal, RbacService, RbacTarget, RbacTokenKind, apply_rbac_claims};
 
 /// `refresh_token` grant handler with rotation and token-family replay detection.
 #[derive(Clone)]
@@ -31,6 +33,7 @@ pub struct RefreshTokenGrantHandler {
     contracts: Option<TokenContractService>,
     hooks: Option<HookPipeline>,
     organizations: Option<OrganizationService>,
+    rbac: Option<RbacService>,
 }
 
 impl RefreshTokenGrantHandler {
@@ -50,6 +53,7 @@ impl RefreshTokenGrantHandler {
             contracts: None,
             hooks: None,
             organizations: None,
+            rbac: None,
         }
     }
 
@@ -74,6 +78,12 @@ impl RefreshTokenGrantHandler {
     #[must_use]
     pub fn with_organizations(mut self, organizations: OrganizationService) -> Self {
         self.organizations = Some(organizations);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 }
@@ -190,7 +200,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             });
         }
 
-        let (user, group_names, upstream_claims) = resolve_principal(
+        let (user, group_names, mapped_roles, upstream_claims) = resolve_principal_with_rbac_hints(
             self.users.as_ref(),
             self.sessions.as_deref(),
             Some(self.tokens.as_ref()),
@@ -231,7 +241,36 @@ impl GrantHandler for RefreshTokenGrantHandler {
             .iter()
             .map(|s| s.as_str().to_owned())
             .collect();
-        let (effective_groups, hook_access_claims, hook_id_claims) =
+        let initial_rbac = if let Some(ref rbac) = self.rbac {
+            let principal = RbacPrincipal {
+                user_id: record.user_id,
+                group_names: if record.user_id.is_none() {
+                    group_names.clone()
+                } else {
+                    Vec::new()
+                },
+                extra_role_names: mapped_roles,
+                organization: record.organization_id.map(|id| {
+                    (
+                        id,
+                        org_context
+                            .as_ref()
+                            .map_or_else(Vec::new, |o| o.roles.clone()),
+                    )
+                }),
+            };
+            let target = RbacTarget {
+                client_id: ctx.client.id.as_str().to_owned(),
+                resources: effective_resources.clone(),
+                scopes: scope_list.clone(),
+                client_assignments: false,
+            };
+            rbac.resolve_effective(&ctx.tenant, &principal, &target)
+                .await?
+        } else {
+            rciam_domain::models::rbac::EffectiveRbac::default()
+        };
+        let (effective_groups, effective_rbac, hook_access_claims, hook_id_claims) =
             if let Some(hooks) = &self.hooks {
                 let mut hook_ctx = HookPipeline::build_context(
                     &ctx.tenant,
@@ -242,18 +281,33 @@ impl GrantHandler for RefreshTokenGrantHandler {
                     Some(&user),
                     group_names,
                 );
+                hook_ctx.roles = initial_rbac.roles.clone();
+                hook_ctx.client_roles = initial_rbac.client_roles.clone();
+                hook_ctx.permissions = initial_rbac.permissions.clone();
                 hook_ctx.upstream_claims = upstream_claims.clone();
                 hook_ctx.org = org_context.clone();
                 let hook_out = hooks
                     .run_if_configured(&ctx.tenant, HookStage::PreTokenIssue, hook_ctx)
                     .await?;
+                let eff_rbac = rciam_domain::models::rbac::EffectiveRbac {
+                    roles: hook_out.roles,
+                    client_roles: hook_out.client_roles,
+                    permissions: hook_out.permissions,
+                    overage: initial_rbac.overage,
+                };
                 (
                     hook_out.groups,
+                    eff_rbac,
                     hook_out.access_token_claims,
                     hook_out.id_token_claims,
                 )
             } else {
-                (group_names, Default::default(), Default::default())
+                (
+                    group_names,
+                    initial_rbac,
+                    Default::default(),
+                    Default::default(),
+                )
             };
 
         let signing_key = self.keys.ensure_active_key_for_tenant(&ctx.tenant).await?;
@@ -281,6 +335,13 @@ impl GrantHandler for RefreshTokenGrantHandler {
         {
             obj.insert("groups".into(), serde_json::json!(effective_groups));
         }
+        apply_rbac_claims(
+            &ctx.tenant.settings.rbac,
+            &effective_rbac,
+            &scope_list,
+            RbacTokenKind::Access,
+            &mut access_claims,
+        );
         if let Some(sid) = record.session_id
             && let Some(obj) = access_claims.as_object_mut()
         {
@@ -303,6 +364,13 @@ impl GrantHandler for RefreshTokenGrantHandler {
             {
                 obj.insert("groups".into(), serde_json::json!(effective_groups));
             }
+            apply_rbac_claims(
+                &ctx.tenant.settings.rbac,
+                &effective_rbac,
+                &scope_list,
+                RbacTokenKind::Id,
+                &mut id_claims,
+            );
             crate::grants::populate_session_claims_in_id_token(
                 self.sessions.as_deref(),
                 ctx.tenant.id,
@@ -315,7 +383,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             None
         };
 
-        apply_token_contract_with_org(
+        apply_token_contract_full(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -326,6 +394,7 @@ impl GrantHandler for RefreshTokenGrantHandler {
             &effective_groups,
             upstream_claims,
             org_context,
+            Some(&effective_rbac),
             &mut access_claims,
             maybe_id_claims.as_mut(),
         )

@@ -1200,6 +1200,8 @@ pub struct TenantSettings {
     pub include_groups_in_access_token: bool,
     #[serde(default = "default_true")]
     pub include_groups_in_id_token: bool,
+    #[serde(default)]
+    pub rbac: crate::models::rbac::RbacSettings,
     pub allowed_grants: Vec<GrantType>,
     #[serde(default)]
     pub supported_scopes: Vec<ScopeDefinition>,
@@ -1255,6 +1257,7 @@ impl Default for TenantSettings {
             require_pkce_for_public_clients: true,
             include_groups_in_access_token: true,
             include_groups_in_id_token: true,
+            rbac: crate::models::rbac::RbacSettings::default(),
             allowed_grants: vec![
                 GrantType::AuthorizationCode,
                 GrantType::ClientCredentials,

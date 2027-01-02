@@ -15,12 +15,15 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 
 use crate::schemas::{
-    AddOrganizationMemberToolInput, BindOrganizationIdpToolInput, CreateOrganizationToolInput,
-    ExtendSessionToolInput, RemoveOrganizationMemberToolInput, SetClientAssignmentsToolInput,
+    AddOrganizationMemberToolInput, AssignClientRolesToolInput, AssignGroupRolesToolInput,
+    AssignUserRolesToolInput, BindOrganizationIdpToolInput, CreateOrganizationToolInput,
+    CreatePermissionToolInput, CreateRoleToolInput, ExtendSessionToolInput,
+    RemoveOrganizationMemberToolInput, SetClientAssignmentsToolInput, SetRolePermissionsToolInput,
     TestContractToolInput, UnbindOrganizationIdpToolInput, UnlockUserToolInput,
     UpdateClientSecretRotationToolInput, UpdateGroupToolInput, UpdateOrganizationToolInput,
-    UpdateTenantSettingsToolInput, UpsertClientToolInput, UpsertContractToolInput,
-    UpsertGlobalContractToolInput, UpsertGroupToolInput, UpsertResourceToolInput, tool_schema,
+    UpdateRoleToolInput, UpdateTenantSettingsToolInput, UpsertClientToolInput,
+    UpsertContractToolInput, UpsertGlobalContractToolInput, UpsertGroupToolInput,
+    UpsertResourceToolInput, tool_schema,
 };
 use rciam_client::{ForwardedAuth, RciamClient, validate_client_id, validate_slug, validate_uuid};
 
@@ -539,6 +542,93 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_roles",
+                "List tenant- and client-scoped RBAC roles in a tenant.",
+                Self::tenant_schema(),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_role",
+                "Get an RBAC role and its attached permissions by UUID.",
+                json!({
+                    "type": "object",
+                    "required": ["role_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "role_id": { "type": "string", "description": "Role UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_permissions",
+                "List RBAC permissions in a tenant, optionally filtered by resource UUID.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "resource_id": { "type": "string", "description": "Optional RFC 8707 resource UUID filter" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_user_roles",
+                "List direct RBAC role assignments for a user (including organization-scoped assignments).",
+                json!({
+                    "type": "object",
+                    "required": ["user_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "user_id": { "type": "string", "description": "User UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_group_roles",
+                "List RBAC role assignments for a group.",
+                json!({
+                    "type": "object",
+                    "required": ["group_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "group_id": { "type": "string", "description": "Group UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "list_client_roles",
+                "List RBAC roles assigned to an OAuth client for M2M tokens.",
+                json!({
+                    "type": "object",
+                    "required": ["client_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "client_id": { "type": "string", "description": "OAuth client ID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
+                "get_user_effective_access",
+                "Simulate effective roles, client_roles, and audience-filtered permissions for a user.",
+                json!({
+                    "type": "object",
+                    "required": ["user_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "user_id": { "type": "string", "description": "User UUID" },
+                        "client_id": { "type": "string" },
+                        "organization": { "type": "string", "description": "Organization slug or UUID" },
+                        "resource": { "type": "string", "description": "Comma-separated RFC 8707 resource indicators" },
+                        "scope": { "type": "string", "description": "Space- or comma-separated scopes" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
@@ -813,6 +903,48 @@ impl RciamMcpServer {
                     tool_schema::<UnbindOrganizationIdpToolInput>(),
                     Self::write_annotations(true, true),
                 ),
+                Self::make_tool(
+                    "create_role",
+                    "Create a tenant- or client-scoped RBAC role.",
+                    tool_schema::<CreateRoleToolInput>(),
+                    Self::write_annotations(false, false),
+                ),
+                Self::make_tool(
+                    "update_role",
+                    "Update mutable metadata (display_name, description) on a non-system RBAC role.",
+                    tool_schema::<UpdateRoleToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "create_permission",
+                    "Create a tenant-global or RFC 8707 resource-bound RBAC permission.",
+                    tool_schema::<CreatePermissionToolInput>(),
+                    Self::write_annotations(false, false),
+                ),
+                Self::make_tool(
+                    "set_role_permissions",
+                    "Replace the set of permissions attached to a non-system RBAC role.",
+                    tool_schema::<SetRolePermissionsToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "assign_user_roles",
+                    "Replace direct RBAC role assignments for a user (optionally scoped to an organization).",
+                    tool_schema::<AssignUserRolesToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "assign_group_roles",
+                    "Replace RBAC role assignments for a group (optionally scoped to an organization).",
+                    tool_schema::<AssignGroupRolesToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
+                Self::make_tool(
+                    "assign_client_roles",
+                    "Replace RBAC roles assigned to an OAuth client for M2M tokens.",
+                    tool_schema::<AssignClientRolesToolInput>(),
+                    Self::write_annotations(false, true),
+                ),
             ]);
         }
 
@@ -1080,6 +1212,85 @@ impl RciamMcpServer {
                     .map_err(|e| format!("invalid organizations URL: {e}"))?;
                 if let Some(q) = Self::optional_string(args, "q")? {
                     parsed.query_pairs_mut().append_pair("q", &q);
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "list_roles" => {
+                let tenant = self.resolve_tenant(args)?;
+                let url = self.client.build_tenant_url(&tenant, &["admin", "roles"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_role" => {
+                let tenant = self.resolve_tenant(args)?;
+                let role_id = Self::require_uuid(args, "role_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "roles", &role_id])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_permissions" => {
+                let tenant = self.resolve_tenant(args)?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "permissions"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid permissions URL: {e}"))?;
+                if let Some(res_id) = Self::optional_string(args, "resource_id")? {
+                    let valid = validate_uuid("resource_id", &res_id)
+                        .map_err(|e| format!("invalid resource_id: {e}"))?;
+                    parsed.query_pairs_mut().append_pair("resource_id", &valid);
+                }
+                let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
+                    parsed.to_string()
+                } else {
+                    base_url
+                };
+                self.client.get_json(&final_url, auth).await
+            }
+            "list_user_roles" => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "roles"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_group_roles" => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id, "roles"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "list_client_roles" => {
+                let tenant = self.resolve_tenant(args)?;
+                let client_id = Self::require_client_id(args, "client_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "clients", &client_id, "roles"])?;
+                self.client.get_json(&url, auth).await
+            }
+            "get_user_effective_access" => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let base_url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "effective-access"])?;
+                let mut parsed = reqwest::Url::parse(&base_url)
+                    .map_err(|e| format!("invalid effective-access URL: {e}"))?;
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    for key in ["client_id", "organization", "resource", "scope"] {
+                        if let Some(val) = Self::optional_string(args, key)? {
+                            qp.append_pair(key, &val);
+                        }
+                    }
                 }
                 let final_url = if parsed.query().is_some_and(|q| !q.is_empty()) {
                     parsed.to_string()
@@ -1416,6 +1627,65 @@ impl RciamMcpServer {
                     .client
                     .build_tenant_url(&tenant, &["admin", "organizations"])?;
                 self.client.post_json(&url, auth, &payload).await
+            }
+            "create_role" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self.client.build_tenant_url(&tenant, &["admin", "roles"])?;
+                self.client.post_json(&url, auth, &payload).await
+            }
+            "update_role" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let role_id = Self::require_uuid(args, "role_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "roles", &role_id])?;
+                self.client.patch_json(&url, auth, &payload).await
+            }
+            "create_permission" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "permissions"])?;
+                self.client.post_json(&url, auth, &payload).await
+            }
+            "set_role_permissions" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let role_id = Self::require_uuid(args, "role_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "roles", &role_id, "permissions"])?;
+                self.client.put_json(&url, auth, &payload).await
+            }
+            "assign_user_roles" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "roles"])?;
+                self.client.put_json(&url, auth, &payload).await
+            }
+            "assign_group_roles" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let group_id = Self::require_uuid(args, "group_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "groups", &group_id, "roles"])?;
+                self.client.put_json(&url, auth, &payload).await
+            }
+            "assign_client_roles" if self.allow_writes => {
+                let tenant = self.resolve_tenant(args)?;
+                let client_id = Self::require_client_id(args, "client_id")?;
+                let payload = Self::require_object(args, "payload")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "clients", &client_id, "roles"])?;
+                self.client.put_json(&url, auth, &payload).await
             }
             "update_organization" if self.allow_writes => {
                 let tenant = self.resolve_tenant(args)?;
@@ -3254,5 +3524,76 @@ mod tests {
             recorded.contains(&"POST client org_mode=\"required\"".to_owned()),
             "got {recorded:?}"
         );
+    }
+
+    #[test]
+    fn rbac_tools_respect_read_only_and_write_gating() {
+        let ro_server = RciamMcpServer::new(
+            RciamClient::new("http://127.0.0.1:9".to_owned(), None).unwrap(),
+            Some("dev".into()),
+            false,
+        );
+        let ro_names: Vec<String> = ro_server
+            .build_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        for name in [
+            "list_roles",
+            "get_role",
+            "list_permissions",
+            "list_user_roles",
+            "list_group_roles",
+            "list_client_roles",
+            "get_user_effective_access",
+        ] {
+            assert!(
+                ro_names.contains(&name.to_owned()),
+                "missing read tool {name}"
+            );
+        }
+        for name in [
+            "create_role",
+            "update_role",
+            "create_permission",
+            "set_role_permissions",
+            "assign_user_roles",
+            "assign_group_roles",
+            "assign_client_roles",
+            "delete_role",
+            "delete_permission",
+        ] {
+            assert!(
+                !ro_names.contains(&name.to_owned()),
+                "unexpected tool {name}"
+            );
+        }
+
+        let rw_server = RciamMcpServer::new(
+            RciamClient::new("http://127.0.0.1:9".to_owned(), None).unwrap(),
+            Some("dev".into()),
+            true,
+        );
+        let rw_names: Vec<String> = rw_server
+            .build_tools()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        for name in [
+            "create_role",
+            "update_role",
+            "create_permission",
+            "set_role_permissions",
+            "assign_user_roles",
+            "assign_group_roles",
+            "assign_client_roles",
+        ] {
+            assert!(
+                rw_names.contains(&name.to_owned()),
+                "missing write tool {name}"
+            );
+        }
+        assert!(!rw_names.contains(&"delete_role".to_owned()));
+        assert!(!rw_names.contains(&"delete_permission".to_owned()));
     }
 }

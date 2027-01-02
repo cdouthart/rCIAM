@@ -11,10 +11,11 @@ use rciam_domain::values::oauth::{GrantType, ScopeSet};
 
 use crate::contracts::TokenContractService;
 use crate::grants::{
-    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding, apply_token_contract,
-    resolve_aud_claim,
+    GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
+    apply_token_contract_full, resolve_aud_claim,
 };
 use crate::keys::KeyManagerService;
+use crate::rbac::{RbacPrincipal, RbacService, RbacTarget, RbacTokenKind, apply_rbac_claims};
 
 /// `client_credentials` grant handler (RFC 6749 Section 4.4).
 #[derive(Clone)]
@@ -22,6 +23,7 @@ pub struct ClientCredentialsGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
+    rbac: Option<RbacService>,
 }
 
 impl ClientCredentialsGrantHandler {
@@ -31,12 +33,19 @@ impl ClientCredentialsGrantHandler {
             keys,
             signer,
             contracts: None,
+            rbac: None,
         }
     }
 
     #[must_use]
     pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
         self.contracts = Some(contracts);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 }
@@ -94,7 +103,26 @@ impl GrantHandler for ClientCredentialsGrantHandler {
             .iter()
             .map(|s| s.as_str().to_owned())
             .collect();
-        apply_token_contract(
+        let effective_rbac = if let Some(ref rbac) = self.rbac {
+            let target = RbacTarget {
+                client_id: ctx.client.id.as_str().to_owned(),
+                resources: ctx.resources.clone(),
+                scopes: scope_list.clone(),
+                client_assignments: true,
+            };
+            rbac.resolve_effective(&ctx.tenant, &RbacPrincipal::default(), &target)
+                .await?
+        } else {
+            rciam_domain::models::rbac::EffectiveRbac::default()
+        };
+        apply_rbac_claims(
+            &ctx.tenant.settings.rbac,
+            &effective_rbac,
+            &scope_list,
+            RbacTokenKind::Access,
+            &mut claims,
+        );
+        apply_token_contract_full(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -103,6 +131,9 @@ impl GrantHandler for ClientCredentialsGrantHandler {
             &scope_list,
             None,
             &[],
+            None,
+            None,
+            Some(&effective_rbac),
             &mut claims,
             None,
         )

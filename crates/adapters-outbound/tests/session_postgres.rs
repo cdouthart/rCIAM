@@ -238,6 +238,8 @@ async fn participants_preserve_local_and_federated_subjects_and_isolate_sessions
         attributes: Default::default(),
         tags: Default::default(),
         upstream_claims: Default::default(),
+        groups: Vec::new(),
+        mapped_roles: Vec::new(),
     }));
     let mut other_tenant_session = federated_session.clone();
     other_tenant_session.id = SessionId::new();

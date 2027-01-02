@@ -25,6 +25,7 @@ const VALID_VIEWS = new Set([
   "group-detail",
   "organizations",
   "organization-detail",
+  "rbac",
   "sessions",
   "registration",
   "keys",

@@ -7,6 +7,7 @@ pub mod federation;
 pub mod key;
 pub mod mfa;
 pub mod organization;
+pub mod rbac;
 pub mod resource;
 pub mod security;
 pub mod session;

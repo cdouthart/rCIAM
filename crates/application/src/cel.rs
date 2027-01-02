@@ -195,6 +195,19 @@ fn resolve_root(ctx: &AuthContext, root: &str) -> Option<Value> {
         "groups" => Some(Value::Array(
             ctx.groups.iter().cloned().map(Value::String).collect(),
         )),
+        "roles" => Some(Value::Array(
+            ctx.roles.iter().cloned().map(Value::String).collect(),
+        )),
+        "client_roles" => Some(Value::Array(
+            ctx.client_roles
+                .iter()
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        )),
+        "permissions" => Some(Value::Array(
+            ctx.permissions.iter().cloned().map(Value::String).collect(),
+        )),
         "upstream_claims" => ctx.upstream_claims.clone().map(Value::Object),
         "rest_response" => ctx.rest_response.clone(),
         _ => None,
@@ -797,6 +810,15 @@ impl TypeEnv {
         vars.insert("tenant_id".into(), CelType::String);
         vars.insert("tenant_slug".into(), CelType::String);
         vars.insert("groups".into(), CelType::List(Box::new(CelType::String)));
+        vars.insert("roles".into(), CelType::List(Box::new(CelType::String)));
+        vars.insert(
+            "client_roles".into(),
+            CelType::List(Box::new(CelType::String)),
+        );
+        vars.insert(
+            "permissions".into(),
+            CelType::List(Box::new(CelType::String)),
+        );
         vars.insert(
             "upstream_claims".into(),
             CelType::Map(Box::new(CelType::String), Box::new(CelType::Dyn)),
@@ -1658,6 +1680,13 @@ mod tests {
                 attributes: user_attrs,
             }),
             groups: vec!["app:admin".into(), "app:billing".into(), "hr:staff".into()],
+            roles: vec!["admin".into(), "billing_manager".into()],
+            client_roles: vec!["editor".into()],
+            permissions: vec![
+                "orders:read".into(),
+                "orders:write".into(),
+                "audit:read".into(),
+            ],
             upstream_claims: None,
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),
@@ -1774,5 +1803,28 @@ mod tests {
             compile_cel("groups.all(x, groups.exists(y, x == y))", ClaimType::Bool).unwrap();
         let budget_err = eval_cel(&step_heavy, &ctx).unwrap_err();
         assert!(budget_err.to_string().contains("step budget"));
+    }
+
+    #[test]
+    fn evaluates_rbac_roles_client_roles_and_permissions() {
+        let ctx = sample_ctx();
+        let has_admin = compile_cel("roles.exists(r, r == 'admin')", ClaimType::Bool).unwrap();
+        assert_eq!(eval_cel(&has_admin, &ctx).unwrap(), serde_json::json!(true));
+
+        let client_r = compile_cel("client_roles", ClaimType::StringList).unwrap();
+        assert_eq!(
+            eval_cel(&client_r, &ctx).unwrap(),
+            serde_json::json!(["editor"])
+        );
+
+        let orders_perms = compile_cel(
+            "permissions.filter(p, p.startsWith('orders:'))",
+            ClaimType::StringList,
+        )
+        .unwrap();
+        assert_eq!(
+            eval_cel(&orders_perms, &ctx).unwrap(),
+            serde_json::json!(["orders:read", "orders:write"])
+        );
     }
 }

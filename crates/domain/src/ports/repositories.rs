@@ -25,6 +25,7 @@ use crate::models::organization::{
     Organization, OrganizationIdpBinding, OrganizationInvitation, OrganizationMember,
     OrganizationMemberDetail,
 };
+use crate::models::rbac::{Permission, Role, RoleAssignment, RoleResolutionQuery};
 use crate::models::resource::Resource;
 use crate::models::session::{Session, SessionClientParticipant};
 use crate::models::tenant::{LockoutPolicy, ScopeDefinition, SessionPolicy, Tenant};
@@ -1550,4 +1551,116 @@ pub trait OrganizationRepository: Send + Sync {
         invitation_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
+}
+
+/// Persistence port for RBAC roles, permissions, and role assignments.
+#[async_trait]
+pub trait RbacRepository: Send + Sync {
+    async fn list_roles(&self, tenant_id: TenantId) -> Result<Vec<Role>, DomainError>;
+
+    async fn find_role(&self, tenant_id: TenantId, id: Uuid) -> Result<Option<Role>, DomainError>;
+
+    async fn find_role_by_name(
+        &self,
+        tenant_id: TenantId,
+        client_id: Option<&str>,
+        name: &str,
+    ) -> Result<Option<Role>, DomainError>;
+
+    async fn count_roles(&self, tenant_id: TenantId) -> Result<i64, DomainError>;
+
+    async fn create_role(&self, role: &Role) -> Result<Role, DomainError>;
+
+    async fn update_role(&self, role: &Role) -> Result<Option<Role>, DomainError>;
+
+    async fn delete_role(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
+
+    async fn list_permissions(
+        &self,
+        tenant_id: TenantId,
+        resource_id: Option<Uuid>,
+    ) -> Result<Vec<Permission>, DomainError>;
+
+    async fn find_permission(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+    ) -> Result<Option<Permission>, DomainError>;
+
+    async fn count_permissions(&self, tenant_id: TenantId) -> Result<i64, DomainError>;
+
+    async fn create_permission(&self, permission: &Permission) -> Result<Permission, DomainError>;
+
+    async fn delete_permission(&self, tenant_id: TenantId, id: Uuid) -> Result<bool, DomainError>;
+
+    async fn list_role_permissions(
+        &self,
+        tenant_id: TenantId,
+        role_id: Uuid,
+    ) -> Result<Vec<Permission>, DomainError>;
+
+    /// Replaces the full permission set of `role_id`.
+    async fn set_role_permissions(
+        &self,
+        tenant_id: TenantId,
+        role_id: Uuid,
+        permission_ids: &[Uuid],
+    ) -> Result<(), DomainError>;
+
+    async fn list_user_roles(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<RoleAssignment>, DomainError>;
+
+    /// Replaces the roles assigned to `user_id` within one scope
+    /// (`organization_id = None` = tenant-wide).
+    async fn set_user_roles(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        organization_id: Option<OrganizationId>,
+        role_ids: &[Uuid],
+        granted_by: Option<&str>,
+    ) -> Result<(), DomainError>;
+
+    async fn list_group_roles(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+    ) -> Result<Vec<RoleAssignment>, DomainError>;
+
+    async fn set_group_roles(
+        &self,
+        tenant_id: TenantId,
+        group_id: GroupId,
+        organization_id: Option<OrganizationId>,
+        role_ids: &[Uuid],
+        granted_by: Option<&str>,
+    ) -> Result<(), DomainError>;
+
+    async fn list_client_roles(
+        &self,
+        tenant_id: TenantId,
+        client_id: &str,
+    ) -> Result<Vec<Role>, DomainError>;
+
+    async fn set_client_roles(
+        &self,
+        tenant_id: TenantId,
+        client_id: &str,
+        role_ids: &[Uuid],
+        granted_by: Option<&str>,
+    ) -> Result<(), DomainError>;
+
+    /// Resolves every role that applies to the principal in `query`
+    /// (direct, group-inherited, org-scoped, asserted-by-name, and client-assigned).
+    async fn resolve_roles(&self, query: &RoleResolutionQuery) -> Result<Vec<Role>, DomainError>;
+
+    /// Loads all permissions attached to any of `role_ids`.
+    async fn permissions_for_roles(
+        &self,
+        tenant_id: TenantId,
+        role_ids: &[Uuid],
+    ) -> Result<Vec<Permission>, DomainError>;
 }

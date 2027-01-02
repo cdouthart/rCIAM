@@ -572,6 +572,24 @@ impl RestHookClient for HttpRestHookClient {
                 .filter_map(|g| g.as_str().map(str::to_owned))
                 .collect();
         }
+        if let Some(roles) = val.get("roles").and_then(|v| v.as_array()) {
+            ctx.roles = roles
+                .iter()
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(client_roles) = val.get("client_roles").and_then(|v| v.as_array()) {
+            ctx.client_roles = client_roles
+                .iter()
+                .filter_map(|r| r.as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(perms) = val.get("permissions").and_then(|v| v.as_array()) {
+            ctx.permissions = perms
+                .iter()
+                .filter_map(|p| p.as_str().map(str::to_owned))
+                .collect();
+        }
         if let Some(attrs) = val
             .get("user")
             .and_then(|u| u.get("attributes"))
@@ -734,6 +752,15 @@ const rciam = {
         } else {
           ctx.groups = list;
         }
+      }
+      if (Array.isArray(data.roles)) {
+        ctx.roles = data.roles.map(String);
+      }
+      if (Array.isArray(data.client_roles)) {
+        ctx.client_roles = data.client_roles.map(String);
+      }
+      if (Array.isArray(data.permissions)) {
+        ctx.permissions = data.permissions.map(String);
       }
       if (opts && opts.map) {
         if (opts.map.access && typeof opts.map.access === "object") {
@@ -903,6 +930,9 @@ mod tests {
                 attributes: serde_json::Map::new(),
             }),
             groups: vec!["devs".into()],
+            roles: Vec::new(),
+            client_roles: Vec::new(),
+            permissions: Vec::new(),
             upstream_claims: None,
             access_token_claims: serde_json::Map::new(),
             id_token_claims: serde_json::Map::new(),

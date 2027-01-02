@@ -19,11 +19,11 @@ use rciam_adapters_outbound::{
     PostgresConsentRepository, PostgresEmailJobDispatcher, PostgresEmailVerificationRepository,
     PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
     PostgresKeyRepository, PostgresMfaRecoveryCodeRepository, PostgresMfaRepository,
-    PostgresOrganizationRepository, PostgresPasswordResetRepository, PostgresResourceRepository,
-    PostgresSessionRepository, PostgresTenantRepository, PostgresTokenContractRepository,
-    PostgresTokenRepository, PostgresUserRepository, PostgresUserStoreRepository,
-    PostgresWebhookRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
-    WebAuthnPasskeyProvider,
+    PostgresOrganizationRepository, PostgresPasswordResetRepository, PostgresRbacRepository,
+    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
+    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
+    PostgresUserStoreRepository, PostgresWebhookRepository, QuickJsScriptEngine, Saml2SpClient,
+    SecretCipher, TotpAdapter, WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -32,8 +32,8 @@ use rciam_application::{
     ClientSecretRotationService, DeviceAuthorizationService, DeviceCodeGrantHandler,
     DynamicClientRegistrationService, EmailOtpService, FederationService, GrantRegistry,
     HookPipeline, InMemoryOtpRateLimitStore, JwtBearerGrantHandler, KeyManagerService, MfaService,
-    OrganizationService, RefreshTokenGrantHandler, RegistrationService, Saml2BearerGrantHandler,
-    SelfServiceAuthenticatorService, TenantService, TokenContractService,
+    OrganizationService, RbacService, RefreshTokenGrantHandler, RegistrationService,
+    Saml2BearerGrantHandler, SelfServiceAuthenticatorService, TenantService, TokenContractService,
     TokenExchangeGrantHandler, TokenService, UserStoreService, WebAuthnService, WebhookService,
 };
 use rciam_domain::ports::audit::{AuditPublisher, PiiHasher};
@@ -67,6 +67,7 @@ pub struct AppState {
     pub user_store_service: UserStoreService,
     pub recovery_service: AccountRecoveryService,
     pub organization_service: OrganizationService,
+    pub rbac_service: RbacService,
     pub webhook_service: WebhookService,
     pub templates: TemplateEngine,
     #[from_ref(skip)]
@@ -250,10 +251,15 @@ impl AppState {
                 .with_email_sender(email_sender.clone())
                 .with_audit_publisher(audit_publisher.clone());
 
+        let rbac_repo = Arc::new(PostgresRbacRepository::new(pool.clone()));
+        let rbac_service =
+            RbacService::new(rbac_repo).with_audit_publisher(audit_publisher.clone());
+
         let mut registry = GrantRegistry::new();
         registry.register(Arc::new(
             ClientCredentialsGrantHandler::new(key_manager.clone(), crypto.clone())
-                .with_token_contracts(token_contract_service.clone()),
+                .with_token_contracts(token_contract_service.clone())
+                .with_rbac(rbac_service.clone()),
         ));
         registry.register(Arc::new(
             AuthorizationCodeGrantHandler::new(
@@ -265,7 +271,8 @@ impl AppState {
             )
             .with_sessions(session_repo.clone())
             .with_token_contracts(token_contract_service.clone())
-            .with_organizations(organization_service.clone()),
+            .with_organizations(organization_service.clone())
+            .with_rbac(rbac_service.clone()),
         ));
         registry.register(Arc::new(
             RefreshTokenGrantHandler::new(
@@ -277,7 +284,8 @@ impl AppState {
             .with_sessions(session_repo.clone())
             .with_token_contracts(token_contract_service.clone())
             .with_hooks(hooks.clone())
-            .with_organizations(organization_service.clone()),
+            .with_organizations(organization_service.clone())
+            .with_rbac(rbac_service.clone()),
         ));
         registry.register(Arc::new(
             DeviceCodeGrantHandler::new(
@@ -287,12 +295,15 @@ impl AppState {
                 crypto.clone(),
             )
             .with_sessions(session_repo.clone())
-            .with_token_contracts(token_contract_service.clone()),
+            .with_token_contracts(token_contract_service.clone())
+            .with_rbac(rbac_service.clone()),
         ));
         registry.register(Arc::new(
             TokenExchangeGrantHandler::new(key_manager.clone(), crypto.clone())
                 .with_sessions(session_repo.clone())
-                .with_token_contracts(token_contract_service.clone()),
+                .with_users(user_repo.clone())
+                .with_token_contracts(token_contract_service.clone())
+                .with_rbac(rbac_service.clone()),
         ));
         registry.register(Arc::new(
             JwtBearerGrantHandler::new(key_manager.clone(), crypto.clone())
@@ -336,6 +347,7 @@ impl AppState {
         .with_consents(consent_repo.clone())
         .with_resources(resource_repo.clone())
         .with_organizations(organization_service.clone())
+        .with_rbac(rbac_service.clone())
         .with_jwks_fetcher(jwks_fetcher)
         .with_backchannel_logout_dispatcher(Arc::new(
             HttpBackchannelLogoutDispatcher::new()
@@ -529,6 +541,7 @@ impl AppState {
         .with_user_store_service(user_store_service.clone())
         .with_recovery_service(recovery_service.clone())
         .with_organizations(organization_service.clone())
+        .with_rbac(rbac_service.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher);
 
@@ -567,6 +580,7 @@ impl AppState {
         .with_oidc_client(oidc_fed_client)
         .with_auth_flows(auth_flow_repo)
         .with_secret_rotation(secret_rotation_service.clone())
+        .with_rbac(rbac_service.clone())
         .with_audit_publisher(audit_publisher.clone())
         .with_audit_events(Arc::new(PostgresAuditEventRepository::new(pool.clone())));
 
@@ -617,6 +631,7 @@ impl AppState {
             user_store_service,
             recovery_service,
             organization_service,
+            rbac_service,
             webhook_service,
             templates: TemplateEngine::default(),
             hooks,

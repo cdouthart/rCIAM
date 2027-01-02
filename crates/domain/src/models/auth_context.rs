@@ -248,6 +248,15 @@ pub struct AuthContext {
     pub user: Option<UserContext>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Effective tenant-scoped (and active-org) RBAC role names.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Effective RBAC roles scoped to the requesting client.
+    #[serde(default)]
+    pub client_roles: Vec<String>,
+    /// Effective audience-filtered RBAC permissions.
+    #[serde(default)]
+    pub permissions: Vec<String>,
     #[serde(default)]
     pub upstream_claims: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]

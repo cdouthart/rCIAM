@@ -25,9 +25,11 @@ use crate::audit::NoopAuditPublisher;
 use crate::contracts::TokenContractService;
 use crate::grants::{
     GrantHandler, TokenRequestContext, TokenResponse, apply_dpop_binding,
-    apply_token_contract_with_upstream, downscope_resources, resolve_aud_claim, resolve_principal,
+    apply_token_contract_full, downscope_resources, resolve_aud_claim,
+    resolve_principal_with_rbac_hints,
 };
 use crate::keys::KeyManagerService;
+use crate::rbac::{RbacPrincipal, RbacService, RbacTarget, RbacTokenKind, apply_rbac_claims};
 use crate::resources::ResourcePolicyService;
 
 /// RFC 8628 Section 3.2 Device Authorization Response.
@@ -396,6 +398,7 @@ pub struct DeviceCodeGrantHandler {
     keys: KeyManagerService,
     signer: Arc<dyn TokenSigner>,
     contracts: Option<TokenContractService>,
+    rbac: Option<RbacService>,
 }
 
 impl DeviceCodeGrantHandler {
@@ -413,6 +416,7 @@ impl DeviceCodeGrantHandler {
             keys,
             signer,
             contracts: None,
+            rbac: None,
         }
     }
 
@@ -425,6 +429,12 @@ impl DeviceCodeGrantHandler {
     #[must_use]
     pub fn with_token_contracts(mut self, contracts: TokenContractService) -> Self {
         self.contracts = Some(contracts);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac(mut self, rbac: RbacService) -> Self {
+        self.rbac = Some(rbac);
         self
     }
 }
@@ -504,7 +514,7 @@ impl GrantHandler for DeviceCodeGrantHandler {
             DeviceCodeStatus::Approved => {}
         }
 
-        let (user, group_names, upstream_claims) = resolve_principal(
+        let (user, group_names, mapped_roles, upstream_claims) = resolve_principal_with_rbac_hints(
             self.users.as_ref(),
             self.sessions.as_deref(),
             Some(self.tokens.as_ref()),
@@ -571,7 +581,36 @@ impl GrantHandler for DeviceCodeGrantHandler {
             obj.insert("groups".into(), serde_json::json!(group_names));
         }
         let scope_list: Vec<String> = record.scope.iter().map(|s| s.as_str().to_owned()).collect();
-        apply_token_contract_with_upstream(
+        let effective_rbac = if let Some(ref rbac) = self.rbac {
+            let principal = RbacPrincipal {
+                user_id: record.user_id,
+                group_names: if record.user_id.is_none() {
+                    group_names.clone()
+                } else {
+                    Vec::new()
+                },
+                extra_role_names: mapped_roles,
+                organization: None,
+            };
+            let target = RbacTarget {
+                client_id: ctx.client.id.as_str().to_owned(),
+                resources: effective_resources.clone(),
+                scopes: scope_list.clone(),
+                client_assignments: false,
+            };
+            rbac.resolve_effective(&ctx.tenant, &principal, &target)
+                .await?
+        } else {
+            rciam_domain::models::rbac::EffectiveRbac::default()
+        };
+        apply_rbac_claims(
+            &ctx.tenant.settings.rbac,
+            &effective_rbac,
+            &scope_list,
+            RbacTokenKind::Access,
+            &mut access_claims,
+        );
+        apply_token_contract_full(
             self.contracts.as_ref(),
             &ctx.tenant,
             &ctx.client,
@@ -581,6 +620,8 @@ impl GrantHandler for DeviceCodeGrantHandler {
             Some(&user),
             &group_names,
             upstream_claims,
+            None,
+            Some(&effective_rbac),
             &mut access_claims,
             None,
         )

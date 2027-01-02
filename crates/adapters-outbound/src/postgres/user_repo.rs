@@ -827,12 +827,16 @@ impl UserRepository for PostgresUserRepository {
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        sqlx::query("DELETE FROM user_groups WHERE tenant_id = $1 AND group_id = $2")
-            .bind(tenant_id.as_uuid())
-            .bind(group_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        sqlx::query(
+            "DELETE FROM user_groups \
+             WHERE tenant_id = $1 AND group_id = $2 \
+               AND source_store_id IS NULL AND source_idp_id IS NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(group_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         for uid in user_ids {
             sqlx::query(

@@ -12,7 +12,8 @@ use crate::models::client::{Client, ClientAssignments};
 use crate::models::consent::UserConsent;
 use crate::models::federation::{
     FederationAuthState, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
-    IdentityProvider, UserFederatedIdentity,
+    IdentityProvider, PendingFederatedLinkRecord, ProvisionUserAndLinkResult,
+    UnlinkIdentityOutcome, UserFederatedIdentity,
 };
 use crate::models::key::{EncryptionKey, KeyStatus, SigningKey};
 use crate::models::mfa::{
@@ -1730,4 +1731,42 @@ pub trait FederatedIdentityRepository: Send + Sync {
         user_id: UserId,
         id: Uuid,
     ) -> Result<Option<UserFederatedIdentity>, DomainError>;
+
+    /// Atomically inserts a JIT-provisioned local user and its federated identity link.
+    /// Never overwrites an existing user row on `(tenant_id, email)` conflict.
+    async fn provision_user_and_link(
+        &self,
+        user: &User,
+        link: &UserFederatedIdentity,
+    ) -> Result<ProvisionUserAndLinkResult, DomainError>;
+
+    /// Atomically locks the user row, enforces last-auth-method protection, and deletes
+    /// the federated identity link when allowed.
+    async fn delete_for_user_if_allowed(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<UnlinkIdentityOutcome, DomainError>;
+
+    /// Persists a single-use server-side pending federated account link record.
+    async fn save_pending_link(
+        &self,
+        record: &PendingFederatedLinkRecord,
+    ) -> Result<(), DomainError>;
+
+    /// Loads an unexpired pending federated link without consuming it (for UI re-renders
+    /// and password retries).
+    async fn get_pending_link(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<PendingFederatedLinkRecord>, DomainError>;
+
+    /// Atomically deletes and returns an unexpired pending federated link record.
+    async fn consume_pending_link(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<PendingFederatedLinkRecord>, DomainError>;
 }

@@ -322,11 +322,15 @@ async function loadUserIdentitiesPanel(userId) {
       btn.onclick = async () => {
         const identityId = btn.getAttribute("data-unlink-identity");
         if (!identityId || !window.confirm("Unlink this federated identity and revoke IdP-synced memberships/roles?")) return;
-        await api(`/users/${encodeURIComponent(userId)}/identities/${encodeURIComponent(identityId)}`, {
-          method: "DELETE",
-        });
-        toast("Federated identity unlinked.");
-        void loadUserIdentitiesPanel(userId);
+        try {
+          await api(`/users/${encodeURIComponent(userId)}/identities/${encodeURIComponent(identityId)}`, {
+            method: "DELETE",
+          });
+          toast("Federated identity unlinked.");
+          void loadUserIdentitiesPanel(userId);
+        } catch (err) {
+          toast(err?.message || "Failed to unlink federated identity.", "error");
+        }
       };
     });
   } catch (err) {

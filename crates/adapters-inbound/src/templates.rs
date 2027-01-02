@@ -1385,7 +1385,10 @@ const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
     if (!listEl || !actionsEl) return;
     try {
       const res = await fetch(base);
-      if (!res.ok) return;
+      if (!res.ok) {
+        setMsg('Unable to load connected identity providers. Please refresh and try again.');
+        return;
+      }
       const data = await res.json();
       listEl.innerHTML = '';
       const linked = Array.isArray(data.linked) ? data.linked : [];
@@ -1441,7 +1444,9 @@ const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
         a.textContent = 'Link ' + idp.display_name;
         actionsEl.appendChild(a);
       }
-    } catch (_) {}
+    } catch (_) {
+      setMsg('Unable to load connected identity providers. Please refresh and try again.');
+    }
   }
   loadIdentities();
 })();

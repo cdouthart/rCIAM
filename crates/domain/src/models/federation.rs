@@ -215,6 +215,34 @@ pub struct UserFederatedIdentity {
     pub last_login_at: DateTime<Utc>,
 }
 
+/// Outcome of atomically creating a JIT-provisioned user and linking a federated identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvisionUserAndLinkResult {
+    Created,
+    EmailConflict,
+    IdentityConflict,
+}
+
+/// Outcome of atomically checking last-auth-method protection and unlinking a federated identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnlinkIdentityOutcome {
+    Deleted(UserFederatedIdentity),
+    NotFound,
+    LastAuthMethod,
+}
+
+/// Server-side single-use record for a pending federated account link confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingFederatedLinkRecord {
+    pub token_hash: String,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
+    pub idp_id: Uuid,
+    pub payload: serde_json::Value,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentityProvider {
     pub id: Uuid,

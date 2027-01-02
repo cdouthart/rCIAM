@@ -408,17 +408,11 @@ impl AppState {
         .with_resources(resource_repo.clone())
         .with_audit_publisher(audit_publisher.clone());
 
-        let federated_identity_repo =
-            Arc::new(PostgresFederatedIdentityRepository::new(pool.clone()));
+        let federated_identity_repo = Arc::new(
+            PostgresFederatedIdentityRepository::new(pool.clone())
+                .with_cipher(secret_cipher.clone()),
+        );
         let authenticator_repo = Arc::new(PostgresAuthenticatorRepository::new(pool.clone()));
-        let pending_link_hmac_secret = {
-            let mut material = String::from("rciam-pending-link-hmac-v1:");
-            for b in dpop_nonce_secret {
-                use std::fmt::Write;
-                let _ = write!(&mut material, "{b:02x}");
-            }
-            rciam_application::grants::derive_dpop_nonce_secret(&material)
-        };
         let oidc_fed_client = Arc::new(
             HttpOidcFederationClient::new().with_allow_localhost(allow_localhost_outbound_http),
         );
@@ -434,7 +428,6 @@ impl AppState {
         .with_rbac_repo(rbac_repo)
         .with_authenticators(authenticator_repo.clone())
         .with_secret_hasher(crypto.clone())
-        .with_pending_link_hmac_secret(pending_link_hmac_secret)
         .with_key_manager(key_manager.clone())
         .with_tokens(token_repo.clone())
         .with_audit_publisher(audit_publisher.clone());

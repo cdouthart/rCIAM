@@ -5,7 +5,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>rCIAM Admin Console</title>
-  <link rel="stylesheet" href="/styles.css?v=20261225" />
+  <link rel="stylesheet" href="/styles.css?v=20270102" />
 </head>
 
 <body>
@@ -38,36 +38,36 @@
 
       <nav aria-label="Primary">
         <div class="nav-section">Overview</div>
-        <button type="button" class="nav-item active" data-view="dashboard" aria-current="page" data-action="switch-view">Dashboard</button>
+        <button type="button" class="nav-item active" data-view="dashboard" aria-current="page" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg><span>Dashboard</span></button>
 
         <div class="nav-section">Directory</div>
-        <button type="button" class="nav-item" data-view="users" data-action="switch-view">Users</button>
-        <button type="button" class="nav-item" data-view="groups" data-action="switch-view">Groups</button>
-        <button type="button" class="nav-item" data-view="organizations" data-action="switch-view">Organizations</button>
-        <button type="button" class="nav-item" data-view="rbac" data-action="switch-view">Roles &amp; Permissions</button>
-        <button type="button" class="nav-item" data-view="sessions" data-action="switch-view">Active Sessions</button>
-        <button type="button" class="nav-item" data-view="registration" data-action="switch-view">Self-Registration</button>
+        <button type="button" class="nav-item" data-view="users" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Users</span></button>
+        <button type="button" class="nav-item" data-view="groups" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg><span>Groups</span></button>
+        <button type="button" class="nav-item" data-view="organizations" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/></svg><span>Organizations</span></button>
+        <button type="button" class="nav-item" data-view="rbac" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg><span>Roles &amp; Permissions</span></button>
+        <button type="button" class="nav-item" data-view="sessions" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg><span>Active Sessions</span></button>
+        <button type="button" class="nav-item" data-view="registration" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/></svg><span>Self-Registration</span></button>
 
         <div class="nav-section">Applications</div>
-        <button type="button" class="nav-item" data-view="clients" data-action="switch-view">Clients</button>
-        <button type="button" class="nav-item" data-view="resources" data-action="switch-view">Protected Resources</button>
+        <button type="button" class="nav-item" data-view="clients" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/></svg><span>Clients</span></button>
+        <button type="button" class="nav-item" data-view="resources" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg><span>Protected Resources</span></button>
 
         <div class="nav-section">Auth &amp; Security</div>
-        <button type="button" class="nav-item" data-view="auth-flows" data-action="switch-view">Authentication Flows</button>
-        <button type="button" class="nav-item" data-view="idps" data-action="switch-view">Identity Providers</button>
-        <button type="button" class="nav-item" data-view="user-stores" data-action="switch-view">User Stores</button>
-        <button type="button" class="nav-item" data-view="keys" data-action="switch-view">Signing Keys</button>
-        <button type="button" class="nav-item" data-view="policies" data-action="switch-view">Security &amp; Token Policy</button>
+        <button type="button" class="nav-item" data-view="auth-flows" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span>Authentication Flows</span></button>
+        <button type="button" class="nav-item" data-view="idps" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg><span>Identity Providers</span></button>
+        <button type="button" class="nav-item" data-view="user-stores" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg><span>User Stores</span></button>
+        <button type="button" class="nav-item" data-view="keys" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span>Signing Keys</span></button>
+        <button type="button" class="nav-item" data-view="policies" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Security &amp; Token Policy</span></button>
 
         <div class="nav-section">Customization</div>
-        <button type="button" class="nav-item" data-view="branding" data-action="switch-view">Branding &amp; Theme</button>
-        <button type="button" class="nav-item" data-view="scopes" data-action="switch-view">Scopes &amp; Contracts</button>
-        <button type="button" class="nav-item" data-view="hooks" data-action="switch-view">Lifecycle Hooks &amp; APIs</button>
-        <button type="button" class="nav-item" data-view="webhooks" data-action="switch-view">Webhooks</button>
+        <button type="button" class="nav-item" data-view="branding" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>Branding &amp; Theme</span></button>
+        <button type="button" class="nav-item" data-view="scopes" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m5 12-3 3 3 3"/><path d="m9 18 3-3-3-3"/></svg><span>Scopes &amp; Contracts</span></button>
+        <button type="button" class="nav-item" data-view="hooks" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg><span>Lifecycle Hooks &amp; APIs</span></button>
+        <button type="button" class="nav-item" data-view="webhooks" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/></svg><span>Webhooks</span></button>
 
         <div class="nav-section" data-global-only="true">Platform</div>
-        <button type="button" class="nav-item" data-view="tenants" data-global-only="true" data-action="switch-view">Tenants</button>
-        <button type="button" class="nav-item" data-view="server-settings" data-global-only="true" data-action="switch-view">Server Settings</button>
+        <button type="button" class="nav-item" data-view="tenants" data-global-only="true" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M12 6h.01"/><path d="M12 10h.01"/><path d="M12 14h.01"/><path d="M16 10h.01"/><path d="M16 14h.01"/><path d="M8 10h.01"/><path d="M8 14h.01"/></svg><span>Tenants</span></button>
+        <button type="button" class="nav-item" data-view="server-settings" data-global-only="true" data-action="switch-view"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg><span>Server Settings</span></button>
       </nav>
     </aside>
     <div id="sidebarBackdrop" class="sidebar-backdrop" data-action="close-mobile-nav"></div>
@@ -76,7 +76,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="mobileNavToggle" type="button" class="btn btn-secondary btn-sm mobile-nav-toggle"
-            aria-controls="adminSidebar" aria-expanded="false" data-action="toggle-mobile-nav">Menu</button>
+            aria-controls="adminSidebar" aria-expanded="false" data-action="toggle-mobile-nav"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg><span>Menu</span></button>
           <span class="topbar-context-label">Active Tenant:</span>
           <span id="activeTenantBadge" class="badge badge-blue">dev</span>
           <span id="consoleModePill" class="badge badge-slate">Global</span>
@@ -85,7 +85,7 @@
         </div>
         <div class="topbar-right topbar-right-group">
           <div class="dropdown">
-            <button id="devToolsToggleBtn" type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" aria-expanded="false" aria-controls="devToolsMenu" data-action="toggle-dev-menu">Developer Tools ▾</button>
+            <button id="devToolsToggleBtn" type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" aria-expanded="false" aria-controls="devToolsMenu" data-action="toggle-dev-menu"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg><span>Developer Tools</span><svg class="ui-icon ui-icon-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
             <div id="devToolsMenu" class="dropdown-menu" role="menu">
               <a id="discoveryLink" href="/t/dev/.well-known/openid-configuration" target="_blank" rel="noopener noreferrer" class="dropdown-item" role="menuitem">OIDC Discovery</a>
               <a href="/rapidoc" target="_blank" rel="noopener noreferrer" class="dropdown-item" role="menuitem">OpenAPI 3.1 (RapiDoc)</a>
@@ -93,7 +93,7 @@
             </div>
           </div>
           <span id="adminIdentityPill" class="admin-identity-pill hidden" title="Signed-in administrator"></span>
-          <button type="button" class="btn btn-secondary btn-sm" data-action="bff-logout">Sign Out</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="bff-logout"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>Sign Out</span></button>
         </div>
       </header>
 
@@ -117,28 +117,28 @@
             <h2 id="dashboardTitle">Platform Overview</h2>
           </div>
           <div class="kpi-grid">
-            <button type="button" id="kpiTenantsCard" class="card kpi-card-btn" data-action="switch-view" data-view="tenants">
-              <div class="kpi-label">Tenants</div>
+            <button type="button" id="kpiTenantsCard" class="kpi-card-btn" data-action="switch-view" data-view="tenants">
+              <div class="kpi-label"><span>Tenants</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9 22v-4h6v4"/><path d="M8 6h.01"/><path d="M16 6h.01"/><path d="M12 6h.01"/><path d="M12 10h.01"/><path d="M12 14h.01"/><path d="M16 10h.01"/><path d="M16 14h.01"/><path d="M8 10h.01"/><path d="M8 14h.01"/></svg></div>
               <div id="kpiTenants" class="kpi-value">0</div>
               <span class="kpi-drill-hint">Manage tenants &rarr;</span>
             </button>
-            <button type="button" class="card kpi-card-btn" data-action="switch-view" data-view="clients">
-              <div class="kpi-label">Clients</div>
+            <button type="button" class="kpi-card-btn" data-action="switch-view" data-view="clients">
+              <div class="kpi-label"><span>Clients</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/></svg></div>
               <div id="kpiClients" class="kpi-value">0</div>
               <span class="kpi-drill-hint">View clients &rarr;</span>
             </button>
-            <button type="button" class="card kpi-card-btn" data-action="switch-view" data-view="users">
-              <div class="kpi-label">Users</div>
+            <button type="button" class="kpi-card-btn" data-action="switch-view" data-view="users">
+              <div class="kpi-label"><span>Users</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>
               <div id="kpiUsers" class="kpi-value">0</div>
               <span class="kpi-drill-hint">View directory &rarr;</span>
             </button>
-            <button type="button" class="card kpi-card-btn" data-action="switch-view" data-view="keys">
-              <div class="kpi-label">Valid Keys</div>
+            <button type="button" class="kpi-card-btn" data-action="switch-view" data-view="keys">
+              <div class="kpi-label"><span>Valid Keys</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></div>
               <div id="kpiKeys" class="kpi-value">0</div>
               <span class="kpi-drill-hint">Manage JWKS &rarr;</span>
             </button>
-            <button type="button" class="card kpi-card-btn" data-action="switch-view" data-view="idps">
-              <div class="kpi-label">External IdPs</div>
+            <button type="button" class="kpi-card-btn" data-action="switch-view" data-view="idps">
+              <div class="kpi-label"><span>External IdPs</span><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></div>
               <div id="kpiIdps" class="kpi-value">0</div>
               <span class="kpi-drill-hint">Configure IdPs &rarr;</span>
             </button>
@@ -155,7 +155,7 @@
             <p class="text-muted text-sm">All requests from this console are proxied through
               <code>rciam-bff</code> with server-side Bearer tokens.
             </p>
-            <div id="quickEndpoints" class="text-sm flex-col gap-2"></div>
+            <div id="quickEndpoints" class="quick-endpoints-list"></div>
           </div>
         </section>
 
@@ -1050,7 +1050,7 @@
           <div class="view-header">
             <div>
               <h2>Tenant Token Signing Keys (Published JWKS)</h2>
-              <p style="color:var(--muted);font-size:0.84rem;margin:0.25rem 0 0;">
+              <p class="subtitle">
                 Used by rCIAM to sign Access &amp; ID tokens for this tenant and published at
                 <code>/.well-known/jwks.json</code>. Client credential keys (<code>private_key_jwt</code>) are
                 <strong>not</strong> token signing keys and are never published here.
@@ -1098,8 +1098,8 @@
           <div class="card">
             <div class="view-header" style="margin-bottom:0.5rem;">
               <div>
-                <h3 style="margin:0;">Client Credential Public Keys (<code>private_key_jwt</code>)</h3>
-                <p style="color:var(--muted);font-size:0.84rem;margin:0.25rem 0 0;">
+                <h3 class="m-0">Client Credential Public Keys (<code>private_key_jwt</code>)</h3>
+                <p class="subtitle">
                   These public keys are client authentication credentials—not tenant token signing keys—and are
                   <strong>never</strong> published in the tenant's <code>/.well-known/jwks.json</code>. Private keys
                   must be managed by each client application.
@@ -1883,7 +1883,7 @@
             </div>
 
             <h4 style="margin:0 0 0.35rem;">JavaScript Hook (QuickJS)</h4>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+            <p class="subtitle mt-0">
               Mutate <code>ctx.access_token_claims</code>, <code>ctx.id_token_claims</code>, <code>ctx.groups</code>, or
               set <code>ctx.denied_reason = "..."</code>.
               Call REST APIs via <code>rciam.api.get("name", "/path")</code>,
@@ -1891,7 +1891,7 @@
               Handle responses with <code>res.json()</code>, <code>res.tryJson()</code>, <code>res.header("...")</code>,
               <code>res.applyClaims(ctx, opts)</code>, and <code>res.denyOnError(ctx)</code>.
             </p>
-            <textarea id="hookEditor" rows="14" style="font-family:monospace;"
+            <textarea id="hookEditor" rows="14" class="textarea-mono"
               placeholder="Click 'Insert Starter Template' below for example hook scaffolding, data available on ctx, and response helpers."></textarea>
             <div class="mt-4 flex-row-wrap gap-3">
               <button type="button" class="btn" data-action="save-hooks">Save All Hooks</button>
@@ -1932,9 +1932,9 @@
             </table>
           </div>
 
-          <div class="card" style="margin-top:1.25rem;">
-            <h3 style="margin:0 0 0.35rem;">Tenant Resource Policy (RFC 8707)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Governs tenant-level resource registration and
+          <div class="card mt-5">
+            <h3 class="mb-1 mt-0">Tenant Resource Policy (RFC 8707)</h3>
+            <p class="subtitle mt-0">Governs tenant-level resource registration and
               default client access.</p>
             <div class="form-grid">
               <div style="display:flex;align-items:center;">
@@ -1970,9 +1970,9 @@
             <button type="button" class="sub-tab-btn active" role="tab" aria-selected="true" data-action="switch-view" data-view="contracts">Token Contracts</button>
           </div>
 
-          <div class="card" style="margin-bottom:1.25rem;">
-            <h3 style="margin-top:0;">Tenant Token Contracts</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+          <div class="card">
+            <h3 class="mt-0">Tenant Token Contracts</h3>
+            <p class="subtitle mt-0">
               Tenant-scoped contracts can extend a global contract (e.g. <code>global:default-access-token</code>) and
               map claims using fast native <code>path</code> lookups or save-time type-checked <code>cel</code>
               expressions.
@@ -1995,8 +1995,8 @@
           </div>
 
           <div class="card" data-global-only="true">
-            <h3 style="margin-top:0;">Global Token Contracts (Platform-Wide)</h3>
-            <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">
+            <h3 class="mt-0">Global Token Contracts (Platform-Wide)</h3>
+            <p class="subtitle mt-0">
               Available to all tenants and clients as <code>global:&lt;slug&gt;</code>. Editing requires
               <code>rciam:admin:global</code>.
             </p>
@@ -2029,8 +2029,8 @@
             <button type="button" class="btn" data-action="open-webhook-modal">+ Add Webhook</button>
           </div>
 
-          <div id="webhookSecretBanner" class="card mb-4 hidden" style="border-left:4px solid var(--accent, #2563eb);" role="alert">
-            <div class="flex-row" style="justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+          <div id="webhookSecretBanner" class="card callout-accent mb-4 hidden" role="alert">
+            <div class="flex-between">
               <div>
                 <strong id="webhookSecretLabel">Signing secret (shown once — store it securely):</strong>
                 <div class="mt-1"><code id="webhookSecretValue" class="text-sm"></code></div>
@@ -2129,7 +2129,7 @@
       <label>Display Name</label><input id="tName" type="text" placeholder="Acme Corp" />
       <label>Issuer URL</label><input id="tIssuer" type="text" placeholder="http://localhost:8080/t/acme-corp" />
       <label for="tAttributes">Tenant Attributes (JSON)</label>
-      <textarea id="tAttributes" rows="3" style="font-family:monospace;"
+      <textarea id="tAttributes" rows="3" class="textarea-mono"
         placeholder='{"customerId": "cust-123"}' aria-describedby="tAttributesError" data-action="clear-tenant-attributes-error" data-field-id="tAttributes" data-error-id="tAttributesError"></textarea>
       <div id="tAttributesError" class="field-error" role="alert" style="display:none;"></div>
       <label class="checkbox-item" style="margin-top:0.85rem;"><input id="tEnabled" type="checkbox" checked /> Tenant
@@ -2148,7 +2148,7 @@
         <h3>Bulk Configuration Import (JSON / YAML)</h3>
         <button class="btn-icon" data-action="close-modal" data-modal="configImportModal" type="button" aria-label="Close dialog">✕</button>
       </div>
-      <p style="color:var(--muted);font-size:0.84rem;margin-top:0;">Requires <code>rciam:admin:global</code>. Imports
+      <p class="subtitle mt-0">Requires <code>rciam:admin:global</code>. Imports
         global scopes, tenants, settings, groups, clients, users, and identity providers.</p>
       <div class="form-grid">
         <div>
@@ -2167,7 +2167,7 @@
       <label class="checkbox-item" style="margin-top:0.75rem;"><input id="impOverwrite" type="checkbox" /> Overwrite
         existing entities</label>
       <label style="margin-top:0.75rem;">Manifest Payload (YAML or JSON)</label>
-      <textarea id="impPayload" rows="10" style="font-family:monospace;"
+      <textarea id="impPayload" rows="10" class="textarea-mono"
         placeholder="tenants:&#10;  - slug: acme&#10;    display_name: Acme Corp&#10;    issuer: http://localhost:8080/t/acme"></textarea>
       <div class="modal-footer">
         <button class="btn btn-secondary" data-action="close-modal" data-modal="configImportModal">Cancel</button>
@@ -3025,7 +3025,7 @@
       <label>Scopes (space-separated)</label>
       <input id="tctScopes" type="text" value="openid profile email" data-action="populate-test-auth-context" />
       <label>AuthContext JSON</label>
-      <textarea id="tctContextJson" rows="9" style="font-family:monospace;"></textarea>
+      <textarea id="tctContextJson" rows="9" class="textarea-mono"></textarea>
       <div id="tctResultBox"
         style="display:none;margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border);border-radius:8px;background:var(--bg);">
         <div style="font-weight:600;font-size:0.86rem;margin-bottom:0.35rem;">Evaluated Claims</div>

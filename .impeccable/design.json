@@ -1,157 +1,157 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-27T07:46:00-05:00",
+  "generatedAt": "2027-01-02T14:33:00-05:00",
   "title": "Design System: rCIAM Admin Console",
   "extensions": {
     "colorMeta": {
-      "rust-ember": {
+      "cyan-core": {
         "role": "primary",
-        "displayName": "Rust Ember",
-        "canonical": "#c2410c",
+        "displayName": "Cyan Core",
+        "canonical": "#0e7490",
         "tonalRamp": [
-          "#3b1203",
-          "#5c1d05",
-          "#7c2808",
-          "#9a3412",
-          "#c2410c",
-          "#ea580c",
-          "#fb923c",
-          "#ffedd5"
+          "#083344",
+          "#164e63",
+          "#155e75",
+          "#0e7490",
+          "#0891b2",
+          "#06b6d4",
+          "#22d3ee",
+          "#ecfeff"
         ]
       },
-      "kiln-rust": {
+      "cyan-hover": {
         "role": "primary",
-        "displayName": "Kiln Rust",
-        "canonical": "#9a3412",
+        "displayName": "Cyan Hover",
+        "canonical": "#155e75",
         "tonalRamp": [
-          "#2f0f04",
-          "#4b1806",
-          "#6d240a",
-          "#9a3412",
-          "#c2410c",
-          "#ea580c",
-          "#fdba74",
-          "#fff7ed"
+          "#083344",
+          "#164e63",
+          "#155e75",
+          "#0e7490",
+          "#0891b2",
+          "#06b6d4",
+          "#67e8f9",
+          "#ecfeff"
         ]
       },
-      "signal-copper": {
+      "cyan-signal": {
         "role": "primary",
-        "displayName": "Signal Copper",
-        "canonical": "#fb923c",
+        "displayName": "Cyan Signal",
+        "canonical": "#22d3ee",
         "tonalRamp": [
-          "#431407",
-          "#7c2d12",
-          "#9a3412",
-          "#c2410c",
-          "#ea580c",
-          "#fb923c",
-          "#fdba74",
-          "#fff7ed"
+          "#083344",
+          "#164e63",
+          "#155e75",
+          "#0e7490",
+          "#0891b2",
+          "#06b6d4",
+          "#22d3ee",
+          "#cffafe"
         ]
       },
-      "abyssal-slate": {
+      "obsidian-ground": {
         "role": "neutral",
-        "displayName": "Abyssal Slate",
-        "canonical": "#0b1120",
+        "displayName": "Obsidian Ground",
+        "canonical": "#09090b",
         "tonalRamp": [
-          "#050912",
-          "#0b1120",
-          "#111827",
-          "#1e293b",
-          "#334155",
-          "#64748b",
-          "#cbd5e1",
-          "#f1f5f9"
+          "#09090b",
+          "#111113",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#71717a",
+          "#a1a1aa",
+          "#fafafa"
         ]
       },
-      "midnight-hull": {
+      "zinc-surface": {
         "role": "neutral",
-        "displayName": "Midnight Hull",
-        "canonical": "#111827",
+        "displayName": "Zinc Surface",
+        "canonical": "#111113",
         "tonalRamp": [
-          "#070b14",
-          "#111827",
-          "#1f2937",
-          "#374151",
-          "#4b5563",
-          "#6b7280",
-          "#d1d5db",
-          "#f3f4f6"
+          "#09090b",
+          "#111113",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#71717a",
+          "#a1a1aa",
+          "#fafafa"
         ]
       },
-      "slate-deck": {
+      "zinc-elevated": {
         "role": "neutral",
-        "displayName": "Slate Deck",
-        "canonical": "#1e293b",
+        "displayName": "Zinc Elevated",
+        "canonical": "#18181b",
         "tonalRamp": [
-          "#0f172a",
-          "#1e293b",
-          "#293548",
-          "#334155",
-          "#475569",
-          "#64748b",
-          "#cbd5e1",
-          "#f1f5f9"
+          "#09090b",
+          "#111113",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#71717a",
+          "#d4d4d8",
+          "#fafafa"
         ]
       },
-      "slate-hover": {
+      "zinc-hover": {
         "role": "neutral",
-        "displayName": "Slate Hover",
-        "canonical": "#293548",
+        "displayName": "Zinc Hover",
+        "canonical": "#27272a",
         "tonalRamp": [
-          "#0f172a",
-          "#1e293b",
-          "#293548",
-          "#3b4a62",
-          "#526583",
-          "#7689a6",
-          "#c4d0e2",
-          "#f0f4f9"
+          "#09090b",
+          "#111113",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#71717a",
+          "#d4d4d8",
+          "#fafafa"
         ]
       },
-      "steel-seam": {
+      "hairline-border": {
         "role": "neutral",
-        "displayName": "Steel Seam",
-        "canonical": "#263248",
+        "displayName": "Hairline Border",
+        "canonical": "rgba(255, 255, 255, 0.08)",
         "tonalRamp": [
-          "#0e1420",
-          "#1b2434",
-          "#263248",
-          "#384866",
-          "#50648a",
-          "#788cb3",
-          "#bcc7dc",
-          "#eef1f7"
+          "#09090b",
+          "#111113",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#52525b",
+          "#71717a",
+          "#a1a1aa"
         ]
       },
       "frost-white": {
         "role": "neutral",
         "displayName": "Frost White",
-        "canonical": "#f1f5f9",
+        "canonical": "#fafafa",
         "tonalRamp": [
-          "#0f172a",
-          "#1e293b",
-          "#334155",
-          "#64748b",
-          "#94a3b8",
-          "#cbd5e1",
-          "#e2e8f0",
-          "#f1f5f9"
+          "#09090b",
+          "#18181b",
+          "#27272a",
+          "#52525b",
+          "#71717a",
+          "#a1a1aa",
+          "#d4d4d8",
+          "#fafafa"
         ]
       },
       "pewter-mist": {
         "role": "neutral",
         "displayName": "Pewter Mist",
-        "canonical": "#94a3b8",
+        "canonical": "#a1a1aa",
         "tonalRamp": [
-          "#0f172a",
-          "#1e293b",
-          "#334155",
-          "#475569",
-          "#64748b",
-          "#94a3b8",
-          "#cbd5e1",
-          "#f1f5f9"
+          "#09090b",
+          "#18181b",
+          "#27272a",
+          "#3f3f46",
+          "#52525b",
+          "#71717a",
+          "#a1a1aa",
+          "#fafafa"
         ]
       },
       "cobalt-telemetry": {
@@ -187,31 +187,31 @@
       "emerald-pass": {
         "role": "tertiary",
         "displayName": "Emerald Pass",
-        "canonical": "#22c55e",
+        "canonical": "#10b981",
         "tonalRamp": [
-          "#052e16",
-          "#14532d",
-          "#166534",
-          "#15803d",
-          "#22c55e",
-          "#4ade80",
-          "#86efac",
-          "#f0fdf4"
+          "#022c22",
+          "#064e3b",
+          "#065f46",
+          "#047857",
+          "#059669",
+          "#10b981",
+          "#34d399",
+          "#ecfdf5"
         ]
       },
       "emerald-text": {
         "role": "tertiary",
         "displayName": "Emerald Text",
-        "canonical": "#4ade80",
+        "canonical": "#34d399",
         "tonalRamp": [
-          "#052e16",
-          "#14532d",
-          "#166534",
-          "#15803d",
-          "#22c55e",
-          "#4ade80",
-          "#86efac",
-          "#f0fdf4"
+          "#022c22",
+          "#064e3b",
+          "#065f46",
+          "#047857",
+          "#059669",
+          "#10b981",
+          "#34d399",
+          "#ecfdf5"
         ]
       },
       "amber-caution": {
@@ -432,7 +432,7 @@
       "refersTo": "button-primary",
       "description": "Main action trigger inside forms, modals, and toolbars.",
       "html": "<button type=\"button\" class=\"ds-btn-primary\">Save Changes</button>",
-      "css": ".ds-btn-primary { background: var(--accent, #c2410c); color: #fff; border: 0; padding: 0.52rem 0.95rem; border-radius: 6px; font-weight: 600; font-size: 0.875rem; cursor: pointer; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-btn-primary:hover { background: var(--accent-hover, #9a3412); } .ds-btn-primary:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; } .ds-btn-primary:active { filter: brightness(0.95); }"
+      "css": ".ds-btn-primary { background: var(--accent, #0e7490); color: #fff; border: 0; padding: 0.52rem 0.95rem; border-radius: 6px; font-weight: 600; font-size: 0.875rem; cursor: pointer; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-btn-primary:hover { background: var(--accent-hover, #155e75); } .ds-btn-primary:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; } .ds-btn-primary:active { filter: brightness(0.95); }"
     },
     {
       "name": "Secondary Button",
@@ -440,7 +440,7 @@
       "refersTo": "button-secondary",
       "description": "Low-emphasis actions in topbars, toolbars, and modal footers.",
       "html": "<button type=\"button\" class=\"ds-btn-secondary\">Cancel</button>",
-      "css": ".ds-btn-secondary { background: var(--surface-2, #1e293b); color: var(--text, #f1f5f9); border: 1px solid var(--border, #263248); padding: 0.52rem 0.95rem; border-radius: 6px; font-weight: 600; font-size: 0.875rem; cursor: pointer; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-btn-secondary:hover { background: #293548; } .ds-btn-secondary:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; } .ds-btn-secondary:active { filter: brightness(0.95); }"
+      "css": ".ds-btn-secondary { background: var(--surface-2, #18181b); color: var(--text, #fafafa); border: 1px solid var(--border, rgba(255, 255, 255, 0.08)); padding: 0.52rem 0.95rem; border-radius: 6px; font-weight: 600; font-size: 0.875rem; cursor: pointer; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-btn-secondary:hover { background: #27272a; } .ds-btn-secondary:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; } .ds-btn-secondary:active { filter: brightness(0.95); }"
     },
     {
       "name": "Danger Button",
@@ -454,17 +454,17 @@
       "name": "Sidebar Navigation Item",
       "kind": "nav",
       "refersTo": "nav-item-active",
-      "description": "Primary left-rail navigation button with active Copper state.",
+      "description": "Primary left-rail navigation button with neutral Zinc Elevated active state.",
       "html": "<nav class=\"ds-nav\"><button type=\"button\" class=\"ds-nav-item ds-nav-active\" aria-current=\"page\">Dashboard</button><button type=\"button\" class=\"ds-nav-item\">Clients</button></nav>",
-      "css": ".ds-nav { display: flex; flex-direction: column; gap: 2px; background: var(--surface, #111827); padding: 0.75rem; width: 220px; border: 1px solid var(--border, #263248); border-radius: 8px; } .ds-nav-item { display: flex; align-items: center; width: 100%; background: transparent; border: 0; color: var(--muted, #94a3b8); padding: 0.55rem 0.75rem; border-radius: 6px; font-size: 0.9rem; cursor: pointer; text-align: left; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-nav-item:hover { background: var(--surface-2, #1e293b); color: var(--text, #f1f5f9); } .ds-nav-active { background: rgba(249, 115, 22, 0.14); color: var(--accent-text, #fb923c); font-weight: 600; } .ds-nav-item:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
+      "css": ".ds-nav { display: flex; flex-direction: column; gap: 2px; background: var(--surface, #111113); padding: 0.75rem; width: 220px; border: 1px solid var(--border, rgba(255, 255, 255, 0.08)); border-radius: 8px; } .ds-nav-item { display: flex; align-items: center; width: 100%; background: transparent; border: 0; color: var(--muted, #a1a1aa); padding: 0.55rem 0.75rem; border-radius: 6px; font-size: 0.9rem; cursor: pointer; text-align: left; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-nav-item:hover { background: var(--surface-2, #18181b); color: var(--text, #fafafa); } .ds-nav-active { background: #18181b; color: var(--text-primary, #fafafa); font-weight: 600; } .ds-nav-item:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
     },
     {
       "name": "Text Input",
       "kind": "input",
       "refersTo": "input",
-      "description": "Recessed Abyssal Slate field inside Midnight Hull cards and modals.",
+      "description": "Recessed Obsidian Ground field inside Zinc Surface cards and modals.",
       "html": "<div class=\"ds-field\"><label class=\"ds-label\" for=\"ds-url\">Issuer URL</label><input id=\"ds-url\" type=\"text\" class=\"ds-input\" value=\"https://auth.example.com\" /></div>",
-      "css": ".ds-field { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--muted, #94a3b8); margin-bottom: 0.3rem; } .ds-input { width: 100%; box-sizing: border-box; background: var(--bg, #0b1120); color: var(--text, #f1f5f9); border: 1px solid var(--border, #263248); border-radius: 6px; padding: 0.55rem 0.7rem; font-size: 0.9rem; } .ds-input:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
+      "css": ".ds-field { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--muted, #a1a1aa); margin-bottom: 0.3rem; } .ds-input { width: 100%; box-sizing: border-box; background: var(--bg, #09090b); color: var(--text, #fafafa); border: 1px solid var(--border, rgba(255, 255, 255, 0.08)); border-radius: 6px; padding: 0.55rem 0.7rem; font-size: 0.9rem; } .ds-input:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
     },
     {
       "name": "Status Badge",
@@ -472,7 +472,7 @@
       "refersTo": "badge-green",
       "description": "Semantic pill communicating health, validity, or tenant scope.",
       "html": "<div class=\"ds-badge-row\"><span class=\"ds-badge ds-badge-green\">Valid</span><span class=\"ds-badge ds-badge-amber\">Expiring</span><span class=\"ds-badge ds-badge-blue\">dev</span><span class=\"ds-badge ds-badge-red\">Revoked</span></div>",
-      "css": ".ds-badge-row { display: flex; gap: 0.45rem; flex-wrap: wrap; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-badge { display: inline-block; padding: 0.18rem 0.55rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; } .ds-badge-green { background: rgba(34, 197, 94, 0.16); color: #4ade80; } .ds-badge-amber { background: rgba(245, 158, 11, 0.16); color: #fbbf24; } .ds-badge-blue { background: rgba(59, 130, 246, 0.16); color: #60a5fa; } .ds-badge-red { background: rgba(239, 68, 68, 0.16); color: #f87171; }"
+      "css": ".ds-badge-row { display: flex; gap: 0.45rem; flex-wrap: wrap; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-badge { display: inline-block; padding: 0.18rem 0.55rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; } .ds-badge-green { background: rgba(16, 185, 129, 0.14); color: #34d399; } .ds-badge-amber { background: rgba(245, 158, 11, 0.16); color: #fbbf24; } .ds-badge-blue { background: rgba(59, 130, 246, 0.16); color: #60a5fa; } .ds-badge-red { background: rgba(239, 68, 68, 0.16); color: #f87171; }"
     },
     {
       "name": "KPI Card",
@@ -480,7 +480,7 @@
       "refersTo": "card",
       "description": "Bordered dashboard tile pairing an uppercase label with a bold count.",
       "html": "<div class=\"ds-card\"><div class=\"ds-kpi-label\">Valid Keys</div><div class=\"ds-kpi-value\">4</div></div>",
-      "css": ".ds-card { background: var(--surface, #111827); border: 1px solid var(--border, #263248); border-radius: 8px; padding: 1.25rem; color: var(--text, #f1f5f9); font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-kpi-label { font-size: 0.8rem; color: var(--muted, #94a3b8); text-transform: uppercase; letter-spacing: 0.05em; } .ds-kpi-value { font-size: 1.85rem; font-weight: 700; margin-top: 0.25rem; }"
+      "css": ".ds-card { background: var(--surface, #111113); border: 1px solid var(--border, rgba(255, 255, 255, 0.08)); border-radius: 8px; padding: 1.25rem; color: var(--text, #fafafa); font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-kpi-label { font-size: 0.8rem; color: var(--muted, #a1a1aa); text-transform: uppercase; letter-spacing: 0.05em; } .ds-kpi-value { font-size: 1.85rem; font-weight: 700; margin-top: 0.25rem; }"
     },
     {
       "name": "Removable Chip",
@@ -488,38 +488,44 @@
       "refersTo": "badge-slate",
       "description": "Interactive tag for managing group memberships and assignments.",
       "html": "<span class=\"ds-chip\">admins<button type=\"button\" class=\"ds-chip-remove\" aria-label=\"Remove admins\">×</button></span>",
-      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.3rem 0.55rem; border-radius: 999px; background: var(--surface-2, #1e293b); border: 1px solid var(--border, #263248); color: var(--text, #f1f5f9); font-size: 0.82rem; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-chip-remove { background: transparent; border: 0; color: var(--muted, #94a3b8); cursor: pointer; font-size: 0.95rem; line-height: 1; padding: 0 0.1rem; } .ds-chip-remove:hover { color: #f87171; } .ds-chip-remove:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.3rem 0.55rem; border-radius: 999px; background: var(--surface-2, #18181b); border: 1px solid var(--border, rgba(255, 255, 255, 0.08)); color: var(--text, #fafafa); font-size: 0.82rem; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; } .ds-chip-remove { background: transparent; border: 0; color: var(--muted, #a1a1aa); cursor: pointer; font-size: 0.95rem; line-height: 1; padding: 0 0.1rem; } .ds-chip-remove:hover { color: #f87171; } .ds-chip-remove:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }"
     }
   ],
   "narrative": {
-    "northStar": "The Control Room",
+    "northStar": "Precision Developer Dark",
     "overview": "The rCIAM Admin Console is designed as a calm, high-precision operational environment for tenant administrators managing security-critical OAuth 2.0 and OpenID Connect configuration. It favors scanability, predictable layout geometry, and explicit state separation over decorative flourish. Every panel reads like an instrument bay: low-glare dark surfaces carry crisp hairline rules, tabular data stays anchored inside bordered containers, and semantic color is reserved strictly for primary actions, active navigation, focus rings, and operational status.\n\nThis system intentionally stays flat, lightweight, and dependency-free in vanilla HTML, CSS, and JavaScript (`ui/styles.css`, `ui/index.html`). Visual restraint keeps dense administrative workflows—signing keys, federation dry-runs, token contracts, and authentication flows—legible during long troubleshooting sessions.",
     "keyCharacteristics": [
-      "Dark three-step tonal hierarchy (`#0b1120` ground, `#111827` surface, `#1e293b` elevated surface) with `1px` steel-seam borders (`#263248`).",
-      "Warm burnt-rust primary accent (`#c2410c`) paired with high-contrast copper text (`#fb923c`) for active navigation and links.",
-      "System sans-serif UI typography paired with native monospace for claim keys, URLs, hex codes, and diagnostic payloads.",
+      "Neutral zinc/obsidian three-step tonal hierarchy (`#09090b` ground, `#111113` surface, `#18181b` elevated surface) with razor-thin hairline borders (`1px solid rgba(255, 255, 255, 0.08)`).",
+      "Surgical cyan/teal accent (`#0e7490` solid, `#22d3ee` text/links) paired with emerald (`#10b981` / `#34d399`) for configured/active status dots and pills.",
+      "Crisp `16px` (`1rem`) monochrome inline SVG stroke icons (`1.5px` stroke) on sidebar navigation items, topbar actions, KPI headers, and Quick Endpoints copy buttons.",
+      "System sans-serif UI typography with `tabular-nums` on KPI metrics and tables, paired with native monospace for claim keys, OIDC endpoints, hex codes, and diagnostic payloads.",
       "Dedicated high-visibility sky-blue keyboard focus ring (`3px solid #93c5fd`, `2px` offset) across all interactive controls.",
       "Full `prefers-reduced-motion` support collapsing animations and transitions."
     ],
     "rules": [
       {
-        "name": "The Forge Accent Rule",
-        "body": "Reserve Rust Ember (`#c2410c`) and Signal Copper (`#fb923c`) for the brand badge, primary CTAs, active navigation/tab state, and inline links; never use them for passive card fills or error states.",
+        "name": "The Surgical Accent Rule",
+        "body": "Strictly no orange accents or tinted orange active-nav backgrounds anywhere in the console. Reserve Cyan Core (`#0e7490`) and Cyan Signal (`#22d3ee`) for the brand badge, primary CTAs, active tab indicators, and inline action links; active sidebar navigation uses neutral Zinc Elevated (`#18181b`) with Frost White (`#fafafa`) text and icon.",
         "section": "colors"
       },
       {
         "name": "The Focus-Ring Separation Rule",
-        "body": "Keyboard focus always renders in Sky Focus (`#93c5fd`, `3px` solid, `2px` offset) so focus remains unmistakable against both Rust Ember primary buttons and Midnight Hull dark surfaces.",
+        "body": "Keyboard focus always renders in Sky Focus (`#93c5fd`, `3px` solid, `2px` offset) so focus remains unmistakable against both Cyan Core primary buttons and Zinc Surface dark panels.",
         "section": "colors"
       },
       {
         "name": "The Border-Before-Shadow Rule",
-        "body": "Structural separation on cards, inputs, tables, and sidebars uses `1px solid #263248` and surface stepping; reserve `box-shadow` solely for overlapping sticky columns and the isolated branding preview card.",
+        "body": "Structural separation on cards, inputs, tables, and sidebars uses `1px solid rgba(255, 255, 255, 0.08)` and surface stepping; reserve `box-shadow` solely for overlapping sticky columns, overlays, and the isolated branding preview card.",
+        "section": "elevation"
+      },
+      {
+        "name": "The No-Nested-Cards Rule",
+        "body": "Never place bordered cards inside another bordered card. Flatten multi-item summaries (such as the KPI row and Tenant Readiness checklist) using single-container hairline dividers or clean inline rows.",
         "section": "elevation"
       }
     ],
     "dos": [
-      "Do use the three-step neutral hierarchy (`#0b1120` → `#111827` → `#1e293b`) with `1px solid #263248` borders to separate layout regions and form wells.",
+      "Do use the three-step neutral hierarchy (`#09090b` → `#111113` → `#18181b`) with `1px solid rgba(255, 255, 255, 0.08)` borders to separate layout regions and form wells.",
       "Do preserve the Sky Focus outline (`3px solid #93c5fd`, `outline-offset: 2px`) on every interactive element's `:focus-visible` state.",
       "Do pair `aria-invalid=\"true\"` with inline `.field-error` text (`#fecaca`) rather than relying on border color alone.",
       "Do keep monospace typography on claim keys, URLs, hex color inputs, inline `<code>`, and dry-run diagnostic payloads.",
@@ -527,8 +533,10 @@
       "Do respect `@media (prefers-reduced-motion: reduce)` for any transition or animation added to the console."
     ],
     "donts": [
-      "Don't add ambient drop shadows to standard cards, buttons, sidebars, or form fields; stick to the flat, bordered Control Room treatment.",
-      "Don't use Rust Ember (`#c2410c`) for error states, destructive confirmations, or broad background fills; reserve red tokens (`#ef4444` / `#fca5a5`) for destructive and invalid states.",
+      "Don't use orange accents or tinted orange active-nav backgrounds anywhere in the console.",
+      "Don't nest bordered cards inside cards; flatten KPI rows and Tenant Readiness checklists using hairline dividers or inline rows.",
+      "Don't add ambient drop shadows to standard cards, buttons, sidebars, or form fields; stick to the flat, bordered treatment.",
+      "Don't use Cyan Core (`#0e7490`) for error states or destructive confirmations; reserve red tokens (`#ef4444` / `#fca5a5`) for destructive and invalid states.",
       "Don't introduce external font CDN requests or CSS frameworks when extending the vanilla `ui/styles.css` system.",
       "Don't place unguarded horizontally scrolling tables without `.table-wrap` and sticky `.actions-col` controls for row actions.",
       "Don't drop mobile drawer or `<= 520px` bottom-sheet modal behaviors when modifying layout breakpoints."
@@ -537,6 +545,6 @@
   "designMdFingerprint": {
     "algorithm": "sha256",
     "normalization": "lf-v1",
-    "digest": "09ebb075333506ffb6a7c92ee61110b843c1722d16afc9d06d2756a324f78484"
+    "digest": "42f29148e1739e2a60d3fc22e5862746d5538b2f58909eec13fc922bdaf2cb4f"
   }
 }

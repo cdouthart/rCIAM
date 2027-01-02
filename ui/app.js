@@ -572,7 +572,7 @@ function renderDashboard() {
   const readyBadge = document.getElementById("tenantReadinessBadge");
   if (readyBadge) {
     readyBadge.textContent = `${readyCount} / ${checks.length} configured`;
-    readyBadge.className = `badge ${readyCount === checks.length ? "badge-green" : readyCount >= 2 ? "badge-amber" : "badge-slate"}`;
+    readyBadge.className = `badge ${readyCount > 0 ? "badge-green" : "badge-slate"}`;
   }
   const readyList = document.getElementById("tenantReadinessList");
   if (readyList) {
@@ -598,9 +598,10 @@ function renderDashboard() {
     ["PAR", `${baseUrl}/t/${t}/oauth/par`],
   ];
   document.getElementById("quickEndpoints").innerHTML = endpoints.map(([label, url]) => `
-    <div class="flex-between">
-      <span class="copy-inline"><strong>${esc(label)}:</strong> <code>${esc(url)}</code></span>
-      <button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(url)}" data-copy-label="${esc(label)} URL">Copy</button>
+    <div class="quick-endpoint-row">
+      <span class="quick-endpoint-label">${esc(label)}</span>
+      <code class="quick-endpoint-url" title="${esc(url)}">${esc(url)}</code>
+      <button type="button" class="btn btn-secondary btn-copy-xs" data-action="copy-text" data-copy-value="${esc(url)}" data-copy-label="${esc(label)} URL"><svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Copy</span></button>
     </div>
   `).join("");
 }

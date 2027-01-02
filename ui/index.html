@@ -2862,8 +2862,28 @@
 
       <label>Tags (<code>key=val1,val2</code> per line)</label>
       <textarea id="iTags" rows="2" placeholder="siteId=site1,site2"></textarea>
+      <div class="grid-2 mt-3" style="gap:0.75rem;">
+        <div>
+          <label class="mt-0" for="iProvisioningMode">Account Provisioning Mode</label>
+          <select id="iProvisioningMode">
+            <option value="transient">Transient — zero shadow user rows</option>
+            <option value="jit_linked">JIT-Linked — persistent local user &amp; account linking</option>
+          </select>
+        </div>
+        <div>
+          <label class="mt-0" for="iEmailLinkingPolicy">Email Linking Policy</label>
+          <select id="iEmailLinkingPolicy">
+            <option value="require_confirmation">Require Confirmation (Recommended)</option>
+            <option value="auto_link_verified_email">Auto-Link Verified Email Only</option>
+            <option value="reject_conflict">Reject Conflict — link via Account Security</option>
+          </select>
+          <div id="iEmailLinkingHint" class="subtitle" style="font-size:0.75rem;margin-top:0.2rem;">
+            Applies when Provisioning Mode is JIT-Linked. Never auto-links unverified emails.
+          </div>
+        </div>
+      </div>
       <details class="advanced-settings mt-3">
-        <summary>RBAC Group &amp; Role Mapping (Transient Federated Sessions)</summary>
+        <summary>RBAC Group &amp; Role Mapping (Transient &amp; JIT-Linked Federated Sessions)</summary>
         <div class="advanced-settings-body mt-2">
           <label class="mt-0" for="iRbacGroupClaim">Upstream Group Claim (e.g. <code>groups</code> or <code>memberOf</code>)</label>
           <input id="iRbacGroupClaim" type="text" placeholder="groups" />

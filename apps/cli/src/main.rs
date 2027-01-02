@@ -472,6 +472,26 @@ async fn run(args: Cli) -> Result<(), CliError> {
                 };
                 exec_json(&client, Method::GET, &url, None, dry_run, compact).await
             }
+            UserCommand::Identities { user_id } => {
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "identities"])?;
+                exec_json(&client, Method::GET, &url, None, dry_run, compact).await
+            }
+            UserCommand::UnlinkIdentity {
+                user_id,
+                identity_id,
+                yes,
+            } => {
+                if !yes && !dry_run {
+                    return Err(CliError::usage(
+                        "refusing to unlink federated identity without --yes",
+                    ));
+                }
+                let uid = validate_uuid("user_id", &user_id).map_err(CliError::usage)?;
+                let iid = validate_uuid("identity_id", &identity_id).map_err(CliError::usage)?;
+                let url = tenant_url(&cfg, &client, &["admin", "users", &uid, "identities", &iid])?;
+                exec_json(&client, Method::DELETE, &url, None, dry_run, compact).await
+            }
         },
         Command::Group { command } => match command {
             GroupCommand::List => {

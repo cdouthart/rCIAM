@@ -1268,6 +1268,63 @@ async fn rbac_commands_support_dry_run_and_yes_guards() {
     let eff_stdout = String::from_utf8_lossy(&eff_out.stdout);
     assert!(eff_stdout.contains("effective-access"), "got {eff_stdout}");
 
+    let mut id_list = rciam_bin();
+    id_list.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "user",
+        "identities",
+        user_id,
+    ]);
+    let id_list_out = run_cmd(id_list).await;
+    assert_eq!(id_list_out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&id_list_out.stdout).contains("identities"),
+        "expected identities URL in dry-run"
+    );
+
+    let mut id_unlink_no_yes = rciam_bin();
+    id_unlink_no_yes.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "user",
+        "unlink-identity",
+        user_id,
+        role_id,
+    ]);
+    assert_ne!(run_cmd(id_unlink_no_yes).await.status.code(), Some(0));
+
+    let mut id_unlink = rciam_bin();
+    id_unlink.args([
+        "--url",
+        "http://127.0.0.1:9",
+        "--tenant",
+        "dev",
+        "--token",
+        "t",
+        "--dry-run",
+        "user",
+        "unlink-identity",
+        user_id,
+        role_id,
+        "--yes",
+    ]);
+    let id_unlink_out = run_cmd(id_unlink).await;
+    assert_eq!(id_unlink_out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&id_unlink_out.stdout).contains("DELETE"),
+        "expected DELETE in dry-run"
+    );
+
     let mut grp = rciam_bin();
     grp.args([
         "--url",

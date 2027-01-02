@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::TagMap;
-use crate::values::ids::TenantId;
+use crate::values::ids::{TenantId, UserId};
 use crate::values::web::EmailAddress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -160,6 +160,61 @@ impl IdpRbacMapping {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationProvisioningMode {
+    #[default]
+    Transient,
+    JitLinked,
+}
+
+impl FederationProvisioningMode {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::JitLinked => "jit_linked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailLinkingPolicy {
+    #[default]
+    RequireConfirmation,
+    AutoLinkVerifiedEmail,
+    RejectConflict,
+}
+
+impl EmailLinkingPolicy {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::RequireConfirmation => "require_confirmation",
+            Self::AutoLinkVerifiedEmail => "auto_link_verified_email",
+            Self::RejectConflict => "reject_conflict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFederatedIdentity {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub user_id: UserId,
+    pub idp_id: Uuid,
+    #[serde(default)]
+    pub idp_slug: Option<String>,
+    #[serde(default)]
+    pub idp_display_name: Option<String>,
+    pub external_subject: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub linked_at: DateTime<Utc>,
+    pub last_login_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentityProvider {
     pub id: Uuid,
@@ -171,6 +226,8 @@ pub struct IdentityProvider {
     pub saml: Option<SamlIdpConfig>,
     pub attribute_mapping: Vec<AttributeMappingRule>,
     pub rbac_mapping: IdpRbacMapping,
+    pub provisioning_mode: FederationProvisioningMode,
+    pub email_linking_policy: EmailLinkingPolicy,
     pub tags: TagMap,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
@@ -187,6 +244,8 @@ pub struct FederationAuthState {
     pub flow_session_id: Option<Uuid>,
     #[serde(default)]
     pub dry_run_id: Option<Uuid>,
+    #[serde(default)]
+    pub link_user_id: Option<UserId>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }

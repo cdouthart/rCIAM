@@ -508,7 +508,7 @@ impl RbacRepository for PostgresRbacRepository {
         Self::assert_roles_exist(&mut tx, tenant_id, role_ids).await?;
         sqlx::query(
             "DELETE FROM user_roles WHERE tenant_id = $1 AND user_id = $2 \
-             AND organization_id IS NOT DISTINCT FROM $3",
+             AND organization_id IS NOT DISTINCT FROM $3 AND source_idp_id IS NULL",
         )
         .bind(tenant_id.as_uuid())
         .bind(user_id.as_uuid())
@@ -745,5 +745,100 @@ impl RbacRepository for PostgresRbacRepository {
         .await
         .map_err(db_err)?;
         Ok(rows.into_iter().map(Permission::from).collect())
+    }
+
+    async fn sync_idp_roles(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        idp_id: Uuid,
+        role_names: &[String],
+    ) -> Result<(), DomainError> {
+        let mut normalized: Vec<String> = Vec::with_capacity(role_names.len());
+        for name in role_names {
+            let trimmed = name.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !normalized.contains(&trimmed) {
+                normalized.push(trimmed);
+            }
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let user_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !user_exists {
+            return Err(DomainError::NotFound(format!("user {user_id} not found")));
+        }
+
+        let target_ids: Vec<Uuid> = if normalized.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(
+                "SELECT id FROM roles \
+                 WHERE tenant_id = $1 AND client_id IS NULL AND lower(name) = ANY($2)",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(&normalized)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?
+        };
+
+        // Remove stale IdP-managed tenant-wide role grants; manual and org-scoped rows stay intact.
+        if target_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM user_roles \
+                 WHERE tenant_id = $1 AND user_id = $2 \
+                   AND source_idp_id = $3 AND organization_id IS NULL",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(idp_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "DELETE FROM user_roles \
+                 WHERE tenant_id = $1 AND user_id = $2 \
+                   AND source_idp_id = $3 AND organization_id IS NULL \
+                   AND NOT (role_id = ANY($4))",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(idp_id)
+            .bind(&target_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let now = Utc::now();
+        let granted_by = format!("idp:{idp_id}");
+        for rid in &target_ids {
+            sqlx::query(
+                "INSERT INTO user_roles \
+                 (id, tenant_id, user_id, role_id, organization_id, granted_by, created_at, source_idp_id) \
+                 VALUES ($1, $2, $3, $4, NULL, $5, $6, $7) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::now_v7())
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(*rid)
+            .bind(&granted_by)
+            .bind(now)
+            .bind(idp_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_write_err(e, "idp role assignment"))?;
+        }
+
+        tx.commit().await.map_err(db_err)
     }
 }

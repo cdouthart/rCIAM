@@ -739,6 +739,8 @@ rciam permission delete <perm-uuid> --yes
 rciam user roles <user-uuid>
 rciam user set-roles <user-uuid> --role-id <role-uuid> [--organization-id <org-uuid>]
 rciam user effective-access <user-uuid> --client-id web-spa --organization acme --resource https://api.example/orders --scope "openid orders:read"
+rciam user identities <user-uuid>
+rciam user unlink-identity <user-uuid> <identity-uuid> --yes
 rciam group roles <group-uuid>
 rciam group set-roles <group-uuid> --role-id <role-uuid> [--organization-id <org-uuid>]
 rciam client roles <client-id>

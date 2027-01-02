@@ -97,6 +97,7 @@ if [[ "${#SUITE_ARGS[@]}" -eq 0 ]]; then
     "$SCRIPT_DIR/suites/12-event-webhooks.test.mjs"
     "$SCRIPT_DIR/suites/13-organizations-hrd.test.mjs"
     "$SCRIPT_DIR/suites/14-rbac.test.mjs"
+    "$SCRIPT_DIR/suites/15-federated-linking.test.mjs"
   )
 else
   SUITES=("${SUITE_ARGS[@]}")

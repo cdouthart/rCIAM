@@ -264,6 +264,10 @@ impl Modify for SecurityAddon {
         rbac::set_group_roles,
         rbac::list_client_roles,
         rbac::set_client_roles,
+        federation::list_self_service_identities,
+        federation::unlink_self_service_identity,
+        federation::admin_list_user_identities,
+        federation::admin_unlink_user_identity,
         recovery::password_reset_api,
         recovery::password_reset_confirm_api,
         recovery::forgot_username_api,
@@ -387,6 +391,9 @@ impl Modify for SecurityAddon {
         user_stores::TestUserStoreRequest,
         user_stores::UserStoreTestResponseDto,
         webhooks::WebhookSubscriptionDto,
+        federation::UserFederatedIdentityDto,
+        federation::LinkableIdpDto,
+        federation::SelfServiceIdentitiesDto,
         webhooks::CreateWebhookRequest,
         webhooks::WebhookSubscriptionCreatedDto,
         webhooks::UpdateWebhookRequest,
@@ -891,6 +898,22 @@ where
             get(federation::oidc_callback),
         )
         .route(
+            "/federation/link/confirm",
+            post(federation::confirm_pending_link),
+        )
+        .route(
+            "/account/identities",
+            get(federation::list_self_service_identities),
+        )
+        .route(
+            "/account/identities/{identity_id}",
+            axum::routing::delete(federation::unlink_self_service_identity),
+        )
+        .route(
+            "/account/identities/link/{idp_slug}",
+            get(federation::start_self_service_link),
+        )
+        .route(
             "/federation/oidc/{idp_slug}/backchannel-logout",
             post(federation::oidc_backchannel_logout),
         )
@@ -1064,6 +1087,14 @@ where
         .route(
             "/admin/users/{user_id}/effective-access",
             get(rbac::get_user_effective_access),
+        )
+        .route(
+            "/admin/users/{user_id}/identities",
+            get(federation::admin_list_user_identities),
+        )
+        .route(
+            "/admin/users/{user_id}/identities/{identity_id}",
+            axum::routing::delete(federation::admin_unlink_user_identity),
         )
         .route(
             "/admin/groups/{group_id}/roles",
@@ -1282,6 +1313,22 @@ where
             get(federation::oidc_callback),
         )
         .route(
+            "/t/{tenant_slug}/federation/link/confirm",
+            post(federation::confirm_pending_link),
+        )
+        .route(
+            "/t/{tenant_slug}/account/identities",
+            get(federation::list_self_service_identities),
+        )
+        .route(
+            "/t/{tenant_slug}/account/identities/{identity_id}",
+            axum::routing::delete(federation::unlink_self_service_identity),
+        )
+        .route(
+            "/t/{tenant_slug}/account/identities/link/{idp_slug}",
+            get(federation::start_self_service_link),
+        )
+        .route(
             "/t/{tenant_slug}/federation/oidc/{idp_slug}/backchannel-logout",
             post(federation::oidc_backchannel_logout),
         )
@@ -1470,6 +1517,14 @@ where
         .route(
             "/t/{tenant_slug}/admin/users/{user_id}/effective-access",
             get(rbac::get_user_effective_access),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/identities",
+            get(federation::admin_list_user_identities),
+        )
+        .route(
+            "/t/{tenant_slug}/admin/users/{user_id}/identities/{identity_id}",
+            axum::routing::delete(federation::admin_unlink_user_identity),
         )
         .route(
             "/t/{tenant_slug}/admin/groups/{group_id}/roles",
@@ -4272,6 +4327,8 @@ mod tests {
                     target_attribute: "dept".into(),
                 }],
                 rbac_mapping: Default::default(),
+                provisioning_mode: Default::default(),
+                email_linking_policy: Default::default(),
                 tags: std::collections::BTreeMap::new(),
                 enabled: true,
                 created_at: now,

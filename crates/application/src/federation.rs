@@ -2,7 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use url::Url;
 use uuid::Uuid;
 
@@ -13,20 +19,23 @@ use rciam_domain::models::audit::{
 use rciam_domain::models::auth_context::HookStage;
 use rciam_domain::models::federation::{
     AttributeMappingRule, ClaimMappingEvaluation, DryRunErrorDetail, DryRunResolvedIdentity,
-    FederatedIdentity, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
-    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcDryRunResponseDetails,
-    SamlDryRunResponseDetails,
+    EmailLinkingPolicy, FederatedIdentity, FederationAuthState, FederationDryRunResult,
+    FederationDryRunSession, FederationDryRunStatus, FederationProtocol,
+    FederationProvisioningMode, IdentityProvider, OidcDryRunResponseDetails,
+    SamlDryRunResponseDetails, UserFederatedIdentity,
 };
+use rciam_domain::models::mfa::AuthenticatorKind;
 use rciam_domain::models::session::{Session, TransientFederatedUser};
 use rciam_domain::models::tenant::Tenant;
 use rciam_domain::models::user::User;
 use rciam_domain::ports::audit::AuditPublisher;
+use rciam_domain::ports::crypto::SecretHasher;
 use rciam_domain::ports::federation::{
     OidcFederationClient, SamlFederationClient, SamlResponseValidationContext,
 };
 use rciam_domain::ports::repositories::{
-    FederationRepository, FederationStateRepository, SessionRepository, TokenRepository,
-    UserRepository,
+    AuthenticatorRepository, FederatedIdentityRepository, FederationRepository,
+    FederationStateRepository, RbacRepository, SessionRepository, TokenRepository, UserRepository,
 };
 use rciam_domain::values::ids::{SessionId, TenantId, UserId};
 use rciam_domain::values::web::EmailAddress;
@@ -45,12 +54,79 @@ pub struct FederationCallbackResult {
     pub protocol: FederationProtocol,
 }
 
+/// Summary of an enabled `jit_linked` IdP available for self-service account linking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkableIdpSummary {
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: FederationProtocol,
+    pub already_linked: bool,
+}
+
+/// Self-service view of a user's linked federated identities and linkable IdPs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfServiceIdentitiesSummary {
+    pub linked: Vec<UserFederatedIdentity>,
+    pub available_idps: Vec<LinkableIdpSummary>,
+    pub can_unlink_last: bool,
+}
+
+/// Public display metadata extracted from a verified pending-link confirmation token.
+#[derive(Debug, Clone)]
+pub struct PendingLinkView {
+    pub idp_slug: String,
+    pub idp_display_name: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub has_password: bool,
+    pub has_active_session_for_user: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingFederatedLink {
+    tenant_id: Uuid,
+    user_id: Uuid,
+    idp_id: Uuid,
+    idp_slug: String,
+    idp_display_name: String,
+    protocol: String,
+    external_subject: String,
+    email: String,
+    email_verified: bool,
+    display_name: Option<String>,
+    attributes: serde_json::Map<String, serde_json::Value>,
+    mapped_groups: Vec<String>,
+    mapped_roles: Vec<String>,
+    return_to: Option<String>,
+    flow_session_id: Option<Uuid>,
+    upstream_sid: Option<String>,
+    upstream_id_token: Option<String>,
+    exp: i64,
+}
+
+type HmacSha256 = Hmac<Sha256>;
+
+const PENDING_LINK_TTL_SECS: i64 = 600;
+
 /// Outcome returned by `handle_oidc_callback` and `handle_saml_acs`, distinguishing
-/// production user logins from zero-side-effect admin IDP dry runs.
+/// production user logins, self-service links, confirmation prompts, and admin IDP dry runs.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum FederationCallbackOutcome {
     Login(FederationCallbackResult),
+    LinkCompleted {
+        idp_slug: String,
+        return_to: Option<String>,
+    },
+    PendingLinkConfirmation {
+        token: String,
+        idp_slug: String,
+        idp_display_name: String,
+        email: String,
+        email_verified: bool,
+        has_password: bool,
+        has_active_session_for_user: bool,
+    },
     DryRunCompleted {
         dry_run_id: Uuid,
         idp_slug: String,
@@ -99,9 +175,13 @@ pub struct FederationService {
     repo: Arc<dyn FederationRepository>,
     state_repo: Option<Arc<dyn FederationStateRepository>>,
     write_valkey_state: bool,
-    #[allow(dead_code)]
     users: Arc<dyn UserRepository>,
     sessions: Arc<dyn SessionRepository>,
+    federated_identities: Option<Arc<dyn FederatedIdentityRepository>>,
+    rbac: Option<Arc<dyn RbacRepository>>,
+    authenticators: Option<Arc<dyn AuthenticatorRepository>>,
+    secret_hasher: Option<Arc<dyn SecretHasher>>,
+    pending_link_hmac_secret: [u8; 32],
     oidc_client: Arc<dyn OidcFederationClient>,
     saml_client: Arc<dyn SamlFederationClient>,
     hooks: HookPipeline,
@@ -120,12 +200,22 @@ impl FederationService {
         saml_client: Arc<dyn SamlFederationClient>,
         hooks: HookPipeline,
     ) -> Self {
+        let mut pending_link_hmac_secret = [0u8; 32];
+        if getrandom::fill(&mut pending_link_hmac_secret).is_err() {
+            pending_link_hmac_secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            pending_link_hmac_secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        }
         Self {
             repo,
             state_repo: None,
             write_valkey_state: false,
             users,
             sessions,
+            federated_identities: None,
+            rbac: None,
+            authenticators: None,
+            secret_hasher: None,
+            pending_link_hmac_secret,
             oidc_client,
             saml_client,
             hooks,
@@ -133,6 +223,36 @@ impl FederationService {
             tokens: None,
             audit: Arc::new(NoopAuditPublisher),
         }
+    }
+
+    #[must_use]
+    pub fn with_federated_identities(mut self, repo: Arc<dyn FederatedIdentityRepository>) -> Self {
+        self.federated_identities = Some(repo);
+        self
+    }
+
+    #[must_use]
+    pub fn with_rbac_repo(mut self, rbac: Arc<dyn RbacRepository>) -> Self {
+        self.rbac = Some(rbac);
+        self
+    }
+
+    #[must_use]
+    pub fn with_authenticators(mut self, authenticators: Arc<dyn AuthenticatorRepository>) -> Self {
+        self.authenticators = Some(authenticators);
+        self
+    }
+
+    #[must_use]
+    pub fn with_secret_hasher(mut self, hasher: Arc<dyn SecretHasher>) -> Self {
+        self.secret_hasher = Some(hasher);
+        self
+    }
+
+    #[must_use]
+    pub fn with_pending_link_hmac_secret(mut self, secret: [u8; 32]) -> Self {
+        self.pending_link_hmac_secret = secret;
+        self
     }
 
     #[must_use]
@@ -295,6 +415,7 @@ impl FederationService {
             return_to,
             flow_session_id,
             dry_run_id: None,
+            link_user_id: None,
             expires_at: now + Duration::minutes(10),
             created_at: now,
         })
@@ -353,8 +474,16 @@ impl FederationService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid or expired federation state".into(),
             })?;
-        self.finish_oidc_login_from_state(tenant, idp_slug, auth_state, code)
-            .await
+        match self
+            .finish_oidc_login_from_state(tenant, idp_slug, auth_state, code, None)
+            .await?
+        {
+            FederationCallbackOutcome::Login(res) => Ok(res),
+            _ => Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "federated login requires account link confirmation".into(),
+            }),
+        }
     }
 
     async fn finish_oidc_login_from_state(
@@ -363,7 +492,8 @@ impl FederationService {
         idp_slug: &str,
         auth_state: FederationAuthState,
         code: &str,
-    ) -> Result<FederationCallbackResult, DomainError> {
+        active_session_user_id: Option<UserId>,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Oidc)
             .await?;
@@ -415,16 +545,16 @@ impl FederationService {
         };
 
         let persist_session = auth_state.flow_session_id.is_none();
-        let session = self
-            .jit_provision_and_login(tenant, &idp, ident, "oidc", persist_session)
-            .await?;
-        Ok(FederationCallbackResult {
-            session,
-            return_to: auth_state.return_to,
-            flow_session_id: auth_state.flow_session_id,
-            idp_slug: idp.slug,
-            protocol: FederationProtocol::Oidc,
-        })
+        self.jit_provision_and_login_outcome(
+            tenant,
+            &idp,
+            ident,
+            "oidc",
+            persist_session,
+            &auth_state,
+            active_session_user_id,
+        )
+        .await
     }
 
     pub async fn start_saml_login(
@@ -506,6 +636,7 @@ impl FederationService {
             return_to,
             flow_session_id,
             dry_run_id: None,
+            link_user_id: None,
             expires_at: now + Duration::minutes(10),
             created_at: now,
         })
@@ -551,8 +682,16 @@ impl FederationService {
                 code: OAuthErrorCode::AccessDenied,
                 description: "invalid or expired SAML RelayState".into(),
             })?;
-        self.finish_saml_login_from_state(tenant, idp_slug, auth_state, saml_response_b64)
-            .await
+        match self
+            .finish_saml_login_from_state(tenant, idp_slug, auth_state, saml_response_b64, None)
+            .await?
+        {
+            FederationCallbackOutcome::Login(res) => Ok(res),
+            _ => Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "federated login requires account link confirmation".into(),
+            }),
+        }
     }
 
     async fn finish_saml_login_from_state(
@@ -561,7 +700,8 @@ impl FederationService {
         idp_slug: &str,
         auth_state: FederationAuthState,
         saml_response_b64: &str,
-    ) -> Result<FederationCallbackResult, DomainError> {
+        active_session_user_id: Option<UserId>,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
         let idp = self
             .load_enabled_idp(tenant, idp_slug, FederationProtocol::Saml2)
             .await?;
@@ -605,16 +745,16 @@ impl FederationService {
         };
 
         let persist_session = auth_state.flow_session_id.is_none();
-        let session = self
-            .jit_provision_and_login(tenant, &idp, ident, "saml", persist_session)
-            .await?;
-        Ok(FederationCallbackResult {
-            session,
-            return_to: auth_state.return_to,
-            flow_session_id: auth_state.flow_session_id,
-            idp_slug: idp.slug,
-            protocol: FederationProtocol::Saml2,
-        })
+        self.jit_provision_and_login_outcome(
+            tenant,
+            &idp,
+            ident,
+            "saml",
+            persist_session,
+            &auth_state,
+            active_session_user_id,
+        )
+        .await
     }
 
     /// Initiates an interactive IDP dry-run diagnostic flow (allowing disabled IDPs)
@@ -696,6 +836,7 @@ impl FederationService {
                     return_to: None,
                     flow_session_id: None,
                     dry_run_id: Some(dry_run_id),
+                    link_user_id: None,
                     expires_at,
                     created_at: now,
                 })
@@ -751,6 +892,7 @@ impl FederationService {
                     return_to: None,
                     flow_session_id: None,
                     dry_run_id: Some(dry_run_id),
+                    link_user_id: None,
                     expires_at,
                     created_at: now,
                 })
@@ -784,6 +926,19 @@ impl FederationService {
         tenant: &Tenant,
         idp_slug: &str,
         input: OidcCallbackInput,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        self.handle_oidc_callback_with_session(tenant, idp_slug, input, None)
+            .await
+    }
+
+    /// Session-aware variant of [`Self::handle_oidc_callback`] supporting self-service account
+    /// linking and active-session confirmation prompts.
+    pub async fn handle_oidc_callback_with_session(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        input: OidcCallbackInput,
+        active_session_user_id: Option<UserId>,
     ) -> Result<FederationCallbackOutcome, DomainError> {
         let state_val = input.state.as_deref().map(str::trim).unwrap_or("");
         if state_val.is_empty() {
@@ -834,10 +989,14 @@ impl FederationService {
                 description: "missing authorization code in OIDC callback".into(),
             })?;
 
-        let login = self
-            .finish_oidc_login_from_state(tenant, idp_slug, auth_state, code)
-            .await?;
-        Ok(FederationCallbackOutcome::Login(login))
+        self.finish_oidc_login_from_state(
+            tenant,
+            idp_slug,
+            auth_state,
+            code,
+            active_session_user_id,
+        )
+        .await
     }
 
     async fn complete_oidc_dry_run(
@@ -1025,6 +1184,20 @@ impl FederationService {
         relay_state: &str,
         saml_response_b64: &str,
     ) -> Result<FederationCallbackOutcome, DomainError> {
+        self.handle_saml_acs_with_session(tenant, idp_slug, relay_state, saml_response_b64, None)
+            .await
+    }
+
+    /// Session-aware variant of [`Self::handle_saml_acs`] supporting self-service account
+    /// linking and active-session confirmation prompts.
+    pub async fn handle_saml_acs_with_session(
+        &self,
+        tenant: &Tenant,
+        idp_slug: &str,
+        relay_state: &str,
+        saml_response_b64: &str,
+        active_session_user_id: Option<UserId>,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
         let auth_state = self
             .consume_state(tenant.id, relay_state)
             .await?
@@ -1040,10 +1213,14 @@ impl FederationService {
                 .await;
         }
 
-        let login = self
-            .finish_saml_login_from_state(tenant, idp_slug, auth_state, saml_response_b64)
-            .await?;
-        Ok(FederationCallbackOutcome::Login(login))
+        self.finish_saml_login_from_state(
+            tenant,
+            idp_slug,
+            auth_state,
+            saml_response_b64,
+            active_session_user_id,
+        )
+        .await
     }
 
     async fn complete_saml_dry_run(
@@ -1510,6 +1687,1036 @@ impl FederationService {
             });
         }
         Ok(idp)
+    }
+
+    /// Resolves the local `UserId` for an active, non-expired, non-revoked session cookie.
+    pub async fn resolve_active_session_user_id(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<Option<UserId>, DomainError> {
+        let Some(session) = self.sessions.find_by_id(tenant.id, session_id).await? else {
+            return Ok(None);
+        };
+        if session.revoked_at.is_some() || session.expires_at <= Utc::now() {
+            return Ok(None);
+        }
+        Ok(session.user_id)
+    }
+
+    async fn require_active_local_user(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<User, DomainError> {
+        let uid = self
+            .resolve_active_session_user_id(tenant, session_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "active local user session required".into(),
+            })?;
+        let user = self
+            .users
+            .find_by_id(tenant.id, uid)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "account is disabled".into(),
+            });
+        }
+        Ok(user)
+    }
+
+    fn sign_pending_link(&self, payload: &PendingFederatedLink) -> Result<String, DomainError> {
+        let json = serde_json::to_vec(payload)
+            .map_err(|e| DomainError::Internal(format!("serialize pending link: {e}")))?;
+        let encoded = URL_SAFE_NO_PAD.encode(json);
+        let mut mac = HmacSha256::new_from_slice(&self.pending_link_hmac_secret)
+            .map_err(|e| DomainError::Internal(format!("hmac init failed: {e}")))?;
+        mac.update(encoded.as_bytes());
+        let tag = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!("{encoded}.{tag}"))
+    }
+
+    fn verify_pending_link(
+        &self,
+        tenant: &Tenant,
+        token: &str,
+    ) -> Result<PendingFederatedLink, DomainError> {
+        let (encoded, tag_b64) = token.split_once('.').ok_or_else(|| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "invalid or malformed link confirmation token".into(),
+        })?;
+        let tag = URL_SAFE_NO_PAD
+            .decode(tag_b64)
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or malformed link confirmation token".into(),
+            })?;
+        let mut mac = HmacSha256::new_from_slice(&self.pending_link_hmac_secret)
+            .map_err(|e| DomainError::Internal(format!("hmac init failed: {e}")))?;
+        mac.update(encoded.as_bytes());
+        mac.verify_slice(&tag).map_err(|_| DomainError::OAuth {
+            code: OAuthErrorCode::AccessDenied,
+            description: "invalid or tampered link confirmation token".into(),
+        })?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or malformed link confirmation token".into(),
+            })?;
+        let payload: PendingFederatedLink =
+            serde_json::from_slice(&raw).map_err(|_| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "invalid or malformed link confirmation token".into(),
+            })?;
+        if payload.tenant_id != tenant.id.as_uuid() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "link confirmation token does not belong to this tenant".into(),
+            });
+        }
+        if payload.exp <= Utc::now().timestamp() {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "link confirmation token has expired; please restart sign-in".into(),
+            });
+        }
+        Ok(payload)
+    }
+
+    /// Returns safe display metadata for a valid pending-link token (used to re-render
+    /// the confirmation screen on validation or password errors).
+    pub async fn inspect_pending_link(
+        &self,
+        tenant: &Tenant,
+        pending_token: &str,
+        active_session_user_id: Option<UserId>,
+    ) -> Result<PendingLinkView, DomainError> {
+        let pending = self.verify_pending_link(tenant, pending_token)?;
+        let user_id = UserId::from_uuid(pending.user_id);
+        let user = self
+            .users
+            .find_by_id(tenant.id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "target account no longer exists".into(),
+            })?;
+        Ok(PendingLinkView {
+            idp_slug: pending.idp_slug,
+            idp_display_name: pending.idp_display_name,
+            email: pending.email,
+            email_verified: pending.email_verified,
+            has_password: user.password_hash.is_some(),
+            has_active_session_for_user: active_session_user_id == Some(user.id),
+        })
+    }
+
+    /// Confirms a pending federated account link after verifying either the user's active
+    /// local session or their local password, persists the link, syncs IdP groups/roles,
+    /// and completes login.
+    pub async fn confirm_pending_link(
+        &self,
+        tenant: &Tenant,
+        pending_token: &str,
+        password: Option<&SecretString>,
+        active_session_user_id: Option<UserId>,
+    ) -> Result<FederationCallbackResult, DomainError> {
+        let pending = self.verify_pending_link(tenant, pending_token)?;
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+        let user_id = UserId::from_uuid(pending.user_id);
+        let mut user = self
+            .users
+            .find_by_id(tenant.id, user_id)
+            .await?
+            .ok_or_else(|| DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "target account no longer exists".into(),
+            })?;
+        if !user.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "account is disabled".into(),
+            });
+        }
+        if let Some(locked_until) = user.locked_until
+            && locked_until > Utc::now()
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "account is temporarily locked".into(),
+            });
+        }
+
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, &pending.idp_slug)
+            .await?
+            .ok_or(DomainError::TenantNotFound)?;
+        if !idp.enabled
+            || idp.id != pending.idp_id
+            || idp.provisioning_mode != FederationProvisioningMode::JitLinked
+        {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "identity provider is disabled or no longer supports account linking"
+                    .into(),
+            });
+        }
+
+        let authenticated = if active_session_user_id == Some(user.id) {
+            true
+        } else if let (Some(pwd), Some(hash), Some(hasher)) = (
+            password,
+            user.password_hash.as_ref(),
+            self.secret_hasher.as_ref(),
+        ) {
+            hasher.verify_secret(pwd, hash).await?
+        } else {
+            false
+        };
+        if !authenticated {
+            return Err(DomainError::Unauthorized {
+                code: "invalid_credentials".into(),
+                description: "invalid credentials".into(),
+                www_authenticate: String::new(),
+            });
+        }
+
+        let now = Utc::now();
+        if let Some(existing_link) = fed_identities
+            .find_by_external_subject(tenant.id, idp.id, &pending.external_subject)
+            .await?
+        {
+            if existing_link.user_id != user.id {
+                return Err(DomainError::Conflict(
+                    "this external identity is already linked to another account".into(),
+                ));
+            }
+            fed_identities
+                .touch_last_login(
+                    tenant.id,
+                    existing_link.id,
+                    now,
+                    Some(&pending.email),
+                    pending.email_verified,
+                )
+                .await?;
+        } else {
+            let link = UserFederatedIdentity {
+                id: Uuid::now_v7(),
+                tenant_id: tenant.id,
+                user_id: user.id,
+                idp_id: idp.id,
+                idp_slug: Some(idp.slug.clone()),
+                idp_display_name: Some(idp.display_name.clone()),
+                external_subject: pending.external_subject.clone(),
+                email: Some(pending.email.clone()),
+                email_verified: pending.email_verified,
+                linked_at: now,
+                last_login_at: now,
+            };
+            fed_identities.create(&link).await?;
+            self.audit.publish(AuditEventDraft::new(
+                AuditOutcome::Success,
+                TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                Some(ActorRef::user(user.id)),
+                AuditDetails::FederationAccountLinked {
+                    idp_id: idp.id,
+                    user_id: user.id,
+                    external_subject: pending.external_subject.clone(),
+                    link_method: "confirmed".into(),
+                },
+            ));
+        }
+
+        let ident = FederatedIdentity {
+            subject: pending.external_subject,
+            email: EmailAddress::parse(&pending.email).ok(),
+            email_verified: pending.email_verified,
+            display_name: pending.display_name,
+            session_index: pending.upstream_sid,
+            raw_id_token: pending.upstream_id_token,
+            raw_claims: serde_json::Map::new(),
+        };
+        let persist_session = pending.flow_session_id.is_none();
+        let session = self
+            .complete_linked_login(
+                tenant,
+                &idp,
+                &mut user,
+                ident,
+                pending.attributes,
+                pending.mapped_groups,
+                pending.mapped_roles,
+                &pending.protocol,
+                persist_session,
+                false,
+            )
+            .await?;
+
+        Ok(FederationCallbackResult {
+            session,
+            return_to: pending.return_to,
+            flow_session_id: pending.flow_session_id,
+            idp_slug: idp.slug,
+            protocol: idp.protocol,
+        })
+    }
+
+    /// Initiates self-service linking of an upstream `jit_linked` IdP for the authenticated user.
+    pub async fn start_self_service_link(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        idp_slug: &str,
+    ) -> Result<String, DomainError> {
+        let user = self.require_active_local_user(tenant, session_id).await?;
+        let idp = self
+            .repo
+            .find_idp_by_slug(tenant.id, idp_slug)
+            .await?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("identity provider '{idp_slug}' not found"))
+            })?;
+        if !idp.enabled {
+            return Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                description: "identity provider is disabled".into(),
+            });
+        }
+        if idp.provisioning_mode != FederationProvisioningMode::JitLinked {
+            return Err(DomainError::Validation(
+                "identity provider does not use jit_linked provisioning mode".into(),
+            ));
+        }
+
+        let return_to = Some(format!(
+            "/t/{}/account/security?linked={}",
+            tenant.slug, idp.slug
+        ));
+        let now = Utc::now();
+        match idp.protocol {
+            FederationProtocol::Oidc => {
+                let cfg = idp
+                    .oidc
+                    .ok_or_else(|| DomainError::Internal("OIDC IdP missing oidc config".into()))?;
+                let state = self.new_state_value();
+                let nonce = Uuid::new_v4().simple().to_string();
+                self.save_state(&FederationAuthState {
+                    state: state.clone(),
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug.clone(),
+                    nonce: Some(nonce.clone()),
+                    code_verifier: None,
+                    return_to,
+                    flow_session_id: None,
+                    dry_run_id: None,
+                    link_user_id: Some(user.id),
+                    expires_at: now + Duration::minutes(10),
+                    created_at: now,
+                })
+                .await?;
+                let callback = tenant
+                    .issuer
+                    .endpoint(&format!("/federation/oidc/{}/callback", idp.slug));
+                let mut url = Url::parse(&cfg.authorization_endpoint).map_err(|e| {
+                    DomainError::Validation(format!("invalid authorization_endpoint: {e}"))
+                })?;
+                url.query_pairs_mut()
+                    .append_pair("response_type", "code")
+                    .append_pair("client_id", &cfg.client_id)
+                    .append_pair("redirect_uri", &callback)
+                    .append_pair("scope", &cfg.scopes)
+                    .append_pair("state", &state)
+                    .append_pair("nonce", &nonce);
+                Ok(url.into())
+            }
+            FederationProtocol::Saml2 => {
+                let cfg = idp
+                    .saml
+                    .ok_or_else(|| DomainError::Internal("SAML IdP missing saml config".into()))?;
+                let relay_state = self.new_state_value();
+                let acs_url = tenant
+                    .issuer
+                    .endpoint(&format!("/federation/saml/{}/acs", idp.slug));
+                let authn_info = self.saml_client.build_authn_request_with_xml(
+                    tenant.issuer.as_str(),
+                    &acs_url,
+                    &cfg,
+                    &relay_state,
+                )?;
+                self.save_state(&FederationAuthState {
+                    state: relay_state,
+                    tenant_id: tenant.id,
+                    idp_slug: idp.slug,
+                    nonce: authn_info.request_id,
+                    code_verifier: None,
+                    return_to,
+                    flow_session_id: None,
+                    dry_run_id: None,
+                    link_user_id: Some(user.id),
+                    expires_at: now + Duration::minutes(10),
+                    created_at: now,
+                })
+                .await?;
+                Ok(authn_info.redirect_url)
+            }
+        }
+    }
+
+    /// Lists linked federated identities and available `jit_linked` IdPs for the current user.
+    pub async fn list_self_service_identities(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+    ) -> Result<SelfServiceIdentitiesSummary, DomainError> {
+        let user = self.require_active_local_user(tenant, session_id).await?;
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+        let linked = fed_identities.list_for_user(tenant.id, user.id).await?;
+        let idps = self.repo.list_idps(tenant.id).await?;
+        let available_idps = idps
+            .into_iter()
+            .filter(|i| i.enabled && i.provisioning_mode == FederationProvisioningMode::JitLinked)
+            .map(|i| LinkableIdpSummary {
+                already_linked: linked.iter().any(|l| l.idp_id == i.id),
+                slug: i.slug,
+                display_name: i.display_name,
+                protocol: i.protocol,
+            })
+            .collect();
+        let active_passkeys = match self.authenticators.as_ref() {
+            Some(repo) => {
+                repo.count_active_by_kind(tenant.id, user.id, AuthenticatorKind::Passkey)
+                    .await?
+            }
+            None => 0,
+        };
+        let can_unlink_last =
+            user.password_hash.is_some() || active_passkeys > 0 || linked.len() > 1;
+        Ok(SelfServiceIdentitiesSummary {
+            linked,
+            available_idps,
+            can_unlink_last,
+        })
+    }
+
+    /// Unlinks a federated identity for the authenticated user, enforcing last-auth-method
+    /// protection and revoking IdP-synced group and role provenance grants.
+    pub async fn unlink_self_service_identity(
+        &self,
+        tenant: &Tenant,
+        session_id: SessionId,
+        identity_id: Uuid,
+    ) -> Result<UserFederatedIdentity, DomainError> {
+        let user = self.require_active_local_user(tenant, session_id).await?;
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+
+        let existing = fed_identities.list_for_user(tenant.id, user.id).await?;
+        if !existing.iter().any(|l| l.id == identity_id) {
+            return Err(DomainError::NotFound("federated identity not found".into()));
+        }
+
+        let has_password = user.password_hash.is_some();
+        let active_passkeys = match self.authenticators.as_ref() {
+            Some(repo) => {
+                repo.count_active_by_kind(tenant.id, user.id, AuthenticatorKind::Passkey)
+                    .await?
+            }
+            None => 0,
+        };
+        let linked_count = fed_identities.count_for_user(tenant.id, user.id).await?;
+        if !has_password && active_passkeys == 0 && linked_count <= 1 {
+            return Err(DomainError::Validation(
+                "Cannot unlink your last sign-in method. Set a password or add a passkey first."
+                    .into(),
+            ));
+        }
+
+        let removed = fed_identities
+            .delete_by_id(tenant.id, user.id, identity_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("federated identity not found".into()))?;
+
+        let _ = self
+            .users
+            .sync_idp_groups(tenant.id, user.id, removed.idp_id, &[])
+            .await?;
+        if let Some(rbac) = self.rbac.as_ref() {
+            rbac.sync_idp_roles(tenant.id, user.id, removed.idp_id, &[])
+                .await?;
+        }
+
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(ActorRef::user(user.id)),
+            AuditDetails::FederationAccountUnlinked {
+                idp_id: removed.idp_id,
+                user_id: user.id,
+                external_subject: removed.external_subject.clone(),
+                unlinked_by: "self_service".into(),
+            },
+        ));
+        Ok(removed)
+    }
+
+    /// Admin endpoint helper: lists all federated identities linked to `user_id`.
+    pub async fn admin_list_user_identities(
+        &self,
+        tenant: &Tenant,
+        user_id: UserId,
+    ) -> Result<Vec<UserFederatedIdentity>, DomainError> {
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+        let exists = self.users.find_by_id(tenant.id, user_id).await?.is_some();
+        if !exists {
+            return Err(DomainError::NotFound(format!("user {user_id} not found")));
+        }
+        fed_identities.list_for_user(tenant.id, user_id).await
+    }
+
+    /// Admin endpoint helper: unlinks a federated identity from `user_id` and revokes
+    /// IdP-synced group and role provenance grants.
+    pub async fn admin_unlink_user_identity(
+        &self,
+        tenant: &Tenant,
+        user_id: UserId,
+        identity_id: Uuid,
+        actor: ActorRef,
+    ) -> Result<(), DomainError> {
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+        let exists = self.users.find_by_id(tenant.id, user_id).await?.is_some();
+        if !exists {
+            return Err(DomainError::NotFound(format!("user {user_id} not found")));
+        }
+        let removed = fed_identities
+            .delete_by_id(tenant.id, user_id, identity_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound("federated identity not found".into()))?;
+
+        let _ = self
+            .users
+            .sync_idp_groups(tenant.id, user_id, removed.idp_id, &[])
+            .await?;
+        if let Some(rbac) = self.rbac.as_ref() {
+            rbac.sync_idp_roles(tenant.id, user_id, removed.idp_id, &[])
+                .await?;
+        }
+
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+            Some(actor),
+            AuditDetails::FederationAccountUnlinked {
+                idp_id: removed.idp_id,
+                user_id,
+                external_subject: removed.external_subject,
+                unlinked_by: "admin".into(),
+            },
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn jit_provision_and_login_outcome(
+        &self,
+        tenant: &Tenant,
+        idp: &IdentityProvider,
+        ident: FederatedIdentity,
+        amr_protocol: &str,
+        persist_session: bool,
+        auth_state: &FederationAuthState,
+        active_session_user_id: Option<UserId>,
+    ) -> Result<FederationCallbackOutcome, DomainError> {
+        if let Some(target_user_id) = auth_state.link_user_id {
+            if active_session_user_id != Some(target_user_id) {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "session mismatch during account linking; please try again from Account Security"
+                        .into(),
+                });
+            }
+            if idp.provisioning_mode != FederationProvisioningMode::JitLinked {
+                return Err(DomainError::Validation(
+                    "identity provider does not use jit_linked provisioning mode".into(),
+                ));
+            }
+            let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+                DomainError::Internal("federated identity repository unavailable".into())
+            })?;
+            let mut user = self
+                .users
+                .find_by_id(tenant.id, target_user_id)
+                .await?
+                .ok_or_else(|| DomainError::NotFound("user not found".into()))?;
+            if !user.enabled {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "account is disabled".into(),
+                });
+            }
+            let now = Utc::now();
+            let mut mapped_attributes = serde_json::Map::new();
+            apply_attribute_mapping(
+                &idp.attribute_mapping,
+                &ident.raw_claims,
+                &mut mapped_attributes,
+            );
+            let (mapped_groups, mapped_roles) = idp.rbac_mapping.derive(&ident.raw_claims);
+            let email_opt = ident.email.as_ref().map(|e| e.as_str().to_owned());
+
+            if let Some(existing_link) = fed_identities
+                .find_by_external_subject(tenant.id, idp.id, &ident.subject)
+                .await?
+            {
+                if existing_link.user_id != target_user_id {
+                    return Err(DomainError::Conflict(
+                        "this external identity is already linked to another account".into(),
+                    ));
+                }
+                fed_identities
+                    .touch_last_login(
+                        tenant.id,
+                        existing_link.id,
+                        now,
+                        email_opt.as_deref(),
+                        ident.email_verified,
+                    )
+                    .await?;
+            } else {
+                let link = UserFederatedIdentity {
+                    id: Uuid::now_v7(),
+                    tenant_id: tenant.id,
+                    user_id: target_user_id,
+                    idp_id: idp.id,
+                    idp_slug: Some(idp.slug.clone()),
+                    idp_display_name: Some(idp.display_name.clone()),
+                    external_subject: ident.subject.clone(),
+                    email: email_opt,
+                    email_verified: ident.email_verified,
+                    linked_at: now,
+                    last_login_at: now,
+                };
+                fed_identities.create(&link).await?;
+                self.audit.publish(AuditEventDraft::new(
+                    AuditOutcome::Success,
+                    TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned())),
+                    Some(ActorRef::user(target_user_id)),
+                    AuditDetails::FederationAccountLinked {
+                        idp_id: idp.id,
+                        user_id: target_user_id,
+                        external_subject: ident.subject,
+                        link_method: "self_service".into(),
+                    },
+                ));
+            }
+            let mut attrs_changed = false;
+            for (k, v) in mapped_attributes {
+                if user.attributes.get(&k) != Some(&v) {
+                    user.attributes.insert(k, v);
+                    attrs_changed = true;
+                }
+            }
+            if attrs_changed {
+                user.updated_at = now;
+                self.users.update_user(&user).await?;
+            }
+            let _ = self
+                .users
+                .sync_idp_groups(tenant.id, target_user_id, idp.id, &mapped_groups)
+                .await?;
+            if let Some(rbac) = self.rbac.as_ref() {
+                rbac.sync_idp_roles(tenant.id, target_user_id, idp.id, &mapped_roles)
+                    .await?;
+            }
+            return Ok(FederationCallbackOutcome::LinkCompleted {
+                idp_slug: idp.slug.clone(),
+                return_to: auth_state.return_to.clone(),
+            });
+        }
+
+        if idp.provisioning_mode == FederationProvisioningMode::Transient {
+            let session = self
+                .jit_provision_and_login(tenant, idp, ident, amr_protocol, persist_session)
+                .await?;
+            return Ok(FederationCallbackOutcome::Login(FederationCallbackResult {
+                session,
+                return_to: auth_state.return_to.clone(),
+                flow_session_id: auth_state.flow_session_id,
+                idp_slug: idp.slug.clone(),
+                protocol: idp.protocol,
+            }));
+        }
+
+        // Mode B: jit_linked persistent account linking.
+        let fed_identities = self.federated_identities.as_ref().ok_or_else(|| {
+            DomainError::Internal("federated identity repository unavailable".into())
+        })?;
+        let now = Utc::now();
+        let mut mapped_attributes = serde_json::Map::new();
+        apply_attribute_mapping(
+            &idp.attribute_mapping,
+            &ident.raw_claims,
+            &mut mapped_attributes,
+        );
+        let (mapped_groups, mapped_roles) = idp.rbac_mapping.derive(&ident.raw_claims);
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+
+        // 1. Existing persistent link lookup.
+        if let Some(existing_link) = fed_identities
+            .find_by_external_subject(tenant.id, idp.id, &ident.subject)
+            .await?
+        {
+            let mut user = self
+                .users
+                .find_by_id(tenant.id, existing_link.user_id)
+                .await?
+                .ok_or_else(|| DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "linked account no longer exists".into(),
+                })?;
+            if !user.enabled {
+                return Err(DomainError::OAuth {
+                    code: OAuthErrorCode::AccessDenied,
+                    description: "account is disabled".into(),
+                });
+            }
+            let email_opt = ident.email.as_ref().map(|e| e.as_str().to_owned());
+            fed_identities
+                .touch_last_login(
+                    tenant.id,
+                    existing_link.id,
+                    now,
+                    email_opt.as_deref(),
+                    ident.email_verified,
+                )
+                .await?;
+            let session = self
+                .complete_linked_login(
+                    tenant,
+                    idp,
+                    &mut user,
+                    ident,
+                    mapped_attributes,
+                    mapped_groups,
+                    mapped_roles,
+                    amr_protocol,
+                    persist_session,
+                    false,
+                )
+                .await?;
+            return Ok(FederationCallbackOutcome::Login(FederationCallbackResult {
+                session,
+                return_to: auth_state.return_to.clone(),
+                flow_session_id: auth_state.flow_session_id,
+                idp_slug: idp.slug.clone(),
+                protocol: idp.protocol,
+            }));
+        }
+
+        // 2. No existing link — check email conflict against local users.
+        if let Some(email) = ident.email.as_ref()
+            && let Some(mut existing_user) = self.users.find_by_email(tenant.id, email).await?
+        {
+            match idp.email_linking_policy {
+                EmailLinkingPolicy::AutoLinkVerifiedEmail => {
+                    // HARD SECURITY INVARIANT: never auto-link unless BOTH sides verified email.
+                    if !ident.email_verified || !existing_user.email_verified {
+                        self.audit.publish(AuditEventDraft::new(
+                            AuditOutcome::Denied,
+                            tenant_ref,
+                            Some(ActorRef::user(existing_user.id)),
+                            AuditDetails::FederationFailure {
+                                idp_id: idp.id,
+                                protocol: amr_protocol.to_owned(),
+                                reason_code: "unverified_email_link_rejected".into(),
+                            },
+                        ));
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "Automatic account linking requires a verified email address on both your existing account and the identity provider. Please sign in to your existing account and link this provider from Account Security.".into(),
+                        });
+                    }
+                    if !existing_user.enabled {
+                        return Err(DomainError::OAuth {
+                            code: OAuthErrorCode::AccessDenied,
+                            description: "account is disabled".into(),
+                        });
+                    }
+                    let link = UserFederatedIdentity {
+                        id: Uuid::now_v7(),
+                        tenant_id: tenant.id,
+                        user_id: existing_user.id,
+                        idp_id: idp.id,
+                        idp_slug: Some(idp.slug.clone()),
+                        idp_display_name: Some(idp.display_name.clone()),
+                        external_subject: ident.subject.clone(),
+                        email: Some(email.as_str().to_owned()),
+                        email_verified: true,
+                        linked_at: now,
+                        last_login_at: now,
+                    };
+                    fed_identities.create(&link).await?;
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Success,
+                        tenant_ref,
+                        Some(ActorRef::user(existing_user.id)),
+                        AuditDetails::FederationAccountLinked {
+                            idp_id: idp.id,
+                            user_id: existing_user.id,
+                            external_subject: ident.subject.clone(),
+                            link_method: "auto_verified_email".into(),
+                        },
+                    ));
+                    let session = self
+                        .complete_linked_login(
+                            tenant,
+                            idp,
+                            &mut existing_user,
+                            ident,
+                            mapped_attributes,
+                            mapped_groups,
+                            mapped_roles,
+                            amr_protocol,
+                            persist_session,
+                            false,
+                        )
+                        .await?;
+                    return Ok(FederationCallbackOutcome::Login(FederationCallbackResult {
+                        session,
+                        return_to: auth_state.return_to.clone(),
+                        flow_session_id: auth_state.flow_session_id,
+                        idp_slug: idp.slug.clone(),
+                        protocol: idp.protocol,
+                    }));
+                }
+                EmailLinkingPolicy::RejectConflict => {
+                    self.audit.publish(AuditEventDraft::new(
+                        AuditOutcome::Denied,
+                        tenant_ref,
+                        Some(ActorRef::user(existing_user.id)),
+                        AuditDetails::FederationFailure {
+                            idp_id: idp.id,
+                            protocol: amr_protocol.to_owned(),
+                            reason_code: "email_link_conflict".into(),
+                        },
+                    ));
+                    return Err(DomainError::OAuth {
+                        code: OAuthErrorCode::AccessDenied,
+                        description: "An account with this email already exists. Please sign in with your existing method and link this identity provider from Account Security.".into(),
+                    });
+                }
+                EmailLinkingPolicy::RequireConfirmation => {
+                    let pending = PendingFederatedLink {
+                        tenant_id: tenant.id.as_uuid(),
+                        user_id: existing_user.id.as_uuid(),
+                        idp_id: idp.id,
+                        idp_slug: idp.slug.clone(),
+                        idp_display_name: idp.display_name.clone(),
+                        protocol: amr_protocol.to_owned(),
+                        external_subject: ident.subject.clone(),
+                        email: email.as_str().to_owned(),
+                        email_verified: ident.email_verified,
+                        display_name: ident.display_name.clone(),
+                        attributes: mapped_attributes,
+                        mapped_groups,
+                        mapped_roles,
+                        return_to: auth_state.return_to.clone(),
+                        flow_session_id: auth_state.flow_session_id,
+                        upstream_sid: ident.session_index.clone(),
+                        upstream_id_token: ident.raw_id_token.clone(),
+                        exp: (now + Duration::seconds(PENDING_LINK_TTL_SECS)).timestamp(),
+                    };
+                    let token = self.sign_pending_link(&pending)?;
+                    return Ok(FederationCallbackOutcome::PendingLinkConfirmation {
+                        token,
+                        idp_slug: idp.slug.clone(),
+                        idp_display_name: idp.display_name.clone(),
+                        email: email.as_str().to_owned(),
+                        email_verified: ident.email_verified,
+                        has_password: existing_user.password_hash.is_some(),
+                        has_active_session_for_user: active_session_user_id
+                            == Some(existing_user.id),
+                    });
+                }
+            }
+        }
+
+        // 3. No link and no email match — JIT-provision local user + link row.
+        let email = match ident.email.clone() {
+            Some(e) => e,
+            None => EmailAddress::parse(format!(
+                "{}@{}.federated.local",
+                ident
+                    .subject
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                idp.slug
+            ))?,
+        };
+        let mut new_user = User {
+            id: UserId::new(),
+            tenant_id: tenant.id,
+            email: email.clone(),
+            email_verified: ident.email_verified,
+            username: None,
+            user_store_id: None,
+            external_id: None,
+            display_name: ident.display_name.clone(),
+            password_hash: None,
+            attributes: mapped_attributes.clone(),
+            tags: idp.tags.clone(),
+            enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.users.upsert(&new_user).await?;
+        let link = UserFederatedIdentity {
+            id: Uuid::now_v7(),
+            tenant_id: tenant.id,
+            user_id: new_user.id,
+            idp_id: idp.id,
+            idp_slug: Some(idp.slug.clone()),
+            idp_display_name: Some(idp.display_name.clone()),
+            external_subject: ident.subject.clone(),
+            email: Some(email.as_str().to_owned()),
+            email_verified: ident.email_verified,
+            linked_at: now,
+            last_login_at: now,
+        };
+        fed_identities.create(&link).await?;
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(new_user.id)),
+            AuditDetails::FederationAccountLinked {
+                idp_id: idp.id,
+                user_id: new_user.id,
+                external_subject: ident.subject.clone(),
+                link_method: "jit".into(),
+            },
+        ));
+
+        let session = self
+            .complete_linked_login(
+                tenant,
+                idp,
+                &mut new_user,
+                ident,
+                serde_json::Map::new(),
+                mapped_groups,
+                mapped_roles,
+                amr_protocol,
+                persist_session,
+                true,
+            )
+            .await?;
+        Ok(FederationCallbackOutcome::Login(FederationCallbackResult {
+            session,
+            return_to: auth_state.return_to.clone(),
+            flow_session_id: auth_state.flow_session_id,
+            idp_slug: idp.slug.clone(),
+            protocol: idp.protocol,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_linked_login(
+        &self,
+        tenant: &Tenant,
+        idp: &IdentityProvider,
+        user: &mut User,
+        ident: FederatedIdentity,
+        mapped_attributes: serde_json::Map<String, serde_json::Value>,
+        mapped_groups: Vec<String>,
+        mapped_roles: Vec<String>,
+        amr_protocol: &str,
+        persist_session: bool,
+        jit_provisioned: bool,
+    ) -> Result<Session, DomainError> {
+        let mut changed = false;
+        for (k, v) in mapped_attributes {
+            if user.attributes.get(&k) != Some(&v) {
+                user.attributes.insert(k, v);
+                changed = true;
+            }
+        }
+        if let Some(ref dn) = ident.display_name
+            && user.display_name.as_deref() != Some(dn.as_str())
+        {
+            user.display_name = Some(dn.clone());
+            changed = true;
+        }
+        if changed {
+            user.updated_at = Utc::now();
+            self.users.update_user(user).await?;
+        }
+
+        let mut ctx = HookPipeline::build_context(
+            tenant,
+            HookStage::PostAuth,
+            "",
+            None,
+            vec![],
+            Some(user),
+            mapped_groups,
+        );
+        ctx.roles = mapped_roles;
+        ctx.upstream_claims = Some(ident.raw_claims);
+        let hook_out = self
+            .hooks
+            .run_if_configured(tenant, HookStage::PostAuth, ctx)
+            .await?;
+
+        let _ = self
+            .users
+            .sync_idp_groups(tenant.id, user.id, idp.id, &hook_out.groups)
+            .await?;
+        if let Some(rbac) = self.rbac.as_ref() {
+            rbac.sync_idp_roles(tenant.id, user.id, idp.id, &hook_out.roles)
+                .await?;
+        }
+
+        let tenant_ref = TenantRef::new(Some(tenant.id), Some(tenant.slug.as_str().to_owned()));
+        self.audit.publish(AuditEventDraft::new(
+            AuditOutcome::Success,
+            tenant_ref,
+            Some(ActorRef::user(user.id)),
+            AuditDetails::FederationSuccess {
+                idp_id: idp.id,
+                protocol: amr_protocol.to_owned(),
+                user_id: user.id,
+                jit_provisioned,
+            },
+        ));
+
+        let mut session =
+            crate::session::new_session(tenant, user.id, vec!["fed".into(), amr_protocol.into()]);
+        session.upstream_idp_slug = Some(idp.slug.clone());
+        session.upstream_subject = Some(ident.subject);
+        session.upstream_sid = ident.session_index;
+        session.upstream_id_token = ident.raw_id_token;
+        if persist_session {
+            self.sessions.create(&session).await?;
+        }
+        Ok(session)
     }
 
     async fn jit_provision_and_login(
@@ -2343,6 +3550,8 @@ mod tests {
                 },
             ],
             rbac_mapping: Default::default(),
+            provisioning_mode: Default::default(),
+            email_linking_policy: Default::default(),
             tags: BTreeMap::new(),
             enabled,
             created_at: Utc::now(),
@@ -2574,6 +3783,8 @@ mod tests {
                 target_attribute: "contact_email".into(),
             }],
             rbac_mapping: Default::default(),
+            provisioning_mode: Default::default(),
+            email_linking_policy: Default::default(),
             tags: BTreeMap::new(),
             enabled: true,
             created_at: Utc::now(),
@@ -3091,6 +4302,7 @@ mod tests {
                 return_to: None,
                 flow_session_id: None,
                 dry_run_id: None,
+                link_user_id: None,
                 expires_at: now + Duration::minutes(10),
                 created_at: now,
             }]),
@@ -3150,5 +4362,1134 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[derive(Default)]
+    struct MemFedIdentities(std::sync::Mutex<Vec<UserFederatedIdentity>>);
+
+    #[async_trait::async_trait]
+    impl FederatedIdentityRepository for MemFedIdentities {
+        async fn find_by_external_subject(
+            &self,
+            tenant_id: TenantId,
+            idp_id: Uuid,
+            external_subject: &str,
+        ) -> Result<Option<UserFederatedIdentity>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|l| {
+                    l.tenant_id == tenant_id
+                        && l.idp_id == idp_id
+                        && l.external_subject == external_subject
+                })
+                .cloned())
+        }
+
+        async fn list_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<Vec<UserFederatedIdentity>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.tenant_id == tenant_id && l.user_id == user_id)
+                .cloned()
+                .collect())
+        }
+
+        async fn count_for_user(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+        ) -> Result<i64, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.tenant_id == tenant_id && l.user_id == user_id)
+                .count() as i64)
+        }
+
+        async fn create(&self, link: &UserFederatedIdentity) -> Result<(), DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if guard.iter().any(|l| {
+                l.tenant_id == link.tenant_id
+                    && l.idp_id == link.idp_id
+                    && l.external_subject == link.external_subject
+            }) {
+                return Err(DomainError::Conflict(
+                    "this external identity is already linked to an account".into(),
+                ));
+            }
+            guard.push(link.clone());
+            Ok(())
+        }
+
+        async fn touch_last_login(
+            &self,
+            tenant_id: TenantId,
+            id: Uuid,
+            last_login_at: chrono::DateTime<Utc>,
+            email: Option<&str>,
+            email_verified: bool,
+        ) -> Result<(), DomainError> {
+            if let Some(l) = self
+                .0
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|l| l.tenant_id == tenant_id && l.id == id)
+            {
+                l.last_login_at = last_login_at;
+                if let Some(e) = email {
+                    l.email = Some(e.to_owned());
+                }
+                l.email_verified = email_verified;
+            }
+            Ok(())
+        }
+
+        async fn delete_by_id(
+            &self,
+            tenant_id: TenantId,
+            user_id: UserId,
+            id: Uuid,
+        ) -> Result<Option<UserFederatedIdentity>, DomainError> {
+            let mut guard = self.0.lock().unwrap();
+            if let Some(pos) = guard
+                .iter()
+                .position(|l| l.tenant_id == tenant_id && l.user_id == user_id && l.id == id)
+            {
+                return Ok(Some(guard.remove(pos)));
+            }
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemLinkingUsers {
+        users: std::sync::Mutex<Vec<User>>,
+        idp_groups: std::sync::Mutex<std::collections::HashMap<(UserId, Uuid), Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl UserRepository for MemLinkingUsers {
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: UserId,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.id == id)
+                .cloned())
+        }
+        async fn find_by_email(
+            &self,
+            tenant_id: TenantId,
+            email: &EmailAddress,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| u.tenant_id == tenant_id && u.email.as_str() == email.as_str())
+                .cloned())
+        }
+        async fn find_by_username(
+            &self,
+            _t: TenantId,
+            _u: &str,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn find_by_external_id(
+            &self,
+            _t: TenantId,
+            _s: Uuid,
+            _e: &str,
+        ) -> Result<Option<User>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_tenant(&self, tenant_id: TenantId) -> Result<Vec<User>, DomainError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.tenant_id == tenant_id)
+                .cloned()
+                .collect())
+        }
+        async fn upsert(&self, user: &User) -> Result<(), DomainError> {
+            let mut guard = self.users.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|u| u.id == user.id) {
+                guard[pos] = user.clone();
+            } else {
+                guard.push(user.clone());
+            }
+            Ok(())
+        }
+        async fn update_user(&self, user: &User) -> Result<(), DomainError> {
+            let mut guard = self.users.lock().unwrap();
+            if let Some(pos) = guard.iter().position(|u| u.id == user.id) {
+                guard[pos] = user.clone();
+            }
+            Ok(())
+        }
+        async fn update_password(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+            _p: SecretString,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn mark_email_verified(&self, _t: TenantId, _u: UserId) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_groups_for_user(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+        ) -> Result<Vec<rciam_domain::models::user::Group>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn list_groups_for_users(
+            &self,
+            _t: TenantId,
+            _u: &[UserId],
+        ) -> Result<
+            std::collections::HashMap<UserId, Vec<rciam_domain::models::user::Group>>,
+            DomainError,
+        > {
+            Ok(std::collections::HashMap::new())
+        }
+        async fn list_groups(
+            &self,
+            _t: TenantId,
+        ) -> Result<Vec<rciam_domain::models::user::Group>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn count_group_members(
+            &self,
+            _t: TenantId,
+        ) -> Result<std::collections::HashMap<rciam_domain::values::ids::GroupId, usize>, DomainError>
+        {
+            Ok(std::collections::HashMap::new())
+        }
+        async fn upsert_group(
+            &self,
+            _g: &rciam_domain::models::user::Group,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_user_groups(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+            _g: &[rciam_domain::values::ids::GroupId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn set_group_members(
+            &self,
+            _t: TenantId,
+            _g: rciam_domain::values::ids::GroupId,
+            _u: &[UserId],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn sync_idp_groups(
+            &self,
+            _tenant_id: TenantId,
+            user_id: UserId,
+            idp_id: Uuid,
+            group_names: &[String],
+        ) -> Result<Vec<rciam_domain::models::user::Group>, DomainError> {
+            self.idp_groups
+                .lock()
+                .unwrap()
+                .insert((user_id, idp_id), group_names.to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemLinkingSessions(std::sync::Mutex<Vec<Session>>);
+
+    #[async_trait::async_trait]
+    impl SessionRepository for MemLinkingSessions {
+        async fn create(&self, session: &Session) -> Result<(), DomainError> {
+            self.0.lock().unwrap().push(session.clone());
+            Ok(())
+        }
+        async fn find_active(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id && s.revoked_at.is_none())
+                .cloned())
+        }
+        async fn find_by_id(
+            &self,
+            tenant_id: TenantId,
+            id: SessionId,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|s| s.tenant_id == tenant_id && s.id == id)
+                .cloned())
+        }
+        async fn list_active_for_tenant(&self, _t: TenantId) -> Result<Vec<Session>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn find_active_by_upstream(
+            &self,
+            _t: TenantId,
+            _idp: &str,
+            _sid: Option<&str>,
+            _sub: Option<&str>,
+        ) -> Result<Vec<Session>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn touch_activity(
+            &self,
+            _t: TenantId,
+            _id: SessionId,
+            _at: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn extend(
+            &self,
+            _t: TenantId,
+            _id: SessionId,
+            _new_exp: chrono::DateTime<Utc>,
+            _at: chrono::DateTime<Utc>,
+        ) -> Result<Option<Session>, DomainError> {
+            Ok(None)
+        }
+        async fn revoke(&self, _t: TenantId, _id: SessionId) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct StubHasher;
+
+    #[async_trait::async_trait]
+    impl SecretHasher for StubHasher {
+        async fn hash_secret(&self, s: &SecretString) -> Result<SecretString, DomainError> {
+            use secrecy::ExposeSecret;
+            Ok(SecretString::from(format!("hash:{}", s.expose_secret())))
+        }
+        async fn verify_secret(
+            &self,
+            secret: &SecretString,
+            hash: &SecretString,
+        ) -> Result<bool, DomainError> {
+            use secrecy::ExposeSecret;
+            Ok(format!("hash:{}", secret.expose_secret()) == hash.expose_secret())
+        }
+    }
+
+    struct StubAuths(u32);
+
+    #[async_trait::async_trait]
+    impl AuthenticatorRepository for StubAuths {
+        async fn create(
+            &self,
+            _a: &rciam_domain::models::mfa::Authenticator,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_by_id(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_user(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+        ) -> Result<Vec<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn count_active_by_kind(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+            kind: AuthenticatorKind,
+        ) -> Result<u32, DomainError> {
+            Ok(if kind == AuthenticatorKind::Passkey {
+                self.0
+            } else {
+                0
+            })
+        }
+        async fn rename(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+            _n: &str,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn update_status(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+            _s: rciam_domain::models::mfa::AuthenticatorStatus,
+            _a: &str,
+            _r: Option<&str>,
+            _now: chrono::DateTime<Utc>,
+        ) -> Result<Option<rciam_domain::models::mfa::Authenticator>, DomainError> {
+            Ok(None)
+        }
+        async fn touch_last_used(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+            _now: chrono::DateTime<Utc>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_webauthn_credential(
+            &self,
+            _c: &rciam_domain::models::mfa::WebAuthnCredential,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_webauthn_by_credential_id(
+            &self,
+            _t: TenantId,
+            _rp: &str,
+            _cid: &[u8],
+        ) -> Result<Option<rciam_domain::models::mfa::WebAuthnCredential>, DomainError> {
+            Ok(None)
+        }
+        async fn list_webauthn_for_user(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+        ) -> Result<Vec<rciam_domain::models::mfa::WebAuthnCredential>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn update_webauthn_counter_and_backup(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+            _sc: i64,
+            _bs: bool,
+            _json: &serde_json::Value,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    struct MemLinkingRbac(std::sync::Mutex<Vec<(UserId, Uuid, Vec<String>)>>);
+
+    #[async_trait::async_trait]
+    impl RbacRepository for MemLinkingRbac {
+        async fn list_roles(
+            &self,
+            _t: TenantId,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn find_role(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn find_role_by_name(
+            &self,
+            _t: TenantId,
+            _c: Option<&str>,
+            _n: &str,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn count_roles(&self, _t: TenantId) -> Result<i64, DomainError> {
+            Ok(0)
+        }
+        async fn create_role(
+            &self,
+            r: &rciam_domain::models::rbac::Role,
+        ) -> Result<rciam_domain::models::rbac::Role, DomainError> {
+            Ok(r.clone())
+        }
+        async fn update_role(
+            &self,
+            _r: &rciam_domain::models::rbac::Role,
+        ) -> Result<Option<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(None)
+        }
+        async fn delete_role(&self, _t: TenantId, _id: Uuid) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn list_permissions(
+            &self,
+            _t: TenantId,
+            _r: Option<Uuid>,
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn find_permission(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+        ) -> Result<Option<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(None)
+        }
+        async fn count_permissions(&self, _t: TenantId) -> Result<i64, DomainError> {
+            Ok(0)
+        }
+        async fn create_permission(
+            &self,
+            p: &rciam_domain::models::rbac::Permission,
+        ) -> Result<rciam_domain::models::rbac::Permission, DomainError> {
+            Ok(p.clone())
+        }
+        async fn delete_permission(&self, _t: TenantId, _id: Uuid) -> Result<bool, DomainError> {
+            Ok(false)
+        }
+        async fn list_role_permissions(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_role_permissions(
+            &self,
+            _t: TenantId,
+            _id: Uuid,
+            _p: &[Uuid],
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_user_roles(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+        ) -> Result<Vec<rciam_domain::models::rbac::RoleAssignment>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_user_roles(
+            &self,
+            _t: TenantId,
+            _u: UserId,
+            _o: Option<rciam_domain::values::ids::OrganizationId>,
+            _r: &[Uuid],
+            _g: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_group_roles(
+            &self,
+            _t: TenantId,
+            _g: rciam_domain::values::ids::GroupId,
+        ) -> Result<Vec<rciam_domain::models::rbac::RoleAssignment>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_group_roles(
+            &self,
+            _t: TenantId,
+            _g: rciam_domain::values::ids::GroupId,
+            _o: Option<rciam_domain::values::ids::OrganizationId>,
+            _r: &[Uuid],
+            _b: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn list_client_roles(
+            &self,
+            _t: TenantId,
+            _c: &str,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn set_client_roles(
+            &self,
+            _t: TenantId,
+            _c: &str,
+            _r: &[Uuid],
+            _g: Option<&str>,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn resolve_roles(
+            &self,
+            _q: &rciam_domain::models::rbac::RoleResolutionQuery,
+        ) -> Result<Vec<rciam_domain::models::rbac::Role>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn permissions_for_roles(
+            &self,
+            _t: TenantId,
+            _r: &[Uuid],
+        ) -> Result<Vec<rciam_domain::models::rbac::Permission>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn sync_idp_roles(
+            &self,
+            _t: TenantId,
+            user_id: UserId,
+            idp_id: Uuid,
+            role_names: &[String],
+        ) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((user_id, idp_id, role_names.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn test_linking_tenant() -> Tenant {
+        let now = Utc::now();
+        Tenant {
+            id: TenantId::new(),
+            slug: rciam_domain::values::web::TenantSlug::parse("link-test").unwrap(),
+            display_name: "Link Test".into(),
+            issuer: rciam_domain::values::web::IssuerUrl::parse("https://auth.example/t/link-test")
+                .unwrap(),
+            settings: Default::default(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn test_linking_idp(tenant_id: TenantId, policy: EmailLinkingPolicy) -> IdentityProvider {
+        let mut idp = sample_oidc_idp("openid profile email", false, true);
+        idp.tenant_id = tenant_id;
+        idp.provisioning_mode = FederationProvisioningMode::JitLinked;
+        idp.email_linking_policy = policy;
+        idp.rbac_mapping = rciam_domain::models::federation::IdpRbacMapping {
+            group_claim: Some("groups".into()),
+            group_value_mapping: Default::default(),
+            role_mapping_rules: vec![],
+        };
+        idp
+    }
+
+    fn test_linking_user(
+        tenant_id: TenantId,
+        email: &str,
+        email_verified: bool,
+        password: Option<&str>,
+    ) -> User {
+        let now = Utc::now();
+        User {
+            id: UserId::new(),
+            tenant_id,
+            email: EmailAddress::parse(email).unwrap(),
+            email_verified,
+            username: None,
+            user_store_id: None,
+            external_id: None,
+            display_name: Some("Alice".into()),
+            password_hash: password.map(|p| SecretString::from(format!("hash:{p}"))),
+            attributes: serde_json::Map::new(),
+            tags: BTreeMap::new(),
+            enabled: true,
+            failed_login_attempts: 0,
+            last_failed_login_at: None,
+            locked_until: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn test_auth_state(
+        tenant_id: TenantId,
+        idp_slug: &str,
+        link_user_id: Option<UserId>,
+    ) -> FederationAuthState {
+        let now = Utc::now();
+        FederationAuthState {
+            state: "st".into(),
+            tenant_id,
+            idp_slug: idp_slug.into(),
+            nonce: None,
+            code_verifier: None,
+            return_to: Some("/after".into()),
+            flow_session_id: None,
+            dry_run_id: None,
+            link_user_id,
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+        }
+    }
+
+    struct LinkTestFedRepo(IdentityProvider);
+    #[async_trait::async_trait]
+    impl FederationRepository for LinkTestFedRepo {
+        async fn find_idp_by_slug(
+            &self,
+            _: TenantId,
+            slug: &str,
+        ) -> Result<Option<IdentityProvider>, DomainError> {
+            Ok((self.0.slug == slug).then(|| self.0.clone()))
+        }
+        async fn list_idps(&self, _: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn upsert_idp(&self, _: &IdentityProvider) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn save_state(&self, _: &FederationAuthState) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn consume_state(
+            &self,
+            _: TenantId,
+            _: &str,
+        ) -> Result<Option<FederationAuthState>, DomainError> {
+            Ok(None)
+        }
+    }
+
+    struct LinkStubOidc;
+    #[async_trait::async_trait]
+    impl OidcFederationClient for LinkStubOidc {
+        async fn exchange_code(
+            &self,
+            _: &OidcIdpConfig,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<FederatedIdentity, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn verify_logout_token(
+            &self,
+            _: &OidcIdpConfig,
+            _: &str,
+        ) -> Result<rciam_domain::models::federation::OidcLogoutClaims, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+    }
+
+    struct LinkStubSaml;
+    #[async_trait::async_trait]
+    impl SamlFederationClient for LinkStubSaml {
+        fn build_authn_request_url(
+            &self,
+            _: &str,
+            _: &str,
+            _: &SamlIdpConfig,
+            _: &str,
+        ) -> Result<String, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+        async fn parse_saml_response(
+            &self,
+            _: &str,
+            _: &SamlIdpConfig,
+        ) -> Result<FederatedIdentity, DomainError> {
+            Err(DomainError::Internal("unused".into()))
+        }
+    }
+
+    struct LinkStubScript;
+    #[async_trait::async_trait]
+    impl rciam_domain::ports::scripting::ScriptEngine for LinkStubScript {
+        async fn run_hook(
+            &self,
+            _: HookStage,
+            _: &str,
+            ctx: rciam_domain::models::auth_context::AuthContext,
+            _: &[rciam_domain::models::auth_context::ResolvedExternalApi],
+        ) -> Result<rciam_domain::models::auth_context::AuthContext, DomainError> {
+            Ok(ctx)
+        }
+    }
+
+    fn make_linking_service(
+        idp: IdentityProvider,
+        users: Arc<MemLinkingUsers>,
+        sessions: Arc<MemLinkingSessions>,
+        links: Arc<MemFedIdentities>,
+        rbac: Arc<MemLinkingRbac>,
+        passkey_count: u32,
+    ) -> FederationService {
+        FederationService::new(
+            Arc::new(LinkTestFedRepo(idp)),
+            users,
+            sessions,
+            Arc::new(LinkStubOidc),
+            Arc::new(LinkStubSaml),
+            HookPipeline::new(Arc::new(LinkStubScript)),
+        )
+        .with_federated_identities(links)
+        .with_rbac_repo(rbac)
+        .with_authenticators(Arc::new(StubAuths(passkey_count)))
+        .with_secret_hasher(Arc::new(StubHasher))
+        .with_pending_link_hmac_secret([7u8; 32])
+    }
+
+    #[tokio::test]
+    async fn jit_linked_provisions_user_syncs_and_revokes_idp_groups_and_guards_last_method() {
+        let tenant = test_linking_tenant();
+        let idp = test_linking_idp(tenant.id, EmailLinkingPolicy::RequireConfirmation);
+        let users = Arc::new(MemLinkingUsers::default());
+        let sessions = Arc::new(MemLinkingSessions::default());
+        let links = Arc::new(MemFedIdentities::default());
+        let rbac = Arc::new(MemLinkingRbac(std::sync::Mutex::new(Vec::new())));
+        let svc = make_linking_service(
+            idp.clone(),
+            users.clone(),
+            sessions.clone(),
+            links.clone(),
+            rbac.clone(),
+            0,
+        );
+
+        let mut claims = serde_json::Map::new();
+        claims.insert("groups".into(), serde_json::json!(["sre"]));
+        let ident = FederatedIdentity {
+            subject: "ext-1".into(),
+            email: Some(EmailAddress::parse("new@example.com").unwrap()),
+            email_verified: true,
+            display_name: Some("New User".into()),
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: claims,
+        };
+        let state = test_auth_state(tenant.id, &idp.slug, None);
+        let out = svc
+            .jit_provision_and_login_outcome(
+                &tenant,
+                &idp,
+                ident.clone(),
+                "oidc",
+                true,
+                &state,
+                None,
+            )
+            .await
+            .unwrap();
+        let res = match out {
+            FederationCallbackOutcome::Login(res) => res,
+            other => {
+                assert!(matches!(other, FederationCallbackOutcome::Login(_)));
+                return;
+            }
+        };
+        let uid = res.session.user_id.unwrap();
+        assert!(res.session.federated_identity.is_none());
+        assert_eq!(users.users.lock().unwrap().len(), 1);
+        assert_eq!(links.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            users
+                .idp_groups
+                .lock()
+                .unwrap()
+                .get(&(uid, idp.id))
+                .cloned(),
+            Some(vec!["sre".to_owned()])
+        );
+
+        // Subsequent login revokes removed IdP group.
+        let ident2 = FederatedIdentity {
+            raw_claims: serde_json::Map::new(),
+            ..ident
+        };
+        let out2 = svc
+            .jit_provision_and_login_outcome(&tenant, &idp, ident2, "oidc", true, &state, None)
+            .await
+            .unwrap();
+        assert!(matches!(out2, FederationCallbackOutcome::Login(_)));
+        assert_eq!(users.users.lock().unwrap().len(), 1);
+        assert_eq!(
+            users
+                .idp_groups
+                .lock()
+                .unwrap()
+                .get(&(uid, idp.id))
+                .cloned(),
+            Some(vec![])
+        );
+
+        // Unlink last auth method (no password, no passkey, 1 linked IdP) MUST be blocked.
+        let link_id = links.0.lock().unwrap()[0].id;
+        let err = svc
+            .unlink_self_service_identity(&tenant, res.session.id, link_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Validation(_)));
+
+        // With an active passkey, unlink succeeds and clears IdP groups/roles.
+        let svc_pk = make_linking_service(
+            idp.clone(),
+            users.clone(),
+            sessions,
+            links.clone(),
+            rbac.clone(),
+            1,
+        );
+        svc_pk
+            .unlink_self_service_identity(&tenant, res.session.id, link_id)
+            .await
+            .unwrap();
+        assert!(links.0.lock().unwrap().is_empty());
+        assert!(!rbac.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_link_verified_email_enforces_both_sides_verified_invariant() {
+        let tenant = test_linking_tenant();
+        let idp = test_linking_idp(tenant.id, EmailLinkingPolicy::AutoLinkVerifiedEmail);
+        let state = test_auth_state(tenant.id, &idp.slug, None);
+
+        // Case A: upstream unverified -> REJECT
+        let users = Arc::new(MemLinkingUsers::default());
+        let local = test_linking_user(tenant.id, "alice@example.com", true, Some("pw"));
+        users.users.lock().unwrap().push(local.clone());
+        let links = Arc::new(MemFedIdentities::default());
+        let svc = make_linking_service(
+            idp.clone(),
+            users.clone(),
+            Arc::new(MemLinkingSessions::default()),
+            links.clone(),
+            Arc::new(MemLinkingRbac(std::sync::Mutex::new(Vec::new()))),
+            0,
+        );
+        let ident_unverified = FederatedIdentity {
+            subject: "ext-u".into(),
+            email: Some(EmailAddress::parse("alice@example.com").unwrap()),
+            email_verified: false,
+            display_name: None,
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: serde_json::Map::new(),
+        };
+        assert!(matches!(
+            svc.jit_provision_and_login_outcome(
+                &tenant,
+                &idp,
+                ident_unverified.clone(),
+                "oidc",
+                true,
+                &state,
+                None
+            )
+            .await,
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            })
+        ));
+        assert!(links.0.lock().unwrap().is_empty());
+
+        // Case B: local unverified, upstream verified -> REJECT
+        users.users.lock().unwrap()[0].email_verified = false;
+        let ident_verified = FederatedIdentity {
+            email_verified: true,
+            ..ident_unverified
+        };
+        assert!(matches!(
+            svc.jit_provision_and_login_outcome(
+                &tenant,
+                &idp,
+                ident_verified.clone(),
+                "oidc",
+                true,
+                &state,
+                None
+            )
+            .await,
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            })
+        ));
+        assert!(links.0.lock().unwrap().is_empty());
+
+        // Case C: both verified -> LINK & LOGIN
+        users.users.lock().unwrap()[0].email_verified = true;
+        let ok = svc
+            .jit_provision_and_login_outcome(
+                &tenant,
+                &idp,
+                ident_verified,
+                "oidc",
+                true,
+                &state,
+                None,
+            )
+            .await
+            .unwrap();
+        let res = match ok {
+            FederationCallbackOutcome::Login(res) => res,
+            other => {
+                assert!(matches!(other, FederationCallbackOutcome::Login(_)));
+                return;
+            }
+        };
+        assert_eq!(res.session.user_id, Some(local.id));
+        assert_eq!(links.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn require_confirmation_and_reject_conflict_and_csrf_guard() {
+        let tenant = test_linking_tenant();
+        let idp_confirm = test_linking_idp(tenant.id, EmailLinkingPolicy::RequireConfirmation);
+        let users = Arc::new(MemLinkingUsers::default());
+        let local = test_linking_user(tenant.id, "bob@example.com", true, Some("secret-pw"));
+        users.users.lock().unwrap().push(local.clone());
+        let links = Arc::new(MemFedIdentities::default());
+        let svc = make_linking_service(
+            idp_confirm.clone(),
+            users.clone(),
+            Arc::new(MemLinkingSessions::default()),
+            links.clone(),
+            Arc::new(MemLinkingRbac(std::sync::Mutex::new(Vec::new()))),
+            0,
+        );
+        let ident = FederatedIdentity {
+            subject: "ext-bob".into(),
+            email: Some(EmailAddress::parse("bob@example.com").unwrap()),
+            email_verified: false,
+            display_name: None,
+            session_index: None,
+            raw_id_token: None,
+            raw_claims: serde_json::Map::new(),
+        };
+        let state = test_auth_state(tenant.id, &idp_confirm.slug, None);
+        let out = svc
+            .jit_provision_and_login_outcome(
+                &tenant,
+                &idp_confirm,
+                ident.clone(),
+                "oidc",
+                true,
+                &state,
+                None,
+            )
+            .await
+            .unwrap();
+        let (token, has_password) = match out {
+            FederationCallbackOutcome::PendingLinkConfirmation {
+                token,
+                has_password,
+                ..
+            } => (token, has_password),
+            other => {
+                assert!(matches!(
+                    other,
+                    FederationCallbackOutcome::PendingLinkConfirmation { .. }
+                ));
+                return;
+            }
+        };
+        assert!(has_password);
+
+        // Tampered token rejected
+        assert!(
+            svc.confirm_pending_link(
+                &tenant,
+                &format!("{token}x"),
+                Some(&SecretString::from("secret-pw".to_owned())),
+                None
+            )
+            .await
+            .is_err()
+        );
+        // Wrong password rejected
+        assert!(matches!(
+            svc.confirm_pending_link(&tenant, &token, Some(&SecretString::from("wrong".to_owned())), None).await,
+            Err(DomainError::Unauthorized { ref code, .. }) if code == "invalid_credentials"
+        ));
+        // Correct password links and returns session
+        let res = svc
+            .confirm_pending_link(
+                &tenant,
+                &token,
+                Some(&SecretString::from("secret-pw".to_owned())),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.session.user_id, Some(local.id));
+        assert_eq!(res.return_to.as_deref(), Some("/after"));
+        assert_eq!(links.0.lock().unwrap().len(), 1);
+
+        // RejectConflict rejects email match
+        let idp_reject = test_linking_idp(tenant.id, EmailLinkingPolicy::RejectConflict);
+        let links2 = Arc::new(MemFedIdentities::default());
+        let svc_reject = make_linking_service(
+            idp_reject.clone(),
+            users.clone(),
+            Arc::new(MemLinkingSessions::default()),
+            links2.clone(),
+            Arc::new(MemLinkingRbac(std::sync::Mutex::new(Vec::new()))),
+            0,
+        );
+        assert!(matches!(
+            svc_reject
+                .jit_provision_and_login_outcome(
+                    &tenant,
+                    &idp_reject,
+                    ident.clone(),
+                    "oidc",
+                    true,
+                    &state,
+                    None
+                )
+                .await,
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            })
+        ));
+
+        // Self-service link rejects CSRF session mismatch
+        let link_state = test_auth_state(tenant.id, &idp_reject.slug, Some(local.id));
+        assert!(matches!(
+            svc_reject
+                .jit_provision_and_login_outcome(
+                    &tenant,
+                    &idp_reject,
+                    ident,
+                    "oidc",
+                    false,
+                    &link_state,
+                    Some(UserId::new())
+                )
+                .await,
+            Err(DomainError::OAuth {
+                code: OAuthErrorCode::AccessDenied,
+                ..
+            })
+        ));
+        assert!(links2.0.lock().unwrap().is_empty());
     }
 }

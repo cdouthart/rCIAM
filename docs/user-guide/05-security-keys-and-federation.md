@@ -75,7 +75,16 @@ When enabled by tenant policy (all new methods are **off by default** except TOT
   - Lists passkeys, security keys, TOTP devices, and email with status, synced vs. device-bound indicator, created, and last-used timestamps.
   - Supports adding multiple passkeys/security keys and TOTP devices (subject to tenant cap), renaming, removing, and a **Lost device** flow that revokes the authenticator and optionally terminates all active sessions.
   - Requires recent step-up authentication (default 5 minutes) at the same or higher assurance level and blocks removing the last factor that satisfies tenant policy.
+  - **Connected Identity Providers:** Lists linked external OIDC/SAML accounts for `jit_linked` IdPs, lets users link additional providers, and enforces **last-auth-method protection** (cannot unlink the last federated identity unless a local password or active passkey exists).
   - Supports verified email address changes (new address verified via OTP; old address notified) and single-use recovery codes (shown once, stored hashed).
+- **Persistent Federated Account Linking (`provisioning_mode: jit_linked`):**
+  - Choose between **Transient** (default; zero shadow user rows) and **JIT-Linked** (creates/links local `users` rows in `user_federated_identities`).
+  - Configure **Email Linking Policy** for `jit_linked` IdPs:
+    - **Require Confirmation (default):** Prompts the user with a signed 10-minute confirmation screen to authenticate with their existing local password (or active session) before linking.
+    - **Auto-Link Verified Email Only:** Links automatically **only** when both the upstream IdP and local account report `email_verified = true`. Unverified email claims are **never** auto-linked.
+    - **Reject Conflict:** Rejects matching-email logins and instructs the user to link from `/t/{tenant_slug}/account/security`.
+  - **IdP Provenance Sync:** Groups and tenant-scoped roles derived via **RBAC Group & Role Mapping** are stored with `source_idp_id` provenance, revoked when removed upstream or when the identity is unlinked, and never overwrite manual or User Store assignments.
+  - **Admin Inspection & Unlink:** Open any user's details in **Users & Groups** to view **Linked Federated Identities** and unlink an external identity if needed.
 - **Email OTP Assurance Notice:** Per NIST SP 800-63B-4, Email OTP sign-in is **not phishing-resistant** and is strictly capped at **AAL1**. It is disabled by default and never satisfies AAL2, admin sign-in, or step-up for sensitive actions.
 
 For operational runbooks, alert thresholds, and the cross-platform WebAuthn test matrix, see [Authenticator Operations Runbook](../authenticator-runbook.md).

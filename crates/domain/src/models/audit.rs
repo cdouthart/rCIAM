@@ -294,6 +294,10 @@ pub enum AuditEventType {
     FederationFailure,
     #[serde(rename = "Federation.LogoutReceived")]
     FederationLogoutReceived,
+    #[serde(rename = "Federation.AccountLinked")]
+    FederationAccountLinked,
+    #[serde(rename = "Federation.AccountUnlinked")]
+    FederationAccountUnlinked,
 
     // Admin
     #[serde(rename = "Tenant.Created")]
@@ -486,6 +490,8 @@ impl AuditEventType {
         Self::FederationSuccess,
         Self::FederationFailure,
         Self::FederationLogoutReceived,
+        Self::FederationAccountLinked,
+        Self::FederationAccountUnlinked,
         // Admin
         Self::TenantCreated,
         Self::TenantUpdated,
@@ -627,6 +633,8 @@ impl AuditEventType {
             Self::FederationSuccess => "Federation.Success",
             Self::FederationFailure => "Federation.Failure",
             Self::FederationLogoutReceived => "Federation.LogoutReceived",
+            Self::FederationAccountLinked => "Federation.AccountLinked",
+            Self::FederationAccountUnlinked => "Federation.AccountUnlinked",
             Self::TenantCreated => "Tenant.Created",
             Self::TenantUpdated => "Tenant.Updated",
             Self::KeyGenerated => "Key.Generated",
@@ -747,7 +755,9 @@ impl AuditEventType {
             Self::FederationInitiated
             | Self::FederationSuccess
             | Self::FederationFailure
-            | Self::FederationLogoutReceived => AuditCategory::Federation,
+            | Self::FederationLogoutReceived
+            | Self::FederationAccountLinked
+            | Self::FederationAccountUnlinked => AuditCategory::Federation,
 
             Self::TenantCreated
             | Self::TenantUpdated
@@ -1107,6 +1117,18 @@ pub enum AuditDetails {
         idp_id: Uuid,
         session_id: Option<SessionId>,
     },
+    FederationAccountLinked {
+        idp_id: Uuid,
+        user_id: UserId,
+        external_subject: String,
+        link_method: String,
+    },
+    FederationAccountUnlinked {
+        idp_id: Uuid,
+        user_id: UserId,
+        external_subject: String,
+        unlinked_by: String,
+    },
 
     // Admin
     TenantCreated {
@@ -1438,6 +1460,8 @@ impl AuditDetails {
             Self::FederationSuccess { .. } => AuditEventType::FederationSuccess,
             Self::FederationFailure { .. } => AuditEventType::FederationFailure,
             Self::FederationLogoutReceived { .. } => AuditEventType::FederationLogoutReceived,
+            Self::FederationAccountLinked { .. } => AuditEventType::FederationAccountLinked,
+            Self::FederationAccountUnlinked { .. } => AuditEventType::FederationAccountUnlinked,
             Self::TenantCreated { .. } => AuditEventType::TenantCreated,
             Self::TenantUpdated { .. } => AuditEventType::TenantUpdated,
             Self::KeyGenerated { .. } => AuditEventType::KeyGenerated,
@@ -1851,6 +1875,18 @@ mod tests {
                 idp_id,
                 session_id: Some(session_id),
             },
+            AuditDetails::FederationAccountLinked {
+                idp_id,
+                user_id,
+                external_subject: "ext-sub-123".into(),
+                link_method: "jit".into(),
+            },
+            AuditDetails::FederationAccountUnlinked {
+                idp_id,
+                user_id,
+                external_subject: "ext-sub-123".into(),
+                unlinked_by: "self_service".into(),
+            },
             AuditDetails::TenantCreated {
                 tenant_id,
                 tenant_slug: "acme".into(),
@@ -2036,7 +2072,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(all_details.len(), 87);
+        assert_eq!(all_details.len(), 89);
 
         for (idx, details) in all_details.into_iter().enumerate() {
             let draft = AuditEventDraft::new(

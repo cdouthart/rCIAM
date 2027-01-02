@@ -7,12 +7,13 @@ use uuid::Uuid;
 use rciam_domain::error::DomainError;
 use rciam_domain::models::TagMap;
 use rciam_domain::models::federation::{
-    AttributeMappingRule, FederationAuthState, FederationDryRunResult, FederationDryRunSession,
-    FederationDryRunStatus, FederationProtocol, IdentityProvider, OidcClientAuthMethod,
-    OidcIdpConfig, SamlIdpConfig,
+    AttributeMappingRule, EmailLinkingPolicy, FederationAuthState, FederationDryRunResult,
+    FederationDryRunSession, FederationDryRunStatus, FederationProtocol,
+    FederationProvisioningMode, IdentityProvider, OidcClientAuthMethod, OidcIdpConfig,
+    SamlIdpConfig,
 };
 use rciam_domain::ports::repositories::FederationRepository;
-use rciam_domain::values::ids::TenantId;
+use rciam_domain::values::ids::{TenantId, UserId};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::secret_cipher::SecretCipher;
@@ -30,6 +31,8 @@ struct IdpRow {
     config_json: serde_json::Value,
     attribute_mapping: serde_json::Value,
     rbac_mapping: serde_json::Value,
+    provisioning_mode: String,
+    email_linking_policy: String,
     tags: serde_json::Value,
     enabled: bool,
     created_at: DateTime<Utc>,
@@ -84,6 +87,14 @@ fn decode_idp_row(row: IdpRow, cipher: &SecretCipher) -> Result<IdentityProvider
     let tags: TagMap = serde_json::from_value(row.tags).unwrap_or_default();
     let rbac_mapping: rciam_domain::models::federation::IdpRbacMapping =
         serde_json::from_value(row.rbac_mapping).unwrap_or_default();
+    let provisioning_mode: FederationProvisioningMode =
+        serde_json::from_value(serde_json::Value::String(row.provisioning_mode)).map_err(|e| {
+            DomainError::Internal(format!("corrupt federation provisioning_mode: {e}"))
+        })?;
+    let email_linking_policy: EmailLinkingPolicy = serde_json::from_value(
+        serde_json::Value::String(row.email_linking_policy),
+    )
+    .map_err(|e| DomainError::Internal(format!("corrupt federation email_linking_policy: {e}")))?;
 
     Ok(IdentityProvider {
         id: row.id,
@@ -95,6 +106,8 @@ fn decode_idp_row(row: IdpRow, cipher: &SecretCipher) -> Result<IdentityProvider
         saml,
         attribute_mapping,
         rbac_mapping,
+        provisioning_mode,
+        email_linking_policy,
         tags,
         enabled: row.enabled,
         created_at: row.created_at,
@@ -111,6 +124,7 @@ struct StateRow {
     return_to: Option<String>,
     flow_session_id: Option<Uuid>,
     dry_run_id: Option<Uuid>,
+    link_user_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 }
@@ -126,6 +140,7 @@ impl From<StateRow> for FederationAuthState {
             return_to: r.return_to,
             flow_session_id: r.flow_session_id,
             dry_run_id: r.dry_run_id,
+            link_user_id: r.link_user_id.map(UserId::from_uuid),
             expires_at: r.expires_at,
             created_at: r.created_at,
         }
@@ -277,7 +292,8 @@ impl FederationRepository for PostgresFederationRepository {
         slug: &str,
     ) -> Result<Option<IdentityProvider>, DomainError> {
         let row: Option<IdpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, rbac_mapping, tags, enabled, created_at \
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, \
+                    rbac_mapping, provisioning_mode, email_linking_policy, tags, enabled, created_at \
              FROM identity_providers WHERE tenant_id = $1 AND slug = $2",
         )
         .bind(tenant_id.as_uuid())
@@ -291,7 +307,8 @@ impl FederationRepository for PostgresFederationRepository {
 
     async fn list_idps(&self, tenant_id: TenantId) -> Result<Vec<IdentityProvider>, DomainError> {
         let rows: Vec<IdpRow> = sqlx::query_as(
-            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, rbac_mapping, tags, enabled, created_at \
+            "SELECT id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, \
+                    rbac_mapping, provisioning_mode, email_linking_policy, tags, enabled, created_at \
              FROM identity_providers WHERE tenant_id = $1 ORDER BY slug ASC",
         )
         .bind(tenant_id.as_uuid())
@@ -327,14 +344,17 @@ impl FederationRepository for PostgresFederationRepository {
 
         sqlx::query(
             "INSERT INTO identity_providers \
-             (id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, enabled, created_at, rbac_mapping) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             (id, tenant_id, slug, display_name, protocol, config_json, attribute_mapping, tags, \
+              enabled, created_at, rbac_mapping, provisioning_mode, email_linking_policy) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              ON CONFLICT (tenant_id, slug) DO UPDATE SET \
                display_name = EXCLUDED.display_name, \
                protocol = EXCLUDED.protocol, \
                config_json = EXCLUDED.config_json, \
                attribute_mapping = EXCLUDED.attribute_mapping, \
                rbac_mapping = EXCLUDED.rbac_mapping, \
+               provisioning_mode = EXCLUDED.provisioning_mode, \
+               email_linking_policy = EXCLUDED.email_linking_policy, \
                tags = EXCLUDED.tags, \
                enabled = EXCLUDED.enabled",
         )
@@ -349,6 +369,8 @@ impl FederationRepository for PostgresFederationRepository {
         .bind(idp.enabled)
         .bind(idp.created_at)
         .bind(rbac_mapping_json)
+        .bind(idp.provisioning_mode.as_str())
+        .bind(idp.email_linking_policy.as_str())
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -359,8 +381,8 @@ impl FederationRepository for PostgresFederationRepository {
     async fn save_state(&self, state: &FederationAuthState) -> Result<(), DomainError> {
         sqlx::query(
             "INSERT INTO federation_auth_states \
-             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             (state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, link_user_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&state.state)
         .bind(state.tenant_id.as_uuid())
@@ -370,6 +392,7 @@ impl FederationRepository for PostgresFederationRepository {
         .bind(&state.return_to)
         .bind(state.flow_session_id)
         .bind(state.dry_run_id)
+        .bind(state.link_user_id.map(|u| u.as_uuid()))
         .bind(state.expires_at)
         .bind(state.created_at)
         .execute(&self.pool)
@@ -387,7 +410,7 @@ impl FederationRepository for PostgresFederationRepository {
         let row: Option<StateRow> = sqlx::query_as(
             "DELETE FROM federation_auth_states \
              WHERE tenant_id = $1 AND state = $2 AND expires_at > NOW() \
-             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, expires_at, created_at",
+             RETURNING state, tenant_id, idp_slug, nonce, code_verifier, return_to, flow_session_id, dry_run_id, link_user_id, expires_at, created_at",
         )
         .bind(tenant_id.as_uuid())
         .bind(state)

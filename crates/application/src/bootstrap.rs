@@ -361,6 +361,10 @@ pub struct BootstrapIdp {
     pub attribute_mapping: Vec<AttributeMappingRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning_mode: Option<rciam_domain::models::federation::FederationProvisioningMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_linking_policy: Option<rciam_domain::models::federation::EmailLinkingPolicy>,
     #[serde(default, skip_serializing_if = "TagMap::is_empty")]
     pub tags: TagMap,
     #[serde(default = "default_true")]
@@ -845,6 +849,8 @@ impl AdminService {
                     saml: idp.saml,
                     attribute_mapping: idp.attribute_mapping,
                     rbac_mapping: idp.rbac_mapping.unwrap_or_default(),
+                    provisioning_mode: idp.provisioning_mode.unwrap_or_default(),
+                    email_linking_policy: idp.email_linking_policy.unwrap_or_default(),
                     tags: idp.tags,
                     enabled: idp.enabled,
                     created_at: now,
@@ -1035,6 +1041,8 @@ impl AdminService {
                         || !idp.rbac_mapping.group_value_mapping.is_empty()
                         || !idp.rbac_mapping.role_mapping_rules.is_empty())
                     .then_some(idp.rbac_mapping),
+                    provisioning_mode: Some(idp.provisioning_mode),
+                    email_linking_policy: Some(idp.email_linking_policy),
                     tags: idp.tags,
                     enabled: idp.enabled,
                 })

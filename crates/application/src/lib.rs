@@ -64,7 +64,8 @@ pub use email_otp::{
     generate_numeric_otp,
 };
 pub use federation::{
-    FederationCallbackOutcome, FederationCallbackResult, FederationService, OidcCallbackInput,
+    FederationCallbackOutcome, FederationCallbackResult, FederationService, LinkableIdpSummary,
+    OidcCallbackInput, PendingLinkView, SelfServiceIdentitiesSummary,
 };
 pub use grants::assertion::{JwtBearerGrantHandler, Saml2BearerGrantHandler};
 pub use grants::authorization_code::AuthorizationCodeGrantHandler;

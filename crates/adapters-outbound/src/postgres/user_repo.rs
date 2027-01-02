@@ -786,7 +786,9 @@ impl UserRepository for PostgresUserRepository {
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         sqlx::query(
-            "DELETE FROM user_groups WHERE tenant_id = $1 AND user_id = $2 AND source_store_id IS NULL",
+            "DELETE FROM user_groups \
+             WHERE tenant_id = $1 AND user_id = $2 \
+               AND source_store_id IS NULL AND source_idp_id IS NULL",
         )
         .bind(tenant_id.as_uuid())
         .bind(user_id.as_uuid())
@@ -825,12 +827,16 @@ impl UserRepository for PostgresUserRepository {
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
-        sqlx::query("DELETE FROM user_groups WHERE tenant_id = $1 AND group_id = $2")
-            .bind(tenant_id.as_uuid())
-            .bind(group_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        sqlx::query(
+            "DELETE FROM user_groups \
+             WHERE tenant_id = $1 AND group_id = $2 \
+               AND source_store_id IS NULL AND source_idp_id IS NULL",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(group_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
 
         for uid in user_ids {
             sqlx::query(
@@ -932,6 +938,111 @@ impl UserRepository for PostgresUserRepository {
             .bind(user_id.as_uuid())
             .bind(*gid)
             .bind(store_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        Ok(target_groups)
+    }
+
+    async fn sync_idp_groups(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        idp_id: Uuid,
+        group_names: &[String],
+    ) -> Result<Vec<Group>, DomainError> {
+        let mut deduped: Vec<String> = Vec::with_capacity(group_names.len());
+        for name in group_names {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+
+        let user_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        if !user_exists {
+            return Err(DomainError::NotFound(format!("user {user_id} not found")));
+        }
+
+        let now = Utc::now();
+        let mut target_groups: Vec<Group> = Vec::with_capacity(deduped.len());
+        for name in &deduped {
+            let candidate_id = Uuid::now_v7();
+            let row: GroupRow = sqlx::query_as(
+                "INSERT INTO groups (id, tenant_id, name, description, created_at) \
+                 VALUES ($1, $2, $3, NULL, $4) \
+                 ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
+                 RETURNING id, tenant_id, name, description, created_at",
+            )
+            .bind(candidate_id)
+            .bind(tenant_id.as_uuid())
+            .bind(name)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+            target_groups.push(Group::from(row));
+        }
+
+        // Remove stale memberships managed ONLY by this identity provider.
+        // Manual and user-store memberships (source_idp_id IS NULL) are preserved.
+        let target_ids: Vec<Uuid> = target_groups.iter().map(|g| g.id.as_uuid()).collect();
+        if target_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM user_groups \
+                 WHERE tenant_id = $1 AND user_id = $2 AND source_idp_id = $3",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(idp_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        } else {
+            sqlx::query(
+                "DELETE FROM user_groups \
+                 WHERE tenant_id = $1 AND user_id = $2 AND source_idp_id = $3 \
+                   AND NOT (group_id = ANY($4))",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(idp_id)
+            .bind(&target_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;
+        }
+
+        // Insert missing IdP-managed memberships without overwriting manual or user-store rows.
+        for gid in &target_ids {
+            sqlx::query(
+                "INSERT INTO user_groups (tenant_id, user_id, group_id, source_idp_id) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (tenant_id, user_id, group_id) DO NOTHING",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(*gid)
+            .bind(idp_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(format!("database error: {e}")))?;

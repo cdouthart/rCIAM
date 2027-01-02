@@ -12,7 +12,8 @@ use crate::models::client::{Client, ClientAssignments};
 use crate::models::consent::UserConsent;
 use crate::models::federation::{
     FederationAuthState, FederationDryRunResult, FederationDryRunSession, FederationDryRunStatus,
-    IdentityProvider,
+    IdentityProvider, PendingFederatedLinkRecord, ProvisionUserAndLinkResult,
+    UnlinkIdentityOutcome, UserFederatedIdentity,
 };
 use crate::models::key::{EncryptionKey, KeyStatus, SigningKey};
 use crate::models::mfa::{
@@ -342,6 +343,19 @@ pub trait UserRepository: Send + Sync {
         _tenant_id: TenantId,
         _user_id: UserId,
         _store_id: Uuid,
+        _group_names: &[String],
+    ) -> Result<Vec<Group>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Synchronizes IdP-managed group memberships for `user_id`.
+    /// Creates missing tenant groups by name, inserts memberships with `source_idp_id = idp_id`,
+    /// and removes stale memberships ONLY where `source_idp_id = idp_id` (preserving manual and user-store rows).
+    async fn sync_idp_groups(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _idp_id: Uuid,
         _group_names: &[String],
     ) -> Result<Vec<Group>, DomainError> {
         Ok(Vec::new())
@@ -1663,4 +1677,96 @@ pub trait RbacRepository: Send + Sync {
         tenant_id: TenantId,
         role_ids: &[Uuid],
     ) -> Result<Vec<Permission>, DomainError>;
+
+    /// Synchronizes tenant-scoped direct role assignments managed by an upstream IdP
+    /// (`source_idp_id = idp_id`, `organization_id IS NULL`), preserving manual and org-scoped grants.
+    /// Does not auto-create undefined roles.
+    async fn sync_idp_roles(
+        &self,
+        _tenant_id: TenantId,
+        _user_id: UserId,
+        _idp_id: Uuid,
+        _role_names: &[String],
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+}
+
+/// Outbound persistence port for persistent federated account links (`user_federated_identities`).
+#[async_trait]
+pub trait FederatedIdentityRepository: Send + Sync {
+    async fn find_by_external_subject(
+        &self,
+        tenant_id: TenantId,
+        idp_id: Uuid,
+        external_subject: &str,
+    ) -> Result<Option<UserFederatedIdentity>, DomainError>;
+
+    async fn list_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<Vec<UserFederatedIdentity>, DomainError>;
+
+    async fn count_for_user(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+    ) -> Result<i64, DomainError>;
+
+    async fn create(&self, link: &UserFederatedIdentity) -> Result<(), DomainError>;
+
+    async fn touch_last_login(
+        &self,
+        tenant_id: TenantId,
+        id: Uuid,
+        last_login_at: DateTime<Utc>,
+        email: Option<&str>,
+        email_verified: bool,
+    ) -> Result<(), DomainError>;
+
+    async fn delete_by_id(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<Option<UserFederatedIdentity>, DomainError>;
+
+    /// Atomically inserts a JIT-provisioned local user and its federated identity link.
+    /// Never overwrites an existing user row on `(tenant_id, email)` conflict.
+    async fn provision_user_and_link(
+        &self,
+        user: &User,
+        link: &UserFederatedIdentity,
+    ) -> Result<ProvisionUserAndLinkResult, DomainError>;
+
+    /// Atomically locks the user row, enforces last-auth-method protection, and deletes
+    /// the federated identity link when allowed.
+    async fn delete_for_user_if_allowed(
+        &self,
+        tenant_id: TenantId,
+        user_id: UserId,
+        id: Uuid,
+    ) -> Result<UnlinkIdentityOutcome, DomainError>;
+
+    /// Persists a single-use server-side pending federated account link record.
+    async fn save_pending_link(
+        &self,
+        record: &PendingFederatedLinkRecord,
+    ) -> Result<(), DomainError>;
+
+    /// Loads an unexpired pending federated link without consuming it (for UI re-renders
+    /// and password retries).
+    async fn get_pending_link(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<PendingFederatedLinkRecord>, DomainError>;
+
+    /// Atomically deletes and returns an unexpired pending federated link record.
+    async fn consume_pending_link(
+        &self,
+        tenant_id: TenantId,
+        token_hash: &str,
+    ) -> Result<Option<PendingFederatedLinkRecord>, DomainError>;
 }

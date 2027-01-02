@@ -629,6 +629,19 @@ impl RciamMcpServer {
                 ro.clone(),
             ),
             Self::make_tool(
+                "list_user_federated_identities",
+                "List persistent external identity provider links associated with a user.",
+                json!({
+                    "type": "object",
+                    "required": ["user_id"],
+                    "properties": {
+                        "tenant_slug": { "type": "string" },
+                        "user_id": { "type": "string", "description": "User UUID" }
+                    }
+                }),
+                ro.clone(),
+            ),
+            Self::make_tool(
                 "list_groups",
                 "List groups in a tenant.",
                 Self::tenant_schema(),
@@ -1298,6 +1311,14 @@ impl RciamMcpServer {
                     base_url
                 };
                 self.client.get_json(&final_url, auth).await
+            }
+            "list_user_federated_identities" => {
+                let tenant = self.resolve_tenant(args)?;
+                let user_id = Self::require_uuid(args, "user_id")?;
+                let url = self
+                    .client
+                    .build_tenant_url(&tenant, &["admin", "users", &user_id, "identities"])?;
+                self.client.get_json(&url, auth).await
             }
             "get_organization" => {
                 let tenant = self.resolve_tenant(args)?;
@@ -3546,6 +3567,7 @@ mod tests {
             "list_group_roles",
             "list_client_roles",
             "get_user_effective_access",
+            "list_user_federated_identities",
         ] {
             assert!(
                 ro_names.contains(&name.to_owned()),
@@ -3562,6 +3584,8 @@ mod tests {
             "assign_client_roles",
             "delete_role",
             "delete_permission",
+            "unlink_user_federated_identity",
+            "delete_user_federated_identity",
         ] {
             assert!(
                 !ro_names.contains(&name.to_owned()),
@@ -3595,5 +3619,7 @@ mod tests {
         }
         assert!(!rw_names.contains(&"delete_role".to_owned()));
         assert!(!rw_names.contains(&"delete_permission".to_owned()));
+        assert!(!rw_names.contains(&"unlink_user_federated_identity".to_owned()));
+        assert!(!rw_names.contains(&"delete_user_federated_identity".to_owned()));
     }
 }

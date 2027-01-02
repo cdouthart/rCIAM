@@ -1500,6 +1500,10 @@ pub struct IdpSummaryDto {
     pub attribute_mapping: Vec<AttributeMappingRule>,
     #[schema(value_type = Object)]
     pub rbac_mapping: rciam_domain::models::federation::IdpRbacMapping,
+    #[schema(value_type = String)]
+    pub provisioning_mode: rciam_domain::models::federation::FederationProvisioningMode,
+    #[schema(value_type = String)]
+    pub email_linking_policy: rciam_domain::models::federation::EmailLinkingPolicy,
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
     pub enabled: bool,
@@ -1521,6 +1525,12 @@ pub struct UpsertIdpRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub provisioning_mode: Option<rciam_domain::models::federation::FederationProvisioningMode>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub email_linking_policy: Option<rciam_domain::models::federation::EmailLinkingPolicy>,
     #[serde(default)]
     #[schema(value_type = Object)]
     pub tags: rciam_domain::models::TagMap,
@@ -1570,6 +1580,8 @@ pub async fn list_idps(
                 saml: i.saml,
                 attribute_mapping: i.attribute_mapping,
                 rbac_mapping: i.rbac_mapping,
+                provisioning_mode: i.provisioning_mode,
+                email_linking_policy: i.email_linking_policy,
                 tags: i.tags,
                 enabled: i.enabled,
             })
@@ -1603,6 +1615,8 @@ pub async fn upsert_idp(
         saml: body.saml,
         attribute_mapping: body.attribute_mapping,
         rbac_mapping: body.rbac_mapping,
+        provisioning_mode: body.provisioning_mode,
+        email_linking_policy: body.email_linking_policy,
         tags: body.tags,
         enabled: body.enabled,
     };

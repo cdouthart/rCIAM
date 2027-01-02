@@ -359,6 +359,16 @@ pub enum UserCommand {
         #[arg(long)]
         scope: Option<String>,
     },
+    /// List persistent federated identities linked to a user
+    Identities { user_id: String },
+    /// Unlink a federated identity from a user and revoke IdP-synced grants
+    UnlinkIdentity {
+        user_id: String,
+        identity_id: String,
+        /// Confirm destructive unlink operation
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

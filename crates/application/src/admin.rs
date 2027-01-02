@@ -123,6 +123,10 @@ pub struct UpsertIdpInput {
     pub attribute_mapping: Vec<AttributeMappingRule>,
     /// `None` preserves the existing mapping on update.
     pub rbac_mapping: Option<rciam_domain::models::federation::IdpRbacMapping>,
+    /// `None` preserves the existing provisioning mode on update.
+    pub provisioning_mode: Option<rciam_domain::models::federation::FederationProvisioningMode>,
+    /// `None` preserves the existing email linking policy on update.
+    pub email_linking_policy: Option<rciam_domain::models::federation::EmailLinkingPolicy>,
     pub tags: rciam_domain::models::TagMap,
     pub enabled: bool,
 }
@@ -2135,6 +2139,18 @@ impl AdminService {
                 existing
                     .as_ref()
                     .map(|e| e.rbac_mapping.clone())
+                    .unwrap_or_default()
+            }),
+            provisioning_mode: input.provisioning_mode.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|e| e.provisioning_mode)
+                    .unwrap_or_default()
+            }),
+            email_linking_policy: input.email_linking_policy.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|e| e.email_linking_policy)
                     .unwrap_or_default()
             }),
             tags: input.tags,

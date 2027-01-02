@@ -378,6 +378,18 @@ function openIdpModal(existing = null) {
   document.getElementById("iName").value = existing ? existing.display_name : "";
   document.getElementById("iProto").value = existing ? existing.protocol : "oidc";
   document.getElementById("iTags").value = formatTags(existing?.tags);
+  const provSel = document.getElementById("iProvisioningMode");
+  const linkSel = document.getElementById("iEmailLinkingPolicy");
+  if (provSel) {
+    provSel.value = existing?.provisioning_mode || "transient";
+    provSel.onchange = () => {
+      if (linkSel) linkSel.disabled = provSel.value !== "jit_linked";
+    };
+  }
+  if (linkSel) {
+    linkSel.value = existing?.email_linking_policy || "require_confirmation";
+    linkSel.disabled = (provSel?.value || "transient") !== "jit_linked";
+  }
   document.getElementById("iEnabled").checked = existing ? existing.enabled : true;
 
   const oidc = existing?.oidc;
@@ -2086,6 +2098,8 @@ async function submitIdp() {
     protocol,
     attribute_mapping,
     rbac_mapping,
+    provisioning_mode: document.getElementById("iProvisioningMode")?.value || "transient",
+    email_linking_policy: document.getElementById("iEmailLinkingPolicy")?.value || "require_confirmation",
     tags: parseTags(document.getElementById("iTags").value),
     enabled: document.getElementById("iEnabled").checked,
     oidc: protocol === "oidc" ? {

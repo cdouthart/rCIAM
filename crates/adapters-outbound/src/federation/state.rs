@@ -294,6 +294,7 @@ mod tests {
             return_to: None,
             flow_session_id: None,
             dry_run_id: None,
+            link_user_id: None,
             expires_at: now + Duration::minutes(10),
             created_at: now,
         };

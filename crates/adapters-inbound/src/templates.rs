@@ -1364,6 +1364,134 @@ const ACCOUNT_SECURITY_HTML: &str = r#"{% extends "base.html" %}
   loadDevices();
 })();
 </script>
+<section aria-labelledby="identities-heading" style="margin-top:1.5rem;">
+  <h2 id="identities-heading" style="font-size:1rem;margin:0 0 0.5rem;">Connected Identity Providers</h2>
+  <div id="identity-status" role="status" aria-live="polite" style="font-size:0.85rem;margin-bottom:0.5rem;"></div>
+  <ul id="identity-list" style="list-style:none;padding:0;margin:0 0 0.75rem;display:flex;flex-direction:column;gap:0.5rem;"></ul>
+  <div id="identity-link-actions" style="display:flex;flex-wrap:wrap;gap:0.5rem;"></div>
+</section>
+<script>
+(function() {
+  const base = '/t/{{ tenant_slug }}/account/identities';
+  const statusEl = document.getElementById('identity-status');
+  const listEl = document.getElementById('identity-list');
+  const actionsEl = document.getElementById('identity-link-actions');
+  function setMsg(msg) { if (statusEl) statusEl.textContent = msg || ''; }
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('linked')) {
+    setMsg('Linked identity provider "' + params.get('linked') + '".');
+  }
+  async function loadIdentities() {
+    if (!listEl || !actionsEl) return;
+    try {
+      const res = await fetch(base);
+      if (!res.ok) {
+        setMsg('Unable to load connected identity providers. Please refresh and try again.');
+        return;
+      }
+      const data = await res.json();
+      listEl.innerHTML = '';
+      const linked = Array.isArray(data.linked) ? data.linked : [];
+      if (!linked.length) {
+        const empty = document.createElement('li');
+        empty.style.cssText = 'font-size:0.85rem;color:var(--rciam-muted);';
+        empty.textContent = 'No external identity providers linked.';
+        listEl.appendChild(empty);
+      }
+      for (const item of linked) {
+        const li = document.createElement('li');
+        li.className = 'rciam-panel';
+        li.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;';
+        const info = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = item.idp_display_name || item.idp_slug || item.idp_id;
+        const meta = document.createElement('div');
+        meta.style.cssText = 'font-size:0.78rem;color:var(--rciam-muted);';
+        meta.textContent = [item.email || '', item.external_subject].filter(Boolean).join(' · ');
+        info.append(strong, meta);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'secondary btn-inline';
+        btn.textContent = 'Unlink';
+        btn.onclick = async () => {
+          if (!confirm('Unlink "' + strong.textContent + '" from your account?')) return;
+          const r = await fetch(base + '/' + encodeURIComponent(item.id), { method: 'DELETE' });
+          if (r.ok) {
+            setMsg('Identity provider unlinked.');
+            loadIdentities();
+          } else {
+            let msg = 'Could not unlink identity provider.';
+            try {
+              const err = await r.json();
+              if (err && (err.error_description || err.message || err.error)) {
+                msg = err.error_description || err.message || err.error;
+              }
+            } catch (_) {}
+            setMsg(msg);
+          }
+        };
+        li.append(info, btn);
+        listEl.appendChild(li);
+      }
+      actionsEl.innerHTML = '';
+      const available = Array.isArray(data.available_idps) ? data.available_idps : [];
+      for (const idp of available) {
+        if (idp.already_linked) continue;
+        const a = document.createElement('a');
+        a.href = base + '/link/' + encodeURIComponent(idp.slug);
+        a.className = 'rciam-btn secondary btn-inline';
+        a.style.textDecoration = 'none';
+        a.textContent = 'Link ' + idp.display_name;
+        actionsEl.appendChild(a);
+      }
+    } catch (_) {
+      setMsg('Unable to load connected identity providers. Please refresh and try again.');
+    }
+  }
+  loadIdentities();
+})();
+</script>
+{% endblock %}
+"#;
+
+const FEDERATION_LINK_CONFIRM_HTML: &str = r#"{% extends "base.html" %}
+{% block content %}
+<h1>Link Your Account ({{ tenant_name }})</h1>
+<p class="rciam-subtitle">
+  An account with email <strong>{{ email }}</strong> already exists.
+  Confirm your identity to link <strong>{{ idp_display_name }}</strong>.
+</p>
+{% if not email_verified %}
+<div class="info" role="status" style="margin-bottom:0.75rem;">
+  <span>The identity provider did not verify this email address. Explicit confirmation is required to protect your account.</span>
+</div>
+{% endif %}
+{% if error %}
+<div class="error" role="alert">
+  <svg class="rciam-alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if has_active_session_for_user %}
+<form method="post" action="/t/{{ tenant_slug }}/federation/link/confirm">
+  <input type="hidden" name="pending_token" value="{{ pending_token }}" />
+  <button type="submit">Confirm &amp; Link {{ idp_display_name }}</button>
+</form>
+{% elif has_password %}
+<form method="post" action="/t/{{ tenant_slug }}/federation/link/confirm">
+  <input type="hidden" name="pending_token" value="{{ pending_token }}" />
+  <label for="password">Existing Account Password</label>
+  <input id="password" name="password" type="password" required autocomplete="current-password" />
+  <button type="submit">Sign In &amp; Link {{ idp_display_name }}</button>
+</form>
+{% else %}
+<div class="info" role="status">
+  <span>This account does not have a local password. Sign in with your existing method and link <strong>{{ idp_display_name }}</strong> from <a href="/t/{{ tenant_slug }}/account/security" class="rciam-link">Account Security</a>.</span>
+</div>
+{% endif %}
+<p class="rciam-text-center">
+  <a href="/t/{{ tenant_slug }}/auth/login" class="rciam-link">Cancel and return to Sign In</a>
+</p>
 {% endblock %}
 "#;
 
@@ -1933,6 +2061,7 @@ impl TemplateEngine {
                 "federation_dry_run_complete.html",
                 FEDERATION_DRY_RUN_COMPLETE_HTML,
             ),
+            ("federation_link_confirm.html", FEDERATION_LINK_CONFIRM_HTML),
             ("logout.html", LOGOUT_HTML),
             ("invitation_accept.html", INVITATION_ACCEPT_HTML),
         ];
@@ -2129,6 +2258,19 @@ mod tests {
             (
                 "account_security.html",
                 context! { tenant_slug => "t", tenant_name => "T" },
+            ),
+            (
+                "federation_link_confirm.html",
+                context! {
+                    tenant_slug => "t",
+                    tenant_name => "T",
+                    pending_token => "tok",
+                    idp_display_name => "Okta",
+                    email => "alice@example.com",
+                    email_verified => false,
+                    has_password => true,
+                    has_active_session_for_user => false,
+                },
             ),
             (
                 "account_password.html",

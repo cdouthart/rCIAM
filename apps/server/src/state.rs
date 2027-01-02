@@ -17,13 +17,14 @@ use rciam_adapters_outbound::{
     HttpWebhookDispatcher, LoggingEmailSender, PostgresAuditEventRepository,
     PostgresAuthenticatorRepository, PostgresCacheInvalidator, PostgresClientRepository,
     PostgresConsentRepository, PostgresEmailJobDispatcher, PostgresEmailVerificationRepository,
-    PostgresFederationRepository, PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository,
-    PostgresKeyRepository, PostgresMfaRecoveryCodeRepository, PostgresMfaRepository,
-    PostgresOrganizationRepository, PostgresPasswordResetRepository, PostgresRbacRepository,
-    PostgresResourceRepository, PostgresSessionRepository, PostgresTenantRepository,
-    PostgresTokenContractRepository, PostgresTokenRepository, PostgresUserRepository,
-    PostgresUserStoreRepository, PostgresWebhookRepository, QuickJsScriptEngine, Saml2SpClient,
-    SecretCipher, TotpAdapter, WebAuthnPasskeyProvider,
+    PostgresFederatedIdentityRepository, PostgresFederationRepository,
+    PostgresGlobalScopeRepository, PostgresGlobalSettingsRepository, PostgresKeyRepository,
+    PostgresMfaRecoveryCodeRepository, PostgresMfaRepository, PostgresOrganizationRepository,
+    PostgresPasswordResetRepository, PostgresRbacRepository, PostgresResourceRepository,
+    PostgresSessionRepository, PostgresTenantRepository, PostgresTokenContractRepository,
+    PostgresTokenRepository, PostgresUserRepository, PostgresUserStoreRepository,
+    PostgresWebhookRepository, QuickJsScriptEngine, Saml2SpClient, SecretCipher, TotpAdapter,
+    WebAuthnPasskeyProvider,
 };
 use rciam_application::audit::{HmacPiiHasher, NoopAuditPublisher};
 use rciam_application::{
@@ -253,7 +254,7 @@ impl AppState {
 
         let rbac_repo = Arc::new(PostgresRbacRepository::new(pool.clone()));
         let rbac_service =
-            RbacService::new(rbac_repo).with_audit_publisher(audit_publisher.clone());
+            RbacService::new(rbac_repo.clone()).with_audit_publisher(audit_publisher.clone());
 
         let mut registry = GrantRegistry::new();
         registry.register(Arc::new(
@@ -407,6 +408,11 @@ impl AppState {
         .with_resources(resource_repo.clone())
         .with_audit_publisher(audit_publisher.clone());
 
+        let federated_identity_repo = Arc::new(
+            PostgresFederatedIdentityRepository::new(pool.clone())
+                .with_cipher(secret_cipher.clone()),
+        );
+        let authenticator_repo = Arc::new(PostgresAuthenticatorRepository::new(pool.clone()));
         let oidc_fed_client = Arc::new(
             HttpOidcFederationClient::new().with_allow_localhost(allow_localhost_outbound_http),
         );
@@ -418,6 +424,10 @@ impl AppState {
             saml_fed_client,
             hooks.clone(),
         )
+        .with_federated_identities(federated_identity_repo)
+        .with_rbac_repo(rbac_repo)
+        .with_authenticators(authenticator_repo.clone())
+        .with_secret_hasher(crypto.clone())
         .with_key_manager(key_manager.clone())
         .with_tokens(token_repo.clone())
         .with_audit_publisher(audit_publisher.clone());
@@ -484,7 +494,6 @@ impl AppState {
         .with_audit_publisher(audit_publisher.clone())
         .with_pii_hasher(pii_hasher.clone());
 
-        let authenticator_repo = Arc::new(PostgresAuthenticatorRepository::new(pool.clone()));
         let webauthn_service = WebAuthnService::new(
             user_repo.clone(),
             session_repo.clone(),

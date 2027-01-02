@@ -270,6 +270,80 @@ export function renderUserDetail() {
   }
 
   void loadUserAuthenticatorsPanel(user.id);
+  void loadUserIdentitiesPanel(user.id);
+}
+
+let identitiesPanelAbortController = null;
+
+async function loadUserIdentitiesPanel(userId) {
+  let host = document.getElementById("udIdentitiesPanel");
+  if (!host) {
+    const anchor = document.getElementById("udAuthenticatorsPanel")
+      || document.getElementById("udGroupChips")?.closest(".card, section")
+      || document.getElementById("udTags")?.parentElement;
+    if (!anchor || !anchor.parentElement) return;
+    host = document.createElement("section");
+    host.id = "udIdentitiesPanel";
+    host.className = "card";
+    host.style.marginTop = "1rem";
+    anchor.parentElement.appendChild(host);
+  }
+  if (identitiesPanelAbortController) {
+    identitiesPanelAbortController.abort();
+  }
+  const controller = new AbortController();
+  identitiesPanelAbortController = controller;
+  host.innerHTML = `<h3 style="margin-top:0;">Linked Federated Identities</h3><p class="subtitle">Loading...</p>`;
+  try {
+    const items = await api(`/users/${encodeURIComponent(userId)}/identities`, {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted || state.selectedDetailUserId !== userId) return;
+    const rows = Array.isArray(items) && items.length
+      ? items.map((item) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;padding:0.45rem 0;border-bottom:1px solid var(--border, #e5e7eb);flex-wrap:wrap;">
+          <div>
+            <strong>${esc(item.idp_display_name || item.idp_slug || item.idp_id)}</strong>
+            <span class="subtitle" style="margin-left:0.4rem;">${esc(item.external_subject)}${item.email ? ` &middot; ${esc(item.email)}` : ""}${item.email_verified ? " &middot; verified" : ""}</span>
+            <div class="subtitle" style="font-size:0.75rem;">Linked ${esc(item.linked_at || "—")} &middot; Last login ${esc(item.last_login_at || "—")}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-unlink-identity="${esc(item.id)}">Unlink</button>
+        </div>`).join("")
+      : `<p class="subtitle">No external identity providers linked.</p>`;
+    host.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+        <h3 style="margin:0;">Linked Federated Identities</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="udIdentitiesRefreshBtn">Refresh</button>
+      </div>
+      ${rows}`;
+    const refreshBtn = document.getElementById("udIdentitiesRefreshBtn");
+    if (refreshBtn) refreshBtn.onclick = () => void loadUserIdentitiesPanel(userId);
+    host.querySelectorAll("[data-unlink-identity]").forEach((btn) => {
+      btn.onclick = async () => {
+        const identityId = btn.getAttribute("data-unlink-identity");
+        if (!identityId || !window.confirm("Unlink this federated identity and revoke IdP-synced memberships/roles?")) return;
+        try {
+          await api(`/users/${encodeURIComponent(userId)}/identities/${encodeURIComponent(identityId)}`, {
+            method: "DELETE",
+          });
+          toast("Federated identity unlinked.");
+          void loadUserIdentitiesPanel(userId);
+        } catch (err) {
+          toast(err?.message || "Failed to unlink federated identity.", "error");
+        }
+      };
+    });
+  } catch (err) {
+    if (controller.signal.aborted || state.selectedDetailUserId !== userId) return;
+    host.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <h3 style="margin:0;">Linked Federated Identities</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="udIdentitiesRetryBtn">Retry</button>
+      </div>
+      <p class="subtitle" style="margin-top:0.5rem;margin-bottom:0;">Unable to load linked federated identities.</p>`;
+    const retryBtn = document.getElementById("udIdentitiesRetryBtn");
+    if (retryBtn) retryBtn.onclick = () => void loadUserIdentitiesPanel(userId);
+  }
 }
 
 let authPanelAbortController = null;

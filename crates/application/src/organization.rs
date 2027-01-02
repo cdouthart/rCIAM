@@ -1742,6 +1742,8 @@ mod tests {
             saml: None,
             attribute_mapping: Vec::new(),
             rbac_mapping: Default::default(),
+            provisioning_mode: Default::default(),
+            email_linking_policy: Default::default(),
             tags: Default::default(),
             enabled: true,
             created_at: Utc::now(),

@@ -572,7 +572,7 @@ function renderDashboard() {
   const readyBadge = document.getElementById("tenantReadinessBadge");
   if (readyBadge) {
     readyBadge.textContent = `${readyCount} / ${checks.length} configured`;
-    readyBadge.className = `badge ${readyCount > 0 ? "badge-green" : "badge-slate"}`;
+    readyBadge.className = `badge ${readyCount === checks.length ? "badge-green" : readyCount > 0 ? "badge-amber" : "badge-slate"}`;
   }
   const readyList = document.getElementById("tenantReadinessList");
   if (readyList) {

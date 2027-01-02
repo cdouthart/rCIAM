@@ -227,8 +227,8 @@ body {
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 0;
-  background: var(--bg-surface);
+  gap: 1px;
+  background: var(--border);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
@@ -393,7 +393,7 @@ input[type="text"], input[type="email"], input[type="url"], input[type="password
 input::placeholder,
 textarea::placeholder {
   color: var(--text-muted);
-  opacity: 0.72;
+  opacity: 0.85;
 }
 input[type="text"]:hover:not(:disabled):not([aria-invalid="true"]),
 input[type="email"]:hover:not(:disabled):not([aria-invalid="true"]),
@@ -1329,18 +1329,14 @@ h3 {
   width: 100%;
   padding: 1.1rem 1.25rem;
   margin: 0;
-  background: transparent;
+  background: var(--bg-surface);
   border: 0;
-  border-right: 1px solid var(--border);
   border-radius: 0;
   text-align: left;
   font: inherit;
   color: inherit;
   cursor: pointer;
   transition: background 0.15s ease;
-}
-.kpi-card-btn:last-child {
-  border-right: 0;
 }
 .kpi-card-btn:hover {
   background: var(--bg-elevated);
@@ -1361,11 +1357,7 @@ h3 {
 }
 @media (max-width: 520px) {
   .kpi-card-btn {
-    border-bottom: 1px solid var(--border);
     padding: 0.9rem 1rem;
-  }
-  .kpi-card-btn:nth-child(even) {
-    border-right: 0;
   }
 }
 

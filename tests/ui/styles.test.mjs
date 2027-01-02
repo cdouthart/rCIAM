@@ -185,6 +185,10 @@ describe("Admin Console stylesheet contrast & accessibility (UX-02, UX-03)", () 
     );
     assert.match(
       html,
+      /<button[^>]*id="mobileNavToggle"[^>]*>[\s\S]*?<svg[^>]*class="ui-icon"[^>]*stroke-width="1\.5"[^>]*aria-hidden="true"/,
+    );
+    assert.match(
+      html,
       /<button[^>]*data-action="bff-logout"[^>]*>[\s\S]*?<svg[^>]*class="ui-icon"[^>]*stroke-width="1\.5"[^>]*aria-hidden="true"/,
     );
 
@@ -204,15 +208,15 @@ describe("Admin Console stylesheet contrast & accessibility (UX-02, UX-03)", () 
 
   it("enforces No-Nested-Cards on KPI strip and Tenant Readiness", () => {
     const kpiGrid = getRuleBody(css, ".kpi-grid");
-    assert.match(kpiGrid, /background\s*:\s*var\(--bg-surface\)/);
+    assert.match(kpiGrid, /background\s*:\s*var\(--border\)/);
     assert.match(kpiGrid, /border\s*:\s*1px solid var\(--border\)/);
-    assert.match(kpiGrid, /gap\s*:\s*0\b/);
+    assert.match(kpiGrid, /gap\s*:\s*1px\b/);
 
     const kpiCellMatch = css.match(/^\.kpi-card-btn\s*\{([^}]*)\}/m);
     assert.ok(kpiCellMatch, "Expected base top-level .kpi-card-btn rule");
     const kpiCell = kpiCellMatch[1];
-    assert.match(kpiCell, /background\s*:\s*transparent/);
-    assert.match(kpiCell, /border-right\s*:\s*1px solid var\(--border\)/);
+    assert.match(kpiCell, /background\s*:\s*var\(--bg-surface\)/);
+    assert.match(kpiCell, /border\s*:\s*0\b/);
 
     const htmlPath = path.resolve(__dirname, "../../ui/index.html");
     const html = fs.readFileSync(htmlPath, "utf8");
@@ -255,12 +259,33 @@ describe("Admin Console stylesheet contrast & accessibility (UX-02, UX-03)", () 
       assert.ok(ratio >= 4.5, `Expected --muted (${muted}) on ${surfaceToken} (${bg}) >= 4.5:1, got ${ratio.toFixed(2)}:1`);
     }
 
+    const placeholderMatch = css.match(/input::placeholder,\s*textarea::placeholder\s*\{([^}]*)\}/);
+    assert.ok(placeholderMatch, "Expected placeholder rule");
+    const opacityMatch = placeholderMatch[1].match(/opacity\s*:\s*([0-9.]+)/);
+    const placeholderAlpha = opacityMatch ? Number(opacityMatch[1]) : 1;
+    for (const surfaceToken of ["--bg", "--surface", "--surface-2"]) {
+      const bg = getCustomProperty(css, surfaceToken);
+      const blend = (fgHex, alpha, bgHex) => {
+        const parse = (h) => [0, 2, 4].map((i) => parseInt(h.slice(1 + i, 3 + i), 16));
+        const [fr, fg, fb] = parse(fgHex);
+        const [br, bgc, bb] = parse(bgHex);
+        const ch = (f, b) => Math.round(f * alpha + b * (1 - alpha)).toString(16).padStart(2, "0");
+        return `#${ch(fr, br)}${ch(fg, bgc)}${ch(fb, bb)}`;
+      };
+      const effective = blend(muted, placeholderAlpha, bg);
+      const ratio = contrastRatio(effective, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `Expected placeholder (${muted} @ ${placeholderAlpha}) on ${surfaceToken} (${bg}) >= 4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
     const baseKpiIndex = css.search(/^\.kpi-card-btn\s*\{/m);
     assert.ok(baseKpiIndex !== -1, "Expected base .kpi-card-btn rule");
     const mobileKpiAfterBase = css.slice(baseKpiIndex);
     assert.match(
       mobileKpiAfterBase,
-      /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.kpi-card-btn\s*\{[^}]*border-bottom\s*:\s*1px solid var\(--border\)/,
+      /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.kpi-card-btn\s*\{[^}]*padding\s*:\s*0\.9rem 1rem/,
       "<= 520px .kpi-card-btn override must appear after base rule",
     );
 

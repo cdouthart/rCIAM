@@ -174,7 +174,7 @@ This system intentionally stays flat, lightweight, and dependency-free in vanill
 - Surgical cyan/teal accent (`#0e7490` solid, `#22d3ee` text/links) replacing all warm orange accents, paired with emerald (`#10b981` / `#34d399`) for configured/active status dots and pills.
 - Crisp `16px` (`w-4 h-4`) monochrome stroke icons (`1.5px` stroke, e.g., Lucide) on sidebar navigation items, header actions, KPI headers, and copy buttons.
 - System sans-serif UI typography with `tabular-nums` on KPI metrics, paired with native monospace for claim keys, OIDC endpoints, hex codes, and diagnostic payloads.
-- Dedicated high-visibility sky-blue keyboard focus ring (`3px solid #93c5fd`, `2px` offset) across all interactive controls.
+- Dedicated high-visibility sky-blue keyboard focus ring (`3px solid #93c5fd`, `2px` offset) across all interactive controls; cells inside `overflow: hidden` hairline containers (e.g., `.kpi-card-btn`) use an inset `2px` `#93c5fd` outline (`outline-offset: -2px`) to prevent clipping.
 - Full `prefers-reduced-motion` support collapsing animations and transitions.
 
 ## Colors
